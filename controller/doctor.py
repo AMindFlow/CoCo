@@ -68,6 +68,31 @@ def _resource_checks(resources, observed):
                          verify="Run harness.observe and check doctor for that observed Harness.", harness=harness)
 
 
+def _missing_permissions(required, granted):
+    return {name: level for name, level in required.items() if granted.get(name) not in (level, "write")}
+
+
+def _github_role_failure(provider, role, required, error):
+    evidence = {"role": role}
+    if error.code in {"GITHUB_TOKEN_REQUEST_FAILED", "GITHUB_APP_AUTH_REJECTED", "GITHUB_TOKEN_SCOPE_UNCONFIRMED"}:
+        try:
+            installed = provider.installation_permissions(role)
+        except GitHubError as observation:
+            evidence["installation_observation"] = observation.code
+        else:
+            missing = _missing_permissions(required, installed["permissions"])
+            if missing:
+                return _check("github.app", "BLOCKED", actor="repository_admin",
+                    reason="GITHUB_INSTALLATION_PERMISSIONS_MISSING", missing_permissions=missing,
+                    app_id=installed["app_id"], installation_id=installed["installation_id"],
+                    installation_settings=installed.get("installation_settings"), token_error=error.code, **evidence,
+                    action="Accept a pending permission update in the installation settings, or ask the App owner to request it.",
+                    verify="Run doctor with verify_github and confirm the role can access the bound repository.")
+    return _check("github.app", "BLOCKED", actor="repository_admin", reason=error.code, **evidence,
+                  action="Inspect the configured App installation and its repository access.",
+                  verify="Run doctor with verify_github on the bound project.")
+
+
 def _github_checks(config, project, verify_remote):
     repo = project["repository_id"] if project else ""
     repository_id = int(repo) if repo.isascii() and repo.isdecimal() and len(repo) <= 20 else 0
@@ -96,8 +121,7 @@ def _github_checks(config, project, verify_remote):
             required = role_app_permissions(role)
             app = configured.get(role)
             permissions = app["permissions"] if app else {}
-            insufficient = {name: level for name, level in required.items()
-                            if permissions.get(name) not in (level, "write")}
+            insufficient = _missing_permissions(required, permissions)
             if not app or insufficient or app["repository_bound"] is False:
                 reason = ("Role App is absent." if not app else "Role App is outside the repository scope."
                           if app["repository_bound"] is False else "Role App lacks permissions from its manifest.")
@@ -109,7 +133,7 @@ def _github_checks(config, project, verify_remote):
                     adapter = GitHubAdapter.for_repository_id(repository_id, role=role, identities=identities,
                                                               token_provider=provider)
                 except GitHubError as error:
-                    yield _check("github.app", "BLOCKED", reason=error.code, role=role, **app_setup)
+                    yield _github_role_failure(provider, role, required, error)
                 else:
                     authenticated = authenticated or (adapter, role)
                     yield {"check_id": "github.app", "status": "VERIFIED", "role": role, "repository_id": repository_id}
