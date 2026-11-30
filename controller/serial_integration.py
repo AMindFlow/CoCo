@@ -276,12 +276,12 @@ class SerialIntegration:
             prepared = context["promotion"]
             result = delivery.verify_promotion(context["candidate"], main_commit=merge, main_tree=combine["tree"],
                                                source_reachable=True, preflight=prepared["preflight"])
-            return release._save_promotion(scope, context, result)
+            return release._save_promotion(scope, context, {**result, "write_mode": data["write_mode"]})
         facts = {**data["preflight"]["pr_facts"], "remote_state": "closed", "actual_merged": True,
                  "merge_commit": merge, "included_in_phase": True, "integration": {
                      **combine, "number": data["number"], "base_ref": data["target"], "head_ref": data["source"],
                      "repository_id": data["repository_id"], "merge_commit": merge,
-                     "checks_policy_digest": data.get("checks_policy_digest"),
+                     "checks_policy_digest": data.get("checks_policy_digest"), "write_mode": data["write_mode"],
                  }}
         facts["raw"] = {**facts["raw"], "actual_merge": verified}
         task = self.store.get(scope, "task", data["task_id"])
@@ -308,6 +308,9 @@ class SerialIntegration:
 
     def _resume(self, operation, row):
         data = row["data"]
+        if row["status"] in {"DISPATCHED", "UNKNOWN", "CONFIRMED"}:
+            require(data.get("write_mode") == "atomic_base", "GITHUB_TARGET_CAS_UNVERIFIED",
+                    "The recorded merge intent cannot prove atomic enforcement of the target base")
         if row["status"] == "CONFIRMED":
             return data["response"]
         if row["status"] == "REJECTED":
@@ -317,8 +320,6 @@ class SerialIntegration:
         if row["status"] == "PREPARED":
             error = DeliveryError("MERGE_NOT_DISPATCHED", "Original operation ended before the protected merge dispatch")
             return self._response(row["kind"], operation, data, error=error)
-        require(data.get("write_mode") == "atomic_base", "GITHUB_TARGET_CAS_UNVERIFIED",
-                "The recorded merge intent cannot prove atomic enforcement of the target base")
         try:
             verified = self._merged(data)
             require(verified, "OPERATION_UNKNOWN", "The protected merge has not yet been confirmed by GitHub")

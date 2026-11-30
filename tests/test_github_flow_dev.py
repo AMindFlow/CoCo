@@ -326,6 +326,7 @@ class GitHubFlowTests(unittest.TestCase):
                 "number": number, "repository_id": pull["repository_id"], "base_ref": pull["base_ref"],
                 "head_ref": pull["head_ref"], "base_sha": base, "head_sha": head, "tested_sha": tested,
                 "merge_commit": merge_sha, "checks_policy_digest": digest(policy), "checks": checks,
+                "write_mode": "atomic_base",
             }}, pr["revision"])
             pull.update(merged=True, merge_commit_sha=merge_sha, state="closed")
             self.refresh(task)
@@ -368,7 +369,7 @@ class GitHubFlowTests(unittest.TestCase):
                     integrated=True, passed=True)
         current = self.store.get("project", "github_pr", "dev")
         stale = self.store.put("project", "github_pr", "dev", {
-            **current, "integration": {**current["integration"], "merge_commit": N},
+            **current, "integration": {**current["integration"], "write_mode": "head_only"},
         }, current["revision"])
         self.reject("CANDIDATE_PRS_INCOMPLETE", self.command, "candidate.freeze", report_id="report",
                     expected_revision=1)
