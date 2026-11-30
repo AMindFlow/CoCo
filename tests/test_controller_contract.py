@@ -620,7 +620,7 @@ sys.stderr.write("e" * 300_000)
                 if daemon.poll() is not None:
                     pytest.fail(f"daemon exited during startup: {log_path.read_text()}")
                 try:
-                    await request("doctor", {"scope_id": "authority"}, home=home)
+                    await request("daemon.health", {"scope_id": "authority"}, home=home)
                 except (FileNotFoundError, ConnectionRefusedError):
                     await asyncio.sleep(0.025)
                 else:

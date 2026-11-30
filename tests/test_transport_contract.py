@@ -35,7 +35,7 @@ class LocalDelivery:
             )
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and self.daemon.poll() is None:
-            result = self.cli_process("doctor", {"scope_id": "authority"})
+            result = self.cli_process("daemon.health", {"scope_id": "authority"})
             if result.returncode == 0:
                 return
             time.sleep(0.025)
@@ -159,6 +159,54 @@ def test_mcp_tool_calls_require_a_credential_and_honor_its_project_scope(local_d
             await exercise()
 
     asyncio.run(bounded_exercise())
+
+
+def test_doctor_job_preserves_project_and_resource_configuration(local_delivery):
+    daemon = local_delivery
+    for scope in ("alpha", "beta"):
+        register_project(daemon, scope)
+    alpha = issue_leader_credential(daemon, "alpha")
+    beta = issue_leader_credential(daemon, "beta")
+    project_before = daemon.cli("project.status", scope_id="alpha")
+    resources_before = daemon.resources.read_bytes()
+
+    async def exercise():
+        async with asyncio.timeout(10), daemon.mcp(alpha) as session:
+            payload = {"scope_id": "alpha", "request_id": "alpha-read-diagnostics"}
+            response = await session.call_tool("delivery_command", {"command": "doctor", "payload": payload})
+            assert not response.isError
+            accepted = json.loads(response.content[0].text)
+            assert accepted["accepted"] and accepted["job_id"]
+            assert "checks" not in accepted
+            repeated = await session.call_tool("delivery_command", {"command": "doctor", "payload": payload})
+            assert not repeated.isError
+            assert json.loads(repeated.content[0].text) == accepted
+            lookup = {"scope_id": "alpha", "job_id": accepted["job_id"]}
+            while True:
+                result = await session.call_tool("delivery_command", {"command": "job.status", "payload": lookup})
+                assert not result.isError
+                job = json.loads(result.content[0].text)
+                if job["status"] != "RUNNING":
+                    break
+                await asyncio.sleep(0.025)
+            assert job["status"] == "SUCCEEDED", job
+            checks = {item["check_id"]: item for item in job["result"]["checks"]}
+            assert checks["resources.pool"]["config_group"] == "g"
+            assert checks["resources.pool"]["candidate_count"] == 0
+            assert checks["github.remote_gates"]["status"] == "UNVERIFIED"
+            assert all(checks["github.apps"][key] for key in ("actor", "reason", "action", "verify"))
+
+            async with daemon.mcp(beta) as other:
+                result = await other.call_tool("delivery_command", {"command": "job.status", "payload": lookup})
+                assert result.isError
+                result = await other.call_tool("delivery_command", {
+                    "command": "doctor", "payload": {"scope_id": "alpha", "verify_github": True},
+                })
+                assert result.isError
+
+    asyncio.run(exercise())
+    assert daemon.cli("project.status", scope_id="alpha") == project_before
+    assert daemon.resources.read_bytes() == resources_before
 
 
 def test_mcp_worker_survives_disconnect_and_daemon_restart_under_same_attempt(local_delivery):
