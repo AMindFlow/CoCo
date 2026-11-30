@@ -61,6 +61,8 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 | `subagent.reserve` | task_revision；chain_id、模型/effort 和显式 native 参数或 CLI argv |
 | `subagent.begin/start` | attempt record revision；attempt_id、ticket、plan_digest；前者用于原生启动，后者委托 CLI |
 | `subagent.bind/cancel/confirm_exit` | attempt record revision；CLI 终态仅由 Runner 确认 |
+| `subagent.waiting` | attempt record revision、`reason`（`auth`、`approval` 或 `clarification`）、本项目 `request_ref` 和明确 `unblock_condition`。等待期间保留名额 |
+| `subagent.resume` | 同一 native attempt 的记录版本、`handle` 和 `wait_request_ref`，以及项目内 `host_event_ref`。Leader 或 operator 登记实际宿主事件 |
 | `object.put` | content 文本；返回不可变 object_ref |
 | `task.submit_result` | task_revision；D.5 manifest、attempt_id；Worker 自报结束不释放名额 |
 | `oracle.register` | task_revision；真实 Test 作者 attempt、其输出对象、Leader 审阅对象；记录 ready 事件 |
@@ -87,6 +89,10 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 可用 `policy.resources.config_groups` 和 `policy.resources.constraints` 限定项目资源。Task Brief 的 `resource_policy` 可限定 `config_group`、`allowed_roles` 和 `constraints`。约束可按 `model`、`effort`、`harness` 或 `option_id` 选择，项目、任务和本次查询的约束同时生效。批准链记录筛选和当前修订，预留、启动和回退继续按当前硬约束和原链检查。
 
 显式执行时限用 Task Brief 的 `budget.max_execution_wall_minutes` 或 `max_execution_wall_seconds`。受托 CLI Runner 在实际子进程启动后计时。当前 native 路径无法强制终止超时的宿主执行，Controller 会拒绝为带显式时限的任务预留或启动 native attempt。
+
+用选定宿主的实际工具完成输入或授权。`subagent.resume` 只登记已观察事件，按填报者保留 `leader_attested` 或 `operator_cli` 来源。`host_event_ref` 指向含 `project_id`、`attempt_id`、`authority_epoch`、`handle`、`request_ref`、`event_id` 和 `event` 的对象，`event` 为 `input_accepted` 或 `resumed`。IPC 事件保存引用，输入原文留在宿主。
+
+受托 CLI 的 stdin 关闭。若 Harness 支持外部登录，完成后由原进程按它自己的协议继续；需要 stdin 或无法继续时，取消该 attempt 并从已验证 checkpoint 接续。CLI 的 `subagent.resume` 返回 `CAPABILITY_UNSUPPORTED`。
 
 Linux 受托 CLI 需要本机 `/proc`、child subreaper 和 pidfd 支持。Runner 在 Harness 退出、取消或超时时终止该次执行的后代，待内核确认没有剩余子进程才释放名额。缺少整树终止回执的活动 attempt 进入 `SUSPECT` 并保留名额。
 

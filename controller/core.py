@@ -22,6 +22,7 @@ from .planned_handoff import assert_authority, authority_identity
 ACTIVE = {"RESERVED", "STARTING", "RUNNING", "WAITING_INPUT", "CANCEL_REQUESTED", "SUSPECT", "LOST"}
 RESOURCE_FAILURES = {"RESOURCE_AUTH", "RESOURCE_UNSUPPORTED", "RESOURCE_TRANSIENT", "START_NOT_CREATED"}
 ROLES = {"leader", "test", "develop", "integrate"}
+_INPUT_WAIT_REASONS = {"auth", "approval", "clarification"}
 
 
 @dataclass(frozen=True)
@@ -49,7 +50,7 @@ class Controller:
         self.handlers = {name.replace("_", ".", 1): getattr(self, name) for name in (
             "decision_submit", "credential_issue", "project_register", "project_attach", "baseline_confirm", "plan_commit", "run_start", "run_pause", "run_resume", "run_cancel",
             "subagent_plan_chain", "subagent_reserve", "subagent_begin", "subagent_start", "subagent_bind", "subagent_report_start_failure",
-            "subagent_cancel", "subagent_confirm_exit", "subagent_waiting", "subagent_next_fallback",
+            "subagent_cancel", "subagent_confirm_exit", "subagent_waiting", "subagent_resume", "subagent_next_fallback",
             "task_submit_result", "task_complete", "task_retry", "events_ack", "checkpoint_create", "oracle_register", "object_put",
             "resources_observe", "harness_observe", "session_bind", "session_yield",
             "change_propose", "change_apply", "feedback_record")}
@@ -92,7 +93,7 @@ class Controller:
             return
         if caller.delegated or caller.role not in {"operator", "leader"}:
             require(command in {"task.submit_result", "object.put", "object.get", "task.get", "task.context",
-                                "subagent.status", "pr.open", "job.status"} | BRANCH_COMMANDS,
+                                "subagent.status", "subagent.waiting", "pr.open", "job.status"} | BRANCH_COMMANDS,
                     "PERMISSION_REQUIRED", "Worker cannot change orchestration state")
 
     def require_mutation_authority(self, scope, command):
@@ -119,6 +120,21 @@ class Controller:
         if previous:
             require(previous["digest"] == fingerprint, "STATE_CONFLICT", "request_id was used for different input")
             return json.loads(previous["response"])
+        host_event = None
+        if command == "subagent.waiting":
+            reference = payload.get("request_ref")
+            require(isinstance(reference, str), "INPUT_INVALID", "A scoped wait request object is required")
+            self.store.object_get(scope, reference)
+        elif command == "subagent.resume":
+            require(self.attempt(scope, payload["attempt_id"])["invocation"]["mode"] == "native", "CAPABILITY_UNSUPPORTED",
+                    "CLI input is unavailable through CoCo. Complete external authentication if supported, or cancel and continue from a checkpoint.")
+            reference = payload.get("host_event_ref")
+            require(isinstance(reference, str), "INPUT_INVALID", "A scoped native Host event object is required")
+            raw = self.store.object_get(scope, reference)
+            try:
+                host_event = json.loads(raw)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                raise DeliveryError("INPUT_INVALID", "Use a structured native Host event object") from None
         workspace_version = None
         resolved_outputs, output_error, output_version = None, None, None
         prepared_context = None
@@ -195,9 +211,15 @@ class Controller:
                 result = self.subagent_reserve(scope, payload, caller, prepared_context=prepared_context)
             elif command == "task.submit_result":
                 result = self.task_submit_result(scope, payload, caller, resolved_outputs=resolved_outputs, output_error=output_error)
+            elif command == "subagent.resume":
+                result = self.subagent_resume(scope, payload, caller, host_event=host_event)
             else:
                 result = self.handlers[command](scope, payload, caller)
             fields = correlation(scope, payload, record=result, store=self.store)
+            if command in {"subagent.waiting", "subagent.resume"}:
+                fields.update(attempt_id=result["attempt_id"], request_ref=result["wait_request_ref"], reason=result["wait_reason"])
+                if command == "subagent.resume":
+                    fields["host_event_ref"] = result["input_resume"]["host_event_ref"]
             seq = self.store.event(scope, command, {"request_id": identifier(request), "caller": identifier(caller.identity), **fields})
             response = {"accepted": True, "result": result, "events_cursor": seq}
             db.execute("INSERT INTO commands VALUES(?,?,?,?)", (caller.identity, request, fingerprint, canonical(response)))
@@ -776,10 +798,39 @@ class Controller:
 
     def subagent_waiting(self, scope, p, caller):
         attempt = self.attempt(scope, p["attempt_id"])
+        task = self.task(scope, attempt["task_id"])
+        require((not caller.delegated and caller.role in {"operator", "leader"})
+                or (caller.task_id == task["task_id"] and caller.role == task["role"]),
+                "PERMISSION_REQUIRED", "Worker can report waiting only for its own task")
         self.current(attempt, p)
+        require(task.get("current_attempt_id") == attempt["attempt_id"], "EVIDENCE_STALE", "Attempt is no longer current")
         require(attempt["state"] in {"RUNNING", "WAITING_INPUT"}, "STATE_CONFLICT", "Attempt cannot wait")
-        require(bool(p.get("reason")), "INPUT_INVALID", "Wait reason required")
-        attempt.update(state="WAITING_INPUT", wait_reason=p["reason"])
+        reason, unblock = p.get("reason"), p.get("unblock_condition")
+        require(isinstance(reason, str) and reason in _INPUT_WAIT_REASONS and isinstance(unblock, str) and bool(unblock.strip()),
+                "INPUT_INVALID", "An auth, approval or clarification wait requires a concrete unblock condition")
+        attempt.pop("input_resume", None)
+        attempt.update(state="WAITING_INPUT", wait_reason=reason, wait_request_ref=p["request_ref"],
+                       unblock_condition=unblock, wait_reported_by=caller.identity)
+        return self.save(scope, "attempt", attempt["attempt_id"], attempt)
+
+    def subagent_resume(self, scope, p, caller, *, host_event):
+        attempt = self.attempt(scope, p["attempt_id"])
+        self.current(attempt, p)
+        task = self.task(scope, attempt["task_id"])
+        require(task.get("current_attempt_id") == attempt["attempt_id"], "EVIDENCE_STALE", "Attempt is no longer current")
+        require(attempt["state"] == "WAITING_INPUT", "STATE_CONFLICT", "The attempt has no pending input request")
+        reference = attempt.get("wait_request_ref")
+        require(reference and p.get("wait_request_ref") == reference and p.get("handle") == attempt["handle"],
+                "EVIDENCE_STALE", "Resume must identify the current wait request and native handle")
+        binding = {"project_id": scope, "attempt_id": attempt["attempt_id"], "authority_epoch": attempt["epoch"],
+                   "handle": attempt["handle"], "request_ref": reference}
+        require(isinstance(host_event, dict) and all(host_event.get(key) == value for key, value in binding.items())
+                and type(host_event.get("authority_epoch")) is int
+                and host_event.get("event") in ("input_accepted", "resumed")
+                and isinstance(host_event.get("event_id"), str) and bool(host_event["event_id"].strip()),
+                "EVIDENCE_STALE", "Host event must identify confirmed input or resumption for this wait and handle")
+        attempt.update(state="RUNNING", input_resume={"host_event_ref": p["host_event_ref"], "recorded_by": caller.identity,
+            "observation_source": "leader_attested" if caller.role == "leader" else "operator_cli"})
         return self.save(scope, "attempt", attempt["attempt_id"], attempt)
 
     def subagent_confirm_exit(self, scope, p, caller):
