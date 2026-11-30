@@ -5,12 +5,15 @@ from adapters.github_auth import InstallationTokenProvider, branch_protection_re
 from . import delivery
 from .errors import DeliveryError, require
 from .github_flow import GitHubFlow
+from .merge_queue import MergeQueueFlow, COMMANDS as QUEUE_COMMANDS, validate_queue_payload
 from .release_flow import ReleaseFlow, COMMANDS as RELEASE_COMMANDS
 from .serial_integration import SerialIntegration, COMMANDS as SERIAL_COMMANDS
 from .storage import Store
 
 
 def run_github(home, command, payload, caller):
+    if command in QUEUE_COMMANDS:
+        validate_queue_payload(command, payload)
     store = Store(home)
     dispatched_to_flow = False
     try:
@@ -23,19 +26,24 @@ def run_github(home, command, payload, caller):
                     "GITHUB_REPOSITORY_UNBOUND", "Bind the numeric GitHub repository ID")
             repository_id = int(configured)
             provider = InstallationTokenProvider(store.root / "github-apps.json")
-            smoke_permissions = {"integrate": {"contents": "read", "actions": "read"}}
-            identities = provider.identities(repository_id,
-                permissions_by_role=smoke_permissions if command == "release.smoke.observe" else None)
+            permissions = None
+            if command == "release.smoke.observe":
+                permissions = {"integrate": {"contents": "read", "actions": "read"}}
+            elif command in QUEUE_COMMANDS:
+                permissions = {"integrate": {"contents": "write", "pull_requests": "read", "actions": "read", "checks": "write"}}
+            identities = provider.identities(repository_id, permissions_by_role=permissions)
             role = (store.get(payload["scope_id"], "task", payload["task_id"])["role"] if command == "pr.open"
-                    else "integrate" if command in RELEASE_COMMANDS | SERIAL_COMMANDS else "leader")
+                    else "integrate" if command in RELEASE_COMMANDS | SERIAL_COMMANDS | QUEUE_COMMANDS else "leader")
             require(role in identities, "GITHUB_ROLE_UNCONFIGURED", "The project role App is not configured")
             reader = (branch_protection_reader(store.root / "github-protection-app.json", repository_id)
-                      if command in {"pr.integrate", "promotion.prepare", "promotion.apply"} else None)
+                      if command in {"pr.integrate", "promotion.prepare", "promotion.apply"} | QUEUE_COMMANDS else None)
             adapter = GitHubAdapter.for_repository_id(repository_id, role=role, identities=identities,
                                                        token_provider=provider, protection_reader=reader)
         # The outer job has its own idempotency key; remote operation replay is independent.
         inner = {**payload, "request_id": "github-flow:" + payload["request_id"]} if command not in {"report.validate", "release.status"} else payload
         dispatched_to_flow = True
+        if command in QUEUE_COMMANDS:
+            return MergeQueueFlow(store, adapter).execute(command, inner, caller)
         if command in SERIAL_COMMANDS:
             return SerialIntegration(store, adapter).execute(command, inner, caller)
         flow = ReleaseFlow(store, adapter) if command in RELEASE_COMMANDS else GitHubFlow(store, adapter)

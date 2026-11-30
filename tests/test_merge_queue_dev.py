@@ -1,0 +1,248 @@
+from copy import deepcopy
+import json
+from unittest import TestCase
+
+from adapters.github import GitHubAdapter, role_app_permissions
+from controller import delivery
+from controller.errors import DeliveryError
+from controller.merge_queue import MergeQueueFlow
+from controller.release_flow import ReleaseFlow
+import test_serial_integration_dev as serial_fixture
+from test_serial_integration_dev import check, run
+
+
+WORKFLOW = ".github/workflows/native-queue.yml"
+APP = "integrate[bot]"
+
+
+class NativeRemote(serial_fixture.Remote):
+    def __init__(self, fixture):
+        super().__init__(fixture.store, fixture.repo, fixture.base, fixture.head, fixture.tested, fixture.merge)
+        self.entries = {}
+        self.group_sha = fixture.tested
+        self.group_base = fixture.base
+        self.check_receipts = []
+        self.lost_step = None
+        self.native_rules = [{"type": "merge_queue", "parameters": {
+            "merge_method": "MERGE", "grouping_strategy": "ALLGREEN", "max_entries_to_build": 1,
+            "max_entries_to_merge": 1, "min_entries_to_merge": 1}}]
+        self.required["checks"].extend([{"context": gate, "app_id": 42} for gate in ("CoCo phase gate", "CoCo promotion gate")])
+        self.before_check = lambda sha: None
+
+    def native_queue_protection(self, target):
+        return {**self.serial_protection(target), "active_rules": deepcopy(self.native_rules), "actor_login": APP}
+
+    def native_queue_entry(self, number):
+        pr = self.pull_request("integrate", number)
+        entry = self.entries.get(number)
+        return {"repository_id": 34, "pull_request_id": f"pr{number}", "number": number, "head_sha": pr["head_sha"],
+                "head_ref": pr["head_ref"], "target": pr["base_ref"], "merged": pr["merged"],
+                "closed": pr["state"] == "closed", "in_queue": bool(entry), "enabled": True,
+                "queue_id": "queue/" + pr["base_ref"], "first_entry_id": entry["id"] if entry else None,
+                "entry": deepcopy(entry)}
+
+    def enqueue_native_pull(self, node, head_sha, operation):
+        self.outside()
+        number = int(node.removeprefix("pr"))
+        pr = self.pulls[number]
+        assert pr["head_sha"] == head_sha
+        self.writes.append(("enqueue", head_sha))
+        entry = {"id": f"entry{number}", "enqueuer": {"login": APP}, "enqueuedAt": "2026-11-30T08:00:00Z",
+                 "baseCommit": {"oid": self.group_base},
+                 "headCommit": {"oid": self.group_sha}, "pullRequest": {"id": node, "number": number,
+                  "headRefOid": head_sha, "baseRefName": pr["base_ref"]}}
+        self.entries[number] = entry
+        if self.lost_step == "enqueue":
+            raise delivery.DeliveryError("GITHUB_WRITE_UNKNOWN", "Controlled lost queue response")
+        return deepcopy(entry)
+
+    def workflow_attempt(self, role, run_id, run_attempt):
+        number = next(iter(self.entries))
+        branch = f"gh-readonly-queue/{self.pulls[number]['base_ref']}/pr-{number}"
+        return {"id": run_id, "run_attempt": run_attempt, "workflow_id": 51, "path": WORKFLOW + "@" + branch,
+                "head_sha": self.group_sha, "head_branch": branch, "status": "completed", "conclusion": "success",
+                "event": "merge_group", "repository": {"id": 34}, "head_repository": {"id": 34},
+                "run_started_at": "2026-11-30T08:01:00Z",
+                "html_url": "https://example.com/merge-group/51"}
+
+    def branch_head(self, role, branch):
+        assert branch.startswith("gh-readonly-queue/")
+        return self.group_sha
+
+    def find_queue_check(self, *, name, head_sha, operation):
+        self.outside()
+        return next((item for item in self.check_receipts if item["external_id"] == operation), None)
+
+    def post_queue_check(self, *, name, head_sha, operation):
+        self.outside()
+        self.before_check(head_sha)
+        self.writes.append(("check", head_sha))
+        result = {"id": len(self.writes), "name": name, "head_sha": head_sha, "external_id": operation, "app_id": 42}
+        self.check_receipts.append(result)
+        if head_sha == self.group_sha and self.entries:
+            for number in tuple(self.entries):
+                self._simulate_native_merge(number)
+        if self.lost_step == "check":
+            raise delivery.DeliveryError("GITHUB_WRITE_UNKNOWN", "Controlled lost Check response")
+        return result
+
+    def _simulate_native_merge(self, number):
+        pr = self.pulls[number]
+        self.branches[pr["base_ref"]] = self.merge
+        pr.update(state="closed", merged=True, merge_commit_sha=self.merge)
+        del self.entries[number]
+
+
+class MergeQueueTests(TestCase):
+    def setUp(self):
+        self.fixture = serial_fixture.SerialTest()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.store = self.fixture.store
+        self.caller = self.fixture.operator
+        self.remote = NativeRemote(self.fixture)
+        self.flow = MergeQueueFlow(self.store, self.remote)
+        current = self.store.get("p", "project", "p")
+        current["policy"]["github"]["merge_queue"] = {
+            purpose: {"gate": f"CoCo {purpose} gate", "workflow_id": 51, "workflow_path": WORKFLOW}
+            for purpose in ("phase", "promotion")}
+        self.store.put("p", "project", "p", current, current["revision"])
+
+    def start(self, request="start", **selection):
+        return self.flow.execute("merge_queue.start", {"scope_id": "p", "expected_revision": 1, "request_id": request,
+                                  **(selection or {"task_id": "dev"})}, self.caller)["result"]
+
+    def advance(self, operation, request, **fields):
+        return self.flow.execute("merge_queue.advance", {"scope_id": "p", "request_id": request,
+                                  "operation_id": operation["operation_id"], "expected_revision": operation["revision"],
+                                  **fields}, self.caller)["result"]
+
+    def reconcile(self, operation):
+        return self.flow.execute("merge_queue.reconcile", {"scope_id": "p", "request_id": "facts",
+                                 "operation_id": operation["operation_id"]}, self.caller)["result"]
+
+    def denied(self, code, action, *args, **kwargs):
+        with self.assertRaises(DeliveryError) as failed:
+            action(*args, **kwargs)
+        self.assertEqual(failed.exception.code, code)
+        return failed.exception
+
+    def test_native_queue_runs_checks_at_distinct_head_and_group_then_completes_task(self):
+        self.remote.native_rules[0]["parameters"]["max_entries_to_merge"] = 2
+        self.denied("GITHUB_QUEUE_PROTECTION_UNVERIFIED", self.start, "wrong-protection")
+        self.assertEqual(self.remote.writes, [])
+        self.remote.native_rules[0]["parameters"]["max_entries_to_merge"] = 1
+        operation = self.start()
+        self.assertEqual(operation["state"], "HEAD_VERIFIED")
+        self.assertEqual(self.start(), operation)
+        operation = self.advance(operation, "enqueue")
+        self.assertEqual(operation["state"], "QUEUED")
+        self.assertEqual(self.remote.branches["phase/current"], self.fixture.base)
+        self.assertEqual(self.store.get("p", "task", "dev")["state"], "OUTPUT_READY")
+        operation = self.advance(operation, "check-group", workflow_run_id=101, run_attempt=1)
+        self.assertEqual(operation["state"], "GROUP_VERIFIED")
+        result = self.reconcile(operation)
+        self.assertEqual(result["merge_commit"], self.fixture.merge)
+        self.assertEqual(self.remote.writes, [("check", self.fixture.head), ("enqueue", self.fixture.head), ("check", self.fixture.tested)])
+        self.assertEqual(self.store.get("p", "task", "dev")["state"], "DONE")
+        pr = self.store.get("p", "github_pr", "dev")
+        self.assertEqual(pr["integration"]["write_mode"], "native_merge_queue")
+        self.assertEqual(pr["integration"]["gate_receipt"]["head_sha"], self.fixture.tested)
+
+    def test_enqueue_response_loss_only_reads_same_native_entry_during_reconcile(self):
+        operation = self.start()
+        self.remote.lost_step = "enqueue"
+        self.denied("OPERATION_UNKNOWN", self.advance, operation, "lost-enqueue")
+        result = self.reconcile(operation)
+        self.assertEqual(result["state"], "QUEUED")
+        self.assertEqual(result["entry_id"], "entry1")
+        self.assertEqual(self.remote.writes, [("check", self.fixture.head), ("enqueue", self.fixture.head)])
+
+    def test_group_check_lost_response_is_reconciled_before_adopting_merge(self):
+        operation = self.advance(self.start(), "enqueue")
+        self.remote.lost_step = "check"
+        self.denied("OPERATION_UNKNOWN", self.advance, operation, "lost-group", workflow_run_id=101, run_attempt=1)
+        self.assertEqual(self.store.get("p", "task", "dev")["state"], "OUTPUT_READY")
+        receipt = self.reconcile(operation)
+        self.assertEqual(receipt["state"], "GROUP_VERIFIED")
+        self.assertEqual(self.reconcile(receipt)["state"], "MERGED")
+        self.assertEqual(self.remote.writes.count(("check", self.fixture.tested)), 1)
+
+    def test_old_group_success_cannot_release_a_rebuilt_group_or_complete_the_task(self):
+        operation = self.advance(self.start(), "enqueue")
+        unexpected = run(self.fixture.repo, "commit-tree", self.fixture.tree, "-p", self.fixture.base, "-p", self.fixture.head,
+                         "-m", "queue generated a different group")
+
+        def rebuild(sha):
+            self.remote.group_sha = unexpected
+            self.remote.entries[1]["headCommit"]["oid"] = unexpected
+
+        self.remote.before_check = rebuild
+        old_group = self.advance(operation, "old-group", workflow_run_id=101, run_attempt=1)
+        self.assertEqual(old_group["state"], "GROUP_VERIFIED")
+        result = self.reconcile(old_group)
+        self.assertEqual(result["state"], "QUEUED")
+        self.assertEqual(self.remote.branches["phase/current"], self.fixture.base)
+        self.assertEqual(self.store.get("p", "task", "dev")["state"], "OUTPUT_READY")
+        self.assertNotIn(("check", unexpected), self.remote.writes)
+
+    def test_main_group_wrong_base_or_tree_cannot_apply_then_matching_group_activates(self):
+        scope, name = "p", "rc"
+        asset = self.store.object_put(scope, b"approved installer")
+        candidate = {"phase_id": "phase/current", "project_id": scope, "candidate_id": name,
+                     "source_commit": self.fixture.head, "main_base_sha": self.fixture.base, "source_tree": self.fixture.tree,
+                     "baseline_refs": {"specs": "v1"}, "effective_specs_snapshot": "v1",
+                     "artifacts": [{"file_name": "app.dmg", "object_ref": asset, "sha256": asset, "size_bytes": 18}]}
+        frozen = delivery._digest(candidate)
+        self.store.put(scope, "candidate", name, {**candidate, "candidate_digest": frozen}, None)
+        release = ReleaseFlow(self.store, self.remote)
+        common = {"scope_id": scope, "candidate_id": name, "expected_revision": 1}
+        release.execute("candidate.accept", {**common, "request_id": "approve", "expected_candidate_digest": frozen,
+            "spec_revision": "v1", "artifact_digests": {"app.dmg": asset}, "hold": False,
+            "raw_message": "Approve the exact installer and its publication."}, self.caller)
+        self.remote.branches["phase/current"] = self.fixture.head
+        revision = self.store.get(scope, "candidate", name)["revision"]
+        release.execute("promotion.open", {**common, "expected_revision": revision, "request_id": "open"}, self.caller)
+        self.remote.checks[self.fixture.head].append(check("promotion", self.fixture.head))
+        op = self.flow.execute("merge_queue.start", {**common, "expected_revision": revision, "request_id": "prepare"}, self.caller)["result"]
+        op = self.advance(op, "enqueue")
+        self.remote.branches["main"] = self.fixture.head
+        self.denied("PROMOTION_MAIN_MOVED", self.advance, op, "moved", workflow_run_id=101, run_attempt=1)
+        self.assertNotIn(("check", self.fixture.tested), self.remote.writes)
+        self.remote.branches["main"] = self.fixture.base
+        old = self.remote.group_sha
+        bare_tree = run(self.fixture.repo, "rev-parse", self.fixture.base + "^{tree}")
+        wrong = run(self.fixture.repo, "commit-tree", bare_tree, "-p", self.fixture.base, "-p", self.fixture.head, "-m", "wrong tree")
+        self.remote.group_sha = wrong
+        self.remote.entries[2]["headCommit"]["oid"] = wrong
+        self.remote.checks[wrong] = [check("promotion", wrong)]
+        self.denied("PROMOTION_SOURCE_MISMATCH", self.advance, op, "wrong-tree", workflow_run_id=101, run_attempt=1)
+        self.assertNotIn(("check", wrong), self.remote.writes)
+        self.remote.group_sha = old
+        self.remote.entries[2]["headCommit"]["oid"] = old
+        result = self.reconcile(self.advance(op, "actual", workflow_run_id=101, run_attempt=1))
+        self.assertEqual(result["state"], "MERGED")
+        self.assertEqual(self.store.get(scope, "spec_activation", name)["activation_commit"], self.fixture.merge)
+
+    def test_authorities_mark_check_permissions_and_queue_reads_separately(self):
+        self.assertEqual(role_app_permissions("integrate")["checks"], "write")
+        self.assertEqual(role_app_permissions("leader")["checks"], "read")
+        calls = []
+        def transport(method, url, headers, body):
+            request = json.loads(body) if body else None
+            calls.append((method, url, request))
+            if method == "GET":
+                return 200, {}, b'[{"type":"merge_queue"}]'
+            if request["query"].startswith("query QueueProtection"):
+                return 200, {}, b'{"data":{"repository":{"ref":{"name":"main","prefix":"refs/heads/","branchProtectionRule":{"isAdminEnforced":true,"allowsDeletions":false,"allowsForcePushes":false,"requiresLinearHistory":false,"requiresStatusChecks":true,"requiredStatusChecks":[{"context":"gate","app":{"databaseId":42}}]}}}}}'
+            return 200, {}, b'{"data":{"repository":{"fullDatabaseId":"9876543210","pullRequest":{"id":"id","number":5,"isMergeQueueEnabled":true}}}}'
+        adapter = GitHubAdapter("owner", "repo", transport=transport,
+                               identities={"integrate": {"app_id": 42, "installation_id": 122, "token_ref": "testing", "actor_login": APP}},
+                               token_provider=lambda ref: "synthetic-token")
+        self.assertEqual(adapter.native_queue_entry(5)["repository_id"], 9876543210)
+        self.assertEqual(calls[0][:2], ("POST", "https://api.github.com/graphql"))
+        self.assertEqual(calls[0][2]["variables"], {"owner": "owner", "repo": "repo", "number": 5})
+        protection = adapter.native_queue_protection("main")
+        self.assertEqual(protection["required_status_checks"]["checks"], [{"context": "gate", "app_id": 42}])
+        self.assertTrue(protection["protection"]["enforce_admins"]["enabled"])
+        self.assertEqual(calls[-1][2]["variables"]["ref"], "refs/heads/main")

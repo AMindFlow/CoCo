@@ -56,19 +56,24 @@ def _requires_pr(task):
     return task["kind"] == "change" or task["role"] == "test" and task["kind"] == "verification"
 
 
-def _verified_integration(pr, facts, repository_id, required_checks):
+def _verified_integration(pr, facts, repository_id, policy):
     proof = facts.get("integration") or pr.get("integration")
-    if (not proof or proof.get("write_mode") != "atomic_base"
-            or facts["actual_merged"] is not True or facts["included_in_phase"] is not True):
+    if not proof or facts["actual_merged"] is not True or facts["included_in_phase"] is not True:
         return None
     checks = proof["checks"]
     relation = checks["sha_relationship"]
+    mode = proof.get("write_mode")
+    serial = mode == "atomic_base" and relation["kind"] == "serial_integration"
+    gate = proof.get("gate_receipt") or {}
+    native = (mode == "native_merge_queue" and relation["kind"] == "merge_group" and proof.get("entry_id")
+              and _positive(gate.get("id")) and gate.get("head_sha") == proof["tested_sha"]
+              and proof.get("queue_policy_digest") == digest(policy.get("merge_queue", {}).get("phase")))
     if (proof["number"] == pr["number"] and proof["base_ref"] == pr["base_ref"] and proof["head_ref"] == pr["head_ref"]
             and _repo_matches(repository_id, proof["repository_id"])
             and proof["head_sha"] == facts["head_sha"] == checks["target_sha"] == relation["target_sha"]
             and proof["merge_commit"] == facts["merge_commit"] and checks["status"] == "PASS" and checks["checks"]
-            and proof["checks_policy_digest"] == digest(required_checks)
-            and relation["base_sha"] == proof["base_sha"] and relation["kind"] == "serial_integration"
+            and proof["checks_policy_digest"] == digest(policy.get("integration_checks"))
+            and relation["base_sha"] == proof["base_sha"] and (serial or native)
             and relation["tested_sha"] == checks["tested_sha"] == proof["tested_sha"]):
         return proof
     return None
@@ -799,7 +804,7 @@ class GitHubFlow:
                 and pr.get("review", {}).get("status") == "PASS" and pr["review"].get("head_sha") == pr["head_sha"]
                 and pr["review"].get("policy_revision") == review_policy_revision
                 and pr["review"].get("actor") == policy.get("review_actor") and pr.get("evidence_ref")
-                and _verified_integration(pr, pr, repository_id, policy.get("integration_checks"))
+                and _verified_integration(pr, pr, repository_id, policy)
                 and self.adapter.is_ancestor(read_role, pr["merge_commit"], current_sha),
                 "CANDIDATE_PRS_INCOMPLETE", "A required task PR has no valid reviewed integration evidence",
             )
@@ -940,7 +945,7 @@ class GitHubFlow:
 
         task, pr, attempt = (lookup[key] for key in ("task", "pr", "attempt"))
         project = self.store.get(scope, "project", scope)
-        integration = _verified_integration(pr, facts, project["repository_id"], self._policy(project).get("integration_checks"))
+        integration = _verified_integration(pr, facts, project["repository_id"], self._policy(project))
         if integration:
             facts["integration"] = integration
         else:

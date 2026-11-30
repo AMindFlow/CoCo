@@ -75,7 +75,7 @@ def _lease(store, target_key):
 
 
 def target_held(store, scope, candidate_id):
-    return store.db.execute("SELECT 1 FROM outbox WHERE scope=? AND kind='promotion.apply'"
+    return store.db.execute("SELECT 1 FROM outbox WHERE scope=? AND kind IN ('promotion.apply','promotion.merge_queue')"
                             " AND json_extract(data,'$.candidate_id')=? AND status IN ('PREPARED','DISPATCHED','UNKNOWN')",
                             (scope, candidate_id)).fetchone() is not None
 

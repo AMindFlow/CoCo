@@ -1497,6 +1497,24 @@ Review Bot 主要报告 P0/P1 不等于检查了全部验收要求；需求覆�
 
 原生 MQ 可用时交给 GitHub 生成并测试最新组合。它不能修复文本冲突或决定业务语义：Integrate 负责诊断和协调，代码所有者修复，Leader 决定需求取舍。实际 branch/套餐/`merge_group` 支持由 setup 检测。[E2]
 
+`merge_queue.start` 对通过源 PR 门禁的 head 记录入队检查。`merge_queue.advance` 依次入队、核验当前队列首项及其实际 `merge_group` 工作流、对已验证组合签发必需检查，并读取真实 merge commit。`merge_queue.reconcile` 核对已有 GitHub Check、入队条目或合并事实。GitHub 必须为精确目标启用 `MERGE`、`ALLGREEN`，构建并发和合并数量设为一。管理员约束下的必需 gate 固定由 Integrate App 签发，业务 CI 固定各自的检查来源。早期 head 检查用于入队，组检查只签发给由目标当前 base 与该 PR head 组成的实际 GitHub 组 SHA。Candidate 晋升额外验证冻结 B/C、有效批准以及合并组树与 C 一致。[GitHub Merge Queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue)
+
+项目 `policy.github.merge_queue` 为 `phase` 和 `promotion` 各绑定目标 gate 名、GitHub Actions workflow ID 和源码路径。`workflow_id` 使用 GitHub 实际分配的数字，`workflow_path` 使用工作流在仓库内的路径。举例如下。
+
+```yaml
+merge_queue:
+  phase:
+    gate: CoCo phase gate
+    workflow_id: 101
+    workflow_path: .github/workflows/test.yml
+  promotion:
+    gate: CoCo promotion gate
+    workflow_id: 101
+    workflow_path: .github/workflows/test.yml
+```
+
+Integrate App 需要现有 Contents、Pull requests、Actions 权限及 Checks 写入权限，并配置实际 bot 登录名。Controller 通过生效 rules 和精确 ref 的分支保护字段读取部署证据。M0 需确认实际授权安装能读取保护字段、入队及发布 Check，并验证远端重组后旧组的绿色结果无法放行新组。[GitHub GraphQL 分支保护](https://docs.github.com/en/graphql/reference/branches)
+
 不可用时首版用 Controller 串行集成：持有目标分支集成租约 → 获取最新 target → 为候选 PR 形成集成提交并执行检查 → 再次确认 target 没变 → 按保护规则合并 → 对账真实 merge commit。target 已改变就重新构建验证组合；不能只把老 PR 的绿灯直接合入。
 
 串行集成按仓库数字 ID 和目标 ref 在单个 Controller Store 内持有锁，核对 GitHub 实际测试合并提交的两个父提交和受保护检查来源。Controller 可用 `github-protection-app.json` 中的独立安装凭据诊断经典分支保护，令牌按仓库缩小为 `Administration: read`。经典保护可以限制写入 App 身份，共享 App 安装仍可被多个 Controller 使用。GitHub 的直接合并接口只比较 PR 的 head。真实写入必须由可验证的原子 base 检查或原生队列保护；缺此能力时 phase 合并和 main 晋升均阻塞。合并响应不确定时保留操作锁，通过实际远端事实对账。
@@ -1744,7 +1762,7 @@ Skill 入口只承担项目绑定、角色识别、能力检查和文档导航�
 | Leader | Contents（文档写入时 write）、Issues write、Pull requests write、Actions read；Projects 按目标项目单独配置 | 需求/计划/报告、任务管理、经门禁的协调动作 |
 | Test | Contents write、Pull requests write、Actions read | 测试与验收文档、相关任务 PR |
 | Develop | Contents write、Pull requests write、Actions read | 业务实现、自测、受影响模块文档 |
-| Integrate | Contents write、Workflows write、Pull requests write、Actions write（需要 dispatch/retry 时） | 架构/契约/流水线、集成和已授权发布 |
+| Integrate | Contents write、Workflows write、Pull requests write、Actions write（需要 dispatch/retry 时）、Checks write（签发原生队列门禁） | 架构/契约/流水线、集成和已授权发布 |
 | Controller 服务身份（增强模式可选） | Checks/Commit statuses write，其他仅按实际代理动作授予 | 可信门禁、受控写入；凭据不给 Worker |
 
 运行期角色 App 默认不请求仓库 Administration。仓库保护配置由一次性安装/引导阶段在已有管理员授权下完成。Installation token 当前有效期一小时，可进一步限制仓库和权限子集；程序负责续期，不能硬编码 token 字符长度。[G6]
