@@ -12,7 +12,7 @@ from controller.storage import Store, canonical, digest
 
 
 B, D, T, M, N = (character * 40 for character in "bdace")
-CHECKOUT_POLICY = {"workflow_id": 87, "workflow_path": ".github/workflows/review.yml", "workflow_blob": "b" * 40}
+CHECKOUT_POLICY = {"workflow_id": 87, "workflow_path": ".github/workflows/review.yml", "workflow_blob": "b" * 40, "producer_job": "checkout-evidence"}
 
 
 @dataclass(frozen=True)
