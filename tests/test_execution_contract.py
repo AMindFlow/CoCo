@@ -198,7 +198,7 @@ def start_daemon_with_fault(daemon, script, *fixture_arguments):
         )
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline and daemon.daemon.poll() is None:
-        if daemon.cli_process("doctor", {"scope_id": "authority"}).returncode == 0:
+        if daemon.cli_process("daemon.health", {"scope_id": "authority"}).returncode == 0:
             return
         time.sleep(0.025)
     pytest.fail(f"fault fixture daemon did not become reachable: {daemon.log.read_text()}")
