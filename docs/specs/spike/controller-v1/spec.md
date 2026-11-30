@@ -3,6 +3,7 @@
 - Review: approved
 - Implementation: in_progress
 - 批准来源：2026-11-30 用户明确要求“阅读 docs/project 下的设计文档，根据设计实现项目”。范围为下列 v1.0 基线，不新增产品要求。
+- 追加批准：2026-12-01 用户通过侧会话通知主会话，将 Codex Desktop、DSH Desktop 的真实微型交付纳入验收；DSH 主会话使用核实后的 `qwen3.8flash`，Leader 只协调和管理，具体实现与测试委派给获准子 Agent。
 - 需求权威：[需求规格](../../../project/Multi_Agent_Delivery_Requirements.md)。
 - 设计权威：[系统设计](../../../project/Multi_Agent_Delivery_Design.md)。
 
@@ -18,8 +19,11 @@
 | AC-004 | AT-07–12 | 独立服务、双接口、真实进程日志/取消及持续协调路径 |
 | AC-005 | AT-16–23/28/37–39/60/61 | GitHub 身份、版本化证据、独立 PR、Candidate 门禁和报告 |
 | AC-006 | AT-24–27/30–35/40/58 | 反馈先补测、候选绑定批准、同字节发布、闭合恢复和只读接管 |
+| AC-007 | 用户追加 Desktop 验收 | Codex Desktop 与 DSH Desktop 各在独立环境完成一次小而明确的软件交付，保留入口、角色派发、执行、独立测试和产物证据；CLI/MCP 握手与模拟不能替代 |
 
 完整退出仍采用需求文档的 MUST、NFR 和真实演示 Release 定义；局部或模拟通过不代表整体完成。真实账户配置、用户验收及发布遵循仓库安全规则。
+
+子 Agent 限定 GPT-6.2 Sol 或 GPT-6 Luna，High 及以下。DSH 主会话的指定模型不扩大子 Agent 范围。两端可复用同一微型任务定义，但环境与结果证据分别记录；不增加复杂产品需求。
 
 ## 实施与验证入口
 
