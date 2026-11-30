@@ -15,7 +15,7 @@ from test_transport_contract import local_delivery
 
 
 class ExecutionProject:
-    def __init__(self, daemon, workspace, *, kind="analysis"):
+    def __init__(self, daemon, workspace, *, kind="analysis", wall_seconds=None):
         self.daemon = daemon
         self.requests = count(1)
         self.write(
@@ -27,9 +27,12 @@ class ExecutionProject:
             raw_message="Approve this fixture.", actor_id="fixture-user",
         )
         project = self.read("project.status")["project"]
+        work = task("work") | {"kind": kind, "owned_paths": ["artifact.txt"]}
+        if wall_seconds is not None:
+            work["max_execution_wall_seconds"] = wall_seconds
         self.write(
             "plan.commit", expected_revision=0, baseline_ref=project["baseline_ref"],
-            tasks=[task("work") | {"kind": kind, "owned_paths": ["artifact.txt"]}],
+            tasks=[work],
         )
         self.write("run.start", expected_revision=0)
         daemon.cli(
