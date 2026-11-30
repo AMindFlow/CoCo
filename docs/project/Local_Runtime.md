@@ -130,7 +130,7 @@ MCP 经 `delivery_command` 提交相同命令和参数。单独的 Test、Develo
 
 ### 私有交接
 
-`handoff.keygen` 在 authority scope 创建私有 AES key_file。`handoff.export` 使用项目 revision、destination 和 key_file；`handoff.import` 使用 authority scope、source、target_project_id、expected_absent 和 key_file。密钥独立传递；导入新命名空间，移除运行权利并保持只读。`recover.plan` 选择输入闭合的检查点；尚未接通跨设备写权接管。
+`handoff.keygen` 在 authority scope 创建私有 AES key_file。`handoff.export` 使用项目 revision、destination 和 key_file；`handoff.import` 使用 authority scope、source、target_project_id、expected_absent 和 key_file。密钥独立传递。导入后的新命名空间保持只读，`recover.plan` 选择输入闭合的检查点。已配对的源端通过 `handoff.prepare` 交出写权，目标端使用 `recover.apply` 验证可信源状态后接管。已在两个本机状态目录验证，两个物理设备间的交接待实测。
 
 检查点通过 `rules_snapshot_ref` 保留已采用结果对应的冻结规则，包括公共及角色规则原文、适用的 `AGENTS.md` 路径和内容，以及已记录的 Git 提交。规则快照随私有包传递，原执行工作区留在源端。缺少可验证规则的历史任务及其依赖者进入重做计划。目标端接管时，保留的任务继续引用原规则快照。
 

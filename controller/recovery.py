@@ -319,7 +319,7 @@ def _portable_object(project_ids, data, kind):
 def _typed_output_refs(data, kind):
     try:
         value = json.loads(data)
-    except (ValueError, RecursionError):
+    except (ValueError, UnicodeError, RecursionError):
         return [] if kind == "git_output_receipt" else None
     if kind == "git_output_receipt":
         if (not isinstance(value, dict) or value.get("schema_version") != 1
