@@ -773,6 +773,7 @@ class GitHubFlow:
                 task["task_revision"] == pr["task_revision"] and task["brief_digest"] == pr["task_brief_digest"]
                 and pr.get("actual_merged") is True and pr.get("included_in_phase") is True
                 and pr.get("merge_commit") and pr.get("paths_valid") is True
+                and pr.get("output_matches_head") is True and pr.get("head_sha") in task.get("verified_git_commits", [])
                 and pr.get("ci", {}).get("status") == "PASS" and pr["ci"].get("target_sha") == pr.get("head_sha")
                 and pr["ci"].get("checks_policy_digest") == digest(checks)
                 and pr.get("review", {}).get("status") == "PASS" and pr["review"].get("head_sha") == pr["head_sha"]
