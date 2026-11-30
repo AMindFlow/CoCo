@@ -19,12 +19,11 @@ delivery-mcp = "mcp_facade:main"
 
 [tool.setuptools]
 py-modules = ["mcp_facade"]
-
-[tool.setuptools.packages.find]
-include = ["controller*", "cli*", "adapters*", "skills*"]
+packages = ["controller", "controller.skills", "cli", "adapters"]
+package-dir = {"controller.skills" = "skills"}
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
 [tool.setuptools.package-data]
-skills = ["*.md", "roles/*.md", "procedures/*.md"]
+"controller.skills" = ["*.md", "roles/*.md", "procedures/*.md"]

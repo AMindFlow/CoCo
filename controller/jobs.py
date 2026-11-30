@@ -4,6 +4,7 @@ import json
 import uuid
 
 from .errors import require
+from .planned_handoff import assert_authority
 from .storage import canonical, digest
 
 
@@ -28,6 +29,8 @@ class Jobs:
                 require(old["digest"] == fingerprint, "STATE_CONFLICT", "Request ID reused with different job input")
                 store.db.execute("COMMIT")
                 return json.loads(old["response"])
+            if scope != "authority" and command != "handoff.export":
+                assert_authority(self.core.project(scope))
             job_id = str(uuid.uuid4())
             store.put(scope, "job", job_id, {"job_id": job_id, "command": command, "status": "RUNNING"}, None)
             store.db.execute("INSERT INTO outbox VALUES(?,?,?,?,?)", (job_id, scope, command, "PREPARED", canonical(payload)))

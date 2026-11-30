@@ -12,7 +12,9 @@ import uuid
 
 from .core import Caller, Controller, ACTIVE
 from .errors import DeliveryError, require
+from .planned_handoff import assert_authority
 from .runner import request_cancel, write_json
+from .runner import __file__ as runner_file
 from .storage import digest
 from .jobs import Jobs
 from .release_flow import COMMANDS as RELEASE_COMMANDS
@@ -65,6 +67,7 @@ class Daemon:
             command, payload = request["command"], request["payload"]
             if command == "workspace.prepare":
                 self.core.authorize(caller, payload["scope_id"], command)
+                assert_authority(self.core.project(payload["scope_id"]))
                 from .workspaces import prepare_workspace
                 from .storage import Store
                 def prepare():
@@ -78,19 +81,27 @@ class Daemon:
             elif command in {"pr.open", "pr.refresh", "review.request", "artifacts.fetch", "report.submit", "report.validate", "candidate.freeze"} | RELEASE_COMMANDS:
                 from .github_runtime import run_github
                 self.core.authorize(caller, payload["scope_id"], command)
+                if command not in {"report.validate", "release.status"}:
+                    assert_authority(self.core.project(payload["scope_id"]))
                 if caller.delegated or caller.role not in {"operator", "leader"}:
                     require(payload.get("task_id") == caller.task_id, "PERMISSION_REQUIRED", "Worker may open only its own PR")
                 work = lambda: run_github(self.home, command, payload, caller)
                 result = (await asyncio.to_thread(work) if command in {"report.validate", "release.status"}
                           else self.jobs.submit(command, payload, caller, work))
-            elif command in {"handoff.keygen", "handoff.export", "handoff.import"}:
+            elif command in {"handoff.authority", "handoff.prepare", "recover.apply",
+                             "handoff.keygen", "handoff.export", "handoff.import"}:
                 self.core.authorize(caller, payload["scope_id"], command)
-                require(caller.role == "operator", "PERMISSION_REQUIRED", "Private handoff requires an operator connection")
-                if command != "handoff.export":
+                require(caller.role == "operator" and not caller.delegated,
+                        "PERMISSION_REQUIRED", "Private handoff requires an operator connection")
+                if command in {"handoff.authority", "handoff.keygen", "handoff.import"}:
                     require(payload["scope_id"] == "authority", "PERMISSION_REQUIRED", "Key creation and import use authority scope")
                 require("key" not in payload and "password" not in payload, "INPUT_INVALID", "Supply a private key_file reference, never secret bytes")
-                from .handoff import run_handoff
-                result = self.jobs.submit(command, payload, caller, lambda: run_handoff(self.home, command, payload))
+                resource_source = self.core.resources.source if self.core.resources is not None else None
+                if command in {"handoff.authority", "handoff.prepare", "recover.apply"}:
+                    result = await asyncio.to_thread(self.run_handoff_job, command, payload, caller, resource_source)
+                else:
+                    result = self.jobs.submit(command, payload, caller,
+                        lambda: self.run_handoff_job(command, payload, caller, resource_source))
             elif command == "setup.github_apps":
                 require(caller.role == "operator" and payload["scope_id"] == "authority", "PERMISSION_REQUIRED", "Setup requires operator authority")
                 from adapters.github_auth import setup_github_apps
@@ -108,6 +119,7 @@ class Daemon:
                 self.core.authorize(caller, scope, command)
                 require(caller.role in {"operator", "leader"}, "PERMISSION_REQUIRED", "Leader prepares specification snapshots")
                 project = self.core.project(scope)
+                assert_authority(project)
                 from .git_inputs import validate_git_specs, snapshot_git_specs
                 if command == "specs.validate":
                     work = lambda: validate_git_specs(project["workspace"], project["spec_profile"], payload["dimensions"], payload["commit"])
@@ -132,19 +144,19 @@ class Daemon:
         writer.close()
         await writer.wait_closed()
 
+    def run_handoff_job(self, command, payload, caller, resource_source):
+        from .handoff import run_handoff
+        resources = None
+        if command == "recover.apply" and resource_source is not None:
+            from contextlib import closing
+            from .resources import ResourceManager
+            from .storage import Store
+            resources = ResourceManager(resource_source)
+            with closing(Store(self.home)) as store:
+                Controller.restore_resource_observations(store, resources)
+        return run_handoff(self.home, command, payload, caller=caller, resource_manager=resources)
+
     async def start(self, payload, caller):
-        self.core.authorize(caller, payload["scope_id"], "subagent.start")
-        attempt = self.core.attempt(payload["scope_id"], payload["attempt_id"])
-        if attempt["state"] in {"RESERVED", "QUEUED"}:
-            from .context import task_context
-            project = self.core.project(payload["scope_id"])
-            task = self.core.task(payload["scope_id"], attempt["task_id"])
-            context = task_context(self.core.store, project, task, attempt)
-            context_ref = self.core.store.object_put(payload["scope_id"], json.dumps(context, ensure_ascii=False))
-            records = self.core.store.find(payload["scope_id"], "execution_context")
-            if not any(item["attempt_id"] == attempt["attempt_id"] for item in records):
-                self.core.store.put(payload["scope_id"], "execution_context", attempt["attempt_id"],
-                    {"attempt_id": attempt["attempt_id"], "task_brief_digest": task["brief_digest"], "content_ref": context_ref}, None)
         response = self.core.execute("subagent.start", payload, caller)
         attempt = self.core.attempt(payload["scope_id"], payload["attempt_id"])
         if attempt["state"] == "STARTING":
@@ -152,17 +164,20 @@ class Daemon:
         return response
 
     async def launch_attempt(self, attempt):
+        from .context import PLACEHOLDER
         scope = attempt["project_id"]
         folder = self.home / "spool" / attempt["attempt_id"]
         if any((folder / name).exists() for name in ("receipt.json", "cancel", "exit.json")) or attempt["state"] != "STARTING" or attempt.get("cancel_requested"):
             return {"attempt_id": attempt["attempt_id"], "state": attempt["state"]}
-        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         project = self.core.project(scope)
+        assert_authority(project)
         task = self.core.task(scope, attempt["task_id"])
-        context = self.core.store.get(scope, "execution_context", attempt["attempt_id"])
-        require(context["task_brief_digest"] == task["brief_digest"], "STATE_CONFLICT", "Prepared context belongs to an old task input")
-        write_json(folder / "context.json", json.loads(self.core.store.object_get(scope, context["content_ref"])))
+        require(attempt.get("context_ref"), "CONTEXT_REQUIRED", "Attempt has no frozen context")
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        write_json(folder / "context.json", json.loads(self.core.store.object_get(scope, attempt["context_ref"])))
         write_json(folder / "plan.json", {"attempt_id": attempt["attempt_id"], "argv": attempt["invocation"]["argv"],
+            "context_ref": attempt["context_ref"],
+            "context_placeholder": PLACEHOLDER if attempt["context_transport"] == "argv_inline" else None,
             "cwd": attempt["workspace"], "wall_seconds": task.get("max_execution_wall_seconds", 5400),
             "log_limit": project["policy"].get("log_limit_bytes", 1024 * 1024)})
         credential = self.core.execute("credential.issue", {"scope_id": scope, "request_id": "worker-token:" + attempt["attempt_id"],
@@ -170,7 +185,7 @@ class Daemon:
             "attempt_id": attempt["attempt_id"]}, Caller("controller-runner", "operator"))["result"]["token"]
         env = {key: value for key, value in os.environ.items() if key in {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT"}}
         env.update(COCO_TOKEN=credential, COCO_HOME=str(self.home))
-        process = await asyncio.create_subprocess_exec(sys.executable, "-m", "controller.runner", str(folder), env=env,
+        process = await asyncio.create_subprocess_exec(sys.executable, str(Path(runner_file).resolve()), str(folder), env=env,
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
         watcher = asyncio.create_task(process.wait())
         self.children.add(watcher)

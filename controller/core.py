@@ -12,6 +12,7 @@ from .storage import Store, canonical, digest
 from .specs import validate_profile, validate_oracle
 from .schemas import RESULT, validate_task
 from . import changes
+from .planned_handoff import assert_authority
 
 ACTIVE = {"RESERVED", "STARTING", "RUNNING", "WAITING_INPUT", "CANCEL_REQUESTED", "SUSPECT", "LOST"}
 RESOURCE_FAILURES = {"RESOURCE_AUTH", "RESOURCE_UNSUPPORTED", "RESOURCE_TRANSIENT", "START_NOT_CREATED"}
@@ -39,10 +40,7 @@ class Controller:
             if pointers:
                 saved = self.store.get("authority", "resource_snapshot", pointers[0]["configuration_revision"])
                 self.resources.restore(saved["snapshot"], saved["loaded_at"])
-            for record in self.store.find("authority", "observation"):
-                self.resources.observe(**record["arguments"])
-            for record in self.store.find("authority", "resource_failure"):
-                self.resources.negative(**record["arguments"])
+            self.restore_resource_observations(self.store, self.resources)
         self.handlers = {name.replace("_", ".", 1): getattr(self, name) for name in (
             "decision_submit", "credential_issue", "project_register", "project_attach", "baseline_confirm", "plan_commit", "run_start", "run_pause", "run_resume", "run_cancel",
             "subagent_plan_chain", "subagent_reserve", "subagent_begin", "subagent_start", "subagent_bind", "subagent_report_start_failure",
@@ -50,6 +48,13 @@ class Controller:
             "task_submit_result", "task_complete", "task_retry", "events_ack", "checkpoint_create", "oracle_register", "object_put",
             "resources_observe", "harness_observe", "session_bind", "session_yield",
             "change_propose", "change_apply", "feedback_record")}
+
+    @staticmethod
+    def restore_resource_observations(store, resources):
+        for record in store.find("authority", "observation"):
+            resources.observe(**record["arguments"])
+        for record in store.find("authority", "resource_failure"):
+            resources.negative(**record["arguments"])
 
     def refresh_resources(self):
         status = self.resources.reload()
@@ -83,11 +88,7 @@ class Controller:
 
     def require_mutation_authority(self, scope, command):
         if command in self.handlers and command != "project.register" and scope != "authority":
-            project = self.project(scope)
-            require(project.get("authority_status") != "RELINQUISHED", "AUTHORITY_LOST",
-                    "The source authority has relinquished this project")
-            require(project["control_status"] != "RECOVERY_READ_ONLY" or command in {"project.attach", "object.put"},
-                    "AUTHORITY_LOST", "Imported project remains read-only until authority is re-established")
+            assert_authority(self.project(scope), allow_recovery=command in {"project.attach", "object.put"})
 
     def execute(self, command, payload, caller):
         require(isinstance(payload, dict), "INPUT_INVALID", "Payload must be an object")
@@ -109,6 +110,32 @@ class Controller:
             return json.loads(previous["response"])
         workspace_version = None
         resolved_outputs, output_error, output_version = None, None, None
+        prepared_context = None
+        if command == "subagent.reserve":
+            from .context import PLACEHOLDER, task_context
+            task, project = self.task(scope, payload["task_id"]), self.project(scope)
+            require(payload.get("expected_revision") == task["task_revision"], "STATE_CONFLICT", "Task input revision changed")
+            require(task["state"] == "READY" and not task.get("pending_change_id"), "STATE_CONFLICT", "Task is not ready")
+            invocation = payload["invocation"]
+            require(isinstance(invocation, dict) and invocation.get("mode") in {"native", "cli"},
+                    "LAUNCH_PLAN_INVALID", "Invocation requires native or cli mode")
+            transport = "native_host"
+            if invocation["mode"] == "cli":
+                argv = invocation.get("argv")
+                require(isinstance(argv, list) and argv and all(isinstance(arg, str) and arg for arg in argv),
+                        "LAUNCH_PLAN_INVALID", "CLI requires explicit argv")
+                require(argv.count(PLACEHOLDER) <= 1, "LAUNCH_PLAN_INVALID", "CLI can inject the task context only once")
+                transport = "argv_inline" if PLACEHOLDER in argv else "env_file"
+                require(argv[0] != PLACEHOLDER, "LAUNCH_PLAN_INVALID", "Context placeholder cannot be the executable")
+            attempt_id = str(uuid.uuid4())
+            context = task_context(self.store, project, task, {"attempt_id": attempt_id,
+                "workspace": task.get("workspace", project["workspace"]), "context_transport": transport})
+            prepared_context = {"attempt_id": attempt_id, "context_transport": transport,
+                "content": canonical(context),
+                "task_record_revision": task["revision"], "epoch": project["epoch"],
+                "spec_profile_revision": project["spec_profile"]["profile_revision"],
+                "project_workspace": project["workspace"], "target_branch": project["target_branch"],
+                "context_budget_bytes": context["context_budget_bytes"], "dependencies": context["dependencies"]}
         if command == "task.submit_result" and RESULT.is_valid(payload.get("manifest")):
             manifest = payload["manifest"]
             if any(item["kind"] == "git_commit" for item in manifest["outputs"]):
@@ -153,8 +180,12 @@ class Controller:
                 task = self.task(scope, task_id)
                 require(self.project(scope)["epoch"] == epoch and task["task_revision"] == revision and task["brief_digest"] == brief_digest,
                         "STATE_CONFLICT", "Output input binding changed during Git validation")
-            result = (self.task_submit_result(scope, payload, caller, resolved_outputs=resolved_outputs, output_error=output_error)
-                      if command == "task.submit_result" else self.handlers[command](scope, payload, caller))
+            if command == "subagent.reserve":
+                result = self.subagent_reserve(scope, payload, caller, prepared_context=prepared_context)
+            elif command == "task.submit_result":
+                result = self.task_submit_result(scope, payload, caller, resolved_outputs=resolved_outputs, output_error=output_error)
+            else:
+                result = self.handlers[command](scope, payload, caller)
             seq = self.store.event(scope, command, {"request_id": request, "caller": caller.identity})
             response = {"accepted": True, "result": result, "events_cursor": seq}
             db.execute("INSERT INTO commands VALUES(?,?,?,?)", (caller.identity, request, fingerprint, canonical(response)))
@@ -535,19 +566,25 @@ class Controller:
                 review_decision=self.store.get(scope, "decision", oracle["review"]["decision_ref"]))
         return current
 
-    def subagent_reserve(self, scope, p, caller):
+    def subagent_reserve(self, scope, p, caller, *, prepared_context):
+        from .context import context_budget, context_dependencies
         task = self.task(scope, p["task_id"])
+        project = self.project(scope)
+        require(task["revision"] == prepared_context["task_record_revision"]
+                and project["epoch"] == prepared_context["epoch"]
+                and project["workspace"] == prepared_context["project_workspace"]
+                and project["target_branch"] == prepared_context["target_branch"]
+                and project["spec_profile"]["profile_revision"] == prepared_context["spec_profile_revision"]
+                and context_budget(project) == prepared_context["context_budget_bytes"]
+                and context_dependencies(self.store, scope, task["dependencies"]) == prepared_context["dependencies"],
+                "STATE_CONFLICT", "Task context inputs changed while preparing the launch plan")
         require(p.get("expected_revision") == task["task_revision"], "STATE_CONFLICT", "Task input revision changed")
         require(task["state"] == "READY", "STATE_CONFLICT", "Task is not ready; resolve the recorded failure first")
         chain = self.store.get(scope, "chain", p["chain_id"])
         require(chain["task_id"] == task["task_id"] and chain["task_revision"] == task["task_revision"], "STATE_CONFLICT", "Chain is bound to another task revision")
         option = chain["options"][chain["cursor"]]
         invocation = p["invocation"]
-        require(invocation.get("mode") in {"native", "cli"}, "LAUNCH_PLAN_INVALID", "Invocation requires native or cli mode")
-        if invocation["mode"] == "cli":
-            argv = invocation.get("argv")
-            require(isinstance(argv, list) and bool(argv) and all(isinstance(x, str) and x for x in argv), "LAUNCH_PLAN_INVALID", "CLI requires explicit argv")
-        else:
+        if invocation["mode"] == "native":
             require(isinstance(invocation.get("arguments"), dict) and bool(invocation.get("tool")), "LAUNCH_PLAN_INVALID", "Native tool and arguments required")
         require(p.get("requested_model") == option["entry"]["model"] and p.get("requested_effort") == option["entry"].get("effort"), "LAUNCH_PLAN_INVALID", "Requested model/effort must match approved option")
         prior = [a for a in self.store.find(scope, "attempt") if a["task_id"] == task["task_id"]
@@ -556,7 +593,7 @@ class Controller:
         require(sum(a["option_id"] == option["option_id"] for a in prior) < chain["max_attempts_per_candidate"], "RETRY_EXHAUSTED", "Candidate attempt budget exhausted")
         if prior:
             require(task.get("current_chain_id") == chain["chain_id"], "STATE_CONFLICT", "Retry must follow the current approved chain")
-        attempt_id = str(uuid.uuid4())
+        attempt_id = prepared_context["attempt_id"]
         current = self._eligibility(scope, task, option, attempt_id, invocation)
         active = [a for _, a in self.store.all("attempt") if a["state"] in ACTIVE | {"QUEUED"}]
         require(not any(a["project_id"] == scope and a["task_id"] == task["task_id"] for a in active), "STATE_CONFLICT", "Task already has an unresolved attempt")
@@ -568,9 +605,12 @@ class Controller:
             "option_id": option["option_id"], "config_group": option["config_group"], "option": option,
             "configuration_revision": current["configuration_revision"], "invocation": invocation,
             "observed_harness_family": self.harness_family(option),
-            "workspace": task.get("workspace", self.project(scope)["workspace"]),
+            "workspace": task.get("workspace", project["workspace"]),
+            "context_ref": self.store.object_put(scope, prepared_context["content"]),
+            "context_transport": prepared_context["context_transport"],
+            "context_consumption": "UNVERIFIED",
             "requested_model": p["requested_model"], "requested_effort": p["requested_effort"],
-            "state": state, "epoch": self.project(scope)["epoch"], "created_at": time.time()}
+            "state": state, "epoch": project["epoch"], "created_at": time.time()}
         attempt["plan_digest"] = digest(attempt)
         result = self.store.put(scope, "attempt", attempt_id, attempt, None)
         task.update(state="ACTIVE", current_attempt_id=attempt_id, current_chain_id=chain["chain_id"])
@@ -597,6 +637,7 @@ class Controller:
         return self._begin_attempt(scope, p, caller)
 
     def _begin_attempt(self, scope, p, caller):
+        from .context import context_budget, context_dependencies
         attempt = self.attempt(scope, p["attempt_id"])
         self.current(attempt, p)
         require(attempt["state"] in {"RESERVED", "QUEUED"}, "STATE_CONFLICT", "Attempt has already begun")
@@ -604,6 +645,18 @@ class Controller:
         task = self.task(scope, attempt["task_id"])
         require(attempt["task_revision"] == task["task_revision"] and task.get("current_attempt_id") == attempt["attempt_id"],
                 "EVIDENCE_STALE", "Attempt is not bound to the current task input")
+        require(attempt.get("context_ref"), "CONTEXT_REQUIRED", "Reserve a ticket with a frozen context")
+        project = self.project(scope)
+        context_bytes = self.store.object_get(scope, attempt["context_ref"])
+        require(len(context_bytes) <= context_budget(project), "CONTEXT_BUDGET_EXCEEDED",
+                "Frozen task context exceeds the current context budget")
+        context = json.loads(context_bytes)
+        require(context["attempt_id"] == attempt["attempt_id"] and context["task_brief_digest"] == task["brief_digest"]
+                and context["authority_epoch"] == project["epoch"]
+                and context["dependencies"] == context_dependencies(self.store, scope, task["dependencies"])
+                and context["inputs"].get("oracle_object_ref") == (
+                    self.store.get(scope, "oracle", task["oracle_ref"])["oracle_content_ref"] if task.get("oracle_ref") else None
+                ), "EVIDENCE_STALE", "Frozen context no longer matches the task inputs")
         current = self._eligibility(scope, task, attempt["option"], attempt["attempt_id"], attempt["invocation"])
         limit = current["capacity_by_group"][attempt["config_group"]]["maxConcurrent"]
         active = sum(a["config_group"] == attempt["config_group"] and a["state"] in ACTIVE - {"RESERVED"}
@@ -888,6 +941,7 @@ class Controller:
         require(bool(project.get("baseline_ref")), "RECOVERY_INCOMPLETE", "Confirmed baseline required")
         refs = {project["baseline_ref"]: "baseline"}
         tasks = self.store.find(scope, "task")
+        refs.update({task["baseline_ref"]: "baseline" for task in tasks if task.get("baseline_ref")})
         for snapshot in self.store.find(scope, "spec_snapshot"):
             refs[snapshot["content_ref"]] = "spec"
         for task in tasks:
@@ -927,8 +981,12 @@ class Controller:
             task = self.task(scope, p["task_id"])
             require(not caller.delegated and (not caller.delegated and caller.role in {"operator", "leader"}) or caller.task_id == task["task_id"],
                     "PERMISSION_REQUIRED", "Worker context belongs to another task")
-            from .context import task_context
-            return task_context(self.store, self.project(scope), task, self.attempt(scope, task["current_attempt_id"]))
+            attempt_id = p.get("attempt_id", task.get("current_attempt_id"))
+            require(bool(attempt_id) and attempt_id == task.get("current_attempt_id"), "EVIDENCE_STALE",
+                    "Context belongs to the current task attempt")
+            attempt = self.attempt(scope, attempt_id)
+            require(attempt.get("context_ref"), "CONTEXT_REQUIRED", "Attempt has no frozen context")
+            return json.loads(self.store.object_get(scope, attempt["context_ref"]))
         if command == "object.get":
             self.project(scope)
             ref = p["object_ref"]
