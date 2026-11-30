@@ -1,16 +1,19 @@
 """Independent AT-59 checks over frozen context delivery and recovery summaries."""
 
+import asyncio
 from hashlib import sha256
 import json
 import sys
 
 import pytest
 
+from cli.client import request
 from controller.core import Caller
 from controller.errors import DeliveryError
 
 from test_controller_contract import competing_projects, harness, task
-from test_execution_contract import ExecutionProject, start_arguments
+from test_execution_contract import ExecutionProject, git, start_arguments
+from test_spec_activation_contract import approval_payload, record_spec, register_snapshot_scope, snapshot
 from test_transport_contract import local_delivery
 
 
@@ -95,6 +98,63 @@ def test_native_context_stays_bound_across_queue_rejection_and_new_attempt(compe
     with pytest.raises(DeliveryError) as stale:
         harness.query("task.context", "beta", task_id="work", attempt_id=queued["attempt_id"])
     assert stale.value.code == "EVIDENCE_STALE"
+
+
+def test_read_only_native_context_keeps_approved_git_rules_after_restart(local_delivery):
+    daemon = local_delivery
+    repo = daemon.workspace
+    git(repo, "init", "-b", "main")
+    root_rule = "Use the approved project rules.\n"
+    local_rule = "Apply the scoped source inspection rule.\n"
+    (repo / "AGENTS.md").write_text(root_rule)
+    source = repo / "src"
+    source.mkdir()
+    (source / "AGENTS.md").write_text(local_rule)
+    git(repo, "add", "AGENTS.md", "src/AGENTS.md")
+    approved_commit = record_spec(repo, 1, "Read only the approved task scope.")
+    register_snapshot_scope(daemon, "analysis")
+    official = snapshot(daemon, "analysis", "pin-official", approved_commit)
+    assert official["status"] == "SUCCEEDED"
+    selected = daemon.cli("baseline.confirm", **approval_payload("analysis", "approve-snapshot", official["job_id"]))["result"]
+
+    git(repo, "switch", "-c", "phase/proposal")
+    (repo / "AGENTS.md").write_text("These phase rules are unapproved.\n")
+    git(repo, "add", "AGENTS.md")
+    git(repo, "commit", "-m", "Propose a different rule")
+    (source / "AGENTS.md").write_text("These working-copy rules are dirty.\n")
+
+    scope = {"scope_id": "analysis"}
+    daemon.cli("plan.commit", **scope, request_id="plan-readonly", expected_revision=0, baseline_ref=selected["baseline_ref"],
+               tasks=[task("review", owned_paths=["src/tool.py"])])
+    daemon.cli("run.start", **scope, request_id="run-readonly", expected_revision=0)
+    daemon.cli("resources.observe", scope_id="authority", request_id="host-fixture-visible",
+               observation={"signal": "HOST_EXPOSED", "source": "local fixture", "harness": "fixture"})
+    candidates = daemon.cli("resources.candidates", **scope, role="test", config_groups=["g"], task_id="review")
+    [option] = candidates["candidates"]
+    chain = daemon.cli("subagent.plan_chain", **scope, request_id="chain-readonly", task_id="review", expected_revision=1,
+                       config_groups=["g"], ordered_option_ids=[option["option_id"]], selection_reason="Inspect approved rules.")["result"]
+    held = daemon.cli("subagent.reserve", **scope, request_id="reserve-readonly", task_id="review", expected_revision=1,
+                      chain_id=chain["chain_id"], requested_model="fixture", requested_effort="high",
+                      invocation={"mode": "native", "tool": "spawn", "arguments": {}, "harness_family": "fixture"})["result"]
+    context_selector = {**scope, "task_id": "review", "attempt_id": held["attempt_id"]}
+    archived = daemon.cli("object.get", **scope, object_ref=held["context_ref"])["content"].encode()
+    assert sha256(archived).hexdigest() == held["context_ref"]
+
+    (repo / "AGENTS.md").write_text("The working copy changed again after reserve.\n")
+    daemon.close()
+    daemon.start()
+    started = daemon.cli("subagent.begin", **scope, request_id="begin-readonly", **start_arguments(held))["result"]
+    assert started["state"] == "STARTING" and started["context_ref"] == held["context_ref"]
+    capability = daemon.cli("credential.issue", **scope, request_id="analysis-capability", role="test", identity="rules-reader",
+                            task_id="review", attempt_id=held["attempt_id"])["result"]["token"]
+    scoped = asyncio.run(request("task.context", context_selector, home=daemon.home, token=capability))
+    assert scoped == json.loads(archived)
+    assert scoped["inputs"]["instruction_source_commit"] == approved_commit
+    assert scoped["inputs"]["effective_specs_digest"] == official["result"]["digest"]
+    assert [(entry["path"], entry["content"]) for entry in scoped["applicable_instructions"]] == [
+        ("AGENTS.md", root_rule), ("src/AGENTS.md", local_rule),
+    ]
+    assert [rule["source"] for rule in scoped["role_rules"]] == ["common.md", "roles/test.md"]
 
 
 def test_resume_brief_is_bounded_and_retains_required_recovery_routing_after_restart(harness):
