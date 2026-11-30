@@ -136,7 +136,9 @@ def test_candidate_report_persists_the_observed_permission_boundary(tmp_path):
         assert json.loads(effective) == {**source, **observed}
 
         _, conflicting = asyncio.run(submit({**source, "permission_mode": "brokered"}, "conflicting-report"))
-        assert conflicting["error"]["code"] == "REPORT_EVIDENCE_MISMATCH"
+        assert (conflicting["status"], conflicting["error"]["code"]) == ("FAILED", "REPORT_EVIDENCE_MISMATCH")
+        _, retry = asyncio.run(submit({**source, "permission_mode": "brokered"}, "conflicting-report"))
+        assert retry == conflicting
     finally:
         daemon.close()
         fixture.doCleanups()
