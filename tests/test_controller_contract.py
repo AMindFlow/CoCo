@@ -497,6 +497,11 @@ def test_only_reviewed_oracle_from_matching_baseline_unlocks_develop(harness, sa
             "outputs": [{"kind": "object", "ref": content}],
         },
     )
+    reported = harness.query("subagent.status", "alpha", attempt_id=author["attempt_id"])
+    assert reported["state"] == "RUNNING"
+    assert harness.candidates("alpha")["capacity_by_group"]["g"]["available_for_admission"] == 0
+    ended = harness.attempt_command("confirm_exit", "alpha", reported, exit_code=0, evidence_ref="host:completed")
+    assert ended["state"] == "SUCCEEDED"
     oracle_input = {
         "task_id": "work",
         "expected_revision": 1,
