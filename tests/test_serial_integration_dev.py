@@ -114,6 +114,15 @@ class Remote:
             raise delivery.DeliveryError("GITHUB_WRITE_UNKNOWN", "Test lost response after writing target")
         return self.merge
 
+    def merge_pull_request_at_base(self, pr_number, *, base_sha, tested_sha, head_sha, operation):
+        pr = self.pulls[pr_number]
+        self.before_merge()
+        if self.branches[pr["base_ref"]] != base_sha or pr["merge_commit_sha"] != tested_sha:
+            raise delivery.DeliveryError("GITHUB_HTTP_ERROR", "Expected base or tested merge changed",
+                                         operation_marker=operation, status=409)
+        with patch.object(self, "before_merge", return_value=None):
+            return self.merge_pull_request(pr_number, head_sha=head_sha, operation=operation)
+
     def open_promotion_pull(self, *, head, base, head_sha, base_sha, candidate_id, marker, reconcile_only):
         self.outside()
         if not reconcile_only:
@@ -255,9 +264,22 @@ class SerialTest(TestCase):
         command("promotion.open")
         command("promotion.prepare")
         self.reject("PROMOTION_PREFLIGHT_REQUIRED", command, "promotion.reconcile")
+        with patch.object(self.remote, "merge_pull_request_at_base", None):
+            self.reject("PROMOTION_EXCLUSIVE_WRITER_UNVERIFIED", self.flow.execute, "promotion.apply",
+                        {**base, "request_id": "head-only"}, self.operator)
+        self.assertEqual(self.remote.writes, [])
         self.remote.branches["main"] = self.head
         self.reject("PROMOTION_MAIN_MOVED", self.flow.execute, "promotion.apply", {**base, "request_id": "moved"}, self.operator)
         self.assertEqual(self.remote.writes, [])
+        self.remote.branches["main"] = self.base
+
+        def racing_writer():
+            self.remote.branches["main"] = self.head
+
+        with patch.object(self.remote, "before_merge", side_effect=racing_writer):
+            self.reject("GITHUB_HTTP_ERROR", self.flow.execute, "promotion.apply", {**base, "request_id": "racing"}, self.operator)
+        self.assertEqual(self.remote.writes, [])
+        self.assertEqual(self.remote.branches["main"], self.head)
         self.remote.branches["main"] = self.base
         result = self.flow.execute("promotion.apply", {**base, "request_id": "actual"}, self.operator)["result"]
         self.assertEqual(result["verified_promotion"]["main_commit"], self.merge)

@@ -136,6 +136,9 @@ class SerialIntegration:
         release = ReleaseFlow(self.store, self.adapter)
         context = release._context(scope, ident)
         require(context["candidate_revision"] == expected, "STATE_CONFLICT", "Candidate revision changed")
+        require(callable(getattr(self.adapter, "merge_pull_request_at_base", None)),
+                "PROMOTION_EXCLUSIVE_WRITER_UNVERIFIED",
+                "The release target needs a merge operation that checks the frozen base atomically")
         prepared = context["promotion"]
         require(prepared and prepared["state"] == "PREPARED" and prepared.get("serial_pr_number"),
                 "PROMOTION_PREFLIGHT_REQUIRED", "Persist preflight for the protected promotion PR before merging")
@@ -163,6 +166,8 @@ class SerialIntegration:
                 "authority_epoch": inputs["project"]["epoch"], "expected_revision": inputs["expected_revision"]}
         if command == "pr.integrate":
             data["task_revision"] = inputs["lookup"]["task"]["task_revision"]
+        else:
+            data["write_mode"] = "atomic_base"
         self.store.put("authority", _LEASE_KIND, key, {"status": "HELD", "operation_id": operation, "scope_id": scope},
                        lease["revision"] if lease else None)
         self.store.db.execute("INSERT INTO outbox VALUES(?,?,?,?,?)", (operation, scope, command, "PREPARED", canonical(data)))
@@ -313,6 +318,9 @@ class SerialIntegration:
         if row["status"] == "PREPARED":
             error = DeliveryError("MERGE_NOT_DISPATCHED", "Original operation ended before the protected merge dispatch")
             return self._response(row["kind"], operation, data, error=error)
+        if row["kind"] == "promotion.apply":
+            require(data.get("write_mode") == "atomic_base", "PROMOTION_EXCLUSIVE_WRITER_UNVERIFIED",
+                    "The recorded merge intent cannot prove atomic enforcement of the promotion base")
         try:
             verified = self._merged(data)
             require(verified, "OPERATION_UNKNOWN", "The protected merge has not yet been confirmed by GitHub")
@@ -370,8 +378,13 @@ class SerialIntegration:
                         "Local task, approval, or lease changed before merge dispatch")
                 _save_outbox(self.store, operation, "DISPATCHED", data)
             dispatched = True
-            sha = self.adapter.merge_pull_request(data["number"], head_sha=data["preflight"]["combination"]["head_sha"],
-                                                  operation=operation)
+            combination = data["preflight"]["combination"]
+            write = {"head_sha": combination["head_sha"], "operation": operation}
+            if command == "promotion.apply":
+                sha = self.adapter.merge_pull_request_at_base(data["number"], base_sha=combination["base_sha"],
+                                                              tested_sha=combination["tested_sha"], **write)
+            else:
+                sha = self.adapter.merge_pull_request(data["number"], **write)
             actual = self._merged(data)
             require(actual and actual["merge_commit"] == sha, "OPERATION_UNKNOWN",
                     "GitHub has yet to confirm the protected merge commit")
