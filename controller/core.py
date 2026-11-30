@@ -8,7 +8,7 @@ import time
 import uuid
 
 from .errors import DeliveryError, require
-from .jobs import BRANCH_COMMANDS
+from .jobs import BRANCH_COMMANDS, PHASE_INTEGRATION_COMMANDS
 from .storage import Store, canonical, digest
 from .specs import validate_profile, validate_oracle
 from .schemas import RESULT, validate_task
@@ -84,6 +84,8 @@ class Controller:
     def authorize(self, caller, scope, command):
         require(caller.role == "operator" or caller.role in ROLES, "PERMISSION_REQUIRED", "Unknown connection role")
         require(caller.role == "operator" or caller.project_id == scope, "PERMISSION_REQUIRED", "Connection is scoped to another project")
+        if caller.role == "integrate" and not caller.delegated and command in PHASE_INTEGRATION_COMMANDS:
+            return
         if caller.delegated or caller.role not in {"operator", "leader"}:
             require(command in {"task.submit_result", "object.put", "object.get", "task.get", "task.context",
                                 "subagent.status", "pr.open", "job.status"} | BRANCH_COMMANDS,
@@ -1021,9 +1023,11 @@ class Controller:
         if command == "job.status":
             job = self.store.get(scope, "job", p["job_id"])
             if caller.delegated or caller.role not in {"operator", "leader"}:
-                require(job["command"] in BRANCH_COMMANDS and job.get("caller_identity") == caller.identity
-                        and job.get("task_id") == caller.task_id,
-                        "PERMISSION_REQUIRED", "Worker can read only its own branch operation jobs")
+                own_branch = job["command"] in BRANCH_COMMANDS and job.get("task_id") == caller.task_id
+                own_integration = (caller.role == "integrate" and not caller.delegated
+                                   and job["command"] in PHASE_INTEGRATION_COMMANDS)
+                require((own_branch or own_integration) and job.get("caller_identity") == caller.identity,
+                        "PERMISSION_REQUIRED", "This connection can only read its own authorized operation jobs")
             return job
         if command == "resources.diagnose":
             require(caller.role == "operator", "PERMISSION_REQUIRED", "Diagnostics require operator")

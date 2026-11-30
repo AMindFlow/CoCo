@@ -19,6 +19,7 @@ from .runner import __file__ as runner_file
 from .storage import digest
 from .jobs import BRANCH_COMMANDS, Jobs
 from .release_flow import COMMANDS as RELEASE_COMMANDS
+from .serial_integration import COMMANDS as SERIAL_COMMANDS
 
 MAX_FRAME = 2 * 1024 * 1024
 
@@ -112,6 +113,19 @@ class Daemon:
                             "PERMISSION_REQUIRED", "Worker can operate only on its own task branch")
                 work = run_branch_push_reconcile if reconcile else run_branch_push
                 result = self.jobs.submit(command, payload, caller, lambda: work(self.home, payload, caller))
+            elif command in SERIAL_COMMANDS | {"promotion.open", "promotion.open.reconcile"}:
+                from .github_runtime import run_github
+                if command in SERIAL_COMMANDS:
+                    from .serial_integration import validate_serial_payload
+                    validate_serial_payload(command, payload)
+                else:
+                    from .release_flow import validate_release_payload
+                    validate_release_payload(command, payload)
+                scope = payload["scope_id"]
+                self.core.authorize(caller, scope, command)
+                require(scope != "authority", "PERMISSION_REQUIRED", "Protected integration requires a project scope")
+                assert_authority(self.core.project(scope))
+                result = self.jobs.submit(command, payload, caller, lambda: run_github(self.home, command, payload, caller))
             elif command in {"pr.open", "pr.refresh", "review.request", "artifacts.fetch", "report.submit", "report.validate", "candidate.freeze"} | RELEASE_COMMANDS:
                 from .github_runtime import run_github
                 self.core.authorize(caller, payload["scope_id"], command)
