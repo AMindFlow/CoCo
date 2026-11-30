@@ -13,6 +13,9 @@ import time
 
 
 _REDACTED = b"[REDACTED]"
+PROOF_NOT_STARTED = "not_started"
+PROOF_LINUX_TREE_ENDED = "linux_subreaper"
+_LINUX_WAIT_ALL = 0x40000000  # Linux __WALL includes clone children.
 _URL_CREDENTIALS = re.compile(rb"(?i)(\b(?:https?|ssh)://)[^/@\s]+(@)")
 _NAMED_CREDENTIAL = re.compile(rb"""(?ix)
     ((?<![\w-])["']?(?:coco[_-]?token|github[_-]?token|gh[_-]?token|access[_-]?token|token
@@ -106,7 +109,7 @@ def request_cancel(folder, *, confirm_not_started=False):
         write_json(folder / "exit.json", {
             "attempt_id": folder.name, "exit_code": -signal.SIGTERM,
             "failure_class": "CANCELLED_BEFORE_START", "terminal_confirmed": True,
-            "finished_at": time.time(),
+            "terminal_proof": PROOF_NOT_STARTED, "finished_at": time.time(),
         }, sync_directory=True)
 
 
@@ -134,6 +137,105 @@ async def drain(stream, path, limit, sensitive=()):
                 return
 
 
+def _enable_linux_subreaper():
+    import ctypes
+
+    if not (hasattr(os, "pidfd_open") and hasattr(os, "P_PIDFD") and hasattr(signal, "pidfd_send_signal")):
+        raise OSError("Linux process-tree supervision requires pidfd and waitid support")
+    Path("/proc/thread-self/children").read_text(encoding="ascii")
+    descriptor = os.pidfd_open(os.getpid())
+    try:
+        os.waitid(os.P_PIDFD, descriptor, os.WEXITED | os.WNOHANG)
+    except ChildProcessError:
+        pass  # A valid pidfd for the caller itself cannot refer to its child.
+    finally:
+        os.close(descriptor)
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+        raise OSError("Cannot enable the Linux child subreaper", os.strerror(ctypes.get_errno()))
+
+
+def _signal_linux_child(pid, sig):
+    try:
+        descriptor = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return
+    try:
+        # The pidfd can represent a recycled PID. Confirm kernel parentage before signaling.
+        if os.waitid(os.P_PIDFD, descriptor, os.WEXITED | os.WNOHANG | os.WNOWAIT | _LINUX_WAIT_ALL) is None:
+            signal.pidfd_send_signal(descriptor, sig)
+    except (ChildProcessError, ProcessLookupError):
+        pass
+    finally:
+        os.close(descriptor)
+
+
+async def _end_linux_tree():
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        try:
+            # The direct harness process has already been reaped by asyncio.
+            while time.monotonic() < deadline and os.waitpid(-1, os.WNOHANG | _LINUX_WAIT_ALL)[0]:
+                pass
+        except ChildProcessError:
+            return True
+        # Threads of this wrapper are the only possible reapers of its adopted children.
+        # A proc listing can miss a racing exit, so emptiness of this listing proves nothing.
+        for thread in Path("/proc/self/task").iterdir():
+            try:
+                children = (thread / "children").read_text(encoding="ascii")
+            except FileNotFoundError:
+                continue  # A child-watcher thread can disappear during this scan.
+            for pid in children.split():
+                _signal_linux_child(int(pid), signal.SIGKILL)
+        await asyncio.sleep(0.02)
+    return False
+
+
+async def _supervise_linux(process, folder, wall_seconds):
+    deadline = time.monotonic() + wall_seconds
+    while process.returncode is None:
+        write_json(folder / "heartbeat.json", {"at": time.time(), "child_pid": process.pid})
+        cancelled = (folder / "cancel").exists()
+        if cancelled or time.monotonic() >= deadline:
+            _signal_linux_child(process.pid, signal.SIGTERM)
+            grace = time.monotonic() + 2
+            while process.returncode is None and time.monotonic() < grace:
+                await asyncio.sleep(0.02)
+            if process.returncode is None:
+                _signal_linux_child(process.pid, signal.SIGKILL)
+                while process.returncode is None:
+                    await asyncio.sleep(0.02)
+            return "CANCELLED" if cancelled else "EXECUTION_TIMEOUT"
+        await asyncio.sleep(0.2)
+    return None
+
+
+async def _run_linux_process(process, folder, plan, sensitive):
+    logs = [asyncio.create_task(drain(stream, folder / name, plan["log_limit"], sensitive))
+            for stream, name in ((process.stdout, "stdout.log"), (process.stderr, "stderr.log"))]
+    outcome = {"attempt_id": plan["attempt_id"]}
+    if failure := await _supervise_linux(process, folder, plan["wall_seconds"]):
+        outcome["failure_class"] = failure
+    # asyncio sets returncode after its child watcher reaps the harness.
+    # Reap the descendants before awaiting EOF, since they can hold the log pipes.
+    try:
+        ended = await _end_linux_tree()
+    except OSError as error:
+        ended = False
+        outcome["error"] = redact_text(error, sensitive)
+    if ended:
+        outcome["terminal_proof"] = PROOF_LINUX_TREE_ENDED
+    _, pending = await asyncio.wait(logs, timeout=2 if ended else 0)
+    for task in pending:
+        task.cancel()
+    for result in await asyncio.gather(*logs, return_exceptions=True):
+        if isinstance(result, Exception):
+            raise result
+    write_json(folder / "exit.json", {"exit_code": process.returncode, "terminal_confirmed": ended,
+                                     "finished_at": time.time(), **outcome}, sync_directory=True)
+
+
 async def run(folder):
     with _launch_lock(folder) as acquired:
         if acquired:
@@ -156,20 +258,36 @@ async def _run_locked(folder):
             if marker := plan.get("context_placeholder"):
                 argv = [raw_context.decode("utf-8") if arg == marker else arg for arg in argv]
         except (OSError, ValueError) as exc:
-            write_json(folder / "exit.json", {"exit_code": 1, "failure_class": "CONTEXT_INPUT_INVALID",
+            write_json(folder / "exit.json", {"attempt_id": plan["attempt_id"], "terminal_proof": PROOF_NOT_STARTED,
+                "exit_code": 1, "failure_class": "CONTEXT_INPUT_INVALID",
                 "error": redact_text(exc, sensitive), "terminal_confirmed": True}, sync_directory=True)
             return
     write_json(folder / "receipt.json", {"attempt_id": plan["attempt_id"], "wrapper_pid": os.getpid(),
                                          "registered_at": time.time()}, sync_directory=True)
+    linux = sys.platform == "linux"
+    if linux:
+        try:
+            _enable_linux_subreaper()
+        except OSError as exc:
+            write_json(folder / "exit.json", {"attempt_id": plan["attempt_id"], "terminal_proof": PROOF_NOT_STARTED,
+                "exit_code": 1, "failure_class": "CAPABILITY_UNSUPPORTED",
+                "error": redact_text(exc, sensitive), "terminal_confirmed": True}, sync_directory=True)
+            return
     env = {**os.environ, "COCO_RESULT_PATH": str(folder / "result.json"), "COCO_CONTEXT_PATH": str(folder / "context.json")}
     try:
         process = await asyncio.create_subprocess_exec(*argv, cwd=plan["cwd"], env=env,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True)
     except OSError as exc:
-        write_json(folder / "exit.json", {"exit_code": 127, "failure_class": "START_NOT_CREATED",
-                                           "error": redact_text(exc, sensitive), "terminal_confirmed": True}, sync_directory=True)
+        ended = not linux or await _end_linux_tree()
+        outcome = {"attempt_id": plan["attempt_id"], "exit_code": 127, "failure_class": "START_NOT_CREATED",
+                   "error": redact_text(exc, sensitive), "terminal_confirmed": ended}
+        if ended:
+            outcome["terminal_proof"] = PROOF_LINUX_TREE_ENDED if linux else PROOF_NOT_STARTED
+        write_json(folder / "exit.json", outcome, sync_directory=True)
         return
     write_json(folder / "child.json", {"attempt_id": plan["attempt_id"], "child_pid": process.pid, "started_at": time.time()})
+    if linux:
+        return await _run_linux_process(process, folder, plan, sensitive)
     outcome = {}
     async def supervise():
         deadline = time.monotonic() + plan["wall_seconds"]
