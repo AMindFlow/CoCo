@@ -23,7 +23,9 @@ async def request(command, payload, *, home=None, token=None):
         await writer.drain()
         response = json.loads(await reader.readline())
         if not response["ok"]:
-            raise DeliveryError(response["error"]["code"], response["error"]["message"])
+            error = response["error"]
+            fields = {key: error[key] for key in ("project_id", "task_id", "operation_id") if key in error}
+            raise DeliveryError(error["code"], error["message"], details=fields)
         return response["data"]
     finally:
         writer.close()

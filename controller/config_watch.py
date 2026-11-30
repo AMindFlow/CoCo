@@ -2,14 +2,14 @@
 
 import asyncio
 from contextlib import asynccontextmanager
-import logging
 from pathlib import Path
 
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
+from .observability import operation_log
 
-_LOG = logging.getLogger(__name__)
+
 _FILE_CHANGES = {"closed", "created", "deleted", "modified", "moved"}
 _DIRECTORY_CHANGES = {"created", "deleted", "moved"}
 
@@ -65,7 +65,8 @@ async def watch_config(path):
                 except OSError:
                     # A second rename can invalidate the directory before it is
                     # rearmed. The authority still performs its polling refresh.
-                    _LOG.warning("Could not rearm config watcher for %s", source, exc_info=True)
+                    operation_log("resources.watch.rearm_failed",
+                                  {"project_id": "authority", "task_id": None, "operation_id": "resources.watch"})
             changed.set()
 
     def shutdown():
