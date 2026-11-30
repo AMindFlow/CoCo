@@ -1,0 +1,23 @@
+---
+summary: 介绍 CoCo 的多 Agent 交付目标、当前实现状态及 v1.0 文档入口。
+read_when:
+  - 首次了解 CoCo 的用途和组件
+  - 查找需求、系统设计或实施起点
+---
+
+# CoCo
+
+CoCo 是本地多 Agent 软件交付协调工具。用户在受支持的 Harness 中启动 Leader，由 Leader 协调 Test、Integrate 和 Develop，利用 GitHub 的 PR、CI 和 Review 流程交付可验收的候选版本。
+
+CoCo 由角色 Skill、独立运行的本地 Controller、CLI/MCP 和 Harness 适配器组成。Leader 负责任务规划、协调和交付产物及报告。Controller 负责持久状态、资源调度、并发控制、确定性门禁与恢复。CLI 和 MCP 共用同一内核。
+
+## 当前状态
+
+当前工作区包含 v1.0 规格、开发规则和组件目录占位。产品尚不可安装运行。实施从 M0 开始，验证实际选用的 Harness、会话等待与恢复、项目规范接入和 GitHub Review 身份。
+
+## 开发入口
+
+- [实现交接](docs/project/Implementation_Handoff.md) 提供启动步骤、职责分工与里程碑。
+- [需求规格](docs/project/Multi_Agent_Delivery_Requirements.md) 定义产品范围、行为和验收条件。
+- [系统设计](docs/project/Multi_Agent_Delivery_Design.md) 定义组件、状态协议、工程门禁与恢复策略。
+- [开发规则](AGENTS.md) 说明在本仓库工作的约定。
