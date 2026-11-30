@@ -77,12 +77,15 @@ class ControllerFixture:
             policy={},
         )
 
-    def confirm_baseline(self, project):
+    def confirm_baseline(self, project, *, spec_object_refs=()):
+        baseline = {"requirements": ["REQ-1"]}
+        if spec_object_refs:
+            baseline["spec_object_refs"] = list(spec_object_refs)
         self.write(
             "baseline.confirm",
             project,
             expected_revision=0,
-            baseline={"requirements": ["REQ-1"]},
+            baseline=baseline,
             raw_message="Approve the fixture baseline.",
             actor_id="fixture-user",
         )
@@ -157,7 +160,6 @@ def task(task_id, *, dependencies=(), owned_paths=(), goal="Inspect the fixture.
         "goal": goal,
         "owned_paths": list(owned_paths),
         "dependencies": list(dependencies),
-        "effective_specs_digest": "sha256:fixture",
     }
 
 
@@ -251,6 +253,66 @@ def test_invalid_dag_does_not_commit_tasks_or_events(harness, tasks, code):
     assert harness.write(
         "plan.commit", "alpha", expected_revision=0, baseline_ref=baseline_ref, tasks=[task("valid")]
     )["accepted"] is True
+
+
+@pytest.mark.parametrize("stored_object", [False, True], ids=["unknown_digest", "unapproved_object"])
+def test_plan_rejects_unapproved_spec_digest_and_pins_default_snapshot(harness, stored_object):
+    harness.register("alpha")
+    baseline_ref = harness.confirm_baseline("alpha")
+    digest = "a" * 64
+    if stored_object:
+        draft = harness.write("object.put", "alpha", content="Unapproved draft spec.")
+        digest = draft["result"]["object_ref"]
+    before = harness.query("project.status", "alpha")
+    events = harness.query("events.read", "alpha", cursor=0, limit=100)
+
+    with pytest.raises(DeliveryError) as unapproved:
+        harness.write(
+            "plan.commit",
+            "alpha",
+            expected_revision=0,
+            baseline_ref=baseline_ref,
+            tasks=[task("work") | {"effective_specs_digest": f"sha256:{digest}"}],
+        )
+
+    assert unapproved.value.code == "EVIDENCE_STALE"
+    assert harness.query("project.status", "alpha") == before
+    assert harness.query("events.read", "alpha", cursor=0, limit=100) == events
+    harness.write("plan.commit", "alpha", expected_revision=0, baseline_ref=baseline_ref, tasks=[task("work")])
+    pinned = harness.query("task.get", "alpha", task_id="work")["effective_specs_digest"]
+    assert pinned == before["project"]["effective_specs_digest"] == f"sha256:{baseline_ref}"
+
+
+@pytest.mark.parametrize(
+    ("fault", "code"),
+    [("missing", "RECOVERY_INCOMPLETE"), ("corrupted", "OBJECT_CORRUPT")],
+)
+def test_reserved_ticket_cannot_begin_when_its_approved_spec_object_is_unreadable(harness, fault, code):
+    harness.ready_project("alpha")
+    harness.observe_native()
+    chain = harness.plan_chain("alpha", harness.candidates("alpha"))
+    reserved = harness.reserve("alpha", chain)
+    baseline_ref = harness.query("project.status", "alpha")["project"]["baseline_ref"]
+    (source,) = (harness.state_dir / "projects").glob(f"*/objects/{baseline_ref}")
+    original = source.read_bytes()
+    quarantine = harness.root / "quarantined-spec"
+    if fault == "missing":
+        source.rename(quarantine)
+    else:
+        source.write_text("Bytes do not match the approved digest.", encoding="utf-8")
+
+    try:
+        with pytest.raises(DeliveryError) as unavailable:
+            harness.begin("alpha", reserved)
+        assert unavailable.value.code == code
+    finally:
+        if fault == "missing":
+            quarantine.rename(source)
+        else:
+            source.write_bytes(original)
+
+    observed = harness.query("subagent.status", "alpha", attempt_id=reserved["attempt_id"])
+    assert observed["state"] not in {"STARTING", "RUNNING"}
 
 
 def test_two_projects_with_same_free_capacity_snapshot_cannot_overbook(competing_projects):
@@ -442,9 +504,13 @@ def test_delegated_implementation_requires_a_ready_oracle_before_booking_capacit
 @pytest.mark.parametrize("same_baseline", [False, True], ids=["stale_baseline", "matching_baseline"])
 def test_only_reviewed_oracle_from_matching_baseline_unlocks_develop(harness, same_baseline):
     harness.register("alpha")
-    baseline_ref = harness.confirm_baseline("alpha")
-    approved = "sha256:" + "a" * 64
-    earlier = "sha256:" + "b" * 64
+    current_result = harness.write("object.put", "alpha", content="Current approved specification.")
+    earlier_result = harness.write("object.put", "alpha", content="Earlier approved specification.")
+    current_spec = current_result["result"]["object_ref"]
+    earlier_spec = earlier_result["result"]["object_ref"]
+    baseline_ref = harness.confirm_baseline("alpha", spec_object_refs=[current_spec, earlier_spec])
+    approved = f"sha256:{current_spec}"
+    earlier = f"sha256:{earlier_spec}"
     harness.write(
         "plan.commit",
         "alpha",
