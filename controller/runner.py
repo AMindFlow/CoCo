@@ -13,6 +13,8 @@ import time
 
 
 _REDACTED = b"[REDACTED]"
+CLI_TREE_SUPPORTED = sys.platform != "darwin"
+CLI_TREE_UNSUPPORTED = "Managed CLI tree termination is unavailable on macOS. Use a native Harness or a Linux Controller."
 PROOF_NOT_STARTED = "not_started"
 PROOF_LINUX_TREE_ENDED = "linux_subreaper"
 _LINUX_WAIT_ALL = 0x40000000  # Linux __WALL includes clone children.
@@ -248,6 +250,11 @@ async def _run_locked(folder):
     if any((folder / name).exists() for name in ("receipt.json", "cancel", "exit.json")):
         return
     plan = json.loads((folder / "plan.json").read_text())
+    if not CLI_TREE_SUPPORTED:
+        write_json(folder / "exit.json", {"attempt_id": plan["attempt_id"], "terminal_proof": PROOF_NOT_STARTED,
+            "exit_code": 1, "failure_class": "CAPABILITY_UNSUPPORTED", "error": CLI_TREE_UNSUPPORTED,
+            "terminal_confirmed": True}, sync_directory=True)
+        return
     argv = plan["argv"]
     sensitive = (os.environ.get("COCO_TOKEN", "").encode(),)
     if plan.get("context_ref"):

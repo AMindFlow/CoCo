@@ -7,7 +7,7 @@ read_when:
 
 # 本地运行
 
-当前实现支持 macOS/POSIX 的本地 daemon、SQLite、资源读取与迁移、调度、独立工作树、CLI Runner、CLI/MCP、规格策略、角色 Skill、GitHub 工程流和加密交接。尚未完成真实仓库从需求到正式 Release 的验收。设计完整范围见[实现交接](Implementation_Handoff.md)。
+macOS 和 Linux 支持本地 daemon、SQLite、资源读取与迁移、调度、独立工作树、CLI/MCP、规格策略、角色 Skill、GitHub 工程流和加密交接。受托 CLI Runner 需要 Linux 的进程树终止能力。尚未完成真实仓库从需求到正式 Release 的验收。设计完整范围见[实现交接](Implementation_Handoff.md)。
 
 ## 安装与启动
 
@@ -85,6 +85,8 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 
 Linux 受托 CLI 需要本机 `/proc`、child subreaper 和 pidfd 支持。Runner 在 Harness 退出、取消或超时时终止该次执行的后代，待内核确认没有剩余子进程才释放名额。缺少整树终止回执的活动 attempt 进入 `SUSPECT` 并保留名额。
 
+macOS 的受托 CLI 执行返回 `CAPABILITY_UNSUPPORTED`。可使用原生 Harness，按宿主实际的完成或取消事件确认执行，或将受托 CLI 分配给 Linux Controller。macOS 旧版 Runner 只有进程组回执的活动 attempt 保留 `SUSPECT`，未启动的旧 ticket 可取消。
+
 `budget.max_attempts` 与顶层 `max_attempts` 表达同一任务修订的尝试上限。Controller 取任务上限与已批准回退链上限的较小值，供预留、重试和回退共同使用。
 
 操作摘要、错误和 Inbox 事件包含适用的 `project_id`、`task_id`、`operation_id`。Operator 或项目 Leader 可用 `metrics.read` 在显式作用域读取本次 daemon 运行的近期 IPC 耗时和结果，也可按任务或操作筛选。Runner 在记录输出前按行遮盖已知连接凭据、有名称的敏感值和 URL 鉴权信息，省略超长行并保留日志字节上限。
@@ -109,4 +111,4 @@ CLI 的 `branch.push` 与 MCP 的 `delivery_command` 调用同一异步作业。
 
 执行 `python -m pytest -q`。测试使用临时状态、合成资源、实际本机子进程、官方 MCP SDK 和合成 GitHub 响应；不调用付费模型或自动写真实 GitHub。远端 CI 结果需实际运行后确认。
 
-完整发布仍需保护规则、真实 CI/Review/集成探针、Candidate 与人工验收。macOS Runner 当前只验证前台进程组。Windows daemon、真实签名安装及跨设备实机恢复尚未验证。
+完整发布仍需保护规则、真实 CI/Review/集成探针、Candidate 与人工验收。Windows daemon、真实签名安装及跨设备实机恢复尚未验证。

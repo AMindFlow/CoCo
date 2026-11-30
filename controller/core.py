@@ -10,6 +10,7 @@ import uuid
 from .errors import DeliveryError, require
 from .jobs import BRANCH_COMMANDS, PHASE_INTEGRATION_COMMANDS
 from .observability import correlation, identifier
+from .runner import CLI_TREE_SUPPORTED, CLI_TREE_UNSUPPORTED
 from .storage import Store, canonical, digest
 from .specs import validate_profile, validate_oracle
 from .schemas import DEFAULT_CLI_WALL_SECONDS, RESULT, execution_wall_limit, task_attempt_limit, validate_task
@@ -545,8 +546,9 @@ class Controller:
 
     def _eligibility(self, scope, task, option, attempt_id, invocation):
         project = self.project(scope)
+        require(invocation["mode"] != "cli" or CLI_TREE_SUPPORTED, "CAPABILITY_UNSUPPORTED", CLI_TREE_UNSUPPORTED)
         require(invocation["mode"] != "native" or execution_wall_limit(task) is None, "CAPABILITY_UNSUPPORTED",
-                "Use managed CLI execution to enforce an explicit wall-time budget")
+                "Use managed CLI execution on a Linux Controller to enforce an explicit wall-time budget")
         require(project["state"] == "EXECUTING" and project["control_status"] == "RUNNING", "STATE_CONFLICT", "Project is not dispatching")
         require(not task.get("pending_change_id"), "STATE_CONFLICT", "An approved change is waiting for this task")
         self.require_task_baseline(scope, task)

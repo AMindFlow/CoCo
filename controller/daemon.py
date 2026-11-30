@@ -394,11 +394,12 @@ class Daemon:
                 return
         exit_info = json.loads((folder / "exit.json").read_text())
         confirmed = exit_info.get("terminal_confirmed") is True
-        if sys.platform == "linux":
+        if sys.platform in {"linux", "darwin"}:
             proof = exit_info.get("terminal_proof")
             no_process = exit_info.get("failure_class") == "CANCELLED_BEFORE_START"
+            tree_ended = sys.platform == "linux" and proof == PROOF_LINUX_TREE_ENDED
             confirmed = (confirmed and exit_info.get("attempt_id") == attempt["attempt_id"]
-                         and (no_process or proof in {PROOF_LINUX_TREE_ENDED, PROOF_NOT_STARTED}))
+                         and (no_process or proof == PROOF_NOT_STARTED or tree_ended))
         if not confirmed:
             self.quarantine(scope, attempt, "Process tree termination remains unconfirmed")
             return
