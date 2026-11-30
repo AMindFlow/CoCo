@@ -7,8 +7,8 @@ import json
 from controller.specs import build_effective_snapshot
 from controller.storage import Store
 from test_controller_contract import task
-from test_execution_contract import git
-from test_serial_integration_contract import wait
+from test_execution_contract import git, start_daemon_with_fault
+from test_serial_integration_contract import read, wait
 from test_specs_dev import DIMENSIONS, STAGE_PATHS, item
 from test_transport_contract import local_delivery
 
@@ -107,3 +107,66 @@ def test_legacy_success_without_activation_proof_cannot_create_a_baseline(local_
     assert rejected.returncode != 0 and json.loads(rejected.stderr)["error"]["code"] == "EVIDENCE_STALE"
     after = daemon.cli("project.status", scope_id="pending")["project"]
     assert after["state"] == "DRAFT" and after["baseline_revision"] == 0
+
+
+def test_snapshot_keeps_its_original_checkout_when_registering_a_replacement(local_delivery):
+    daemon = local_delivery
+    directory = daemon.workspace
+    replacement = directory / "replacement"
+    source = directory / "source"
+    source.mkdir()
+    replacement.mkdir()
+    daemon.workspace = source
+    old_main, _ = activation_repository(source)
+    git(replacement, "init", "-b", "main")
+    new_main = record_spec(replacement, 3, "Effective rules of the replacement checkout.")
+    initial = register_snapshot_scope(daemon, "attach")
+    reading, release = (directory / name for name in ("snapshot-read-begun", "continue-snapshot-read"))
+    daemon.close()
+    start_daemon_with_fault(daemon, """
+import sys
+import time
+from pathlib import Path
+from controller import git_inputs
+from controller.daemon import main
+
+old, entered, release = (Path(sys.argv.pop(1)) for _ in range(3))
+original = git_inputs.snapshot_git_specs
+
+def delayed(workspace, *args):
+    if Path(workspace) == old:
+        entered.touch()
+        deadline = time.monotonic() + 8
+        while not release.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert release.is_file()
+    return original(workspace, *args)
+
+git_inputs.snapshot_git_specs = delayed
+main()
+""", str(source.resolve()), str(reading), str(release))
+
+    async def overlap():
+        async with asyncio.timeout(7):
+            pending = daemon.cli("specs.snapshot", scope_id="attach", request_id="old-in-flight", dimensions=DIMENSIONS,
+                                 official_commit=old_main, changes=[], decisions={})
+            try:
+                while not reading.exists():
+                    await asyncio.sleep(0.025)
+                assert (await read(daemon.home, "job.status", scope="attach", job_id=pending["job_id"]))["status"] == "RUNNING"
+                attached = await read(daemon.home, "project.attach", scope="attach", request_id="switch-checkout",
+                                      expected_revision=initial["revision"], workspace=str(replacement))
+                assert attached["result"]["workspace"] == str(replacement.resolve())
+            finally:
+                release.touch()
+            return await wait(daemon.home, pending, scope="attach")
+
+    old = asyncio.run(overlap())
+    assert old["status"] == "SUCCEEDED" and old["result"]["official_ref"]["commit"] == old_main
+    rejected = daemon.cli_process("baseline.confirm", approval_payload("attach", "approve-old-checkout", old["job_id"]))
+    assert rejected.returncode != 0 and json.loads(rejected.stderr)["error"]["code"] == "EVIDENCE_STALE"
+    assert daemon.cli("project.status", scope_id="attach")["project"]["baseline_revision"] == 0
+    new = snapshot(daemon, "attach", "snapshot-new-checkout", new_main)
+    assert new["status"] == "SUCCEEDED" and new["result"]["official_ref"]["commit"] == new_main
+    approved = daemon.cli("baseline.confirm", **approval_payload("attach", "approve-new-checkout", new["job_id"]))["result"]
+    assert approved["effective_specs_digest"] == new["result"]["digest"]
