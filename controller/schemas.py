@@ -23,6 +23,7 @@ TASK = {
         "max_attempts": {"type": "integer", "minimum": 1},
         "max_execution_wall_seconds": {"type": "number", "exclusiveMinimum": 0},
         "budget": {"type": "object", "properties": {
+            "max_attempts": {"type": "integer", "minimum": 1},
             "max_execution_wall_minutes": {"type": "number", "exclusiveMinimum": 0},
         }},
     },
@@ -40,10 +41,24 @@ RESULT = Draft202012Validator({
 })
 
 
-def execution_wall_limit(task):
-    """Resolve the explicit attempt budget, keeping the supported unit aliases equal."""
+def _task_budget(task):
     budget = task.get("budget", {})
     require(isinstance(budget, dict), "INPUT_INVALID", "Task budget must be an object")
+    return budget
+
+
+def task_attempt_limit(task):
+    """Return the optional attempt cap for the current task input revision."""
+    configured = [source["max_attempts"] for source in (task, _task_budget(task)) if "max_attempts" in source]
+    require(all(type(value) is int and value > 0 for value in configured), "INPUT_INVALID",
+            "Task attempt budget must be a positive integer")
+    require(len(set(configured)) <= 1, "INPUT_INVALID", "Task attempt budget aliases must agree")
+    return configured[0] if configured else None
+
+
+def execution_wall_limit(task):
+    """Resolve the explicit attempt budget, keeping the supported unit aliases equal."""
+    budget = _task_budget(task)
     configured = []
     for data, key, scale in ((task, "max_execution_wall_seconds", 1), (budget, "max_execution_wall_minutes", 60)):
         if key in data:
@@ -62,4 +77,5 @@ def validate_task(task):
     error = next(Draft202012Validator(TASK).iter_errors(task), None)
     if error:
         raise DeliveryError("INPUT_INVALID", error.message, details={"path": list(error.path)})
+    task_attempt_limit(task)
     execution_wall_limit(task)
