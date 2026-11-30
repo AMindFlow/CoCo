@@ -70,6 +70,7 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 | `branch.push.reconcile` | 同一 scope_id、task_id、原推送的 original_request_id，加本次新 request_id；读取远端分支并登记可确认结果 |
 | `pr.integrate` | phase 集成；task_id、当前 PR record revision；项目 Leader、operator 或具名非委派 Integrate |
 | `promotion.open` / `promotion.apply` | 创建晋升 PR 或执行受保护的晋升；candidate_id、当前 Candidate record revision；项目 Leader 或 operator |
+| `merge_queue.start` / `merge_queue.advance` / `merge_queue.reconcile` | 原生队列异步作业；start 固定 task_id 或 candidate_id 和当前记录版本，advance 使用队列 operation_id 和当前版本，reconcile 按 operation_id 读取远端事实 |
 | `session.bind/yield`、`events.read/ack` | 显式 session/project；展示与业务消费游标分开 |
 | `checkpoint.create/list`、`recover.plan` | 固定对象与引用；未知旧 authority 保持只读恢复 |
 | `recover.github` | operator 的 authority scope、request_id、expected_absent=true、target_project_id、数字字符串 repository_id、target_branch；可选 pull_requests 编号与 release_tags，各至多 20 项 |
@@ -95,6 +96,8 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 CLI 的 `branch.push` 与 MCP 的 `delivery_command` 调用同一异步作业。用 `job.status` 查询；Worker 只能对自己的任务发起推送，并查询自己提交的分支作业。推送结果为 `UNKNOWN` 时，用 `branch.push.reconcile` 查询原请求。对账只读取远端引用，可确认结果同时更新原作业。远端仍无法确认时，原作业保留 `UNKNOWN`，后续观察使用新的对账请求 ID。
 
 `pr.integrate`、`promotion.open` 和 `promotion.apply` 同样返回异步 `job_id`。不确定结果用对应的 `.reconcile` 命令核对远端，提交同一任务或 Candidate、原 `original_request_id` 和新的 `request_id`。仅 `promotion.open.reconcile` 同时需要当前 Candidate 的 `expected_revision`。
+
+原生队列命令返回本地 `job_id`。通过 `job.status` 读取队列操作状态和版本。验证合并组时，`merge_queue.advance` 还需要 `workflow_run_id` 和 `run_attempt`。不确定的写入附带持久的 `remote_operation_id`；用 `merge_queue.reconcile` 提交该值及新的 `request_id`。只有内层待确认步骤已经对账才关闭相关未知作业，队列等待期间仍保留实际远端状态。
 
 `handoff.keygen` 在 authority scope 创建私有 AES key_file。`handoff.export` 使用项目 revision、destination 和 key_file；`handoff.import` 使用 authority scope、source、target_project_id、expected_absent 和 key_file。密钥独立传递；导入新命名空间，移除运行权利并保持只读。`recover.plan` 选择输入闭合的检查点；尚未接通跨设备写权接管。
 

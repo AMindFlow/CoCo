@@ -14,7 +14,9 @@ PHASE_INTEGRATION_COMMANDS = {"pr.integrate", "pr.integrate.reconcile"}
 _REMOTE_WRITE_IDENTITIES = {"branch.push": "task_id", "pr.integrate": "task_id",
                             "promotion.open": "candidate_id", "promotion.apply": "candidate_id"}
 _RECONCILIATIONS = {command + ".reconcile": command for command in _REMOTE_WRITE_IDENTITIES}
-_OBSERVATION_COMMANDS = {"doctor", "release.smoke.observe"} | _RECONCILIATIONS.keys()
+_QUEUE_WRITES = {"merge_queue.start", "merge_queue.advance"}
+_QUEUE_RECONCILE = "merge_queue.reconcile"
+_OBSERVATION_COMMANDS = {"doctor", "release.smoke.observe", _QUEUE_RECONCILE} | _RECONCILIATIONS.keys()
 
 
 class Jobs:
@@ -24,12 +26,17 @@ class Jobs:
         # In-process jobs cannot be presumed finished after an authority restart.
         for scope, job in self.core.store.all("job"):
             if job["status"] == "RUNNING":
-                if job["command"] in _OBSERVATION_COMMANDS:
-                    # An interrupted observation does not add a pending external write.
+                if job["command"] in _OBSERVATION_COMMANDS | _QUEUE_WRITES:
                     self.core.store.db.execute("BEGIN IMMEDIATE")
                     try:
-                        self.finish(scope, job, "FAILED", {"error": {"code": "OBSERVATION_INTERRUPTED",
-                            "message": "Submit a new observation request"}})
+                        if job["command"] in _QUEUE_WRITES:
+                            status, value = self._queue_write_outcome(scope, job, "UNKNOWN",
+                                {"error": {"code": "JOB_INTERRUPTED", "message": "Check the native queue operation"}})
+                        else:
+                            # An interrupted observation adds no pending external write.
+                            status, value = "FAILED", {"error": {"code": "OBSERVATION_INTERRUPTED",
+                                "message": "Submit a new observation request"}}
+                        self.finish(scope, job, status, value)
                         self.core.store.db.execute("COMMIT")
                     except BaseException:
                         self.core.store.db.execute("ROLLBACK")
@@ -55,8 +62,16 @@ class Jobs:
                 from .recovery import require_unused_namespace
                 require_unused_namespace(store, payload["target_project_id"])
             job_id = str(uuid.uuid4())
-            fields = correlation(scope, payload, record={"job_id": job_id}, store=store)
+            record = {"job_id": job_id}
+            if command in {"merge_queue.advance", _QUEUE_RECONCILE}:
+                operation = store.get(scope, "merge_queue", payload["operation_id"])
+                record["task_id"] = operation.get("task_id")
+            fields = correlation(scope, payload, record=record, store=store)
             job = {"job_id": job_id, "command": command, "status": "RUNNING", **fields}
+            if command in _QUEUE_WRITES:
+                job.update(caller_identity=caller.identity, request_id=request_id)
+            if command in {"merge_queue.advance", _QUEUE_RECONCILE}:
+                job["remote_operation_id"] = payload["operation_id"]
             original_command = _RECONCILIATIONS.get(command)
             if key := _REMOTE_WRITE_IDENTITIES.get(original_command or command):
                 job.update(caller_identity=caller.identity, request_id=request_id, **{key: payload[key]})
@@ -97,6 +112,35 @@ class Jobs:
         original = matches[0]
         return {**store.get(scope, "job", original["id"]), "caller_identity": original["caller"]}
 
+    def _queue_write_outcome(self, scope, job, status, value):
+        store = self.core.store
+        # Queue flow records this binding before the first possible remote mutation.
+        inner = store.db.execute(
+            "SELECT json_extract(response,'$.operation_id') AS operation_id FROM commands "
+            "WHERE caller=? AND request_id=? AND json_type(response,'$.operation_id')='text'",
+            (job["caller_identity"], "github-flow:" + job["request_id"]),
+        ).fetchone()
+        if inner is None:
+            return ("FAILED" if status == "UNKNOWN" else status), value
+        operation = store.get(scope, "merge_queue", inner["operation_id"])
+        job["remote_operation_id"] = operation["operation_id"]
+        if status == "UNKNOWN" and not operation.get("pending"):
+            from .merge_queue import queue_response
+            return "SUCCEEDED", {"result": queue_response(operation)}
+        return status, value
+
+    def _close_observed_queue_writes(self, scope, job):
+        store = self.core.store
+        operation_id = job["remote_operation_id"]
+        operation = store.get(scope, "merge_queue", operation_id)
+        if operation.get("pending"):
+            return
+        for original in store.find(scope, "job"):
+            if (original["command"] in _QUEUE_WRITES and original["status"] == "UNKNOWN"
+                    and original.get("remote_operation_id") == operation_id):
+                status, value = self._queue_write_outcome(scope, original, "UNKNOWN", {"error": original["error"]})
+                self.finish(scope, original, status, value)
+
     async def perform(self, scope, job_id, work):
         error = None
         try:
@@ -128,6 +172,10 @@ class Jobs:
                             or value["error"]["code"] == not_dispatched)
                 if original["status"] == "UNKNOWN" and (status == "SUCCEEDED" and confirmed_origin or rejected):
                     self.finish(scope, original, status, value)
+            if job["command"] in _QUEUE_WRITES:
+                status, value = self._queue_write_outcome(scope, job, status, value)
+            elif job["command"] == _QUEUE_RECONCILE and status == "SUCCEEDED":
+                self._close_observed_queue_writes(scope, job)
             self.finish(scope, job, status, value)
             store.db.execute("COMMIT")
         except BaseException:
@@ -140,6 +188,8 @@ class Jobs:
         fields = correlation(scope, {}, record=job)
         if "error" in value:
             value = {**value, "error": {**value["error"], **fields}}
+            if job.get("remote_operation_id"):
+                value["error"]["remote_operation_id"] = job["remote_operation_id"]
         job.pop("error", None)
         job.pop("result", None)
         store.put(scope, "job", job_id, {**job, "status": status, **value}, job["revision"])
