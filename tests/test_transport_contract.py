@@ -228,7 +228,6 @@ Path(os.environ["COCO_RESULT_PATH"]).write_text(json.dumps(context))
                     "goal": "Produce a verifiable result after the MCP session closes.",
                     "owned_paths": [],
                     "dependencies": [],
-                    "effective_specs_digest": "sha256:" + "a" * 64,
                 }],
             )
             await write("run.start", expected_revision=0)
