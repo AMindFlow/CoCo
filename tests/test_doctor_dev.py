@@ -121,6 +121,7 @@ def test_failed_role_token_reports_only_missing_permissions_of_the_matching_inst
     replies = {installation_id: {"id": installation_id, "app_id": app_id, "target_type": "Organization",
         "account": {"login": "fixture-org"}, "permissions": {key: val for key, val in role_app_permissions(role).items()
         if key != missing}} for role, (app_id, installation_id, missing) in roles.items()}
+    replies[71]["permissions"]["repository_projects"] = "admin"
     jwt_values = set()
 
     def github(method, url, headers, body):

@@ -16,7 +16,7 @@ from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 from controller.delivery import DeliveryError
-from .github import GITHUB_API_VERSION, ROLE_PERMISSIONS, _http, app_manifests
+from .github import GITHUB_API_VERSION, ROLE_PERMISSIONS, _http, app_manifests, role_app_permissions
 
 
 _SCOPE_LEVEL = {"read": 1, "write": 2}
@@ -196,8 +196,11 @@ class InstallationTokenProvider:
         if (not isinstance(facts, dict) or not _positive_int(facts.get("id")) or not _positive_int(facts.get("app_id"))
                 or facts["id"] != installation_id or facts["app_id"] != app["app_id"]):
             raise DeliveryError("GITHUB_INSTALLATION_MISMATCH", "GitHub returned a different App installation", role=role)
-        permissions = facts.get("permissions")
-        if not isinstance(permissions, dict) or permissions and not _valid_permissions(permissions):
+        grants = facts.get("permissions")
+        if not isinstance(grants, dict):
+            raise DeliveryError("GITHUB_INSTALLATION_INVALID", "GitHub installation permissions are invalid", role=role)
+        permissions = {name: grants[name] for name in role_app_permissions(role) if name in grants}
+        if any(level not in ("none", "read", "write", "admin") for level in permissions.values()):
             raise DeliveryError("GITHUB_INSTALLATION_INVALID", "GitHub installation permissions are invalid", role=role)
         report = {"app_id": app["app_id"], "installation_id": installation_id, "permissions": permissions}
         account = facts.get("account")
