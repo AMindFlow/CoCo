@@ -5,7 +5,7 @@ from unittest import TestCase
 from adapters.github import GitHubAdapter, role_app_permissions
 from controller import delivery
 from controller.errors import DeliveryError
-from controller.merge_queue import MergeQueueFlow
+from controller.merge_queue import MergeQueueFlow, queue_gate_name
 from controller.release_flow import ReleaseFlow
 import test_serial_integration_dev as serial_fixture
 from test_serial_integration_dev import check, run
@@ -13,6 +13,7 @@ from test_serial_integration_dev import check, run
 
 WORKFLOW = ".github/workflows/native-queue.yml"
 APP = "integrate[bot]"
+REQUEST_UUID = "6095c370-7400-414a-b3dd-056b89d7193b"
 
 
 class NativeRemote(serial_fixture.Remote):
@@ -23,10 +24,14 @@ class NativeRemote(serial_fixture.Remote):
         self.group_base = fixture.base
         self.check_receipts = []
         self.lost_step = None
+        self.async_result = None
+        self.delayed_entry = None
         self.native_rules = [{"type": "merge_queue", "parameters": {
             "merge_method": "MERGE", "grouping_strategy": "ALLGREEN", "max_entries_to_build": 1,
             "max_entries_to_merge": 1, "min_entries_to_merge": 1}}]
-        self.required["checks"].extend([{"context": gate, "app_id": 42} for gate in ("CoCo phase gate", "CoCo promotion gate")])
+        self.required["checks"].extend([
+            {"context": queue_gate_name(prefix, target), "app_id": 42}
+            for prefix, target in (("CoCo phase gate", "phase/current"), ("CoCo promotion gate", "main"))])
         self.before_check = lambda sha: None
 
     def native_queue_protection(self, target):
@@ -41,20 +46,29 @@ class NativeRemote(serial_fixture.Remote):
                 "queue_id": "queue/" + pr["base_ref"], "first_entry_id": entry["id"] if entry else None,
                 "entry": deepcopy(entry)}
 
-    def enqueue_native_pull(self, node, head_sha, operation):
+    def enqueue_native_pull(self, number, head_sha, operation):
         self.outside()
-        number = int(node.removeprefix("pr"))
         pr = self.pulls[number]
         assert pr["head_sha"] == head_sha
         self.writes.append(("enqueue", head_sha))
         entry = {"id": f"entry{number}", "enqueuer": {"login": APP}, "enqueuedAt": "2026-11-30T08:00:00Z",
                  "baseCommit": {"oid": self.group_base},
-                 "headCommit": {"oid": self.group_sha}, "pullRequest": {"id": node, "number": number,
+                 "headCommit": {"oid": self.group_sha}, "pullRequest": {"id": f"pr{number}", "number": number,
                   "headRefOid": head_sha, "baseRefName": pr["base_ref"]}}
+        if self.async_result:
+            self.delayed_entry = entry
+            return {"status": "pending", "request_uuid": REQUEST_UUID}
         self.entries[number] = entry
         if self.lost_step == "enqueue":
             raise delivery.DeliveryError("GITHUB_WRITE_UNKNOWN", "Controlled lost queue response")
-        return deepcopy(entry)
+        return {"status": "enqueued", "request_uuid": None}
+
+    def native_enqueue_status(self, number, request_uuid, head_sha):
+        self.outside()
+        assert request_uuid == REQUEST_UUID and head_sha == self.pulls[number]["head_sha"]
+        if self.async_result == "enqueued":
+            self.entries[number] = self.delayed_entry
+        return {"status": self.async_result, "request_uuid": request_uuid}
 
     def workflow_attempt(self, role, run_id, run_attempt):
         number = next(iter(self.entries))
@@ -158,6 +172,29 @@ class MergeQueueTests(TestCase):
         self.assertEqual(result["entry_id"], "entry1")
         self.assertEqual(self.remote.writes, [("check", self.fixture.head), ("enqueue", self.fixture.head)])
 
+    def test_async_enqueue_uuid_survives_until_its_native_result_is_observed(self):
+        self.remote.async_result = "enqueued"
+        waiting = self.advance(self.start(), "async-start")
+        self.assertEqual(waiting["pending_step"], "enqueue")
+        self.assertEqual(waiting["enqueue_request"], {"status": "pending", "request_uuid": REQUEST_UUID})
+        self.assertEqual(self.reconcile(waiting)["state"], "QUEUED")
+        self.assertEqual(self.remote.writes.count(("enqueue", self.fixture.head)), 1)
+
+    def test_async_backend_rejection_records_terminal_no_enqueue(self):
+        self.remote.async_result = "failed"
+        waiting = self.advance(self.start(), "async-rejected")
+        rejected = self.reconcile(waiting)
+        self.assertEqual((rejected["state"], rejected["enqueue_request"]["status"]), ("REMOVED", "failed"))
+        self.assertEqual(self.remote.entries, {})
+        self.assertEqual(self.store.all("github_target_lease")[0][1]["status"], "RELEASED")
+
+    def test_same_head_and_base_with_another_targets_gate_cannot_open_queue(self):
+        check = self.remote.required["checks"][-2]
+        check["context"] = queue_gate_name("CoCo phase gate", "phase/another")
+        error = self.denied("GITHUB_QUEUE_PROTECTION_UNVERIFIED", self.start)
+        self.assertEqual(error.details["required_check"], queue_gate_name("CoCo phase gate", "phase/current"))
+        self.assertEqual(self.remote.writes, [])
+
     def test_group_check_lost_response_is_reconciled_before_adopting_merge(self):
         operation = self.advance(self.start(), "enqueue")
         self.remote.lost_step = "check"
@@ -246,3 +283,27 @@ class MergeQueueTests(TestCase):
         self.assertEqual(protection["required_status_checks"]["checks"], [{"context": "gate", "app_id": 42}])
         self.assertTrue(protection["protection"]["enforce_admins"]["enabled"])
         self.assertEqual(calls[-1][2]["variables"]["ref"], "refs/heads/main")
+
+    def test_documented_async_queue_receipt_and_poll_never_request_direct_merge(self):
+        head = "a" * 40
+        calls = []
+
+        def transport(method, url, headers, body):
+            calls.append((method, url, json.loads(body) if body else None))
+            if method == "PUT":
+                return 202, {}, json.dumps({"status": "pending", "details": {"uuid": REQUEST_UUID,
+                    "expected_head_sha": head, "merge_action": "merge_queue", "bypass_rules": False}}).encode()
+            return 200, {}, b'{"status":"enqueued"}'
+
+        adapter = GitHubAdapter("owner", "repo", transport=transport,
+                               identities={"integrate": {"app_id": 42, "installation_id": 122, "token_ref": "testing"}},
+                               token_provider=lambda ref: "synthetic-token")
+        accepted = adapter.enqueue_native_pull(5, head, "stable-intent")
+        self.assertEqual(accepted, {"status": "pending", "request_uuid": REQUEST_UUID})
+        self.assertEqual(adapter.native_enqueue_status(5, REQUEST_UUID, head),
+                         {"status": "enqueued", "request_uuid": REQUEST_UUID})
+        self.assertEqual(calls, [
+            ("PUT", "https://api.github.com/repos/owner/repo/pulls/5/merge-async",
+             {"sha": head, "merge_action": "merge_queue", "bypass_rules": False}),
+            ("GET", f"https://api.github.com/repos/owner/repo/pulls/5/merge-async/{REQUEST_UUID}", None),
+        ])
