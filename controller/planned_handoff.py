@@ -85,8 +85,12 @@ def _authority_record(store):
     return identity
 
 
-def authority_identity(store):
+def authority_identity(store, *, register=True):
     """Return a stable public pairing identifier bound to this physical local home."""
+    if not register:
+        if _record(store, "authority", "local_identity", "current") is None:
+            return {}
+        return {"authority_id": _authority_record(store)["authority_id"]}
     with _transaction(store.db, write=True):
         identity = _record(store, "authority", "local_identity", "current")
         if identity is None:

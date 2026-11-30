@@ -56,7 +56,7 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 | `change.propose/apply/get` | 提案冻结显式编辑与 DAG 影响范围；`decision.submit` 的 `change_plan` 绑定该摘要及确切任务范围。等待取消时读取提案的新 revision，用新 request_id 接续同一变更。 |
 | `feedback.record/get` | 绑定候选摘要、需求与用户观察。缺陷先创建 Test 分析任务固化回归依据；该任务的输出用来放行修复提案，后续可执行测试仍须走独立 Test PR。 |
 | `resources.observe` | operator authority scope；observation 含 signal/source 及适用 harness 或 option_id |
-| `resources.candidates/diagnose` | role、config_groups；容量和预计可用性分开 |
+| `resources.candidates/diagnose` | role、config_groups；`capacity_scope=controller_local` 表示当前 Controller 的按组额度，已登记交接身份时附 `authority_id` |
 | `subagent.plan_chain` | task_revision；候选 option IDs、选择理由及有界预算 |
 | `subagent.reserve` | task_revision；chain_id、模型/effort 和显式 native 参数或 CLI argv |
 | `subagent.begin/start` | attempt record revision；attempt_id、ticket、plan_digest；前者用于原生启动，后者委托 CLI |
