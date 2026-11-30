@@ -45,6 +45,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      # GitHub exposes artifact and job step times at one-second granularity.
+      # Keep the recorded upload strictly earlier than the first project-controlled step.
+      - name: Separate checkout upload from project execution
+        run: sleep 2
       - name: Install workflow dependencies
         run: python -m pip install -r requirements.lock
       - run: python -m pip install --no-deps -e .
