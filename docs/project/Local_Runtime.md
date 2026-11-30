@@ -96,7 +96,7 @@ Linux 受托 CLI 需要本机 `/proc`、child subreaper 和 pidfd 支持。Runne
 
 `setup.github_apps` 生成角色 App 注册清单。私有配置放在状态目录的 `github-apps.json`，配置和 PEM 文件使用 owner-only 权限。共享组织安装可服务多个项目；每个执行令牌只申请配置允许的当前仓库和角色权限。项目 `repository_id` 使用 GitHub 数字 ID。App 私钥和令牌不进入项目数据库或交接包。
 
-`pr.open/refresh`、`review.request`、`artifacts.fetch`、`report.submit/validate` 和 `candidate.freeze` 已接入同一作业接口。PR 与工程门禁以远端事实为准，缺少可信 Review 完成信号会阻塞。`policy.github` 声明当前项目检查集合、Review 身份、平台和发布工作流。外部写入结果不确定时先对账。
+`pr.open/refresh`、`review.request`、`artifacts.fetch`、`report.submit/validate` 和 `candidate.freeze` 已接入同一作业接口。`candidate.freeze` 需要 `report_id`、当前项目记录版本及 `checkout_evidence`（`workflow_run_id`、`run_attempt`、`artifact_id`）。`policy.github.integration_checkout` 固定工作流 ID、路径、blob、汇总作业和首个受审步骤。通过的证明绑定实际 phase push 或 dispatch、最终 C 和构建时 main B。PR 与工程门禁以远端事实为准，缺少可信 Review 完成信号会阻塞。`policy.github` 声明当前项目检查集合、Review 身份、平台和发布工作流。外部写入结果不确定时先对账。
 
 `report.submit` 和 `release.finalize` 返回含实际权限模式及 GitHub 写入边界的 `report_ref`，可用 `object.get` 读取正式报告。作者原文仍通过 `authored_report_ref` 追溯。新 Candidate 冻结正式报告引用。旧候选已冻结的报告保留原字节。
 
