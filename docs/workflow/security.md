@@ -45,8 +45,7 @@ Agent 不能通过 MCP 的布尔字段自行声称人类已批准，也不能只
 6. Coordinator、Implementer 与管理员凭据分离，只给必要仓库和操作权限。
 
 这是一份待配置要求，不代表策略已生效。Agent 不擅自改变规则、visibility、套餐或关闭门禁。
-当前只准备 `docs-integrity` 文档 CI，远端成功运行后才将该准确名称作为候选 Required Check。
-它不替代后续类型、行为、协议、故障或产品验收检查；没有 CI 时不能将不存在的 check 配成必需项并宣称可交付。
+CoCo 自身的 [`controller-tests`](../../.github/workflows/test.yml) 在 `pull_request` 和 `merge_group` 上运行。管理员应从目标仓库的实际运行核对必需 job 名、来源及两类事件的结果，并按部署阶段与晋升目标配置程序 gate。[原生队列配置](../project/Multi_Agent_Delivery_Design.md#e3-phase-branch-与合并队列)
 不可用能力进入阻塞或人类明确接受的降级，不自动自建替代 Merge Queue。
 
 ## 外部条件

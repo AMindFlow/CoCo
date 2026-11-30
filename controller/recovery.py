@@ -26,9 +26,9 @@ _PORTABLE_KINDS = frozenset({
     "project", "task", "approval", "decision", "oracle", "checkpoint", "candidate",
     "acceptance", "release", "remote_fact", "report", "verification_set", "evidence",
     "baseline", "contract", "historical_attempt", "spec_snapshot", "github_pr", "artifact",
-    "candidate_control", "promotion", "promotion_pull", "spec_activation", "change", "feedback", "branch_push",
+    "candidate_control", "promotion", "promotion_pull", "spec_activation", "change", "feedback", "branch_push", "merge_queue",
 })
-_REMOTE_KINDS = {"release", "remote_fact", "github_pr", "promotion", "promotion_pull", "spec_activation", "branch_push"}
+_REMOTE_KINDS = {"release", "remote_fact", "github_pr", "promotion", "promotion_pull", "spec_activation", "branch_push", "merge_queue"}
 _REMOTE_OPERATION_KINDS = {
     "artifact", "artifacts", "asset", "check", "draft", "issue", "merge", "pr", "promotion", "publish", "pull_request",
     "release", "report", "review", "tag",

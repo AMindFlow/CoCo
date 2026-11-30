@@ -286,7 +286,7 @@ class GitHubTests(unittest.TestCase):
             self.assertEqual(setup["manifest"]["name"], names[role])
             self.assertFalse(setup["manifest"]["public"])
             self.assertNotIn("administration", setup["manifest"]["default_permissions"])
-            self.assertEqual(setup["manifest"]["default_permissions"]["checks"], "read")
+            self.assertEqual(setup["manifest"]["default_permissions"]["checks"], "write" if role == "integrate" else "read")
 
     def test_adapter_requests_review_once_after_current_ci(self):
         request = dict(head_sha="C", policy_revision="review-1", attempt=1, required_checks=["tests"])

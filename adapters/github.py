@@ -16,9 +16,29 @@ ROLE_PERMISSIONS = {
     "leader": {"contents": "write", "issues": "write", "pull_requests": "write"},
     "test": {"contents": "write", "pull_requests": "write"},
     "develop": {"contents": "write", "pull_requests": "write"},
-    "integrate": {"contents": "write", "workflows": "write", "pull_requests": "write", "actions": "write"},
+    "integrate": {"contents": "write", "workflows": "write", "pull_requests": "write", "actions": "write", "checks": "write"},
 }
 GITHUB_API_VERSION = "2026-03-10"
+_QUEUE_ENTRY_FIELDS = """id position state enqueuedAt enqueuer { login }
+  baseCommit { oid } headCommit { oid } pullRequest { id number headRefOid baseRefName }"""
+_QUEUE_QUERY = """query Queue($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) { fullDatabaseId pullRequest(number: $number) {
+    id number headRefOid headRefName baseRefName merged closed isInMergeQueue isMergeQueueEnabled
+    mergeQueueEntry { ...QueueEntry }
+    mergeQueue { id entries(first: 1) { nodes { id } } }
+  } }
+} fragment QueueEntry on MergeQueueEntry { """ + _QUEUE_ENTRY_FIELDS + " }"
+_ENQUEUE_MUTATION = """mutation Enqueue($input: EnqueuePullRequestInput!) {
+  enqueuePullRequest(input: $input) { clientMutationId mergeQueueEntry { ...QueueEntry } }
+} fragment QueueEntry on MergeQueueEntry { """ + _QUEUE_ENTRY_FIELDS + " }"
+_QUEUE_PROTECTION = """query QueueProtection($owner: String!, $repo: String!, $ref: String!) {
+  repository(owner: $owner, name: $repo) { ref(qualifiedName: $ref) {
+    name prefix branchProtectionRule {
+      isAdminEnforced allowsDeletions allowsForcePushes requiresLinearHistory requiresStatusChecks
+      requiredStatusChecks { context app { databaseId } }
+    }
+  } }
+}"""
 
 
 def role_app_permissions(role):
@@ -245,6 +265,87 @@ class GitHubAdapter:
         checks = self._protection_reader(path + "/required_status_checks", target, identity)
         return {"app_id": identity["app_id"], "installation_id": identity["installation_id"],
                 "protection": protection, "required_status_checks": checks}
+
+    def native_queue_protection(self, target):
+        rules = self._get("integrate", f"/rules/branches/{quote(target, safe='')}")
+        identity = self._identity("integrate")
+        if not identity.get("actor_login"):
+            raise DeliveryError("GITHUB_QUEUE_APP_ACTOR_REQUIRED", "Configure the reader-visible Integrate App actor login")
+        try:
+            raw = self._queue_graphql(_QUEUE_PROTECTION, {"owner": self.owner, "repo": self.repo, "ref": f"refs/heads/{target}"})
+        except DeliveryError:
+            if not self._protection_reader:
+                raise
+            raw = {}
+        ref = ((raw.get("repository") or {}).get("ref") or {})
+        protection = ref.get("branchProtectionRule") or {}
+        if ref.get("name") == target and ref.get("prefix") == "refs/heads/" and protection.get("requiresStatusChecks") is True:
+            mapping = {"enforce_admins": "isAdminEnforced", "allow_deletions": "allowsDeletions",
+                       "allow_force_pushes": "allowsForcePushes", "required_linear_history": "requiresLinearHistory"}
+            facts = {"app_id": identity["app_id"], "installation_id": identity["installation_id"],
+                     "protection": {key: {"enabled": protection.get(field)} for key, field in mapping.items()},
+                     "required_status_checks": {"checks": [{"context": check["context"],
+                         "app_id": (check.get("app") or {}).get("databaseId")}
+                         for check in protection.get("requiredStatusChecks") or []]}}
+        elif self._protection_reader:
+            facts = self.serial_protection(target)
+        else:
+            raise DeliveryError("GITHUB_QUEUE_PROTECTION_UNVERIFIED", "GitHub did not expose the target's effective required checks")
+        return {**facts, "actor_login": identity["actor_login"], "active_rules": rules}
+
+    def _queue_graphql(self, query, variables, *, operation=None):
+        response = self._request("integrate", "POST", "/graphql", payload={"query": query, "variables": variables},
+                                 operation=operation)
+        if not isinstance(response, dict) or response.get("errors") or not isinstance(response.get("data"), dict):
+            code = "GITHUB_WRITE_UNKNOWN" if operation else "GITHUB_QUEUE_READ_UNAVAILABLE"
+            raise DeliveryError(code, "GitHub did not return a verified merge queue result", operation_marker=operation)
+        return response["data"]
+
+    def native_queue_entry(self, number):
+        raw = self._queue_graphql(_QUEUE_QUERY, {"owner": self.owner, "repo": self.repo, "number": number})
+        repository = raw.get("repository") or {}
+        pr = repository.get("pullRequest") or {}
+        queue = pr.get("mergeQueue") or {}
+        entries = (queue.get("entries") or {}).get("nodes") or []
+        repository_id = repository.get("fullDatabaseId")
+        if isinstance(repository_id, str) and repository_id.isascii() and repository_id.isdecimal():
+            repository_id = int(repository_id)
+        return {"repository_id": repository_id, "pull_request_id": pr.get("id"),
+                "number": pr.get("number"), "head_sha": pr.get("headRefOid"), "head_ref": pr.get("headRefName"),
+                "target": pr.get("baseRefName"), "merged": pr.get("merged"), "closed": pr.get("closed"),
+                "in_queue": pr.get("isInMergeQueue"), "enabled": pr.get("isMergeQueueEnabled"), "queue_id": queue.get("id"),
+                "first_entry_id": entries[0].get("id") if entries else None, "entry": pr.get("mergeQueueEntry")}
+
+    def enqueue_native_pull(self, pull_request_id, head_sha, operation):
+        variables = {"input": {"pullRequestId": pull_request_id, "expectedHeadOid": head_sha,
+                               "clientMutationId": operation, "jump": False}}
+        response = self._queue_graphql(_ENQUEUE_MUTATION, variables, operation=operation).get("enqueuePullRequest")
+        if not response or response.get("clientMutationId") != operation or not response.get("mergeQueueEntry"):
+            raise DeliveryError("GITHUB_WRITE_UNKNOWN", "GitHub did not confirm the queued pull request", operation_marker=operation)
+        return response["mergeQueueEntry"]
+
+    def find_queue_check(self, *, name, head_sha, operation):
+        identity = self._identity("integrate")
+        checks = self._pages("integrate", f"/commits/{quote(head_sha, safe='')}/check-runs", key="check_runs", filter="all")
+        matches = [item for item in checks if item.get("name") == name and item.get("head_sha") == head_sha
+                   and (item.get("app") or {}).get("id") == identity["app_id"] and item.get("external_id") == operation]
+        if len(matches) > 1:
+            raise DeliveryError("GITHUB_OPERATION_CONFLICT", "Multiple GitHub Checks have the same queue operation identity")
+        return self._queue_check_receipt(matches[0], name, head_sha, operation) if matches else None
+
+    def _queue_check_receipt(self, check, name, head_sha, operation):
+        app_id = self._identity("integrate")["app_id"]
+        if (check.get("name"), check.get("head_sha"), check.get("external_id"), (check.get("app") or {}).get("id"),
+            check.get("status"), check.get("conclusion")) != (name, head_sha, operation, app_id, "completed", "success"):
+            raise DeliveryError("GITHUB_WRITE_UNKNOWN", "The exact Integrate App check result is unconfirmed",
+                                operation_marker=operation)
+        return {"id": check["id"], "name": name, "head_sha": head_sha, "external_id": operation, "app_id": app_id}
+
+    def post_queue_check(self, *, name, head_sha, operation):
+        check = self._request("integrate", "POST", self._path + "/check-runs", operation=operation, allowed=(201,),
+                              payload={"name": name, "head_sha": head_sha, "external_id": operation,
+                                       "status": "completed", "conclusion": "success"})
+        return self._queue_check_receipt(check, name, head_sha, operation)
 
     def pull_files(self, role, pr_number):
         return [
