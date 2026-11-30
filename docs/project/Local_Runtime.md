@@ -62,6 +62,8 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 | `oracle.register` | task_revision；真实 Test 作者 attempt、其输出对象、Leader 审阅对象；记录 ready 事件 |
 | `task.complete` | task record revision；analysis/document 的输出审阅对象；change 不接受聊天完成声明 |
 | `task.retry` | task record revision、reason；确认上次终态后在原执行链与预算内重试业务失败 |
+| `branch.push` | task record revision、task_id、可选完整 expected_commit；将当前任务提交显式推到绑定的远端分支 |
+| `branch.push.reconcile` | 同一 scope_id、task_id、原推送的 original_request_id，加本次新 request_id；读取远端分支并登记可确认结果 |
 | `session.bind/yield`、`events.read/ack` | 显式 session/project；展示与业务消费游标分开 |
 | `checkpoint.create/list`、`recover.plan` | 固定对象与引用；未知旧 authority 保持只读恢复 |
 
@@ -76,6 +78,8 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 `setup.github_apps` 生成角色 App 注册清单。私有配置放在状态目录的 `github-apps.json`，配置和 PEM 文件使用 owner-only 权限。共享组织安装可服务多个项目；每个执行令牌只申请配置允许的当前仓库和角色权限。项目 `repository_id` 使用 GitHub 数字 ID。App 私钥和令牌不进入项目数据库或交接包。
 
 `pr.open/refresh`、`review.request`、`artifacts.fetch`、`report.submit/validate` 和 `candidate.freeze` 已接入同一作业接口。PR 与工程门禁以远端事实为准，缺少可信 Review 完成信号会阻塞。`policy.github` 声明当前项目检查集合、Review 身份、平台和发布工作流。外部写入结果不确定时先对账。
+
+CLI 的 `branch.push` 与 MCP 的 `delivery_command` 调用同一异步作业。用 `job.status` 查询；Worker 只能对自己的任务发起推送，并查询自己提交的分支作业。推送结果为 `UNKNOWN` 时，用 `branch.push.reconcile` 查询原请求。对账只读取远端引用，可确认结果同时更新原作业。远端仍无法确认时，原作业保留 `UNKNOWN`，后续观察使用新的对账请求 ID。
 
 `handoff.keygen` 在 authority scope 创建私有 AES key_file。`handoff.export` 使用项目 revision、destination 和 key_file；`handoff.import` 使用 authority scope、source、target_project_id、expected_absent 和 key_file。密钥独立传递；导入新命名空间，移除运行权利并保持只读。`recover.plan` 选择输入闭合的检查点；尚未接通跨设备写权接管。
 
