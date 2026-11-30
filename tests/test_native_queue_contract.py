@@ -2,8 +2,11 @@
 
 import asyncio
 
+import pytest
+
 from controller import github_runtime
 from controller.daemon import Daemon
+from controller.errors import DeliveryError
 import test_merge_queue_dev as queue_fixtures
 from test_serial_integration_contract import read, wait
 
@@ -80,10 +83,14 @@ def test_native_queue_receipts_are_read_only_and_close_the_linked_job(monkeypatc
                 assert receipts_read == [(1, queue_fixtures.REQUEST_UUID, fixture.fixture.head)] * 2
                 assert (await read(home, "task.get", task_id="dev"))["state"] == "OUTPUT_READY"
 
+                next_revision = queued["result"]["result"]["revision"]
+                with pytest.raises(DeliveryError) as no_receipt:
+                    await submit("merge_queue.advance", "group-without-checkout-receipt", operation_id=operation_id,
+                                 expected_revision=next_revision, workflow_run_id=101, run_attempt=1)
+                assert no_receipt.value.code == "INPUT_INVALID"
                 remote.lost_step = "check"
                 group = await submit("merge_queue.advance", "publish-group-check", operation_id=operation_id,
-                                     expected_revision=queued["result"]["result"]["revision"],
-                                     workflow_run_id=101, run_attempt=1)
+                                     expected_revision=next_revision, workflow_run_id=101, run_attempt=1, artifact_id=77)
                 unknown = await wait(home, group)
                 assert unknown["status"] == "UNKNOWN"
                 assert unknown["error"]["remote_operation_id"] == operation_id
