@@ -6,7 +6,7 @@ description: 在 CoCo 中协调指定项目的交付，或执行 Controller 派�
 # CoCo 交付
 
 1. 从用户指令或 Controller 派发记录确定目标项目。通过受支持的 MCP 或 CLI 读取项目状态；执行 Worker 任务时同时读取派发绑定的 Task Brief。确认实际连接身份与项目、角色和任务一致。
-2. 读取[共同规则](common.md)和当前角色页。按 Task Brief 的路径范围读取目标项目的规则、规格和契约。
+2. 使用 Controller 输入包所含的共同规则和当前角色页。没有规则输入包时，读取[共同规则](common.md)和当前角色页。按 Task Brief 的路径范围读取目标项目的规则、规格和契约。
 3. 遇到会话重入、执行失联或恢复任务时读[恢复与对账](procedures/recovery.md)。准备候选交付、人工验收或正式发布时读[候选与发布](procedures/release.md)。
 
 | 角色 | 读取条件 |

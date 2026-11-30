@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import contextmanager
 import fcntl
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -102,11 +103,23 @@ async def _run_locked(folder):
     if any((folder / name).exists() for name in ("receipt.json", "cancel", "exit.json")):
         return
     plan = json.loads((folder / "plan.json").read_text())
+    argv = plan["argv"]
+    if plan.get("context_ref"):
+        try:
+            raw_context = (folder / "context.json").read_bytes()
+            if sha256(raw_context).hexdigest() != plan["context_ref"]:
+                raise ValueError("Task context differs from the approved launch plan")
+            if marker := plan.get("context_placeholder"):
+                argv = [raw_context.decode("utf-8") if arg == marker else arg for arg in argv]
+        except (OSError, ValueError) as exc:
+            write_json(folder / "exit.json", {"exit_code": 1, "failure_class": "CONTEXT_INPUT_INVALID",
+                "error": str(exc), "terminal_confirmed": True}, sync_directory=True)
+            return
     write_json(folder / "receipt.json", {"attempt_id": plan["attempt_id"], "wrapper_pid": os.getpid(),
                                          "registered_at": time.time()}, sync_directory=True)
     env = {**os.environ, "COCO_RESULT_PATH": str(folder / "result.json"), "COCO_CONTEXT_PATH": str(folder / "context.json")}
     try:
-        process = await asyncio.create_subprocess_exec(*plan["argv"], cwd=plan["cwd"], env=env,
+        process = await asyncio.create_subprocess_exec(*argv, cwd=plan["cwd"], env=env,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True)
     except OSError as exc:
         write_json(folder / "exit.json", {"exit_code": 127, "failure_class": "START_NOT_CREATED",
