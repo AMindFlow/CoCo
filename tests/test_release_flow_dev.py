@@ -1,11 +1,14 @@
+import asyncio
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 
 from controller import delivery
 from controller.errors import DeliveryError
+from controller.jobs import Jobs
 from controller.release_flow import ReleaseFlow
 from controller.storage import Store, canonical
 
@@ -313,6 +316,37 @@ class ReleaseFlowTests(unittest.TestCase):
         self.reject("GITHUB_TAG_CONFLICT", "release.advance", request="tag-pending", revision=revision)
         self.assertEqual(self.remote.tags["v1.0"], M)
         self.assertEqual(self.command("release.status")["release"]["stage"], "REQUESTED")
+
+    def test_restarted_job_recovers_confirmed_receipt_before_outer_acknowledgement(self):
+        self.promote()
+        release = self.command("release.request")
+        payload = {"scope_id": "project", "candidate_id": "rc1", "request_id": "interrupted-ack",
+                   "expected_revision": release["revision"]}
+        controller = SimpleNamespace(store=self.store, project=lambda _: self.project)
+
+        async def interrupt():
+            jobs = Jobs(controller)
+            submitted = jobs.submit("release.advance", payload, self.operator, lambda: self.fail("Unexpected replay"))
+            future, = jobs.running
+            future.cancel()
+            await asyncio.gather(future, return_exceptions=True)
+            return submitted["job_id"]
+
+        job_id = asyncio.run(interrupt())
+        self.assertEqual(self.store.get("project", "job", job_id)["status"], "RUNNING")
+        receipt = self.flow.execute("release.advance", {**payload, "request_id": "github-flow:interrupted-ack"},
+                                    self.operator)
+        remote_calls = list(self.remote.calls)
+        restarted_store = Store(self.store.root)
+        try:
+            Jobs(SimpleNamespace(store=restarted_store))
+            completed = restarted_store.get("project", "job", job_id)
+            self.assertEqual(completed["status"], "SUCCEEDED")
+            self.assertEqual(completed["result"], receipt)
+            self.assertEqual(completed["remote_operation_id"], receipt["result"]["operation_id"])
+        finally:
+            restarted_store.close()
+        self.assertEqual(self.remote.calls, remote_calls)
 
     def test_changed_candidate_bytes_or_unverified_main_stop_before_remote_write(self):
         self.promote()

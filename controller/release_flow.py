@@ -32,6 +32,7 @@ _FIELDS = {
     "release.status": set(),
 }
 _REMOTE_WRITES = {"tag", "draft", "asset", "publish"}
+_REMOTE_WRITE_KINDS = tuple(f"release.{step}" for step in sorted(_REMOTE_WRITES))
 _REMOTE_CONFLICTS = {"GITHUB_TAG_CONFLICT", "GITHUB_RELEASE_CONFLICT", "GITHUB_ASSET_CONFLICT",
                      "ARTIFACT_BYTES_MISMATCH", "RELEASE_SOURCE_UNCONFIRMED"}
 
@@ -77,6 +78,26 @@ def validate_release_payload(command, payload):
     if command == "release.smoke.observe":
         for key in _FIELDS[command]:
             require(type(payload.get(key)) is int and payload[key] > 0, "INPUT_INVALID", f"{key} must be a positive ID")
+
+
+def release_operation_receipt(store, scope, operation_id, candidate_id):
+    """Read the original receipt for a confirmed release operation."""
+    row = store.db.execute(
+        "SELECT kind,data FROM outbox WHERE scope=? AND id=? AND status='CONFIRMED'", (scope, operation_id),
+    ).fetchone()
+    if row is None or row["kind"] not in _REMOTE_WRITE_KINDS:
+        return None
+    result = json.loads(row["data"])["result"]
+    if result["candidate_id"] != candidate_id or result["operation_id"] != operation_id:
+        return None
+    event = store.db.execute(
+        "SELECT seq FROM events WHERE scope=? AND kind='release.advance'"
+        " AND json_extract(data,'$.operation_id')=? AND json_extract(data,'$.candidate_id')=? ORDER BY seq LIMIT 1",
+        (scope, operation_id, candidate_id),
+    ).fetchone()
+    if event is None:
+        return None
+    return {"accepted": True, "result": result, "events_cursor": event["seq"]}
 
 
 class ReleaseFlow:
@@ -151,7 +172,8 @@ class ReleaseFlow:
         operations = []
         for row in self.store.db.execute(
             "SELECT id,status,data FROM outbox WHERE scope=?"
-            " AND kind IN ('release.tag','release.draft','release.asset','release.publish') ORDER BY rowid", (scope,),
+            f" AND kind IN ({','.join('?' for _ in _REMOTE_WRITE_KINDS)}) ORDER BY rowid",
+            (scope, *_REMOTE_WRITE_KINDS),
         ):
             operation = json.loads(row["data"])
             if operation.get("candidate_id") == candidate_id:
