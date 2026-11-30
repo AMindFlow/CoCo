@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import signal
 import sys
 import time
@@ -155,6 +156,36 @@ def _enable_linux_subreaper():
         raise OSError("Cannot enable the Linux child subreaper", os.strerror(ctypes.get_errno()))
 
 
+def _linux_children(pid):
+    try:
+        for thread in Path(f"/proc/{pid}/task").iterdir():
+            try:
+                children = (thread / "children").read_text(encoding="ascii")
+            except FileNotFoundError:
+                continue  # A thread can disappear during this scan.
+            yield from map(int, children.split())
+    except FileNotFoundError:
+        return  # The whole process may also exit during the scan.
+
+
+def _term_linux_descendants(parent, parent_descriptor):
+    parent_exit = select.poll()
+    parent_exit.register(parent_descriptor, select.POLLIN)
+    for pid in _linux_children(parent):
+        try:
+            descriptor = os.pidfd_open(pid)
+            try:
+                stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="surrogateescape")
+                # A living parent anchors the relationship to this attempt even if a PID was reused.
+                if int(stat.rsplit(")", 1)[1].split()[1]) == parent and not parent_exit.poll(0):
+                    _term_linux_descendants(pid, descriptor)
+                    signal.pidfd_send_signal(descriptor, signal.SIGTERM)
+            finally:
+                os.close(descriptor)
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+
+
 def _signal_linux_child(pid, sig):
     try:
         descriptor = os.pidfd_open(pid)
@@ -163,6 +194,8 @@ def _signal_linux_child(pid, sig):
     try:
         # The pidfd can represent a recycled PID. Confirm kernel parentage before signaling.
         if os.waitid(os.P_PIDFD, descriptor, os.WEXITED | os.WNOHANG | os.WNOWAIT | _LINUX_WAIT_ALL) is None:
+            if sig == signal.SIGTERM:
+                _term_linux_descendants(pid, descriptor)
             signal.pidfd_send_signal(descriptor, sig)
     except (ChildProcessError, ProcessLookupError):
         pass
@@ -170,8 +203,8 @@ def _signal_linux_child(pid, sig):
         os.close(descriptor)
 
 
-async def _end_linux_tree():
-    deadline = time.monotonic() + 2
+async def _end_linux_tree(kill_after=0):
+    deadline = max(time.monotonic(), kill_after) + 2
     while time.monotonic() < deadline:
         try:
             # The direct harness process has already been reaped by asyncio.
@@ -181,13 +214,9 @@ async def _end_linux_tree():
             return True
         # Threads of this wrapper are the only possible reapers of its adopted children.
         # A proc listing can miss a racing exit, so emptiness of this listing proves nothing.
-        for thread in Path("/proc/self/task").iterdir():
-            try:
-                children = (thread / "children").read_text(encoding="ascii")
-            except FileNotFoundError:
-                continue  # A child-watcher thread can disappear during this scan.
-            for pid in children.split():
-                _signal_linux_child(int(pid), signal.SIGKILL)
+        if time.monotonic() >= kill_after:
+            for pid in _linux_children("self"):
+                _signal_linux_child(pid, signal.SIGKILL)
         await asyncio.sleep(0.02)
     return False
 
@@ -199,6 +228,9 @@ async def _supervise_linux(process, folder, wall_seconds):
         cancelled = (folder / "cancel").exists()
         if cancelled or time.monotonic() >= deadline:
             _signal_linux_child(process.pid, signal.SIGTERM)
+            for pid in _linux_children("self"):
+                if pid != process.pid:
+                    _signal_linux_child(pid, signal.SIGTERM)
             grace = time.monotonic() + 2
             while process.returncode is None and time.monotonic() < grace:
                 await asyncio.sleep(0.02)
@@ -206,21 +238,22 @@ async def _supervise_linux(process, folder, wall_seconds):
                 _signal_linux_child(process.pid, signal.SIGKILL)
                 while process.returncode is None:
                     await asyncio.sleep(0.02)
-            return "CANCELLED" if cancelled else "EXECUTION_TIMEOUT"
+            return ("CANCELLED" if cancelled else "EXECUTION_TIMEOUT"), grace
         await asyncio.sleep(0.2)
-    return None
+    return None, 0
 
 
 async def _run_linux_process(process, folder, plan, sensitive):
     logs = [asyncio.create_task(drain(stream, folder / name, plan["log_limit"], sensitive))
             for stream, name in ((process.stdout, "stdout.log"), (process.stderr, "stderr.log"))]
     outcome = {"attempt_id": plan["attempt_id"]}
-    if failure := await _supervise_linux(process, folder, plan["wall_seconds"]):
+    failure, kill_after = await _supervise_linux(process, folder, plan["wall_seconds"])
+    if failure:
         outcome["failure_class"] = failure
     # asyncio sets returncode after its child watcher reaps the harness.
     # Reap the descendants before awaiting EOF, since they can hold the log pipes.
     try:
-        ended = await _end_linux_tree()
+        ended = await _end_linux_tree(kill_after)
     except OSError as error:
         ended = False
         outcome["error"] = redact_text(error, sensitive)
