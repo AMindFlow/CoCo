@@ -8,7 +8,7 @@ from .errors import require
 from .git_inputs import MarkdownTree
 from .specs import resolve_instruction_refs
 from .storage import canonical
-from .workspaces import _git_value, _repo
+from .workspaces import _git, _git_value, _repo
 
 
 PLACEHOLDER = "@COCO_CONTEXT@"
@@ -53,7 +53,8 @@ def _task_instruction_tree(store, project, task, snapshot):
     if snapshot["digest"] != "sha256:" + snapshot["content_ref"]:
         effective = json.loads(store.object_get(project["project_id"], snapshot["content_ref"]))
         commit = effective["official_ref"]["commit"]
-    elif not lexists(Path(workspace) / ".git"):
+    elif (not lexists(Path(workspace) / ".git")
+          and _git(workspace, "rev-parse", "--is-inside-work-tree", check=False).returncode != 0):
         # Legacy plain baseline objects also support projects without a Git checkout.
         return None
     root, _ = _repo(workspace)
