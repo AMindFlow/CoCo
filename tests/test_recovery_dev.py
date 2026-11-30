@@ -137,9 +137,10 @@ class RecoveryTests(unittest.TestCase):
 
     def test_newer_incomplete_checkpoint_falls_back_and_keeps_independent_work(self):
         review = self.old.object_put(SOURCE, b"verified check result")
+        output = self.old.object_put(SOURCE, b"verified work product")
         task = lambda key, deps, evidence=review: {
             "task_id": key, "dependencies": deps, "state": "DONE", "task_revision": 1,
-            "completion_review_ref": evidence,
+            "completion_review_ref": evidence, "required_object_refs": [output],
         }
         lost = "0" * 64
         frontier = [task("design", []), task("independent", []), task("unfinished", [], evidence=lost),
@@ -157,6 +158,63 @@ class RecoveryTests(unittest.TestCase):
                          {"dependent": "TASK_DEPENDENCY_UNAVAILABLE", "unfinished": "TASK_EVIDENCE_MISSING"})
         self.assertEqual({"newer-missing", "newer-cycle"}, {i["checkpoint_id"] for i in plan["missing_inputs"]})
         self.assertEqual(plan["authority_status"], "RECOVERY_READ_ONLY")
+
+    def test_repeated_handoff_preserves_original_and_intermediate_project_evidence(self):
+        checkpoint(self.old, "origin", baseline=self.baseline)
+        self.old.put(SOURCE, "remote_fact", "release-old", {
+            "kind": "release", "ref": "already-published", "project_id": SOURCE, "verified": True,
+        }, None)
+        recovery.export_project(self.old, SOURCE, self.file, key=KEY)
+        recovery.import_project(self.new, self.file, TARGET, key=KEY)
+        self.new.put(TARGET, "remote_fact", "integration-new", {
+            "kind": "commit", "ref": "reconciled-commit", "project_id": TARGET, "verified": True,
+        }, None)
+        second = Path(self.temp.name) / "second.coco"
+        recovery.export_project(self.new, TARGET, second, key=KEY)
+        third = Store(Path(self.temp.name) / "third")
+        self.addCleanup(third.close)
+        recovery.import_project(third, second, "second-takeover", key=KEY)
+        plan = recovery.plan_recovery(third, "second-takeover")
+        self.assertEqual(plan["selected_checkpoint"], "origin")
+        self.assertEqual(plan["authority_status"], "RECOVERY_READ_ONLY")
+        self.assertEqual(
+            {fact["ref"]: fact["project_id"] for fact in plan["remote_facts"]},
+            {"already-published": SOURCE, "reconciled-commit": TARGET},
+        )
+        self.assertEqual(third.get("second-takeover", "project", "second-takeover")["state"], "EXECUTING")
+
+    def test_review_alone_cannot_keep_work_with_missing_output_dependencies(self):
+        review = self.old.object_put(SOURCE, b"accepted review")
+        output = self.old.object_put(SOURCE, b"reviewed actual output")
+        missing = "a" * 64
+        ready_manifest = self.old.object_put(SOURCE, canonical({
+            "outputs": [{"kind": "object", "ref": output}], "self_checks": ["fixture satisfied"],
+        }))
+        incomplete_manifest = self.old.object_put(SOURCE, canonical({
+            "outputs": [{"kind": "object", "ref": missing}], "self_checks": ["fixture satisfied"],
+        }))
+        frontier = [
+            {"task_id": key, "state": "DONE", "completion_review_ref": review, **refs}
+            for key, refs in (
+                ("complete", {"verified_output_ref": ready_manifest}),
+                ("missing-output", {"verified_output_ref": incomplete_manifest}),
+                ("also-needs-local-output", {"verified_output_ref": ready_manifest,
+                                             "required_object_refs": [missing]}),
+                ("review-only", {}),
+            )
+        ]
+        checkpoint(self.old, "closed", baseline=self.baseline, task_frontier=frontier)
+        recovery.export_project(self.old, SOURCE, self.file, key=KEY)
+        recovery.import_project(self.new, self.file, TARGET, key=KEY)
+        self.assertEqual(self.new.object_get(TARGET, output), b"reviewed actual output")
+        plan = recovery.plan_recovery(self.new, TARGET)
+        self.assertEqual(plan["selected_checkpoint"], "closed")
+        self.assertEqual(plan["keep_tasks"], ["complete"])
+        self.assertEqual(plan["rebuild_reasons"], {
+            "also-needs-local-output": "TASK_OUTPUTS_UNAVAILABLE",
+            "missing-output": "TASK_OUTPUTS_UNAVAILABLE",
+            "review-only": "TASK_OUTPUTS_UNAVAILABLE",
+        })
 
     def test_legacy_checkpoint_portable_closure_preserves_baseline_but_not_workspace(self):
         project = self.old.get(SOURCE, "project", SOURCE)
