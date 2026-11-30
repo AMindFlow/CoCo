@@ -12,6 +12,7 @@ from .storage import digest as canonical_digest
 
 
 STAGES = ("spike", "official", "superseded")
+ACTIVATION_OBSERVATION = "local_git_exact_ref"
 REFERENCE_ADAPTER = "markdown-dimension-reference"
 PROFILE_ERROR = "SPEC_PROFILE_MISMATCH"
 SOURCE_ERROR = "SPEC_SOURCE_MISSING"

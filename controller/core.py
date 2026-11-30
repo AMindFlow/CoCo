@@ -13,7 +13,7 @@ from .observability import correlation, identifier
 from .permissions import permission_view, require_supported_permission
 from .resources import resource_selection
 from .storage import Store, canonical, digest
-from .specs import validate_profile, validate_oracle
+from .specs import ACTIVATION_OBSERVATION, validate_profile, validate_oracle
 from .schemas import DEFAULT_CLI_WALL_SECONDS, RESULT, execution_wall_limit, task_attempt_limit, validate_task
 from . import changes
 from .planned_handoff import assert_authority, authority_identity
@@ -326,6 +326,10 @@ class Controller:
             require(snapshot["profile_revision"] == project["spec_profile"]["profile_revision"]
                     and snapshot["digest"] == "sha256:" + digest({k: v for k, v in snapshot.items() if k != "digest"}),
                     "EVIDENCE_STALE", "Specification snapshot or profile changed")
+            official = snapshot["official_ref"]
+            require(official.get("observation_source") == ACTIVATION_OBSERVATION
+                    and official["activation_ref"] == project["spec_profile"]["activation_ref"],
+                    "EVIDENCE_STALE", "Resolve a specification snapshot with recorded activation branch evidence")
             snapshots[snapshot["digest"]] = self.store.object_put(scope, canonical(snapshot))
         return snapshots
 

@@ -78,7 +78,7 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 
 普通写响应含 `accepted/result/events_cursor`；异步作业返回 `job_id`，以 `job.status` 查询。`resources.migrate_plan` 只读，`resources.migrate` 要求 operator、源摘要和显式请求，先保存意图，再备份/CAS/原子替换。未知结果先对账，不重放写入。
 
-`specs.validate/snapshot` 从本地 Git 的完整 commit 读取原始文档，使用项目 profile 和维度登记表；长期作业不会在数据库事务内运行 Git。
+`specs.validate/snapshot` 从本地 Git 的完整 commit 读取原始文档，使用项目 profile 和维度登记表。新快照要求 `official_commit` 等于本机已配置激活分支的精确 ref 头，并记录该来源。已有批准的历史快照沿用保存的证据。长期作业不会在数据库事务内运行 Git。
 
 写入类任务在 `begin/start` 前检查独立工作树、固定仓库身份、分支、HEAD 和授权路径。配置文件事件与轮询共同唤醒刷新，每次调度仍读取当前配置。
 

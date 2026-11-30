@@ -1,11 +1,12 @@
 """Controller behavior for a scoped change and Test-first feedback."""
 
 import json
+from pathlib import Path
 
 import pytest
 
 from controller.errors import DeliveryError
-from controller.specs import build_effective_snapshot
+from controller.git_inputs import snapshot_git_specs
 from controller.workspaces import prepare_workspace, validate_workspace
 from test_controller_contract import ControllerFixture, task
 from test_workspaces_dev import git
@@ -79,10 +80,13 @@ def edit(**patch):
 
 
 def snapshot_job(app):
-    profile = app.controller.project(PROJECT)["spec_profile"]
-    snapshot = build_effective_snapshot(profile, {
-        "activation_ref": profile["activation_ref"], "path": profile["paths"]["official"], "commit": "1" * 40,
-    }, [], [], [], {})
+    project = app.controller.project(PROJECT)
+    checkout = Path(project["workspace"])
+    git(checkout, "init", "-b", "main")
+    git(checkout, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+        "commit", "--allow-empty", "-m", "Create the active specification branch")
+    commit = git(checkout, "rev-parse", "HEAD")
+    snapshot = snapshot_git_specs(str(checkout), project["spec_profile"], {}, commit, [], {})
     app.controller.store.put(PROJECT, "job", "resolved-spec",
         {"job_id": "resolved-spec", "command": "specs.snapshot", "status": "SUCCEEDED", "result": snapshot}, None)
     return snapshot
