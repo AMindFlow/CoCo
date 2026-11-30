@@ -22,6 +22,7 @@ from .runner import __file__ as runner_file
 from .schemas import DEFAULT_CLI_WALL_SECONDS, execution_wall_limit
 from .storage import digest
 from .jobs import BRANCH_COMMANDS, Jobs
+from .merge_queue import COMMANDS as QUEUE_COMMANDS, validate_queue_payload
 from .release_flow import COMMANDS as RELEASE_COMMANDS
 from .serial_integration import COMMANDS as SERIAL_COMMANDS
 
@@ -177,6 +178,14 @@ class Daemon:
                 scope = payload["scope_id"]
                 self.core.authorize(caller, scope, command)
                 require(scope != "authority", "PERMISSION_REQUIRED", "Protected integration requires a project scope")
+                assert_authority(self.core.project(scope))
+                result = self.jobs.submit(command, payload, caller, lambda: run_github(self.home, command, payload, caller))
+            elif command in QUEUE_COMMANDS:
+                from .github_runtime import run_github
+                validate_queue_payload(command, payload)
+                scope = payload["scope_id"]
+                self.core.authorize(caller, scope, command)
+                require(scope != "authority", "PERMISSION_REQUIRED", "Native merge queue requires a project scope")
                 assert_authority(self.core.project(scope))
                 result = self.jobs.submit(command, payload, caller, lambda: run_github(self.home, command, payload, caller))
             elif command in {"pr.open", "pr.refresh", "review.request", "artifacts.fetch", "report.submit", "report.validate", "candidate.freeze"} | RELEASE_COMMANDS:
