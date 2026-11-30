@@ -123,6 +123,11 @@ def _jwt(app, role, clock):
         raise DeliveryError("GITHUB_APP_KEY_INVALID", "Could not sign the GitHub App JWT", role=role) from None
 
 
+def _jwt_headers(app, role, clock):
+    return {"Accept": "application/vnd.github+json", "Authorization": f"Bearer {_jwt(app, role, clock)}",
+            "X-GitHub-Api-Version": GITHUB_API_VERSION, "User-Agent": "CoCo"}
+
+
 def _verified_token(data, repository_id, permissions, clock, role):
     try:
         payload = json.loads(data)
@@ -169,6 +174,39 @@ class InstallationTokenProvider:
         return {role: {"permissions": dict(app["permissions"]),
                        "repository_bound": repository_id in app["repository_ids"] if repository_id is not None else None}
                 for role, app in self._apps.items()}
+
+    def installation_permissions(self, role):
+        """Read the configured App installation's granted permissions."""
+        app = self._apps.get(role)
+        if app is None:
+            raise DeliveryError("GITHUB_ROLE_UNCONFIGURED", "The project role App is not configured", role=role)
+        headers = _jwt_headers(app, role, self._clock)
+        installation_id = app["installation_id"]
+        url = f"https://api.github.com/app/installations/{installation_id}"
+        try:
+            status, _, body = self._transport("GET", url, headers, None)
+        except OSError:
+            raise DeliveryError("GITHUB_INSTALLATION_UNAVAILABLE", "Cannot read the GitHub App installation", role=role) from None
+        if status != 200:
+            raise DeliveryError("GITHUB_INSTALLATION_UNAVAILABLE", "Cannot read the GitHub App installation", role=role)
+        try:
+            facts = json.loads(body)
+        except (UnicodeError, ValueError):
+            raise DeliveryError("GITHUB_INSTALLATION_INVALID", "GitHub installation response is invalid", role=role) from None
+        if (not isinstance(facts, dict) or not _positive_int(facts.get("id")) or not _positive_int(facts.get("app_id"))
+                or facts["id"] != installation_id or facts["app_id"] != app["app_id"]):
+            raise DeliveryError("GITHUB_INSTALLATION_MISMATCH", "GitHub returned a different App installation", role=role)
+        permissions = facts.get("permissions")
+        if not isinstance(permissions, dict) or permissions and not _valid_permissions(permissions):
+            raise DeliveryError("GITHUB_INSTALLATION_INVALID", "GitHub installation permissions are invalid", role=role)
+        report = {"app_id": app["app_id"], "installation_id": installation_id, "permissions": permissions}
+        account = facts.get("account")
+        owner = account.get("login") if isinstance(account, dict) else None
+        if facts.get("target_type") == "Organization" and isinstance(owner, str) and re.fullmatch(r"[A-Za-z0-9-]+", owner):
+            report["installation_settings"] = f"https://github.com/organizations/{owner}/settings/installations/{installation_id}"
+        elif facts.get("target_type") == "User":
+            report["installation_settings"] = f"https://github.com/settings/installations/{installation_id}"
+        return report
 
     def identities(self, repository_id, *, permissions_by_role=None):
         """Return credential references usable as GitHubAdapter identity records."""
@@ -229,13 +267,8 @@ class InstallationTokenProvider:
 
     def _request_token(self, role, repository_id, scope_permissions):
         app = self._apps[role]
-        assertion = _jwt(app, role, self._clock)
         body = json.dumps({"repository_ids": [repository_id], "permissions": dict(scope_permissions)}).encode()
-        headers = {
-            "Accept": "application/vnd.github+json", "Content-Type": "application/json",
-            "Authorization": f"Bearer {assertion}",
-            "X-GitHub-Api-Version": GITHUB_API_VERSION, "User-Agent": "CoCo",
-        }
+        headers = {**_jwt_headers(app, role, self._clock), "Content-Type": "application/json"}
         url = f"https://api.github.com/app/installations/{app['installation_id']}/access_tokens"
         try:
             status, _, data = self._transport("POST", url, headers, body)

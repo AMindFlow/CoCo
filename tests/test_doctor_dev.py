@@ -1,9 +1,15 @@
 """Exercise public diagnostic jobs and optional scoped GitHub verification."""
 
 import asyncio
+from contextlib import closing
 import json
 import time
 
+import jwt
+from cryptography.hazmat.primitives.asymmetric.rsa import generate_private_key
+from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
+
+from adapters import github_auth
 from adapters.github import GitHubAdapter, role_app_permissions
 from controller.doctor import run_doctor
 from controller.storage import Store
@@ -97,3 +103,55 @@ def test_optional_github_access_check_reports_evidence_without_private_refs(tmp_
     assert calls == [(123, "test")]
     assert any(c["check_id"] == "github.target_branch" and c["head_sha"] == "a" * 40 for c in live)
     assert any(c["check_id"] == "github.remote_gates" and c["status"] == "UNVERIFIED" for c in live)
+
+
+def test_failed_role_token_reports_only_missing_permissions_of_the_matching_installation(tmp_path, monkeypatch):
+    with closing(Store(tmp_path)) as store:
+        store.put("alpha", "project", "alpha", {"repository_id": "123", "policy": {}, "target_branch": "phase"}, None)
+    private_key = generate_private_key(public_exponent=65537, key_size=2048)
+    key_path = tmp_path / "private-role-key.pem"
+    key_path.write_bytes(private_key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
+    key_path.chmod(0o600)
+    roles = {"leader": (70, 71, "checks"), "integrate": (80, 81, "workflows")}
+    config = tmp_path / "github-apps.json"
+    config.write_text(json.dumps({"schema_version": 1, "apps": {role: {"app_id": app_id,
+        "installation_id": installation_id, "private_key_path": key_path.name, "repository_ids": [123],
+        "permissions": role_app_permissions(role)} for role, (app_id, installation_id, _) in roles.items()}}))
+    config.chmod(0o600)
+    replies = {installation_id: {"id": installation_id, "app_id": app_id, "target_type": "Organization",
+        "account": {"login": "fixture-org"}, "permissions": {key: val for key, val in role_app_permissions(role).items()
+        if key != missing}} for role, (app_id, installation_id, missing) in roles.items()}
+    jwt_values = set()
+
+    def github(method, url, headers, body):
+        token = headers["Authorization"].removeprefix("Bearer ")
+        claims = jwt.decode(token, private_key.public_key(), algorithms=["RS256"])
+        jwt_values.add(token)
+        if method == "POST":
+            assert url.endswith("/access_tokens") and json.loads(body)["repository_ids"] == [123]
+            return 422, {}, b'{"message":"do-not-copy-response"}'
+        installation_id = int(url.rsplit("/", 1)[1])
+        assert method == "GET" and body is None
+        assert claims["iss"] in {"70", "80"}
+        return 200, {}, json.dumps(replies[installation_id]).encode()
+
+    monkeypatch.setattr(github_auth, "_http", github)
+
+    def report():
+        result = run_doctor(tmp_path, "alpha", None, None, verify_github=True)
+        rendered = json.dumps(result)
+        assert key_path.name not in rendered and "do-not-copy-response" not in rendered
+        assert all(value not in rendered for value in jwt_values)
+        return {item["role"]: item for item in result["checks"] if item["check_id"] == "github.app"}
+
+    result = report()
+    assert result["leader"]["missing_permissions"] == {"checks": "read"}
+    assert result["integrate"]["missing_permissions"] == {"workflows": "write"}
+    assert result["integrate"]["installation_settings"].endswith("/fixture-org/settings/installations/81")
+    replies[71]["app_id"] = 999
+    replies[81]["permissions"] = role_app_permissions("integrate")
+    result = report()
+    assert result["leader"]["installation_observation"] == "GITHUB_INSTALLATION_MISMATCH"
+    for role in roles:
+        assert result[role]["reason"] == "GITHUB_TOKEN_REQUEST_FAILED"
+        assert "missing_permissions" not in result[role]
