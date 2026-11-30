@@ -7,12 +7,13 @@ from . import delivery
 from .errors import DeliveryError, require
 from .github_flow import _branch, _gate_error, _nonempty, _repo_matches, _require_branch, _required_text, _sha, _write_transaction
 from .planned_handoff import assert_authority
+from .release_smoke import current_release_smoke, newer_release_smoke, observe_release_smoke, smoke_policy
 from .storage import canonical, digest
 
 
 COMMANDS = frozenset({
     "candidate.accept", "candidate.reject", "release.approve", "promotion.open", "promotion.open.reconcile", "promotion.prepare",
-    "promotion.reconcile", "release.request", "release.advance", "release.finalize", "release.status",
+    "promotion.reconcile", "release.request", "release.advance", "release.smoke.observe", "release.finalize", "release.status",
 })
 _DECISIONS = {"candidate.accept", "candidate.reject", "release.approve"}
 _DECISION_FIELDS = {"expected_candidate_digest", "artifact_digests", "spec_revision", "raw_message", "actor_id"}
@@ -26,6 +27,7 @@ _FIELDS = {
     "promotion.reconcile": {"main_commit"},
     "release.request": {"release_notes_ref"},
     "release.advance": set(),
+    "release.smoke.observe": {"workflow_run_id", "run_attempt", "artifact_id"},
     "release.finalize": {"report_ref"},
     "release.status": set(),
 }
@@ -46,6 +48,15 @@ def _main_ref(project):
     return _branch(project.get("spec_profile", {}).get("activation_ref", "refs/heads/main"))
 
 
+def _verified_promotion(promotion):
+    require(promotion and promotion["state"] == "PROMOTED", "RELEASE_SOURCE_UNCONFIRMED",
+            "Release requires verified main promotion")
+    verified = promotion["verified_promotion"]
+    require(not promotion.get("serial_pr_number") or verified.get("write_mode") == "atomic_base",
+            "RELEASE_SOURCE_UNCONFIRMED", "Recorded serial promotion lacks proof of atomic main base enforcement")
+    return verified
+
+
 def validate_release_payload(command, payload):
     require(command in COMMANDS and isinstance(payload, dict), "INPUT_INVALID", "Unsupported release command")
     common = {"scope_id", "candidate_id"}
@@ -60,6 +71,9 @@ def validate_release_payload(command, payload):
             "Request contains fields outside this release command contract")
     if command == "promotion.open.reconcile":
         _required_text(payload, "original_request_id")
+    if command == "release.smoke.observe":
+        for key in _FIELDS[command]:
+            require(type(payload.get(key)) is int and payload[key] > 0, "INPUT_INVALID", f"{key} must be a positive ID")
 
 
 class ReleaseFlow:
@@ -175,7 +189,7 @@ class ReleaseFlow:
             if previous and previous.get("accepted") is True:
                 return previous
             context = self._context(scope, ident)
-            release_command = command in {"release.advance", "release.finalize"}
+            release_command = command in {"release.advance", "release.smoke.observe", "release.finalize"}
             if not previous:
                 revision = (context["release"] or {}).get("revision") if release_command else context["candidate_revision"]
                 require(expected == revision, "STATE_CONFLICT", "Candidate or release revision changed")
@@ -196,10 +210,21 @@ class ReleaseFlow:
                 pending = {"release_pending": operation["operation_id"]} if operation else None
                 if pending is not None and previous is None:
                     self._respond(caller, request, fingerprint, pending)
+            elif command == "release.smoke.observe":
+                require(context["release"]["stage"] == "DOWNLOAD_VERIFIED", "RELEASE_SMOKE_UNVERIFIED",
+                        "Verify downloads from the published release before observing installation")
+                self._prepare_step(scope, context, previous)
 
         if command in {"promotion.prepare", "promotion.reconcile"}:
             facts = (self._observe_preflight(scope, context) if command == "promotion.prepare"
                      else self._observe_promotion(scope, context, payload.get("main_commit")))
+        elif command == "release.smoke.observe":
+            identity = {key: payload[key] for key in _FIELDS[command]}
+            try:
+                facts = observe_release_smoke(self.adapter, context, **identity)
+            except (delivery.DeliveryError, DeliveryError) as exc:
+                status = "FAIL" if exc.code in {"ARTIFACT_BYTES_MISMATCH", "GITHUB_ASSET_CONFLICT"} else "BLOCKED"
+                facts = {**identity, "status": status, "code": exc.code, "reason": str(exc)}
         else:
             try:
                 facts = self._advance(scope, context, step, operation)
@@ -228,6 +253,8 @@ class ReleaseFlow:
                 result = self._save_preflight(scope, context, facts)
             elif command == "promotion.reconcile":
                 result = self._save_promotion(scope, context, facts)
+            elif command == "release.smoke.observe":
+                result = self._save_smoke_observation(scope, context["release"], facts)
             else:
                 result = self._save_step(scope, context["release"], step, facts)
                 if operation:
@@ -525,8 +552,7 @@ class ReleaseFlow:
     def _request_release(self, scope, payload, context):
         candidate, promotion = context["candidate"], context["promotion"]
         _, approval = self._authorizations(scope, context)
-        require(promotion and promotion["state"] == "PROMOTED", "RELEASE_SOURCE_UNCONFIRMED",
-                "Release requires recorded controlled main promotion")
+        _verified_promotion(promotion)
         require(context["release"] is None, "STATE_CONFLICT", "Candidate already has a release record")
         require(promotion["authority_epoch"] == context["project"]["epoch"]
                 and approval["release_authority_ref"] == promotion["release_authority_ref"],
@@ -625,9 +651,7 @@ class ReleaseFlow:
     def _release_guard(self, scope, context, *, actual_tag):
         release, candidate, promotion = (context[name] for name in ("release", "candidate", "promotion"))
         arguments, _ = self._authorizations(scope, context)
-        require(promotion and promotion["state"] == "PROMOTED", "RELEASE_SOURCE_UNCONFIRMED",
-                "No verified promotion to main is recorded")
-        verified = promotion["verified_promotion"]
+        verified = _verified_promotion(promotion)
         current = self.adapter.branch_sha("integrate", promotion["main_ref"])
         require(self.adapter.is_ancestor("integrate", verified["main_commit"], current)
                 and self.adapter.is_ancestor("integrate", candidate["source_commit"], current),
@@ -653,7 +677,7 @@ class ReleaseFlow:
                     "STATE_CONFLICT", "Saved release step is bound to another candidate or approval")
         tag, expected = release["tag"], release["assets"]
         if step == "smoke":
-            return self._smoke(context)
+            return self._smoke(scope, context)
         data, gate = self._release_guard(scope, context, actual_tag=step != "tag")
         if step == "download":
             facts = self.adapter.verify_downloaded_assets("integrate", release["remote_id"], expected)
@@ -687,13 +711,26 @@ class ReleaseFlow:
         require(remote is not None, "OPERATION_UNKNOWN", "The remote release operation has not been located yet")
         return remote
 
-    def _smoke(self, context):
+    def _smoke(self, scope, context):
         candidate, release, project = context["candidate"], context["release"], context["project"]
         policy = project.get("policy", {}).get("github", {})
+        if "release_smoke_workflow" in policy:
+            reference = release.get("workflow_smoke_ref")
+            try:
+                smoke_policy(project)
+                if not reference:
+                    return {"status": "BLOCKED", "code": "RELEASE_SMOKE_UNVERIFIED",
+                            "reason": "Collect the configured installation workflow attempt with release.smoke.observe"}
+                observation = json.loads(self.store.object_get(scope, reference))
+                return {**current_release_smoke(self.adapter, context, observation), "evidence_ref": reference}
+            except (delivery.DeliveryError, DeliveryError) as exc:
+                status = "FAIL" if exc.code in {"ARTIFACT_BYTES_MISMATCH", "GITHUB_ASSET_CONFLICT"} else "BLOCKED"
+                return {"status": status, "code": exc.code, "reason": str(exc), "evidence_ref": reference}
         required = policy.get("release_smoke_checks")
         provider = getattr(self.adapter, "release_smoke_evidence", None)
         if not required or not provider:
-            return {"status": "BLOCKED", "code": "RELEASE_SMOKE_UNVERIFIED"}
+            return {"status": "BLOCKED", "code": "RELEASE_SMOKE_POLICY_REQUIRED",
+                    "reason": "Configure the project's release installation workflow and per-platform jobs"}
         evidence = provider(
             "integrate", release_id=release["remote_id"], tag=release["tag"],
             source_sha=candidate["source_commit"], expected_assets=release["assets"],
@@ -713,6 +750,20 @@ class ReleaseFlow:
                     "code": error.code, "details": error.details, "evidence_ref": evidence["evidence_ref"]}
         return {"status": "PASS", "checks": result, "evidence_ref": evidence["evidence_ref"],
                 "tag": release["tag"], "release_id": release["remote_id"], "assets": release["assets"]}
+
+    def _save_smoke_observation(self, scope, release, facts):
+        reference = self.store.object_put(scope, canonical(facts))
+        updated = {**release, "smoke_observation_ref": reference}
+        previous = release.get("workflow_smoke_ref")
+        if facts.get("binding") and (not previous or newer_release_smoke(facts, json.loads(self.store.object_get(scope, previous)))):
+            updated["workflow_smoke_ref"] = reference
+            if facts["status"] != "PASS":
+                updated["health"] = facts["status"]
+        elif facts["status"] == "FAIL" and not facts.get("binding"):
+            updated["health"] = "FAIL"
+        saved = self.store.put(scope, "release", release["candidate_id"], updated, release["revision"])
+        return {"candidate_id": saved["candidate_id"], "revision": saved["revision"],
+                "stage": saved["stage"], "health": saved.get("health"), "evidence_ref": reference, "observation": facts}
 
     def _save_step(self, scope, release, step, facts):
         updated = dict(release)
@@ -766,6 +817,7 @@ class ReleaseFlow:
         release, candidate, promotion, project = (context[key] for key in ("release", "candidate", "promotion", "project"))
         require(release and release["stage"] == "SMOKE_VERIFIED", "RELEASE_SMOKE_UNVERIFIED",
                 "Finalize after the actual public downloads and installation checks are verified")
+        verified = _verified_promotion(promotion)
         _, approval = self._authorizations(scope, context)
         require(release["authority_epoch"] == project["epoch"] and release["approval_ref"] == approval["release_authority_ref"],
                 "AUTHORITY_LOST", "Release approval or authority changed before report finalization")
@@ -776,7 +828,7 @@ class ReleaseFlow:
             raise _error("REPORT_INVALID", "An authored version 1 release report is required") from None
         fields = {
             "candidate_id": candidate["candidate_id"], "candidate_digest": candidate["candidate_digest"],
-            "source_commit": candidate["source_commit"], "main_commit": promotion["verified_promotion"]["main_commit"],
+            "source_commit": candidate["source_commit"], "main_commit": verified["main_commit"],
             "release_id": release["remote_id"], "release_url": release.get("url"),
             "tag": release["tag"], "assets": release["assets"],
             "download_evidence_ref": release["download_evidence_ref"], "smoke_evidence_ref": release["smoke_evidence_ref"],

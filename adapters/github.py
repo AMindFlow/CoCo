@@ -246,15 +246,6 @@ class GitHubAdapter:
         return {"app_id": identity["app_id"], "installation_id": identity["installation_id"],
                 "protection": protection, "required_status_checks": checks}
 
-    def merge_pull_request(self, pr_number, *, head_sha, operation):
-        """Request a protected merge commit with an exact GitHub PR head CAS."""
-        result = self._request("integrate", "PUT", self._path + f"/pulls/{int(pr_number)}/merge",
-                               payload={"sha": head_sha, "merge_method": "merge"}, operation=operation)
-        if not isinstance(result, dict) or result.get("merged") is not True:
-            raise DeliveryError("GITHUB_WRITE_UNKNOWN", "GitHub merge outcome requires reconciliation",
-                                operation_marker=operation)
-        return result.get("sha")
-
     def pull_files(self, role, pr_number):
         return [
             {"filename": item["filename"], "previous_filename": item.get("previous_filename"),
@@ -458,6 +449,9 @@ class GitHubAdapter:
     def workflow_attempt(self, role, workflow_run_id, run_attempt):
         return self._get(role, f"/actions/runs/{int(workflow_run_id)}/attempts/{int(run_attempt)}")
 
+    def workflow_attempt_jobs(self, role, workflow_run_id, run_attempt):
+        return list(self._pages(role, f"/actions/runs/{int(workflow_run_id)}/attempts/{int(run_attempt)}/jobs", key="jobs"))
+
     def tag_commit(self, role, tag):
         ref = self._get(role, f"/git/ref/tags/{quote(tag, safe='')}", missing=True)
         if ref is None:
@@ -515,13 +509,15 @@ class GitHubAdapter:
                                 asset_id=asset["id"])
         return {"sha256": digest.split(":", 1)[1], "size_bytes": asset["size"]}
 
-    def _release_assets(self, role, release_id, *, download=False):
+    def _release_assets(self, role, release_id, *, download=False, include_ids=False):
         facts = {}
         for asset in self._pages(role, f"/releases/{int(release_id)}/assets"):
             name = asset["name"]
             if name in facts:
                 raise DeliveryError("GITHUB_ASSET_CONFLICT", "Release has duplicate asset names", name=name)
             facts[name] = self._asset_facts(role, asset, download=download)
+            if include_ids:
+                facts[name]["asset_id"] = asset["id"]
         return facts
 
     def reconcile_release(self, role, tag, source_commit, *, candidate_digest, expected_assets=None):
@@ -634,3 +630,10 @@ class GitHubAdapter:
         if actual != expected:
             raise DeliveryError("GITHUB_ASSET_CONFLICT", "Downloaded assets differ from the approved files")
         return actual
+
+    def published_release(self, role, release_id):
+        release = self._get(role, f"/releases/{int(release_id)}")
+        return {key: release.get(key) for key in ("id", "tag_name", "draft", "published_at")}
+
+    def published_installation_assets(self, role, release_id):
+        return self._release_assets(role, release_id, download=True, include_ids=True)
