@@ -30,7 +30,7 @@ async def protected_target(monkeypatch):
             def __init__(self, path):
                 assert path == home / "github-apps.json"
 
-            def identities(self, repository):
+            def identities(self, repository, *, permissions_by_role=None):
                 assert repository == 34
                 return {"leader": {}, "integrate": {}}
 
