@@ -1,0 +1,695 @@
+"""Durable acceptance, guarded promotion evidence and same-byte release progression."""
+
+import json
+import re
+
+from . import delivery
+from .errors import DeliveryError, require
+from .github_flow import _branch, _gate_error, _nonempty, _repo_matches, _required_text, _sha, _write_transaction
+from .storage import canonical, digest
+
+
+COMMANDS = frozenset({
+    "candidate.accept", "candidate.reject", "release.approve", "promotion.prepare",
+    "promotion.reconcile", "release.request", "release.advance", "release.finalize", "release.status",
+})
+_DECISIONS = {"candidate.accept", "candidate.reject", "release.approve"}
+_DECISION_FIELDS = {"expected_candidate_digest", "artifact_digests", "spec_revision", "raw_message", "actor_id"}
+_FIELDS = {
+    "candidate.accept": _DECISION_FIELDS | {"hold"},
+    "candidate.reject": _DECISION_FIELDS,
+    "release.approve": _DECISION_FIELDS,
+    "promotion.prepare": set(),
+    "promotion.reconcile": {"main_commit"},
+    "release.request": {"release_notes_ref"},
+    "release.advance": set(),
+    "release.finalize": {"report_ref"},
+    "release.status": set(),
+}
+_REMOTE_WRITES = {"tag", "draft", "asset", "publish"}
+_REMOTE_CONFLICTS = {"GITHUB_TAG_CONFLICT", "GITHUB_RELEASE_CONFLICT", "GITHUB_ASSET_CONFLICT",
+                     "ARTIFACT_BYTES_MISMATCH", "RELEASE_SOURCE_UNCONFIRMED"}
+
+
+def _error(code, message, **details):
+    return DeliveryError(code, message, details=details)
+
+
+def _without_revision(record):
+    return {key: val for key, val in record.items() if key != "revision"}
+
+
+def _main_ref(project):
+    return _branch(project.get("spec_profile", {}).get("activation_ref", "refs/heads/main"))
+
+
+class ReleaseFlow:
+    """Treat trusted approval and promotion receipts as inputs to each release step."""
+
+    def __init__(self, store, adapter):
+        self.store = store
+        self.adapter = adapter
+
+    def _find(self, scope, kind, identity):
+        row = self.store.db.execute(
+            "SELECT revision,data FROM records WHERE scope=? AND kind=? AND id=?", (scope, kind, identity),
+        ).fetchone()
+        return {**json.loads(row["data"]), "revision": row["revision"]} if row else None
+
+    def _authorize_caller(self, caller, scope):
+        require(
+            caller.role in {"operator", "leader"} and not getattr(caller, "delegated", False)
+            and (caller.role == "operator" or caller.project_id == scope),
+            "PERMISSION_REQUIRED", "An authenticated coordinator for this project is required",
+        )
+
+    def _project(self, scope):
+        project = self.store.get(scope, "project", scope)
+        require(project["control_status"] != "RECOVERY_READ_ONLY", "AUTHORITY_LOST",
+                "Recovery remains read-only until authority is re-established")
+        require(project.get("permission_mode", "identity") == "identity", "CAPABILITY_UNSUPPORTED",
+                "GitHub release requires a supported project permission mode")
+        return project
+
+    def _previous(self, caller, request, fingerprint):
+        row = self.store.db.execute(
+            "SELECT digest,response FROM commands WHERE caller=? AND request_id=?", (caller.identity, request),
+        ).fetchone()
+        if row is None:
+            return None
+        require(row["digest"] == fingerprint, "STATE_CONFLICT", "request_id was used for different input")
+        return json.loads(row["response"])
+
+    def _respond(self, caller, request, fingerprint, data, *, existing=False):
+        if existing:
+            self.store.db.execute("UPDATE commands SET response=? WHERE caller=? AND request_id=? AND digest=?",
+                                  (canonical(data), caller.identity, request, fingerprint))
+        else:
+            self.store.db.execute("INSERT INTO commands VALUES(?,?,?,?)",
+                                  (caller.identity, request, fingerprint, canonical(data)))
+
+    def _accepted(self, scope, command, result):
+        cursor = self.store.event(scope, command, {
+            "candidate_id": result["candidate_id"], "operation_id": result.get("operation_id"),
+        })
+        return {"accepted": True, "result": result, "events_cursor": cursor}
+
+    def execute(self, command, payload, caller):
+        require(command in COMMANDS and isinstance(payload, dict), "INPUT_INVALID", "Unsupported release command")
+        scope = _required_text(payload, "scope_id")
+        candidate_id = _required_text(payload, "candidate_id")
+        self._authorize_caller(caller, scope)
+        common = {"scope_id", "candidate_id"}
+        if command != "release.status":
+            common |= {"request_id", "expected_revision"}
+        require(not payload.keys() - common - _FIELDS[command], "INPUT_INVALID",
+                "Request contains fields outside this release command contract")
+        if command == "release.status":
+            return self._status(scope, candidate_id)
+        request = _required_text(payload, "request_id")
+        expected = payload.get("expected_revision")
+        require(type(expected) is int and expected > 0, "INPUT_INVALID", "expected_revision is required")
+        fingerprint = digest({"command": command, "payload": payload})
+        try:
+            return self._execute(scope, candidate_id, command, payload, caller, request, expected, fingerprint)
+        except delivery.DeliveryError as error:
+            raise _gate_error(error) from None
+
+    def _status(self, scope, candidate_id):
+        candidate = self.store.get(scope, "candidate", candidate_id)
+        control = self._find(scope, "candidate_control", candidate_id)
+        decision = self._find(scope, "approval", control["acceptance_ref"]) if control else None
+        operations = []
+        for row in self.store.db.execute(
+            "SELECT id,status,data FROM outbox WHERE scope=? AND kind LIKE 'release.%' ORDER BY rowid", (scope,),
+        ):
+            operation = json.loads(row["data"])
+            if operation.get("candidate_id") == candidate_id:
+                operations.append({
+                    "operation_id": row["id"], "status": row["status"], "step": operation["step"],
+                    "file_name": operation["file_name"], "error_code": operation.get("error_code"),
+                })
+        return {
+            "candidate_id": candidate_id, "candidate_revision": candidate["revision"],
+            "decision": control["status"] if control else "FROZEN",
+            "hold": bool(decision and decision["decision"] == "accepted_hold" and not control.get("release_approval_ref")),
+            "acceptance_ref": control.get("acceptance_ref") if control else None,
+            "release_approval_ref": control.get("release_approval_ref") if control else None,
+            "promotion": self._find(scope, "promotion", candidate_id),
+            "release": self._find(scope, "release", candidate_id),
+            "operations": operations,
+        }
+
+    def _context(self, scope, candidate_id):
+        project = self._project(scope)
+        record = self.store.get(scope, "candidate", candidate_id)
+        candidate = _without_revision(record)
+        require(candidate["project_id"] == scope and candidate["candidate_id"] == candidate_id,
+                "CANDIDATE_APPROVAL_MISMATCH", "Candidate does not belong to this project")
+        delivery._candidate_digest(candidate)
+        return {
+            "project": project, "candidate": candidate, "candidate_revision": record["revision"],
+            "control": self._find(scope, "candidate_control", candidate_id),
+            "promotion": self._find(scope, "promotion", candidate_id),
+            "release": self._find(scope, "release", candidate_id),
+        }
+
+    def _execute(self, scope, ident, command, payload, caller, request, expected, fingerprint):
+        with _write_transaction(self.store):
+            previous = self._previous(caller, request, fingerprint)
+            if previous and previous.get("accepted") is True:
+                return previous
+            context = self._context(scope, ident)
+            release_command = command in {"release.advance", "release.finalize"}
+            if not previous:
+                revision = (context["release"] or {}).get("revision") if release_command else context["candidate_revision"]
+                require(expected == revision, "STATE_CONFLICT", "Candidate or release revision changed")
+            if command in _DECISIONS:
+                result = self._record_decision(scope, command, payload, caller, context)
+            elif command == "release.request":
+                result = self._request_release(scope, payload, context)
+            elif command == "release.finalize":
+                result = self._finalize(scope, payload, context)
+            else:
+                result = None
+            if result is not None:
+                response = self._accepted(scope, command, result)
+                self._respond(caller, request, fingerprint, response)
+                return response
+            if command == "release.advance":
+                step, operation = self._prepare_step(scope, context, previous)
+                pending = {"release_pending": operation["operation_id"]} if operation else None
+                if pending is not None and previous is None:
+                    self._respond(caller, request, fingerprint, pending)
+
+        if command in {"promotion.prepare", "promotion.reconcile"}:
+            facts = (self._observe_preflight(scope, context) if command == "promotion.prepare"
+                     else self._observe_promotion(scope, context, payload.get("main_commit")))
+        else:
+            try:
+                facts = self._advance(scope, context, step, operation)
+            except (delivery.DeliveryError, DeliveryError, OSError) as exc:
+                if operation is None:
+                    raise
+                self._record_unknown(scope, operation, exc)
+                if getattr(exc, "code", None) in _REMOTE_CONFLICTS:
+                    raise
+                raise _error("OPERATION_UNKNOWN", "Reconcile the same release operation before retrying",
+                             operation_id=operation["operation_id"], cause=getattr(exc, "code", "GITHUB_IO")) from None
+
+        with _write_transaction(self.store):
+            latest = self._previous(caller, request, fingerprint)
+            if latest and latest.get("accepted") is True:
+                return latest
+            if command == "release.advance" and operation:
+                completed = self._operation(operation["operation_id"])
+                if completed["status"] == "CONFIRMED":
+                    response = self._accepted(scope, command, completed["result"])
+                    self._respond(caller, request, fingerprint, response, existing=True)
+                    return response
+            require(self._context(scope, ident) == context, "STATE_CONFLICT",
+                    "Candidate, approval or release changed while GitHub facts were collected")
+            if command == "promotion.prepare":
+                result = self._save_preflight(scope, context, facts)
+            elif command == "promotion.reconcile":
+                result = self._save_promotion(scope, context, facts)
+            else:
+                result = self._save_step(scope, context["release"], step, facts)
+                if operation:
+                    result = {**result, "operation_id": operation["operation_id"]}
+                    self._update_operation(scope, operation, "CONFIRMED", result=result)
+            response = self._accepted(scope, command, result)
+            self._respond(caller, request, fingerprint, response, existing=latest is not None)
+            return response
+
+    def _binding(self, candidate):
+        return {
+            "project_id": candidate["project_id"], "candidate_id": candidate["candidate_id"],
+            "candidate_digest": candidate["candidate_digest"],
+            "artifact_digests": {item["file_name"]: item["sha256"] for item in candidate["artifacts"]},
+            "spec_revision": candidate.get("effective_specs_snapshot") or candidate["baseline_refs"]["specs"],
+        }
+
+    def _record_decision(self, scope, command, payload, caller, context):
+        candidate, control = context["candidate"], context["control"]
+        ident = candidate["candidate_id"]
+        binding = self._binding(candidate)
+        supplied = {
+            "candidate_digest": payload.get("expected_candidate_digest"),
+            "artifact_digests": payload.get("artifact_digests"), "spec_revision": payload.get("spec_revision"),
+        }
+        require(all(binding[key] == value for key, value in supplied.items())
+                and bool(binding["artifact_digests"]), "CANDIDATE_APPROVAL_MISMATCH",
+                "Decisions require the exact candidate, complete digest set, and specification version")
+        require(not control or control["status"] != "REJECTED", "CANDIDATE_REJECTED",
+                "A rejected candidate is retained for history and needs a replacement")
+        require(context["release"] is None and (context["promotion"] or {}).get("state") != "PROMOTED",
+                "STATE_CONFLICT", "Accepted version is already promoted or being released")
+        if command == "release.approve":
+            require(control and control["status"] == "ACCEPTED", "CANDIDATE_APPROVAL_MISMATCH",
+                    "A separate release authorization requires accepted candidate evidence")
+            decision = "release"
+        elif command == "candidate.reject":
+            decision = "rejected"
+        else:
+            hold = payload.get("hold", False)
+            require(type(hold) is bool, "INPUT_INVALID", "hold must be a boolean decision flag")
+            decision = "accepted_hold" if hold else "accepted"
+        message_ref = self.store.object_put(scope, _required_text(payload, "raw_message"))
+        actor = caller.identity if caller.role == "operator" else _required_text(payload, "actor_id")
+        require(caller.role != "operator" or payload.get("actor_id", actor) == actor, "PERMISSION_REQUIRED",
+                "Operator decision identity is derived from the authenticated connection")
+        authority = delivery.operation_marker("approval", **binding, actor=actor, decision=decision,
+                                              message_ref=message_ref, revision=context["candidate_revision"])
+        approval = {
+            **binding, "authority_ref": authority, "actor": actor, "decision": decision,
+            "recorded_by": caller.identity, "raw_message_ref": message_ref,
+            "authentication_source": "operator_cli" if caller.role == "operator" else "leader_attested",
+        }
+        self.store.put(scope, "approval", authority, approval, None)
+        updated = {
+            "candidate_id": ident, "candidate_digest": candidate["candidate_digest"],
+            "status": "REJECTED" if decision == "rejected" else "ACCEPTED",
+            "acceptance_ref": control["acceptance_ref"] if decision == "release" else authority,
+            "release_approval_ref": authority if decision == "release" else None,
+        }
+        self.store.put(scope, "candidate_control", ident, updated, control["revision"] if control else None)
+        revision = self.store.put(scope, "candidate", ident, candidate, context["candidate_revision"])["revision"]
+        return {**updated, "candidate_revision": revision, "decision_ref": authority,
+                "authentication_source": approval["authentication_source"]}
+
+    def _approval(self, scope, reference):
+        record = self.store.get(scope, "approval", reference)
+        require(record.get("requires_reconfirmation") is not True and record.get("authority_ref") == reference
+                and record.get("authentication_source") in {"operator_cli", "leader_attested"},
+                "CANDIDATE_APPROVAL_MISMATCH", "Approval requires a current authenticated decision")
+        original = self.store.object_get(scope, record["raw_message_ref"]).decode("utf-8")
+        return {**record, "original_text": original}
+
+    def _authorizations(self, scope, context):
+        control = context["control"]
+        require(control and control["status"] == "ACCEPTED", "CANDIDATE_APPROVAL_MISMATCH",
+                "Candidate requires a recorded human acceptance")
+        policy = context["project"].get("policy", {})
+        mode = policy.get("release", {}).get("approvalMode", "acceptance_implies_release")
+        require(mode in {"acceptance_implies_release", "separate_release_approval"}, "GITHUB_POLICY_MISSING",
+                "Unknown project release approval mode")
+        arguments = {
+            "approval": self._approval(scope, control["acceptance_ref"]),
+            "separate_release_approval": mode == "separate_release_approval",
+            "release_approval": self._approval(scope, control["release_approval_ref"])
+            if control.get("release_approval_ref") else None,
+        }
+        facts = delivery.candidate_approval(context["candidate"], **arguments)
+        require(facts["release_authorized"], "RELEASE_NOT_AUTHORIZED", "Candidate is held or release approval is missing")
+        return arguments, facts
+
+    def _promotion_policy(self, project):
+        return {
+            "main_ref": _main_ref(project),
+            "checks": project.get("policy", {}).get("github", {}).get("promotion_checks"),
+            "repository_id": project["repository_id"],
+        }
+
+    def _observe_preflight(self, scope, context):
+        project, candidate = context["project"], context["candidate"]
+        require((context["promotion"] or {}).get("state") != "PROMOTED", "STATE_CONFLICT",
+                "Candidate already has a verified promotion")
+        arguments, approval = self._authorizations(scope, context)
+        policy = self._promotion_policy(project)
+        main_ref, source, base = policy["main_ref"], candidate["source_commit"], candidate["main_base_sha"]
+        actual = self.adapter.branch_sha("integrate", main_ref)
+        require(actual == base, "PROMOTION_MAIN_MOVED", "Main SHA no longer matches the frozen base")
+        provider = getattr(self.adapter, "promotion_evidence", None)
+        evidence = provider("integrate", target_branch=main_ref, base_sha=base, source_sha=source) if provider else None
+        require(
+            isinstance(evidence, dict) and evidence.get("protection_verified") is True
+            and _nonempty(evidence.get("protection_ref")) and evidence.get("target_branch") == main_ref
+            and evidence.get("base_sha") == base and evidence.get("source_sha") == source
+            and _repo_matches(project["repository_id"], evidence.get("repository_id"),
+                              evidence.get("repository_full_name")),
+            "PROMOTION_PROTECTION_UNVERIFIED", "Configured adapter lacks verified promotion protection evidence",
+        )
+        require(
+            _sha(evidence.get("tested_sha")) and _nonempty(evidence.get("evidence_ref"))
+            and evidence.get("kind") in {"merge_group", "serial_integration"},
+            "PROMOTION_CI_UNCONFIRMED", "Promotion needs the verified current combination and its check evidence",
+        )
+        tested = evidence["tested_sha"]
+        checks = delivery.check_ci(
+            source, policy["checks"], self.adapter.check_runs("integrate", tested), tested_sha=tested,
+            sha_relationship={
+                "kind": evidence["kind"], "target_sha": source, "tested_sha": tested,
+                "base_sha": base, "evidence_ref": evidence["evidence_ref"],
+            },
+        )
+        require(self.adapter.commit_tree("integrate", source) == candidate["source_tree"],
+                "PROMOTION_SOURCE_MISMATCH", "Frozen candidate tree differs from the actual build source")
+        preflight = delivery.check_promotion(
+            candidate, current_main_sha=actual, source_is_descendant=self.adapter.is_ancestor("integrate", base, source),
+            prospective_tree=self.adapter.commit_tree("integrate", tested), protection_verified=True,
+            promotion_ci=checks, **arguments,
+        )
+        require(self.adapter.branch_sha("integrate", main_ref) == base, "PROMOTION_MAIN_MOVED",
+                "Main moved while the promotion preflight was being verified")
+        return {
+            "preflight": preflight, "policy_digest": digest(policy), "authority_epoch": project["epoch"],
+            "acceptance_ref": approval["acceptance_ref"], "release_authority_ref": approval["release_authority_ref"],
+            "protection_ref": evidence["protection_ref"], "test_evidence_ref": evidence["evidence_ref"],
+            "promotion_checks": checks, "main_ref": main_ref,
+        }
+
+    def _save_preflight(self, scope, context, facts):
+        ident = context["candidate"]["candidate_id"]
+        existing = context["promotion"]
+        return self.store.put(scope, "promotion", ident, {
+            **facts, "candidate_id": ident, "state": "PREPARED",
+        }, existing["revision"] if existing else None)
+
+    def _observe_promotion(self, scope, context, requested_commit):
+        candidate, record = context["candidate"], context["promotion"]
+        require(record and record["state"] == "PREPARED", "PROMOTION_PREFLIGHT_REQUIRED",
+                "Reconciliation requires the persisted preflight recorded before promotion")
+        _, approval = self._authorizations(scope, context)
+        project = context["project"]
+        require(
+            record["policy_digest"] == digest(self._promotion_policy(project))
+            and record["authority_epoch"] == project["epoch"] and record["acceptance_ref"] == approval["acceptance_ref"]
+            and record["release_authority_ref"] == approval["release_authority_ref"], "PROMOTION_PREFLIGHT_STALE",
+            "Authority, approval or promotion checks changed since preflight",
+        )
+        if requested_commit is not None:
+            require(_sha(requested_commit), "INPUT_INVALID", "Provide the full GitHub main commit SHA")
+        tip = self.adapter.branch_sha("integrate", record["main_ref"])
+        main = requested_commit or tip
+        parents = self.adapter.commit_parents("integrate", main)
+        require(
+            bool(parents) and parents[0] == candidate["main_base_sha"]
+            and self.adapter.is_ancestor("integrate", main, tip),
+            "PROMOTION_RESULT_MISMATCH", "Main result must still include the exact preflight base and promoted commit",
+        )
+        return delivery.verify_promotion(
+            candidate, main_commit=main, main_tree=self.adapter.commit_tree("integrate", main),
+            source_reachable=self.adapter.is_ancestor("integrate", candidate["source_commit"], main),
+            preflight=record["preflight"],
+        )
+
+    def _save_promotion(self, scope, context, verified):
+        candidate, prepared = context["candidate"], context["promotion"]
+        ident = candidate["candidate_id"]
+        result = self.store.put(scope, "promotion", ident, {
+            **prepared, "state": "PROMOTED", "verified_promotion": verified,
+        }, prepared["revision"])
+        if candidate.get("effective_specs_snapshot"):
+            self.store.put(scope, "spec_activation", ident, {
+                "candidate_id": ident, "candidate_digest": candidate["candidate_digest"],
+                "source_commit": verified["source_commit"], "activation_commit": verified["main_commit"],
+                "activation_ref": f"refs/heads/{prepared['main_ref']}",
+                "effective_specs_digest": candidate["effective_specs_snapshot"],
+                "acceptance_ref": prepared["acceptance_ref"],
+            }, None)
+        return result
+
+    def _candidate_assets(self, scope, candidate):
+        raw = {
+            item["file_name"]: self.store.object_get(scope, item.get("object_ref") or item["sha256"])
+            for item in candidate["artifacts"]
+        }
+        return raw, delivery._validate_asset_bytes(candidate, raw)
+
+    def _request_release(self, scope, payload, context):
+        candidate, promotion = context["candidate"], context["promotion"]
+        _, approval = self._authorizations(scope, context)
+        require(promotion and promotion["state"] == "PROMOTED", "RELEASE_SOURCE_UNCONFIRMED",
+                "Release requires recorded controlled main promotion")
+        require(context["release"] is None, "STATE_CONFLICT", "Candidate already has a release record")
+        require(promotion["authority_epoch"] == context["project"]["epoch"]
+                and approval["release_authority_ref"] == promotion["release_authority_ref"],
+                "AUTHORITY_LOST", "Promotion and release authorization belong to another authority")
+        _, expected = self._candidate_assets(scope, candidate)
+        tag = candidate.get("release_tag") or f"v{candidate['version'].removeprefix('v')}"
+        require(
+            re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", tag) and ".." not in tag
+            and not tag.endswith((".", ".lock")), "INPUT_INVALID", "Frozen release tag is invalid",
+        )
+        require(not any(item.get("tag") == tag for item in self.store.find(scope, "release")),
+                "STATE_CONFLICT", "Another project release already owns the frozen tag")
+        notes = payload.get("release_notes_ref")
+        if notes is not None:
+            self._read_body(scope, notes)
+        ident = candidate["candidate_id"]
+        return self.store.put(scope, "release", ident, {
+            "candidate_id": ident, "candidate_digest": candidate["candidate_digest"],
+            "tag": tag, "version": candidate["version"], "release_notes_ref": notes,
+            "source_commit": candidate["source_commit"],
+            "stage": "REQUESTED", "health": None, "assets": expected, "uploaded": {},
+            "repository_id": context["project"]["repository_id"],
+            "authority_epoch": context["project"]["epoch"], "approval_ref": approval["release_authority_ref"],
+        }, None)
+
+    def _operation(self, ident):
+        row = self.store.db.execute("SELECT status,data FROM outbox WHERE id=?", (ident,)).fetchone()
+        return {**json.loads(row["data"]), "status": row["status"]} if row else None
+
+    def _write_stage(self, release):
+        stage = release["stage"]
+        if stage == "REQUESTED":
+            return "tag", None
+        if stage == "TAG_VERIFIED":
+            return "draft", None
+        if stage == "UPLOADING":
+            remaining = sorted(release["assets"].keys() - release["uploaded"].keys())
+            require(bool(remaining), "STATE_CONFLICT", "Upload stage has no remaining candidate asset")
+            return "asset", remaining[0]
+        if stage == "READY_TO_PUBLISH":
+            return "publish", None
+        if stage == "PUBLISHED":
+            return "download", None
+        if stage == "DOWNLOAD_VERIFIED":
+            return "smoke", None
+        raise _error("STATE_CONFLICT", "Release has no pending advancement step", stage=stage)
+
+    def _prepare_step(self, scope, context, previous):
+        candidate, release = context["candidate"], context["release"]
+        require(release is not None, "NOT_FOUND", "Create a release operation for this candidate")
+        _, approval = self._authorizations(scope, context)
+        require(
+            release["candidate_digest"] == candidate["candidate_digest"]
+            and release["authority_epoch"] == context["project"]["epoch"]
+            and release["repository_id"] == context["project"]["repository_id"]
+            and release["approval_ref"] == approval["release_authority_ref"],
+            "AUTHORITY_LOST", "Release operation belongs to another authority, approval, or repository",
+        )
+        if previous:
+            operation = self._operation(previous["release_pending"])
+            require(operation is not None and operation["scope"] == scope
+                    and operation["candidate_id"] == candidate["candidate_id"], "STATE_CONFLICT",
+                    "Saved release intent does not match this candidate")
+            return operation["step"], {**operation, "reconcile_only": True}
+        step, file_name = self._write_stage(release)
+        if step not in _REMOTE_WRITES:
+            return step, None
+        ident = delivery.operation_marker(
+            f"release-{step}", scope=scope, repository_id=release["repository_id"],
+            candidate_digest=candidate["candidate_digest"], tag=release["tag"], file_name=file_name,
+        )
+        previous_operation = self._operation(ident)
+        if previous_operation:
+            return step, {**previous_operation, "reconcile_only": True}
+        operation = {
+            "scope": scope, "candidate_id": candidate["candidate_id"], "operation_id": ident,
+            "step": step, "file_name": file_name, "tag": release["tag"], "revision": release["revision"],
+            "candidate_digest": candidate["candidate_digest"], "approval_ref": release["approval_ref"],
+        }
+        self.store.db.execute("INSERT INTO outbox VALUES(?,?,?,?,?)",
+                              (ident, scope, f"release.{step}", "PREPARED", canonical(operation)))
+        return step, {**operation, "status": "PREPARED", "reconcile_only": False}
+
+    def _update_operation(self, scope, operation, status, **fields):
+        record = {key: val for key, val in operation.items() if key not in {"status", "reconcile_only"}}
+        self.store.db.execute("UPDATE outbox SET status=?,data=? WHERE id=? AND scope=?",
+                              (status, canonical({**record, **fields}), operation["operation_id"], scope))
+
+    def _record_unknown(self, scope, operation, error):
+        with _write_transaction(self.store):
+            previous = self._operation(operation["operation_id"])
+            if previous["status"] != "CONFIRMED":
+                self._update_operation(scope, previous, "UNKNOWN",
+                                       error_code=getattr(error, "code", "GITHUB_IO"))
+
+    def _release_guard(self, scope, context, *, actual_tag):
+        release, candidate, promotion = (context[name] for name in ("release", "candidate", "promotion"))
+        arguments, _ = self._authorizations(scope, context)
+        require(promotion and promotion["state"] == "PROMOTED", "RELEASE_SOURCE_UNCONFIRMED",
+                "No verified promotion to main is recorded")
+        verified = promotion["verified_promotion"]
+        current = self.adapter.branch_sha("integrate", promotion["main_ref"])
+        require(self.adapter.is_ancestor("integrate", verified["main_commit"], current)
+                and self.adapter.is_ancestor("integrate", candidate["source_commit"], current),
+                "RELEASE_SOURCE_UNCONFIRMED", "Main no longer leads to the verified promotion and build commit")
+        raw, expected = self._candidate_assets(scope, candidate)
+        require(expected == release["assets"], "ARTIFACT_BYTES_MISMATCH", "Release assets differ from frozen files")
+        if actual_tag:
+            tag_commit = self.adapter.tag_commit("integrate", release["tag"])
+            gate = delivery.check_release(
+                candidate, promotion=verified, tag_commit=tag_commit, assets=raw, **arguments,
+            )
+            return raw, gate
+        return raw, None
+
+    def _advance(self, scope, context, step, operation):
+        candidate, release = context["candidate"], context["release"]
+        ident, source = candidate["candidate_digest"], candidate["source_commit"]
+        if operation:
+            if operation["status"] == "CONFIRMED":
+                return None
+            require(operation["approval_ref"] == release["approval_ref"]
+                    and operation["tag"] == release["tag"] and operation["candidate_digest"] == ident,
+                    "STATE_CONFLICT", "Saved release step is bound to another candidate or approval")
+        tag, expected = release["tag"], release["assets"]
+        if step == "smoke":
+            return self._smoke(context)
+        data, gate = self._release_guard(scope, context, actual_tag=step != "tag")
+        if step == "download":
+            facts = self.adapter.verify_downloaded_assets("integrate", release["remote_id"], expected)
+            require(facts == expected, "ARTIFACT_BYTES_MISMATCH",
+                    "Downloaded public assets do not match the approved installation files")
+            return {"asset_digests_and_sizes": facts, "remote_id": release["remote_id"], "tag": tag}
+        reconcile_only = operation["reconcile_only"]
+        if step == "tag":
+            remote = self.adapter.ensure_tag("integrate", tag, source, reconcile_only=reconcile_only)
+        elif step == "draft":
+            reference = release["release_notes_ref"]
+            notes = self._read_body(scope, reference) if reference else f"Built from {source}."
+            remote = self.adapter.ensure_draft_release(
+                "integrate", tag, source, candidate_digest=ident, name=release["version"], notes=notes,
+                expected_assets=expected, reconcile_only=reconcile_only,
+            )
+        elif step == "asset":
+            name = operation["file_name"]
+            remote = self.adapter.ensure_asset(
+                "integrate", release["remote_id"], name, data[name], expected=expected[name],
+                reconcile_only=reconcile_only,
+            )
+            if remote is not None:
+                require(all(remote.get(key) == value for key, value in expected[name].items()),
+                        "GITHUB_ASSET_CONFLICT", "Remote asset does not match the approved installation file")
+                remote = {**remote, "file_name": name}
+        else:
+            remote = self.adapter.publish_release("integrate", tag, release_gate=gate, reconcile_only=reconcile_only)
+            if remote is not None and remote.get("draft") is True:
+                remote = None
+        require(remote is not None, "OPERATION_UNKNOWN", "The remote release operation has not been located yet")
+        return remote
+
+    def _smoke(self, context):
+        candidate, release, project = context["candidate"], context["release"], context["project"]
+        policy = project.get("policy", {}).get("github", {})
+        required = policy.get("release_smoke_checks")
+        provider = getattr(self.adapter, "release_smoke_evidence", None)
+        if not required or not provider:
+            return {"status": "BLOCKED", "code": "RELEASE_SMOKE_UNVERIFIED"}
+        evidence = provider(
+            "integrate", release_id=release["remote_id"], tag=release["tag"],
+            source_sha=candidate["source_commit"], expected_assets=release["assets"],
+        )
+        if (
+            not isinstance(evidence, dict) or evidence.get("release_id") != release["remote_id"]
+            or evidence.get("tag") != release["tag"] or evidence.get("source_sha") != candidate["source_commit"]
+            or evidence.get("assets") != release["assets"] or not _nonempty(evidence.get("evidence_ref"))
+        ):
+            return {"status": "BLOCKED", "code": "RELEASE_SMOKE_UNVERIFIED"}
+        try:
+            result = delivery.check_ci(candidate["source_commit"], required,
+                                       self.adapter.check_runs("integrate", candidate["source_commit"]))
+        except delivery.DeliveryError as error:
+            blocked = error.details.get("blocked", [])
+            return {"status": "FAIL" if any(check["conclusion"] == "failure" for check in blocked) else "BLOCKED",
+                    "code": error.code, "details": error.details, "evidence_ref": evidence["evidence_ref"]}
+        return {"status": "PASS", "checks": result, "evidence_ref": evidence["evidence_ref"],
+                "tag": release["tag"], "release_id": release["remote_id"], "assets": release["assets"]}
+
+    def _save_step(self, scope, release, step, facts):
+        updated = dict(release)
+        if step == "tag":
+            require(facts.get("tag") == release["tag"] and facts.get("source_commit") == release["source_commit"]
+                    and _nonempty(facts.get("operation_marker")),
+                    "GITHUB_TAG_CONFLICT", "GitHub did not verify the exact release tag")
+            updated.update(stage="TAG_VERIFIED", verified_tag=facts)
+        elif step == "draft":
+            require(facts.get("tag") == release["tag"] and facts.get("source_commit") == release["source_commit"]
+                    and type(facts.get("remote_id")) is int
+                    and facts["remote_id"] > 0 and type(facts.get("draft")) is bool
+                    and isinstance(facts.get("assets"), dict), "GITHUB_RELEASE_CONFLICT",
+                    "Release did not reconcile to the saved tag")
+            uploaded = facts["assets"]
+            require(all(release["assets"].get(name) == item for name, item in uploaded.items())
+                    and (facts["draft"] or uploaded == release["assets"]), "GITHUB_ASSET_CONFLICT",
+                    "Existing release assets do not match the accepted source")
+            stage = ("PUBLISHED" if not facts["draft"] else
+                     "READY_TO_PUBLISH" if uploaded == release["assets"] else "UPLOADING")
+            updated.update(stage=stage, uploaded=uploaded, remote_id=facts["remote_id"], url=facts.get("url"))
+        elif step == "asset":
+            name = facts["file_name"]
+            uploaded = {**release["uploaded"], name: release["assets"][name]}
+            updated.update(
+                uploaded=uploaded, stage="READY_TO_PUBLISH" if uploaded == release["assets"] else "UPLOADING",
+                asset_receipts={**release.get("asset_receipts", {}), name: facts},
+            )
+        elif step == "publish":
+            require(facts.get("remote_id") == release["remote_id"] and facts.get("tag") == release["tag"]
+                    and facts.get("draft") is False and facts.get("assets") == release["assets"],
+                    "GITHUB_RELEASE_CONFLICT", "GitHub did not confirm publication of the exact release")
+            updated.update(stage="PUBLISHED", url=facts.get("url"))
+        elif step == "download":
+            updated.update(stage="DOWNLOAD_VERIFIED", download_evidence_ref=self.store.object_put(scope, canonical(facts)))
+        else:
+            updated["health"] = facts["status"]
+            updated["smoke_observation_ref"] = self.store.object_put(scope, canonical(facts))
+            if facts["status"] == "PASS":
+                updated.update(stage="SMOKE_VERIFIED", smoke_evidence_ref=updated["smoke_observation_ref"])
+        return self.store.put(scope, "release", release["candidate_id"], updated, release["revision"])
+
+    def _read_body(self, scope, ref):
+        require(_sha(ref), "REPORT_INVALID", "Expected an immutable report or notes object reference")
+        try:
+            return self.store.object_get(scope, ref).decode("utf-8")
+        except UnicodeError:
+            raise _error("REPORT_INVALID", "Release report and notes must be UTF-8") from None
+
+    def _finalize(self, scope, payload, context):
+        release, candidate, promotion, project = (context[key] for key in ("release", "candidate", "promotion", "project"))
+        require(release and release["stage"] == "SMOKE_VERIFIED", "RELEASE_SMOKE_UNVERIFIED",
+                "Finalize after the actual public downloads and installation checks are verified")
+        _, approval = self._authorizations(scope, context)
+        require(release["authority_epoch"] == project["epoch"] and release["approval_ref"] == approval["release_authority_ref"],
+                "AUTHORITY_LOST", "Release approval or authority changed before report finalization")
+        reference = _required_text(payload, "report_ref")
+        try:
+            report = json.loads(self._read_body(scope, reference))
+        except json.JSONDecodeError:
+            raise _error("REPORT_INVALID", "An authored version 1 release report is required") from None
+        fields = {
+            "candidate_id": candidate["candidate_id"], "candidate_digest": candidate["candidate_digest"],
+            "source_commit": candidate["source_commit"], "main_commit": promotion["verified_promotion"]["main_commit"],
+            "release_id": release["remote_id"], "release_url": release.get("url"),
+            "tag": release["tag"], "assets": release["assets"],
+            "download_evidence_ref": release["download_evidence_ref"], "smoke_evidence_ref": release["smoke_evidence_ref"],
+        }
+        require(
+            isinstance(report, dict) and type(report.get("schema_version")) is int and report["schema_version"] == 1
+            and _nonempty(fields["release_url"]) and all(report.get(key) == value for key, value in fields.items())
+            and _nonempty(report.get("summary"))
+            and not re.fullmatch(r"<[^>]+>|TBD|TODO|待填写", report["summary"].strip(), re.IGNORECASE),
+            "REPORT_EVIDENCE_MISMATCH", "Authored report must reference the actual release, assets and verification",
+        )
+        for field in ("download_evidence_ref", "smoke_evidence_ref"):
+            self.store.object_get(scope, fields[field])
+        result = self.store.put(scope, "release", release["candidate_id"], {
+            **release, "stage": "COMPLETE", "report_ref": reference,
+        }, release["revision"])
+        self.store.put(scope, "project", scope, {
+            **project, "state": "RELEASED", "released_candidate_id": candidate["candidate_id"],
+            "release_report_ref": reference,
+        }, project["revision"])
+        return result

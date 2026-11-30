@@ -240,6 +240,10 @@ class GitHubAdapter:
     def commit_tree(self, role, sha):
         return self._get(role, f"/git/commits/{quote(sha, safe='')}")["tree"]["sha"]
 
+    def commit_parents(self, role, sha):
+        commit = self._get(role, f"/git/commits/{quote(sha, safe='')}")
+        return [parent["sha"] for parent in commit["parents"]]
+
     def is_ancestor(self, role, ancestor, descendant):
         compare = self._get(role, f"/compare/{quote(ancestor, safe='')}...{quote(descendant, safe='')}")
         return compare["status"] in {"ahead", "identical"} and compare["merge_base_commit"]["sha"] == ancestor
