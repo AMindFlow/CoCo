@@ -43,7 +43,7 @@ def validate_queue_payload(command, payload):
 
 def queue_response(op):
     fields = {"operation_id", "state", "revision", "mode", "task_id", "candidate_id", "number", "target",
-              "head_sha", "entry_id", "head_gate", "group", "merge_commit", "enqueue_request"}
+              "head_sha", "entry_id", "head_gate", "group", "merge_commit", "enqueue_request", "last_error"}
     result = {key: op[key] for key in fields if key in op}
     result["gate_name"] = op["protection"]["gate"]
     if op.get("pending"):
@@ -328,11 +328,11 @@ class MergeQueueFlow:
             require(current["pending"] == op["pending"], "STATE_CONFLICT", "Queue intent changed before recording its result")
             step = op["pending"]["step"]
             if step == "head":
-                return self._save(scope, current, state="HEAD_VERIFIED", pending=None, head_gate=result)
+                return self._save(scope, current, state="HEAD_VERIFIED", pending=None, last_error=None, head_gate=result)
             if step == "enqueue":
-                return self._save(scope, current, state="QUEUED", pending=None, entry_id=result)
+                return self._save(scope, current, state="QUEUED", pending=None, last_error=None, entry_id=result)
             proof = op["pending"]["proof"]
-            return self._save(scope, current, state="GROUP_VERIFIED", pending=None, head_facts=proof["head_facts"],
+            return self._save(scope, current, state="GROUP_VERIFIED", pending=None, last_error=None, head_facts=proof["head_facts"],
                               group={**{key: value for key, value in proof.items() if key != "head_facts"}, "gate_receipt": result})
 
     def _record_enqueue_request(self, scope, op, receipt):
@@ -373,15 +373,20 @@ class MergeQueueFlow:
                 result = self.adapter.find_queue_check(**args) if reconcile else self.adapter.post_queue_check(**args)
                 require(result and type(result.get("id")) is int and result["id"] > 0,
                         _PENDING, "The exact native queue check is not observed yet")
-        except (delivery.DeliveryError, DeliveryError, OSError):
+        except (delivery.DeliveryError, DeliveryError, OSError) as exc:
+            cause = {"cause_code": getattr(exc, "code", "GITHUB_IO_UNAVAILABLE")}
+            status = getattr(exc, "details", {}).get("status")
+            if type(status) is int and 100 <= status <= 599:
+                cause["http_status"] = status
             with _write_transaction(self.store):
                 current = self.store.get(scope, "merge_queue", op["operation_id"])
                 if not current.get("pending"):
                     return current
                 require(current["pending"] == pending, "STATE_CONFLICT", "Native queue intent changed")
+                self._save(scope, current, last_error=cause)
                 self.store.db.execute("UPDATE outbox SET status='UNKNOWN' WHERE id=?", (op["operation_id"],))
             raise DeliveryError(_PENDING, "Observe the prepared queue operation before attempting the next step",
-                                details={"operation_id": op["operation_id"], "step": step}) from None
+                                details={"operation_id": op["operation_id"], "step": step, **cause}) from None
         return self._record(scope, op, result)
 
     def _observe_end(self, scope, op):
