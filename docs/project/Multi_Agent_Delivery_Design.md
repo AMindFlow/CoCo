@@ -1501,6 +1501,8 @@ Review Bot 主要报告 P0/P1 不等于检查了全部验收要求；需求覆�
 
 首版串行执行按仓库数字 ID 和目标 ref 持久锁定，使用 GitHub PR 的实际测试合并提交，并核对两个父提交和受保护检查来源。部署需为目标启用经典分支保护，写入者限制为由 Controller 独占使用的 Integrate App，启用管理员约束与严格必需检查，且允许保留历史的 merge commit。Controller 用单独的 `github-protection-app.json` 安装凭据读取保护配置，令牌按仓库缩小为 `Administration: read`。保护读取或检查来源无法核实时阻塞。合并响应不确定时保留锁，使用原操作只读对账；完整确认后释放锁。
 
+`pr.refresh` 保留 GitHub 上已经合并的事实。任务完成及 Candidate 冻结还要求该 PR、当前 head、受保护目标、已测试组合和实际 merge commit 共同绑定的工程证据。
+
 每个阶段先按依赖安排入队。依赖 PR 未满足时任务可继续实现，但不能脱离依赖单独通过集成门禁。Test 与 Develop 默认维持独立 PR；不能为了避免等待而强制合成一个 PR，也不能把两个任务的完成状态捆绑。
 
 VerificationSet 是关联验证记录，不是新的 PR、角色或发布单元。它固定 `test_pr + test_head_sha`、`develop_pr + develop_head_sha`、`base_sha`、相关基线/policy 版本和验证证据。若需执行尚未合并的组合，Integrate/程序创建临时验证 ref，记录构造顺序、实际测试 SHA 和结果；源提交及 PR 归属保持不变。临时 ref 不直接进入 main，也不代替任何源 PR 的 CI、Review 或集成门禁。任一 head/base 变化后，组合证据必须重新建立对应关系，不能仅凭旧 VerificationSet 通过就接受新组合。

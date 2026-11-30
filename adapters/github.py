@@ -358,7 +358,8 @@ class GitHubAdapter:
             raise DeliveryError("GITHUB_PR_HEAD_CHANGED", "Review request no longer targets the open PR head")
         relationship = None
         if tested_sha and tested_sha != head_sha:
-            if pull.get("merge_commit_sha") != tested_sha:
+            if (pull.get("merge_commit_sha") != tested_sha
+                    or self.commit_parents(role, tested_sha) != [pull["base"]["sha"], head_sha]):
                 raise DeliveryError("CI_SHA_RELATIONSHIP_UNVERIFIED", "GitHub test-merge commit changed")
             relationship = {
                 "kind": "test_merge", "target_sha": head_sha, "tested_sha": tested_sha,

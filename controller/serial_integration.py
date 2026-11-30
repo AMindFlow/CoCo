@@ -274,7 +274,11 @@ class SerialIntegration:
                                                source_reachable=True, preflight=prepared["preflight"])
             return release._save_promotion(scope, context, result)
         facts = {**data["preflight"]["pr_facts"], "remote_state": "closed", "actual_merged": True,
-                 "merge_commit": merge, "included_in_phase": True, "integration": combine}
+                 "merge_commit": merge, "included_in_phase": True, "integration": {
+                     **combine, "number": data["number"], "base_ref": data["target"], "head_ref": data["source"],
+                     "repository_id": data["repository_id"], "merge_commit": merge,
+                     "checks_policy_digest": data.get("checks_policy_digest"),
+                 }}
         facts["raw"] = {**facts["raw"], "actual_merge": verified}
         task = self.store.get(scope, "task", data["task_id"])
         pr = self.store.get(scope, "github_pr", data["task_id"])
@@ -339,12 +343,15 @@ class SerialIntegration:
         fingerprint = digest([command, payload])
         expected = payload["expected_revision"]
         ident = payload["task_id"] if command == "pr.integrate" else payload["candidate_id"]
-        with _write_transaction(self.store):
-            prior = self.github._command(caller, request, fingerprint)
-            if not prior:
-                inputs = self._read_inputs(command, scope, ident, expected)
-                operation, data = self._reserve(scope, command, request, fingerprint, caller,
-                                                {**inputs, "expected_revision": expected})
+        try:
+            with _write_transaction(self.store):
+                prior = self.github._command(caller, request, fingerprint)
+                if not prior:
+                    inputs = self._read_inputs(command, scope, ident, expected)
+                    operation, data = self._reserve(scope, command, request, fingerprint, caller,
+                                                    {**inputs, "expected_revision": expected})
+        except (DeliveryError, delivery.DeliveryError) as exc:
+            raise DeliveryError(exc.code, str(exc), details={**exc.details, "operation_status": "REJECTED"}) from None
         if prior:
             operation = prior["operation_id"]
             row = _outbox(self.store, operation)
@@ -354,6 +361,7 @@ class SerialIntegration:
         dispatched = False
         try:
             data["preflight"] = self._observe(command, inputs)
+            data["checks_policy_digest"] = digest(inputs["checks"])
             self._check_current(data, data["preflight"]["combination"])
             with _write_transaction(self.store):
                 self._check_hold(operation, data)

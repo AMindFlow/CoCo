@@ -46,6 +46,22 @@ def _main_ref(project):
     return _branch(project.get("spec_profile", {}).get("activation_ref", "refs/heads/main"))
 
 
+def validate_release_payload(command, payload):
+    require(command in COMMANDS and isinstance(payload, dict), "INPUT_INVALID", "Unsupported release command")
+    common = {"scope_id", "candidate_id"}
+    for key in common:
+        _required_text(payload, key)
+    if command != "release.status":
+        common |= {"request_id", "expected_revision"}
+        _required_text(payload, "request_id")
+        expected = payload.get("expected_revision")
+        require(type(expected) is int and expected > 0, "INPUT_INVALID", "expected_revision is required")
+    require(not payload.keys() - common - _FIELDS[command], "INPUT_INVALID",
+            "Request contains fields outside this release command contract")
+    if command == "promotion.open.reconcile":
+        _required_text(payload, "original_request_id")
+
+
 class ReleaseFlow:
     """Treat trusted approval and promotion receipts as inputs to each release step."""
 
@@ -97,20 +113,14 @@ class ReleaseFlow:
         return {"accepted": True, "result": result, "events_cursor": cursor}
 
     def execute(self, command, payload, caller):
-        require(command in COMMANDS and isinstance(payload, dict), "INPUT_INVALID", "Unsupported release command")
-        scope = _required_text(payload, "scope_id")
-        candidate_id = _required_text(payload, "candidate_id")
+        validate_release_payload(command, payload)
+        scope = payload["scope_id"]
+        candidate_id = payload["candidate_id"]
         self._authorize_caller(caller, scope)
-        common = {"scope_id", "candidate_id"}
-        if command != "release.status":
-            common |= {"request_id", "expected_revision"}
-        require(not payload.keys() - common - _FIELDS[command], "INPUT_INVALID",
-                "Request contains fields outside this release command contract")
         if command == "release.status":
             return self._status(scope, candidate_id)
-        request = _required_text(payload, "request_id")
-        expected = payload.get("expected_revision")
-        require(type(expected) is int and expected > 0, "INPUT_INVALID", "expected_revision is required")
+        request = payload["request_id"]
+        expected = payload["expected_revision"]
         fingerprint = digest({"command": command, "payload": payload})
         try:
             return self._execute(scope, candidate_id, command, payload, caller, request, expected, fingerprint)
@@ -158,7 +168,7 @@ class ReleaseFlow:
 
     def _execute(self, scope, ident, command, payload, caller, request, expected, fingerprint):
         if command in {"promotion.open", "promotion.open.reconcile"}:
-            original = _required_text(payload, "original_request_id") if command.endswith(".reconcile") else None
+            original = payload.get("original_request_id")
             return self._promotion_pull(scope, ident, caller, request, expected, fingerprint, original)
         with _write_transaction(self.store):
             previous = self._previous(caller, request, fingerprint)

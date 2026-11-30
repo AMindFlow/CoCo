@@ -56,6 +56,23 @@ def _requires_pr(task):
     return task["kind"] == "change" or task["role"] == "test" and task["kind"] == "verification"
 
 
+def _verified_integration(pr, facts, repository_id, required_checks):
+    proof = facts.get("integration") or pr.get("integration")
+    if not proof or facts["actual_merged"] is not True or facts["included_in_phase"] is not True:
+        return None
+    checks = proof["checks"]
+    relation = checks["sha_relationship"]
+    if (proof["number"] == pr["number"] and proof["base_ref"] == pr["base_ref"] and proof["head_ref"] == pr["head_ref"]
+            and _repo_matches(repository_id, proof["repository_id"])
+            and proof["head_sha"] == facts["head_sha"] == checks["target_sha"] == relation["target_sha"]
+            and proof["merge_commit"] == facts["merge_commit"] and checks["status"] == "PASS" and checks["checks"]
+            and proof["checks_policy_digest"] == digest(required_checks)
+            and relation["base_sha"] == proof["base_sha"] and relation["kind"] == "serial_integration"
+            and relation["tested_sha"] == checks["tested_sha"] == proof["tested_sha"]):
+        return proof
+    return None
+
+
 def _error(code, message, **details):
     return DeliveryError(code, message, details=details)
 
@@ -538,6 +555,8 @@ class GitHubFlow:
         if policy.get("pre_review_context") == "test_merge":
             if not remote["merged"] and remote.get("merge_commit_sha"):
                 tested = remote["merge_commit_sha"]
+                if self.adapter.commit_parents(task["role"], tested) != [remote["base_sha"], head]:
+                    return {"status": "BLOCKED", "code": "CI_SHA_RELATIONSHIP_UNVERIFIED"}, []
                 relationship = {
                     "target_sha": head, "tested_sha": tested, "kind": "test_merge",
                     "base_sha": remote["base_sha"], "evidence_ref": remote["url"],
@@ -761,7 +780,7 @@ class GitHubFlow:
         return {"valid": True, "report_id": report_id, "report_ref": report["report_ref"],
                 "source_commit": report["source_commit"], "candidate_id": report["candidate_id"]}
 
-    def _phase_pairs(self, tasks, prs, policy, current_sha, read_role, review_policy_revision):
+    def _phase_pairs(self, tasks, prs, policy, current_sha, read_role, review_policy_revision, repository_id):
         by_task = {pr["task_id"]: pr for pr in prs}
         tracked = {}
         for task in tasks:
@@ -779,6 +798,7 @@ class GitHubFlow:
                 and pr.get("review", {}).get("status") == "PASS" and pr["review"].get("head_sha") == pr["head_sha"]
                 and pr["review"].get("policy_revision") == review_policy_revision
                 and pr["review"].get("actor") == policy.get("review_actor") and pr.get("evidence_ref")
+                and _verified_integration(pr, pr, repository_id, policy.get("integration_checks"))
                 and self.adapter.is_ancestor(read_role, pr["merge_commit"], current_sha),
                 "CANDIDATE_PRS_INCOMPLETE", "A required task PR has no valid reviewed integration evidence",
             )
@@ -816,7 +836,7 @@ class GitHubFlow:
         runs = self.adapter.check_runs(role, source)
         integration = delivery.check_ci(source, policy.get("integration_checks"), runs)
         revision = _required_text(policy, "review_policy_revision")
-        pairs = self._phase_pairs(tasks, prs, policy, source, role, revision)
+        pairs = self._phase_pairs(tasks, prs, policy, source, role, revision, project["repository_id"])
         exact = next((pr for pr in prs if pr.get("head_sha") == source and pr.get("evidence_ref")), None)
         if exact is None:
             verifier = getattr(self.adapter, "integration_review_evidence", None)
@@ -918,16 +938,23 @@ class GitHubFlow:
             return self.store.put(scope, "candidate", facts["candidate_id"], facts, None)
 
         task, pr, attempt = (lookup[key] for key in ("task", "pr", "attempt"))
+        project = self.store.get(scope, "project", scope)
+        integration = _verified_integration(pr, facts, project["repository_id"], self._policy(project).get("integration_checks"))
+        if integration:
+            facts["integration"] = integration
+        else:
+            facts.pop("integration", None)
         facts["output_matches_head"] = facts["head_sha"] in task.get("verified_git_commits", [])
         evidence = self.store.object_put(scope, canonical(facts))
         saved = self.store.put(scope, "github_pr", task["task_id"], {
-            **pr, **{key: val for key, val in facts.items() if key != "raw"}, "evidence_ref": evidence,
+            **{key: val for key, val in pr.items() if key != "integration"},
+            **{key: val for key, val in facts.items() if key != "raw"}, "evidence_ref": evidence,
         }, pr["revision"])
         prerequisites = all(self.store.get(scope, "task", key)["state"] == "DONE" for key in task["dependencies"])
         if (
             task["state"] in {"OUTPUT_READY", "VERIFYING"} and task.get("output_manifest_ref")
             and attempt.get("terminal_confirmed") is True and attempt["state"] == "SUCCEEDED"
-            and facts["included_in_phase"] and facts["paths_valid"] and facts["ci"]["status"] == "PASS"
+            and integration and facts["paths_valid"] and facts["ci"]["status"] == "PASS"
             and facts["review"]["status"] == "PASS" and facts["output_matches_head"] and prerequisites
         ):
             self.store.object_get(scope, task["output_manifest_ref"])

@@ -12,6 +12,7 @@ from .storage import Store
 
 def run_github(home, command, payload, caller):
     store = Store(home)
+    dispatched_to_flow = False
     try:
         adapter = None
         if command not in {"report.submit", "report.validate", "candidate.accept", "candidate.reject", "release.approve",
@@ -32,12 +33,13 @@ def run_github(home, command, payload, caller):
                                                        token_provider=provider, protection_reader=reader)
         # The outer job has its own idempotency key; remote operation replay is independent.
         inner = {**payload, "request_id": "github-flow:" + payload["request_id"]} if command not in {"report.validate", "release.status"} else payload
+        dispatched_to_flow = True
         if command in SERIAL_COMMANDS:
             return SerialIntegration(store, adapter).execute(command, inner, caller)
         flow = ReleaseFlow(store, adapter) if command in RELEASE_COMMANDS else GitHubFlow(store, adapter)
         return flow.execute(command, inner, caller)
     except (DeliveryError, delivery.DeliveryError) as exc:
-        if (command in SERIAL_COMMANDS | {"promotion.open", "promotion.open.reconcile"}
+        if (not dispatched_to_flow and command in SERIAL_COMMANDS | {"promotion.open", "promotion.open.reconcile"}
                 and "operation_status" not in exc.details and exc.code != "OPERATION_UNKNOWN"):
             raise DeliveryError(exc.code, str(exc), details={**exc.details, "operation_status": "REJECTED"}) from None
         raise
