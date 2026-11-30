@@ -4,7 +4,7 @@ from os import fsdecode
 import re
 
 from .errors import DeliveryError, require
-from .specs import validate_specs, build_effective_snapshot
+from .specs import ACTIVATION_OBSERVATION, validate_specs, build_effective_snapshot
 from .workspaces import _git
 
 
@@ -50,6 +50,11 @@ def validate_git_specs(workspace, profile, dimensions, commit):
 
 
 def snapshot_git_specs(workspace, profile, dimensions, official_commit, changes, decisions):
+    activation_ref = profile["activation_ref"]
+    observed = _git(workspace, "show-ref", "--verify", "--hash", activation_ref, check=False)
+    require(observed.returncode == 0, "SPEC_SOURCE_MISSING", "The configured local activation branch is unavailable")
+    require(official_commit == observed.stdout.decode("ascii").strip(), "EVIDENCE_STALE",
+            "The supplied official commit does not match the current local activation branch")
     official = validate_git_specs(workspace, profile, dimensions, official_commit)
     require(not official["blocking_reasons"], "SPEC_STRUCTURE_INVALID", "Pinned official structure is invalid")
     spike_entries = []
@@ -57,6 +62,7 @@ def snapshot_git_specs(workspace, profile, dimensions, official_commit, changes,
         parsed = validate_git_specs(workspace, profile, dimensions, commit)
         require(not parsed["blocking_reasons"], "SPEC_STRUCTURE_INVALID", "Pinned spike structure is invalid")
         spike_entries.extend(entry for entry in parsed["entries"] if entry["stage"] == "spike")
-    return build_effective_snapshot(profile, {"commit": official_commit, "activation_ref": profile["activation_ref"],
-        "path": profile["paths"]["official"]}, [entry for entry in official["entries"] if entry["stage"] == "official"],
+    return build_effective_snapshot(profile, {"commit": official_commit, "activation_ref": activation_ref,
+        "path": profile["paths"]["official"], "observation_source": ACTIVATION_OBSERVATION},
+        [entry for entry in official["entries"] if entry["stage"] == "official"],
         changes, spike_entries, decisions)
