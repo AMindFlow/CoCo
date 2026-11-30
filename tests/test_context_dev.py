@@ -144,6 +144,25 @@ def test_budget_failure_does_not_reserve_and_begin_rechecks_frozen_package(harne
     assert core.attempt("alpha", attempt["attempt_id"])["state"] == "RESERVED"
 
 
+def test_analysis_rejects_a_nested_git_workspace_before_reservation(harness):
+    repo = harness.root / "checkout"
+    repo.mkdir()
+    nested = repo / "src"
+    nested.mkdir()
+    git(repo, "init", "--initial-branch=main")
+    (repo / "AGENTS.md").write_text("Applicable checkout root rules.\n")
+    (nested / "sample.txt").write_text("Analysis input.\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "Pin analysis input and root rules")
+    harness.write("project.register", "alpha", caller=harness.operator, expected_absent=True, name="nested",
+                  repository_id="42", target_branch="main", workspace=str(nested))
+    _plan(harness, task("work"), register=False)
+    with pytest.raises(DeliveryError) as denied:
+        _reserve_native(harness, 1)
+    assert denied.value.code == "WORKSPACE_CONFLICT"
+    assert harness.query("project.status", "alpha")["attempts"] == []
+
+
 def test_cli_inline_replaces_only_the_complete_argument(local_delivery):
     project = ExecutionProject(local_delivery, local_delivery.workspace)
     output = project.write("object.put", content="Observed by the temporary Python command")["object_ref"]
