@@ -9,7 +9,11 @@ from .storage import canonical, digest
 
 
 BRANCH_COMMANDS = {"branch.push", "branch.push.reconcile"}
-_OBSERVATION_COMMANDS = {"branch.push.reconcile", "doctor"}
+PHASE_INTEGRATION_COMMANDS = {"pr.integrate", "pr.integrate.reconcile"}
+_REMOTE_WRITE_IDENTITIES = {"branch.push": "task_id", "pr.integrate": "task_id",
+                            "promotion.open": "candidate_id", "promotion.apply": "candidate_id"}
+_RECONCILIATIONS = {command + ".reconcile": command for command in _REMOTE_WRITE_IDENTITIES}
+_OBSERVATION_COMMANDS = {"doctor"} | _RECONCILIATIONS.keys()
 
 
 class Jobs:
@@ -48,12 +52,14 @@ class Jobs:
                 assert_authority(self.core.project(scope))
             job_id = str(uuid.uuid4())
             job = {"job_id": job_id, "command": command, "status": "RUNNING"}
-            if command in BRANCH_COMMANDS:
-                job.update(caller_identity=caller.identity, request_id=request_id, task_id=payload["task_id"])
-            if command == "branch.push.reconcile":
-                original = self.original_push(scope, payload, caller)
-                require(original["status"] != "RUNNING", "STATE_CONFLICT", "Original branch push is still running")
-                job["original_job_id"] = original["job_id"]
+            original_command = _RECONCILIATIONS.get(command)
+            if key := _REMOTE_WRITE_IDENTITIES.get(original_command or command):
+                job.update(caller_identity=caller.identity, request_id=request_id, **{key: payload[key]})
+            if original_command:
+                original = self.original_operation(scope, original_command, key, payload, caller)
+                require(original["status"] != "RUNNING", "STATE_CONFLICT", "The original operation is still running")
+                job.update(original_job_id=original["job_id"], original_caller_identity=original["caller_identity"],
+                           original_request_id=payload["original_request_id"])
             store.put(scope, "job", job_id, job, None)
             store.db.execute("INSERT INTO outbox VALUES(?,?,?,?,?)", (job_id, scope, command, "PREPARED", canonical(payload)))
             seq = store.event(scope, "job.prepared", {"job_id": job_id})
@@ -69,16 +75,22 @@ class Jobs:
         future.add_done_callback(self.running.discard)
         return response
 
-    def original_push(self, scope, payload, caller):
-        origin = payload.get("original_request_id")
-        require(isinstance(origin, str) and bool(origin.strip()), "INPUT_INVALID", "original_request_id is required")
-        coordinator = caller.role in {"operator", "leader"} and not caller.delegated
-        matches = [job for job in self.core.store.find(scope, "job") if job["command"] == "branch.push"
-                   and job.get("task_id") == payload["task_id"] and job.get("request_id") == origin
-                   and (coordinator or job.get("caller_identity") == caller.identity)]
-        require(matches, "NOT_FOUND", "No original branch push for this task and caller")
-        require(len(matches) == 1, "STATE_CONFLICT", "Original branch push request is ambiguous")
-        return matches[0]
+    def original_operation(self, scope, command, key, payload, caller):
+        coordinator = not caller.delegated and (caller.role in {"operator", "leader"}
+                      or command == "pr.integrate" and caller.role == "integrate")
+        store = self.core.store
+        # Pair with the durable outer job, including promotion.open jobs
+        # created before their record included request and caller metadata.
+        rows = store.db.execute(
+            "SELECT o.id,c.caller FROM commands c JOIN outbox o ON o.id=json_extract(c.response,'$.job_id') "
+            "WHERE c.request_id=? AND o.scope=? AND o.kind=? AND json_extract(o.data,?)=?",
+            (payload["original_request_id"], scope, command, "$." + key, payload[key]),
+        )
+        matches = [row for row in rows if coordinator or row["caller"] == caller.identity]
+        require(matches, "NOT_FOUND", "No original operation for this target and caller")
+        require(len(matches) == 1, "STATE_CONFLICT", "Original operation request is ambiguous")
+        original = matches[0]
+        return {**store.get(scope, "job", original["id"]), "caller_identity": original["caller"]}
 
     async def perform(self, scope, job_id, work):
         error = None
@@ -95,18 +107,20 @@ class Jobs:
         try:
             job = store.get(scope, "job", job_id)
             if error is not None and (job["command"] in _OBSERVATION_COMMANDS
-                    or job["command"] == "branch.push" and error.get("operation_status") == "REJECTED"):
+                    or job["command"] in _REMOTE_WRITE_IDENTITIES and error.get("operation_status") == "REJECTED"):
                 status = "FAILED"
-            if job["command"] == "branch.push.reconcile":
+            if job["command"] in _RECONCILIATIONS:
                 original = store.get(scope, "job", job["original_job_id"])
                 evidence = value["result"]["result"] if status == "SUCCEEDED" else error
-                confirmed_origin = (evidence.get("original_caller_identity") == original["caller_identity"]
-                                    and evidence.get("original_request_id") == original["request_id"])
+                confirmed_origin = (evidence.get("original_caller_identity") == job["original_caller_identity"]
+                                    and evidence.get("original_request_id") == job["original_request_id"])
                 if status == "SUCCEEDED" and not confirmed_origin:
                     status, value = "FAILED", {"error": {"code": "STATE_CONFLICT",
-                        "message": "Reconciliation did not identify the original branch push"}}
+                        "message": "Reconciliation did not identify the original operation"}}
+                not_dispatched = ("BRANCH_PUSH_NOT_DISPATCHED" if original["command"] == "branch.push"
+                                  else "MERGE_NOT_DISPATCHED")
                 rejected = status == "FAILED" and ((confirmed_origin and evidence.get("operation_status") == "REJECTED")
-                            or value["error"]["code"] == "BRANCH_PUSH_NOT_DISPATCHED")
+                            or value["error"]["code"] == not_dispatched)
                 if original["status"] == "UNKNOWN" and (status == "SUCCEEDED" and confirmed_origin or rejected):
                     self.finish(scope, original, status, value)
             self.finish(scope, job, status, value)

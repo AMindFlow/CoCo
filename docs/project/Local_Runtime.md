@@ -66,6 +66,8 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 | `task.retry` | task record revision、reason；确认上次终态后在原执行链与预算内重试业务失败 |
 | `branch.push` | task record revision、task_id、可选完整 expected_commit；将当前任务提交显式推到绑定的远端分支 |
 | `branch.push.reconcile` | 同一 scope_id、task_id、原推送的 original_request_id，加本次新 request_id；读取远端分支并登记可确认结果 |
+| `pr.integrate` | phase 集成；task_id、当前 PR record revision；项目 Leader、operator 或具名非委派 Integrate |
+| `promotion.open` / `promotion.apply` | 创建晋升 PR 或执行受保护的晋升；candidate_id、当前 Candidate record revision；项目 Leader 或 operator |
 | `session.bind/yield`、`events.read/ack` | 显式 session/project；展示与业务消费游标分开 |
 | `checkpoint.create/list`、`recover.plan` | 固定对象与引用；未知旧 authority 保持只读恢复 |
 
@@ -82,6 +84,8 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 `pr.open/refresh`、`review.request`、`artifacts.fetch`、`report.submit/validate` 和 `candidate.freeze` 已接入同一作业接口。PR 与工程门禁以远端事实为准，缺少可信 Review 完成信号会阻塞。`policy.github` 声明当前项目检查集合、Review 身份、平台和发布工作流。外部写入结果不确定时先对账。
 
 CLI 的 `branch.push` 与 MCP 的 `delivery_command` 调用同一异步作业。用 `job.status` 查询；Worker 只能对自己的任务发起推送，并查询自己提交的分支作业。推送结果为 `UNKNOWN` 时，用 `branch.push.reconcile` 查询原请求。对账只读取远端引用，可确认结果同时更新原作业。远端仍无法确认时，原作业保留 `UNKNOWN`，后续观察使用新的对账请求 ID。
+
+`pr.integrate`、`promotion.open` 和 `promotion.apply` 同样返回异步 `job_id`。不确定结果用对应的 `.reconcile` 命令核对远端，提交同一任务或 Candidate、原 `original_request_id` 和新的 `request_id`。仅 `promotion.open.reconcile` 同时需要当前 Candidate 的 `expected_revision`。
 
 `handoff.keygen` 在 authority scope 创建私有 AES key_file。`handoff.export` 使用项目 revision、destination 和 key_file；`handoff.import` 使用 authority scope、source、target_project_id、expected_absent 和 key_file。密钥独立传递；导入新命名空间，移除运行权利并保持只读。`recover.plan` 选择输入闭合的检查点；尚未接通跨设备写权接管。
 
