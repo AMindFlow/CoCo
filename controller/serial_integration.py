@@ -116,6 +116,9 @@ class SerialIntegration:
 
     def _read_inputs(self, command, scope, ident, expected):
         project, repository = self._project(scope)
+        code = "GITHUB_TARGET_CAS_UNVERIFIED" if command == "pr.integrate" else "PROMOTION_EXCLUSIVE_WRITER_UNVERIFIED"
+        require(callable(getattr(self.adapter, "merge_pull_request_at_base", None)), code,
+                "The protected target needs a merge operation that checks the expected base atomically")
         if command == "pr.integrate":
             lookup = self.github._prepare_read(scope, "pr.refresh", {"task_id": ident}, project, expected)
             task, pr, attempt = (lookup[key] for key in ("task", "pr", "attempt"))
@@ -136,9 +139,6 @@ class SerialIntegration:
         release = ReleaseFlow(self.store, self.adapter)
         context = release._context(scope, ident)
         require(context["candidate_revision"] == expected, "STATE_CONFLICT", "Candidate revision changed")
-        require(callable(getattr(self.adapter, "merge_pull_request_at_base", None)),
-                "PROMOTION_EXCLUSIVE_WRITER_UNVERIFIED",
-                "The release target needs a merge operation that checks the frozen base atomically")
         prepared = context["promotion"]
         require(prepared and prepared["state"] == "PREPARED" and prepared.get("serial_pr_number"),
                 "PROMOTION_PREFLIGHT_REQUIRED", "Persist preflight for the protected promotion PR before merging")
@@ -163,11 +163,10 @@ class SerialIntegration:
         operation = delivery.operation_marker(command, scope=scope, caller=caller.identity, request=request, fingerprint=fingerprint)
         data = {**inputs["identity"], "scope_id": scope, "repository_id": inputs["repository_id"],
                 "target": inputs["target"], "number": inputs["number"], "source": inputs["source"], "target_key": key,
-                "authority_epoch": inputs["project"]["epoch"], "expected_revision": inputs["expected_revision"]}
+                "authority_epoch": inputs["project"]["epoch"], "expected_revision": inputs["expected_revision"],
+                "write_mode": "atomic_base"}
         if command == "pr.integrate":
             data["task_revision"] = inputs["lookup"]["task"]["task_revision"]
-        else:
-            data["write_mode"] = "atomic_base"
         self.store.put("authority", _LEASE_KIND, key, {"status": "HELD", "operation_id": operation, "scope_id": scope},
                        lease["revision"] if lease else None)
         self.store.db.execute("INSERT INTO outbox VALUES(?,?,?,?,?)", (operation, scope, command, "PREPARED", canonical(data)))
@@ -318,9 +317,8 @@ class SerialIntegration:
         if row["status"] == "PREPARED":
             error = DeliveryError("MERGE_NOT_DISPATCHED", "Original operation ended before the protected merge dispatch")
             return self._response(row["kind"], operation, data, error=error)
-        if row["kind"] == "promotion.apply":
-            require(data.get("write_mode") == "atomic_base", "PROMOTION_EXCLUSIVE_WRITER_UNVERIFIED",
-                    "The recorded merge intent cannot prove atomic enforcement of the promotion base")
+        require(data.get("write_mode") == "atomic_base", "GITHUB_TARGET_CAS_UNVERIFIED",
+                "The recorded merge intent cannot prove atomic enforcement of the target base")
         try:
             verified = self._merged(data)
             require(verified, "OPERATION_UNKNOWN", "The protected merge has not yet been confirmed by GitHub")
@@ -379,12 +377,8 @@ class SerialIntegration:
                 _save_outbox(self.store, operation, "DISPATCHED", data)
             dispatched = True
             combination = data["preflight"]["combination"]
-            write = {"head_sha": combination["head_sha"], "operation": operation}
-            if command == "promotion.apply":
-                sha = self.adapter.merge_pull_request_at_base(data["number"], base_sha=combination["base_sha"],
-                                                              tested_sha=combination["tested_sha"], **write)
-            else:
-                sha = self.adapter.merge_pull_request(data["number"], **write)
+            sha = self.adapter.merge_pull_request_at_base(data["number"], base_sha=combination["base_sha"],
+                head_sha=combination["head_sha"], tested_sha=combination["tested_sha"], operation=operation)
             actual = self._merged(data)
             require(actual and actual["merge_commit"] == sha, "OPERATION_UNKNOWN",
                     "GitHub has yet to confirm the protected merge commit")

@@ -191,6 +191,9 @@ class SerialTest(TestCase):
         return failed.exception
 
     def test_only_exact_tested_combination_and_protection_can_merge(self):
+        with patch.object(self.remote, "merge_pull_request_at_base", None):
+            self.reject("GITHUB_TARGET_CAS_UNVERIFIED", self.phase, "head-only")
+        self.assertEqual(self.remote.writes, [])
         old = self.remote.checks.pop(self.tested)
         self.remote.checks[self.head].append(check("integration", self.head))
         self.reject("CI_CHECKS_NOT_PASSED", self.phase, "wrong-sha")
@@ -288,10 +291,8 @@ class SerialTest(TestCase):
 
 
 class ProtectionTransportTest(TestCase):
-    def test_separate_reader_and_exact_head_request_use_distinct_scopes(self):
+    def test_separate_reader_has_only_an_administration_read_scope(self):
         calls = []
-        head = "a" * 40
-
         def http(method, url, headers, body):
             calls.append((method, url, headers["Authorization"], json.loads(body) if body else None))
             if url.endswith("/access_tokens"):
@@ -299,8 +300,6 @@ class ProtectionTransportTest(TestCase):
                 result = {"expires_at": expiry.isoformat(), "token": "synthetic-read-token", "repository_selection": "selected",
                           "repositories": [{"id": 34}], "permissions": {"administration": "read", "metadata": "read"}}
                 return 201, {}, json.dumps(result).encode()
-            if url.endswith("/merge"):
-                return 200, {}, json.dumps({"merged": True, "sha": head}).encode()
             return 200, {}, b"{}"
 
         with TemporaryDirectory() as folder:
@@ -318,10 +317,7 @@ class ProtectionTransportTest(TestCase):
                                     identities={"integrate": {"app_id": 42, "installation_id": 404, "token_ref": "writer"}},
                                     token_provider=lambda reference: "synthetic-integrate-token")
             self.assertEqual(adapter.serial_protection("phase/current")["app_id"], 42)
-            self.assertEqual(adapter.merge_pull_request(5, head_sha=head, operation="serial-id"), head)
 
         self.assertEqual(calls[0][3], {"repository_ids": [34], "permissions": {"administration": "read"}})
         self.assertTrue(all(method == "GET" and auth == "Bearer synthetic-read-token" for method, _, auth, _ in calls[1:3]))
         self.assertIn("/branches/phase%2Fcurrent/protection", calls[1][1])
-        self.assertEqual(calls[-1], ("PUT", "https://api.github.com/repos/org/repository/pulls/5/merge",
-                                     "Bearer synthetic-integrate-token", {"sha": head, "merge_method": "merge"}))
