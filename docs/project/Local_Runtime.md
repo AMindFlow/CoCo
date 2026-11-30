@@ -56,8 +56,8 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 | `change.propose/apply/get` | 提案冻结显式编辑与 DAG 影响范围；`decision.submit` 的 `change_plan` 绑定该摘要及确切任务范围。等待取消时读取提案的新 revision，用新 request_id 接续同一变更。 |
 | `feedback.record/get` | 绑定候选摘要、需求与用户观察。缺陷先创建 Test 分析任务固化回归依据；该任务的输出用来放行修复提案，后续可执行测试仍须走独立 Test PR。 |
 | `resources.observe` | operator authority scope；observation 含 signal/source 及适用 harness 或 option_id |
-| `resources.candidates/diagnose` | role、config_groups；`capacity_scope=controller_local` 表示当前 Controller 的按组额度，已登记交接身份时附 `authority_id` |
-| `subagent.plan_chain` | task_revision；候选 option IDs、选择理由及有界预算 |
+| `resources.candidates/diagnose` | role、config_groups、可选 task_id 和 constraints；`capacity_scope=controller_local` 表示当前 Controller 的按组额度，已登记交接身份时附 `authority_id` |
+| `subagent.plan_chain` | task_revision；候选 option IDs、选择理由及有界预算。收到 `source_candidate_set_id` 时核对当前同约束的候选集合 |
 | `subagent.reserve` | task_revision；chain_id、模型/effort 和显式 native 参数或 CLI argv |
 | `subagent.begin/start` | attempt record revision；attempt_id、ticket、plan_digest；前者用于原生启动，后者委托 CLI |
 | `subagent.bind/cancel/confirm_exit` | attempt record revision；CLI 终态仅由 Runner 确认 |
@@ -81,6 +81,8 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 `specs.validate/snapshot` 从本地 Git 的完整 commit 读取原始文档，使用项目 profile 和维度登记表；长期作业不会在数据库事务内运行 Git。
 
 写入类任务在 `begin/start` 前检查独立工作树、固定仓库身份、分支、HEAD 和授权路径。配置文件事件与轮询共同唤醒刷新，每次调度仍读取当前配置。
+
+可用 `policy.resources.config_groups` 和 `policy.resources.constraints` 限定项目资源。Task Brief 的 `resource_policy` 可限定 `config_group`、`allowed_roles` 和 `constraints`。约束可按 `model`、`effort`、`harness` 或 `option_id` 选择，项目、任务和本次查询的约束同时生效。批准链记录筛选和当前修订，预留、启动和回退继续按当前硬约束和原链检查。
 
 显式执行时限用 Task Brief 的 `budget.max_execution_wall_minutes` 或 `max_execution_wall_seconds`。受托 CLI Runner 在实际子进程启动后计时。当前 native 路径无法强制终止超时的宿主执行，Controller 会拒绝为带显式时限的任务预留或启动 native attempt。
 

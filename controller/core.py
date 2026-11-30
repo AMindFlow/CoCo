@@ -11,6 +11,7 @@ from .errors import DeliveryError, require
 from .jobs import BRANCH_COMMANDS, PHASE_INTEGRATION_COMMANDS
 from .observability import correlation, identifier
 from .permissions import permission_view, require_supported_permission
+from .resources import resource_selection
 from .storage import Store, canonical, digest
 from .specs import validate_profile, validate_oracle
 from .schemas import DEFAULT_CLI_WALL_SECONDS, RESULT, execution_wall_limit, task_attempt_limit, validate_task
@@ -509,11 +510,14 @@ class Controller:
         self.store.put(scope, "observation", p["request_id"], {"arguments": arguments}, None)
         return observation
 
-    def candidates(self, role, groups):
+    def candidates(self, role, groups, *, project=None, task=None, constraints=None, diagnose=False):
         require(self.resources is not None, "RESOURCE_CONFIG_UNAVAILABLE", "No resource source configured")
-        result = self.resources.candidates(role, groups, snapshot_status=self.resource_status)
+        groups, constraints, policy = resource_selection(project, task, role, groups, constraints)
+        result = self.resources.candidates(role, groups, constraints=constraints, policy_revision=policy,
+            include_unavailable=diagnose, snapshot_status=self.resource_status)
+        all_attempts = self.store.all("attempt")
         for group, info in result["capacity_by_group"].items():
-            attempts = [a for _, a in self.store.all("attempt") if a["config_group"] == group]
+            attempts = [a for _, a in all_attempts if a["config_group"] == group]
             counts = {"reserved": sum(a["state"] == "RESERVED" for a in attempts),
                       "confirmed_active": sum(a["state"] in {"RUNNING", "WAITING_INPUT", "CANCEL_REQUESTED"} for a in attempts),
                       "unknown_active": sum(a["state"] in {"STARTING", "SUSPECT", "LOST"} for a in attempts),
@@ -529,11 +533,15 @@ class Controller:
         task = self.task(scope, p["task_id"])
         require(p.get("expected_revision") == task["task_revision"], "STATE_CONFLICT", "Task input revision changed")
         require(bool(p.get("selection_reason")), "INPUT_INVALID", "Selection reason required")
-        groups = p["config_groups"]
         project = self.project(scope)
-        cross = len(set(groups)) > 1
+        candidates = self.candidates(task["role"], p["config_groups"], project=project, task=task,
+                                     constraints=p.get("constraints"))
+        groups = candidates["config_groups"]
+        cross = len(groups) > 1
         require(not cross or (p.get("allow_cross_group") is True and project["policy"].get("allow_cross_group") is True), "PERMISSION_REQUIRED", "Cross-group fallback is not authorized")
-        candidates = self.candidates(task["role"], groups)
+        if "source_candidate_set_id" in p:
+            require(p["source_candidate_set_id"] == candidates["candidate_set_id"], "EVIDENCE_STALE",
+                    "Candidate set no longer matches the active configuration, observations or selection constraints")
         by_id = {c["option_id"]: c for c in candidates["candidates"]}
         ids = p["ordered_option_ids"]
         require(isinstance(ids, list) and len(ids) > 0 and len(ids) == len(set(ids)), "INPUT_INVALID", "Unique nonempty option chain required")
@@ -545,11 +553,16 @@ class Controller:
         chain_id = p.get("chain_id", str(uuid.uuid4()))
         return self.store.put(scope, "chain", chain_id, {"chain_id": chain_id, "task_id": task["task_id"],
             "task_revision": task["task_revision"], "options": [by_id[key] for key in ids], "cursor": 0,
-            "configuration_revision": candidates["configuration_revision"], "selection_reason": p["selection_reason"],
+            "source_candidate_set_id": candidates["candidate_set_id"], "config_groups": groups,
+            "constraints": candidates["constraints"], "configuration_revision": candidates["configuration_revision"],
+            "policy_revision": candidates["policy_revision"], "probe_revision": candidates["probe_revision"],
+            "selection_reason": p["selection_reason"],
             "allow_cross_group": cross, "max_total_attempts": maximum, "max_attempts_per_candidate": per_candidate}, None)
 
-    def _eligibility(self, scope, task, option, attempt_id, invocation):
+    def _eligibility(self, scope, task, chain, option, attempt_id, invocation):
         project = self.project(scope)
+        require(not chain.get("allow_cross_group") or project["policy"].get("allow_cross_group") is True,
+                "PERMISSION_REQUIRED", "Cross-group policy revoked")
         require(invocation["mode"] != "native" or execution_wall_limit(task) is None, "CAPABILITY_UNSUPPORTED",
                 "Use managed CLI execution to enforce an explicit wall-time budget")
         require(project["state"] == "EXECUTING" and project["control_status"] == "RUNNING", "STATE_CONFLICT", "Project is not dispatching")
@@ -559,7 +572,8 @@ class Controller:
             changes.require_feedback_repair(self, scope, task)
         for dep in task["dependencies"]:
             require(self.task(scope, dep)["state"] == "DONE", "DEPENDENCY_UNSATISFIED", f"Dependency {dep} not done")
-        current = self.candidates(task["role"], [option["config_group"]])
+        current = self.candidates(task["role"], [option["config_group"]], project=project, task=task,
+                                  constraints=chain.get("constraints"))
         require(option["option_id"] in {c["option_id"] for c in current["candidates"]}, "RESOURCE_UNAVAILABLE", "Option removed or no longer expected available")
         if task["role"] == "develop" and task["kind"] == "change":
             oracle_id = task.get("oracle_ref")
@@ -614,7 +628,7 @@ class Controller:
         if prior:
             require(task.get("current_chain_id") == chain["chain_id"], "STATE_CONFLICT", "Retry must follow the current approved chain")
         attempt_id = prepared_context["attempt_id"]
-        current = self._eligibility(scope, task, option, attempt_id, invocation)
+        current = self._eligibility(scope, task, chain, option, attempt_id, invocation)
         active = [a for _, a in self.store.all("attempt") if a["state"] in ACTIVE | {"QUEUED"}]
         require(not any(a["project_id"] == scope and a["task_id"] == task["task_id"] for a in active), "STATE_CONFLICT", "Task already has an unresolved attempt")
         capacity = current["capacity_by_group"][option["config_group"]]["available_for_admission"]
@@ -623,7 +637,8 @@ class Controller:
         attempt = {"attempt_id": attempt_id, "ticket": str(uuid.uuid4()), "project_id": scope, "task_id": task["task_id"],
             "task_revision": task["task_revision"], "task_brief_digest": task["brief_digest"], "chain_id": chain["chain_id"],
             "option_id": option["option_id"], "config_group": option["config_group"], "option": option,
-            "configuration_revision": current["configuration_revision"], "invocation": invocation,
+            "configuration_revision": current["configuration_revision"], "policy_revision": current["policy_revision"],
+            "probe_revision": current["probe_revision"], "invocation": invocation,
             "observed_harness_family": self.harness_family(option),
             "workspace": task.get("workspace", project["workspace"]),
             "context_ref": self.store.object_put(scope, prepared_context["content"]),
@@ -646,7 +661,8 @@ class Controller:
                 continue
             task = self.task(scope, attempt["task_id"])
             try:
-                self._eligibility(scope, task, attempt["option"], attempt["attempt_id"], attempt["invocation"])
+                chain = self.store.get(scope, "chain", attempt["chain_id"])
+                self._eligibility(scope, task, chain, attempt["option"], attempt["attempt_id"], attempt["invocation"])
             except ValueError as exc:
                 if not hasattr(exc, "code"):
                     raise
@@ -679,7 +695,8 @@ class Controller:
                 and context["inputs"].get("oracle_object_ref") == (
                     self.store.get(scope, "oracle", task["oracle_ref"])["oracle_content_ref"] if task.get("oracle_ref") else None
                 ), "EVIDENCE_STALE", "Frozen context no longer matches the task inputs")
-        current = self._eligibility(scope, task, attempt["option"], attempt["attempt_id"], attempt["invocation"])
+        chain = self.store.get(scope, "chain", attempt["chain_id"])
+        current = self._eligibility(scope, task, chain, attempt["option"], attempt["attempt_id"], attempt["invocation"])
         limit = current["capacity_by_group"][attempt["config_group"]]["maxConcurrent"]
         active = sum(a["config_group"] == attempt["config_group"] and a["state"] in ACTIVE - {"RESERVED"}
                      for _, a in self.store.all("attempt"))
@@ -693,6 +710,8 @@ class Controller:
         attempt["state"] = "STARTING"
         attempt["began_at"] = time.time()
         attempt["start_configuration_revision"] = current["configuration_revision"]
+        attempt["start_policy_revision"] = current["policy_revision"]
+        attempt["start_probe_revision"] = current["probe_revision"]
         result = self.save(scope, "attempt", attempt["attempt_id"], attempt)
         self.store.db.execute("INSERT INTO outbox VALUES(?,?,?,?,?)", (attempt["attempt_id"], scope, "launch", "PREPARED", canonical({"attempt_id": attempt["attempt_id"]})))
         return result
@@ -791,9 +810,9 @@ class Controller:
         index = chain["cursor"] + 1
         require(index < len(chain["options"]), "RETRY_EXHAUSTED", "Approved fallback chain exhausted")
         option = chain["options"][index]
-        self._eligibility(scope, task, option, str(uuid.uuid4()), old["invocation"])
+        self._eligibility(scope, task, chain, option, str(uuid.uuid4()), old["invocation"])
         if option["config_group"] != old["config_group"]:
-            require(chain["allow_cross_group"] and self.project(scope)["policy"].get("allow_cross_group") is True, "PERMISSION_REQUIRED", "Cross-group policy revoked")
+            require(chain["allow_cross_group"], "PERMISSION_REQUIRED", "Cross-group fallback is not authorized")
         chain["cursor"] = index
         task["state"] = "READY"
         self.save(scope, "task", task["task_id"], task)
@@ -1026,8 +1045,17 @@ class Controller:
             attempt = self.attempt(scope, p["attempt_id"])
             require((not caller.delegated and caller.role in {"operator", "leader"}) or caller.task_id == attempt["task_id"], "PERMISSION_REQUIRED", "Attempt is outside connection scope")
             return attempt
-        if command == "resources.candidates":
-            return self.candidates(p["role"], p["config_groups"]) | self._capacity_scope()
+        if command in {"resources.candidates", "resources.diagnose"}:
+            diagnostic = command == "resources.diagnose"
+            require(not diagnostic or caller.role == "operator", "PERMISSION_REQUIRED", "Diagnostics require operator")
+            project = self.project(scope) if scope != "authority" else None
+            task = None
+            if "task_id" in p:
+                require(project is not None, "RESOURCE_SCOPE_INVALID", "Task selection requires project scope")
+                task = self.task(scope, p["task_id"])
+            result = self.candidates(p["role"], p["config_groups"], project=project, task=task,
+                                     constraints=p.get("constraints"), diagnose=diagnostic)
+            return result | self._capacity_scope()
         if command in {"resources.inspect_schema", "resources.validate", "resources.migrate_plan", "resources.reload"}:
             require(caller.role == "operator" and scope == "authority", "PERMISSION_REQUIRED", "Resource administration requires operator authority")
             require(self.resources is not None, "RESOURCE_CONFIG_UNAVAILABLE", "No resource source")
@@ -1046,11 +1074,6 @@ class Controller:
                 require((own_branch or own_integration) and job.get("caller_identity") == caller.identity,
                         "PERMISSION_REQUIRED", "This connection can only read its own authorized operation jobs")
             return job
-        if command == "resources.diagnose":
-            require(caller.role == "operator", "PERMISSION_REQUIRED", "Diagnostics require operator")
-            require(self.resources is not None, "RESOURCE_CONFIG_UNAVAILABLE", "No resource source")
-            result = self.resources.diagnose(p["role"], p["config_groups"], snapshot_status=self.resource_status)
-            return result | self._capacity_scope()
         if command == "events.read":
             limit = p.get("limit", 100)
             require(type(limit) is int and 0 < limit <= 500, "INPUT_INVALID", "limit must be 1..500")

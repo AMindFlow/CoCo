@@ -417,11 +417,9 @@ class ResourceManager:
     def candidates(self, role, config_groups, *, policy_revision=None, constraints=None,
                    include_unavailable=False, snapshot_status=None):
         """Return the CandidateSet for the caller's already authorized group scope."""
-        groups = [config_groups] if isinstance(config_groups, str) else config_groups
-        if (not _name(role) or not isinstance(groups, (list, tuple)) or not groups
-                or not all(map(_name, groups))):
-            raise ResourceError("RESOURCE_SCOPE_INVALID", "Provide a role and configuration groups")
-        config_groups = list(dict.fromkeys(groups))
+        if not _name(role):
+            raise ResourceError("RESOURCE_SCOPE_INVALID", "Provide a role")
+        config_groups = _selection_groups(config_groups)
         constraints = _selection_constraints(constraints)
         with self._lock:
             status = self.reload() if snapshot_status is None else snapshot_status
@@ -496,6 +494,46 @@ def _selection_constraints(constraints):
             raise ResourceError("RESOURCE_SCOPE_INVALID", "Constraint must select string values", field=field)
         normalized[field] = sorted(set(selection))
     return normalized
+
+
+def _selection_groups(config_groups):
+    groups = [config_groups] if isinstance(config_groups, str) else config_groups
+    if not isinstance(groups, (list, tuple)) or not groups or not all(map(_name, groups)):
+        raise ResourceError("RESOURCE_SCOPE_INVALID", "Provide configuration groups")
+    return list(dict.fromkeys(groups))
+
+
+def resource_selection(project, task, role, config_groups, constraints):
+    """Combine the project policy, optional task policy and this selection's constraints."""
+    groups = _selection_groups(config_groups)
+    policy = project["policy"] if project else {}
+    project_policy = policy.get("resources", {})
+    task_policy = task.get("resource_policy", {}) if task else {}
+    if not isinstance(project_policy, dict) or not isinstance(task_policy, dict):
+        raise ResourceError("RESOURCE_SCOPE_INVALID", "Resource policies must be objects")
+    allowed_groups = _selection_groups(project_policy["config_groups"]) if "config_groups" in project_policy else None
+    if allowed_groups is not None and not set(groups) <= set(allowed_groups):
+        raise ResourceError("RESOURCE_SCOPE_INVALID", "Configuration group is outside the project resource policy")
+    if task:
+        allowed_roles = task_policy.get("allowed_roles", [task["role"]])
+        if (role != task["role"] or not isinstance(allowed_roles, list)
+                or not all(map(_name, allowed_roles)) or role not in allowed_roles):
+            raise ResourceError("RESOURCE_SCOPE_INVALID", "Role is outside the task resource policy")
+        if "config_group" in task_policy and groups != [task_policy["config_group"]]:
+            raise ResourceError("RESOURCE_SCOPE_INVALID", "Configuration group is outside the task resource policy")
+
+    project_constraints = _selection_constraints(project_policy.get("constraints"))
+    task_constraints = _selection_constraints(task_policy.get("constraints"))
+    selection_policy = {"config_groups": sorted(allowed_groups) if allowed_groups else None,
+                        "constraints": project_constraints, "allow_cross_group": policy.get("allow_cross_group") is True}
+    if task_policy:
+        selection_policy["task"] = {"config_group": task_policy.get("config_group"),
+                                    "allowed_roles": sorted(set(allowed_roles)), "constraints": task_constraints}
+    effective = project_constraints.copy()
+    for source in (task_constraints, _selection_constraints(constraints)):
+        for field, values in source.items():
+            effective[field] = sorted(set(values) & set(effective.get(field, values)))
+    return groups, effective, "sha256:" + _revision(selection_policy)
 
 
 def _migration_plan(source_bytes, to):
