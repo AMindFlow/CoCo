@@ -1,5 +1,6 @@
 """Durable POSIX wrapper. Never owns or writes the Controller database."""
 import asyncio
+from contextlib import contextmanager
 import fcntl
 import json
 import os
@@ -9,13 +10,75 @@ import sys
 import time
 
 
-def write_json(path, value):
+def _sync_dir(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def write_json(path, value, *, sync_directory=False):
     temporary = path.with_suffix(".tmp")
     with temporary.open("w") as file:
         json.dump(value, file)
         file.flush()
         os.fsync(file.fileno())
     os.replace(temporary, path)
+    if sync_directory:
+        _sync_dir(path.parent)
+
+
+@contextmanager
+def _launch_lock(folder):
+    with (folder / "launch.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+
+
+def _sync_spool(folder):
+    # Cancellation can create both the attempt directory and its spool parent.
+    for directory in (folder, folder.parent, folder.parent.parent):
+        _sync_dir(directory)
+
+
+def request_cancel(folder, *, confirm_not_started=False):
+    """Persist cancellation and record an unstarted exit only with launch exclusion."""
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    marker = folder / "cancel"
+    try:
+        with marker.open("xb") as file:
+            os.fsync(file.fileno())
+    except FileExistsError:
+        pass
+    else:
+        _sync_spool(folder)
+
+    if not confirm_not_started:
+        return
+    with _launch_lock(folder) as acquired:
+        if not acquired:
+            return
+        # Any registration or execution trace makes a synthetic exit unsafe.
+        if any((folder / name).exists() for name in (
+            "receipt.json", "child.json", "child.tmp", "heartbeat.json",
+            "stdout.log", "stderr.log", "result.json", "exit.json",
+        )):
+            return
+        # A prior daemon may have stopped after creating the marker.
+        with marker.open("rb") as file:
+            os.fsync(file.fileno())
+        _sync_spool(folder)
+        write_json(folder / "exit.json", {
+            "attempt_id": folder.name, "exit_code": -signal.SIGTERM,
+            "failure_class": "CANCELLED_BEFORE_START", "terminal_confirmed": True,
+            "finished_at": time.time(),
+        }, sync_directory=True)
 
 
 async def drain(stream, path, limit):
@@ -28,26 +91,26 @@ async def drain(stream, path, limit):
 
 
 async def run(folder):
-    lock = (folder / "launch.lock").open("a")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return
+    with _launch_lock(folder) as acquired:
+        if acquired:
+            await _run_locked(folder)
+
+
+async def _run_locked(folder):
     # A durable receipt means this ticket has already been used, including when
     # the prior wrapper died between registration and creation of the child.
-    if (folder / "receipt.json").exists():
+    if any((folder / name).exists() for name in ("receipt.json", "cancel", "exit.json")):
         return
     plan = json.loads((folder / "plan.json").read_text())
-    if (folder / "cancel").exists():
-        write_json(folder / "exit.json", {"exit_code": -15, "failure_class": "CANCELLED_BEFORE_START", "terminal_confirmed": True})
-        return
-    write_json(folder / "receipt.json", {"attempt_id": plan["attempt_id"], "wrapper_pid": os.getpid(), "registered_at": time.time()})
+    write_json(folder / "receipt.json", {"attempt_id": plan["attempt_id"], "wrapper_pid": os.getpid(),
+                                         "registered_at": time.time()}, sync_directory=True)
     env = {**os.environ, "COCO_RESULT_PATH": str(folder / "result.json"), "COCO_CONTEXT_PATH": str(folder / "context.json")}
     try:
         process = await asyncio.create_subprocess_exec(*plan["argv"], cwd=plan["cwd"], env=env,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True)
     except OSError as exc:
-        write_json(folder / "exit.json", {"exit_code": 127, "failure_class": "START_NOT_CREATED", "error": str(exc), "terminal_confirmed": True})
+        write_json(folder / "exit.json", {"exit_code": 127, "failure_class": "START_NOT_CREATED",
+                                           "error": str(exc), "terminal_confirmed": True}, sync_directory=True)
         return
     write_json(folder / "child.json", {"attempt_id": plan["attempt_id"], "child_pid": process.pid, "started_at": time.time()})
     outcome = {}
@@ -93,7 +156,7 @@ async def run(folder):
             break
         await asyncio.sleep(0.02)
     write_json(folder / "exit.json", {"exit_code": process.returncode, "terminal_confirmed": group_ended,
-                                     "finished_at": time.time(), **outcome})
+                                     "finished_at": time.time(), **outcome}, sync_directory=True)
 
 
 def main():
