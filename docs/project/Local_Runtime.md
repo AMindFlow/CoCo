@@ -80,6 +80,8 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 
 写入类任务在 `begin/start` 前检查独立工作树、固定仓库身份、分支、HEAD 和授权路径。配置文件事件与轮询共同唤醒刷新，每次调度仍读取当前配置。
 
+显式执行时限用 Task Brief 的 `budget.max_execution_wall_minutes` 或 `max_execution_wall_seconds`。受托 CLI Runner 在实际子进程启动后计时。当前 native 路径无法强制终止超时的宿主执行，Controller 会拒绝为带显式时限的任务预留或启动 native attempt。
+
 ## GitHub 与交接
 
 `setup.github_apps` 生成角色 App 注册清单。私有配置放在状态目录的 `github-apps.json`，配置和 PEM 文件使用 owner-only 权限。共享组织安装可服务多个项目；每个执行令牌只申请配置允许的当前仓库和角色权限。项目 `repository_id` 使用 GitHub 数字 ID。App 私钥和令牌不进入项目数据库或交接包。

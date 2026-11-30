@@ -11,7 +11,8 @@ from .storage import canonical
 PLACEHOLDER = "@COCO_CONTEXT@"
 _BRIEF_FIELDS = ("inputs", "requirements", "contracts", "architecture", "protected_inputs", "acceptance_criteria",
                  "target_branch", "issue_ref", "spec_entry_refs", "completion_policy", "outputs", "budget",
-                 "feedback_id", "regression_ref", "regression_case_refs", "verification_set_id")
+                 "feedback_id", "regression_ref", "regression_case_refs", "verification_set_id",
+                 "max_execution_wall_seconds")
 
 
 def context_budget(project):
