@@ -16,7 +16,7 @@ from .planned_handoff import assert_authority
 from .runner import request_cancel, write_json
 from .runner import __file__ as runner_file
 from .storage import digest
-from .jobs import Jobs
+from .jobs import BRANCH_COMMANDS, Jobs
 from .release_flow import COMMANDS as RELEASE_COMMANDS
 
 MAX_FRAME = 2 * 1024 * 1024
@@ -78,6 +78,20 @@ class Daemon:
                     finally:
                         store.close()
                 result = self.jobs.submit(command, payload, caller, prepare)
+            elif command in BRANCH_COMMANDS:
+                from .git_push import run_branch_push, run_branch_push_reconcile, validate_branch_payload
+                reconcile = command == "branch.push.reconcile"
+                validate_branch_payload(payload, reconcile=reconcile)
+                scope = payload["scope_id"]
+                self.core.authorize(caller, scope, command)
+                require(scope != "authority", "PERMISSION_REQUIRED", "Branch operations require a project scope")
+                assert_authority(self.core.project(scope))
+                task = self.core.task(scope, payload["task_id"])
+                if caller.delegated or caller.role not in {"operator", "leader"}:
+                    require(caller.task_id == task["task_id"] and caller.role == task["role"],
+                            "PERMISSION_REQUIRED", "Worker can operate only on its own task branch")
+                work = run_branch_push_reconcile if reconcile else run_branch_push
+                result = self.jobs.submit(command, payload, caller, lambda: work(self.home, payload, caller))
             elif command in {"pr.open", "pr.refresh", "review.request", "artifacts.fetch", "report.submit", "report.validate", "candidate.freeze"} | RELEASE_COMMANDS:
                 from .github_runtime import run_github
                 self.core.authorize(caller, payload["scope_id"], command)

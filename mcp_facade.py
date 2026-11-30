@@ -15,6 +15,8 @@ async def delivery_command(command: str, payload: dict) -> dict:
 
     Scope and authority are bound to COCO_TOKEN, never to a role supplied in payload.
     Read project.status/task.get/events.read before planning a mutation.
+    Poll branch.push jobs with job.status. Use branch.push.reconcile with the
+    original_request_id to observe an unknown push without repeating it.
     """
     if not os.environ.get("COCO_TOKEN"):
         raise DeliveryError("AUTH_REQUIRED", "MCP requires an explicitly scoped COCO_TOKEN")
