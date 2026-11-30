@@ -10,11 +10,11 @@ from adapters.github_auth import InstallationTokenProvider
 
 from .delivery import DeliveryError as GitHubError
 from .resources import READER_VERSIONS, ResourceManager
-from .storage import Store
+from .storage import SCHEMA_VERSION, Store
 
 
 def runtime_info():
-    return {"python": platform.python_version(), "sqlite": sqlite3.sqlite_version, "database_schema": 1,
+    return {"python": platform.python_version(), "sqlite": sqlite3.sqlite_version, "database_schema": SCHEMA_VERSION,
             "platform": platform.system(), "permission_mode": "identity", "resource_readers": list(READER_VERSIONS)}
 
 

@@ -86,6 +86,14 @@ class Daemon:
                 last_valid = self.core.resource_status
                 result = self.jobs.submit(command, payload, caller,
                     lambda: run_doctor(self.home, scope, resource_source, last_valid, verify_github=verify))
+            elif command == "database.backup":
+                require(caller.role == "operator" and not caller.delegated and payload.get("scope_id") == "authority",
+                        "PERMISSION_REQUIRED", "Database backups require operator authority")
+                require(payload.keys() == {"scope_id", "request_id"} and isinstance(payload["request_id"], str)
+                        and bool(payload["request_id"].strip()), "INPUT_INVALID", "An explicit backup request ID is required")
+                from .storage import backup_database
+                backup_id = digest([caller.identity, payload["request_id"]])
+                result = self.jobs.submit(command, payload, caller, lambda: backup_database(self.home, backup_id))
             elif command == "workspace.prepare":
                 self.core.authorize(caller, payload["scope_id"], command)
                 assert_authority(self.core.project(payload["scope_id"]))

@@ -1043,6 +1043,12 @@ class Controller:
         if command == "recover.plan":
             from .recovery import plan_recovery
             return plan_recovery(self.store, scope)
+        if command == "database.inspect_schema":
+            require(caller.role == "operator" and scope == "authority" and not caller.delegated,
+                    "PERMISSION_REQUIRED", "Database diagnostics require operator authority")
+            require(p.keys() == {"scope_id"}, "INPUT_INVALID", "The database inspection uses the local authority database")
+            from .storage import inspect_database
+            return inspect_database(self.store.root)
         if command == "daemon.health":
             from .doctor import runtime_info
             return runtime_info()
