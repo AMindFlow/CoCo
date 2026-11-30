@@ -37,6 +37,11 @@ def _git_value(path, *arguments):
     return os.fsdecode(_git(path, *arguments).stdout).removesuffix("\n")
 
 
+def registered_checkout_digest(project):
+    return digest([project["project_id"], project["epoch"], project["repository_id"],
+                   project["workspace"], project.get("workspace_binding_revision", 0)])
+
+
 def _repo(path):
     require(isinstance(path, str) and bool(path), "WORKSPACE_REQUIRED", "Project needs a local Git checkout")
     root = Path(path).resolve()
