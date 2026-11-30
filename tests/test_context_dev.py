@@ -91,6 +91,38 @@ def test_native_begin_returns_frozen_role_context_and_only_loads_applicable_mark
     assert harness.query("task.context", "alpha", task_id="work", attempt_id=attempt["attempt_id"]) == context
 
 
+def test_analysis_without_a_worktree_uses_immutable_rules_with_a_plain_baseline_attachment(harness):
+    harness.register("alpha")
+    repo = Path(harness.controller.project("alpha")["workspace"])
+    git(repo, "init", "--initial-branch=main")
+    (repo / "AGENTS.md").write_text("Root rules from the registered repository.\n")
+    (repo / "unrelated").mkdir()
+    (repo / "unrelated" / "AGENTS.md").write_bytes(b"\xff")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "Freeze the rule source")
+    commit = git(repo, "rev-parse", "HEAD")
+    attachment = harness.write("object.put", "alpha", content="# An approved legacy Markdown attachment")
+    ref = attachment["result"]["object_ref"]
+    baseline = harness.confirm_baseline("alpha", spec_object_refs=[ref])
+    harness.write("plan.commit", "alpha", expected_revision=0, baseline_ref=baseline,
+                  tasks=[task("work") | {"effective_specs_digest": "sha256:" + ref}])
+    harness.write("run.start", "alpha", expected_revision=0)
+    harness.observe_native()
+    attempt = _reserve_native(harness, 1)
+    package = harness.query("task.context", "alpha", task_id="work", attempt_id=attempt["attempt_id"])
+    assert package["inputs"]["instruction_source_commit"] == commit
+    assert package["inputs"]["spec_object_ref"] == ref
+    assert [(ref["path"], ref["content"]) for ref in package["applicable_instructions"]] == [
+        ("AGENTS.md", "Root rules from the registered repository.\n"),
+    ]
+
+    (repo / "AGENTS.md").write_text("A later working copy.\n")
+    harness.restart()
+    started = harness.begin("alpha", attempt)
+    assert started["context_ref"] == attempt["context_ref"]
+    assert harness.query("task.context", "alpha", task_id="work", attempt_id=attempt["attempt_id"]) == package
+
+
 def test_budget_failure_does_not_reserve_and_begin_rechecks_frozen_package(harness):
     _plan(harness, task("work"))
     core = harness.controller

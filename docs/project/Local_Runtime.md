@@ -82,6 +82,8 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 
 写入类任务在 `begin/start` 前检查独立工作树、固定仓库身份、分支、HEAD 和授权路径。配置文件事件与轮询共同唤醒刷新，每次调度仍读取当前配置。
 
+任务上下文在预留时固定项目规则来源。有独立工作树的任务使用其基准提交。没有独立工作树时使用已批准规格快照的 `official_ref.commit`，旧简易基线使用实际 Git checkout 当时的完整 HEAD。局部规则仍按任务路径作用域选择。
+
 可用 `policy.resources.config_groups` 和 `policy.resources.constraints` 限定项目资源。Task Brief 的 `resource_policy` 可限定 `config_group`、`allowed_roles` 和 `constraints`。约束可按 `model`、`effort`、`harness` 或 `option_id` 选择，项目、任务和本次查询的约束同时生效。批准链记录筛选和当前修订，预留、启动和回退继续按当前硬约束和原链检查。
 
 显式执行时限用 Task Brief 的 `budget.max_execution_wall_minutes` 或 `max_execution_wall_seconds`。受托 CLI Runner 在实际子进程启动后计时。当前 native 路径无法强制终止超时的宿主执行，Controller 会拒绝为带显式时限的任务预留或启动 native attempt。

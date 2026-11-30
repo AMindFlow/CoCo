@@ -143,9 +143,9 @@ class Controller:
                 "workspace": task.get("workspace", project["workspace"]), "context_transport": transport})
             prepared_context = {"attempt_id": attempt_id, "context_transport": transport,
                 "content": canonical(context),
-                "task_record_revision": task["revision"], "epoch": project["epoch"],
+                "task_record_revision": task["revision"], "workspace_binding": registered_checkout_digest(project),
                 "spec_profile_revision": project["spec_profile"]["profile_revision"],
-                "project_workspace": project["workspace"], "target_branch": project["target_branch"],
+                "target_branch": project["target_branch"],
                 "context_budget_bytes": context["context_budget_bytes"], "dependencies": context["dependencies"]}
         if command == "task.submit_result" and RESULT.is_valid(payload.get("manifest")):
             manifest = payload["manifest"]
@@ -616,8 +616,7 @@ class Controller:
         task = self.task(scope, p["task_id"])
         project = self.project(scope)
         require(task["revision"] == prepared_context["task_record_revision"]
-                and project["epoch"] == prepared_context["epoch"]
-                and project["workspace"] == prepared_context["project_workspace"]
+                and registered_checkout_digest(project) == prepared_context["workspace_binding"]
                 and project["target_branch"] == prepared_context["target_branch"]
                 and project["spec_profile"]["profile_revision"] == prepared_context["spec_profile_revision"]
                 and context_budget(project) == prepared_context["context_budget_bytes"]
