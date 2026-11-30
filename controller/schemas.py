@@ -5,7 +5,7 @@ from .errors import DeliveryError
 
 TASK = {
     "type": "object",
-    "required": ["task_id", "role", "kind", "goal", "owned_paths", "dependencies", "effective_specs_digest"],
+    "required": ["task_id", "role", "kind", "goal", "owned_paths", "dependencies"],
     "properties": {
         "task_id": {"type": "string", "minLength": 1},
         "role": {"enum": ["leader", "test", "develop", "integrate"]},

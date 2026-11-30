@@ -7,7 +7,7 @@ read_when:
 
 # 本地运行
 
-当前实现支持 macOS/POSIX 的本地 daemon、SQLite、资源读取与迁移、调度、CLI Runner、CLI/MCP、规格策略和角色 Skill。GitHub 门禁与适配器仍在接入；尚未完成真实仓库从需求到正式 Release 的验收。设计完整范围见[实现交接](Implementation_Handoff.md)。
+当前实现支持 macOS/POSIX 的本地 daemon、SQLite、资源读取与迁移、调度、独立工作树、CLI Runner、CLI/MCP、规格策略、角色 Skill、GitHub 工程流和加密交接。尚未完成真实仓库从需求到正式 Release 的验收。设计完整范围见[实现交接](Implementation_Handoff.md)。
 
 ## 安装与启动
 
@@ -47,7 +47,8 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 | `project.register` | operator；`expected_absent=true`、稳定 scope_id、repository_id、name、workspace、target_branch |
 | `baseline.confirm` | baseline revision（初始 0）；baseline、raw_message、actor_id；已确认基线暂不支持原地修改 |
 | `plan.commit` | plan revision（初始 0）；baseline_ref、tasks；Task 含 task_id/role/kind/goal/owned_paths/dependencies/effective_specs_digest |
-| `run.start/pause/resume` | control_revision；暂停不改阶段和运行中名额 |
+| `run.start/pause/resume/cancel` | control_revision；暂停不改阶段和运行中名额，取消等待实际执行终止 |
+| `workspace.prepare` | task_revision、task_id、branch、base_commit；异步创建独立工作树，返回新的 task_revision，随后再创建执行链 |
 | `resources.observe` | operator authority scope；observation 含 signal/source 及适用 harness 或 option_id |
 | `resources.candidates/diagnose` | role、config_groups；容量和预计可用性分开 |
 | `subagent.plan_chain` | task_revision；候选 option IDs、选择理由及有界预算 |
@@ -58,6 +59,7 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 | `task.submit_result` | task_revision；D.5 manifest、attempt_id；Worker 自报结束不释放名额 |
 | `oracle.register` | task_revision；真实 Test 作者 attempt、其输出对象、Leader 审阅对象；记录 ready 事件 |
 | `task.complete` | task record revision；analysis/document 的输出审阅对象；change 不接受聊天完成声明 |
+| `task.retry` | task record revision、reason；确认上次终态后在原执行链与预算内重试业务失败 |
 | `session.bind/yield`、`events.read/ack` | 显式 session/project；展示与业务消费游标分开 |
 | `checkpoint.create/list`、`recover.plan` | 固定对象与引用；未知旧 authority 保持只读恢复 |
 
@@ -65,8 +67,18 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 
 `specs.validate/snapshot` 从本地 Git 的完整 commit 读取原始文档，使用项目 profile 和维度登记表；长期作业不会在数据库事务内运行 Git。
 
+写入类任务在 `begin/start` 前检查独立工作树、固定仓库身份、分支、HEAD 和授权路径。配置文件事件与轮询共同唤醒刷新，每次调度仍读取当前配置。
+
+## GitHub 与交接
+
+`setup.github_apps` 生成角色 App 注册清单。私有配置放在状态目录的 `github-apps.json`，配置和 PEM 文件使用 owner-only 权限。共享组织安装可服务多个项目；每个执行令牌只申请配置允许的当前仓库和角色权限。项目 `repository_id` 使用 GitHub 数字 ID。App 私钥和令牌不进入项目数据库或交接包。
+
+`pr.open/refresh`、`review.request`、`artifacts.fetch`、`report.submit/validate` 和 `candidate.freeze` 已接入同一作业接口。PR 与工程门禁以远端事实为准，缺少可信 Review 完成信号会阻塞。`policy.github` 声明当前项目检查集合、Review 身份、平台和发布工作流。外部写入结果不确定时先对账。
+
+`handoff.keygen` 在 authority scope 创建私有 AES key_file。`handoff.export` 使用项目 revision、destination 和 key_file；`handoff.import` 使用 authority scope、source、target_project_id、expected_absent 和 key_file。密钥独立传递；导入新命名空间，移除运行权利并保持只读。`recover.plan` 选择输入闭合的检查点；尚未接通跨设备写权接管。
+
 ## 验证和边界
 
 执行 `python -m pytest -q`。测试使用临时状态、合成资源、实际本机子进程、官方 MCP SDK 和合成 GitHub 响应；不调用付费模型或自动写真实 GitHub。远端 CI 结果需实际运行后确认。
 
-完整发布仍需角色 App 凭据接入、保护规则、真实 CI/Review/集成探针、Candidate 与人工验收。当前测试通过不能替代这些退出条件。Windows daemon、真实签名安装及跨设备实机恢复尚未验证。
+完整发布仍需保护规则、真实 CI/Review/集成探针、Candidate 与人工验收。当前测试通过不能替代这些退出条件。Runner 当前验证前台进程组，脱离进程组的后代监管仍未完成。Windows daemon、真实签名安装及跨设备实机恢复尚未验证。

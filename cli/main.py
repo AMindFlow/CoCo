@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+import uuid
 
 from controller.daemon import default_home
 from controller.errors import DeliveryError
@@ -21,6 +22,13 @@ def main():
     parser.add_argument("action", nargs="?")
     parser.add_argument("--payload", default="{}", help="JSON object; use @path for a UTF-8 JSON file")
     parser.add_argument("--resources", type=Path)
+    parser.add_argument("--source", type=Path)
+    parser.add_argument("--to", type=int, default=1)
+    migration = parser.add_mutually_exclusive_group()
+    migration.add_argument("--dry-run", action="store_true")
+    migration.add_argument("--apply", action="store_true")
+    parser.add_argument("--expected-source-digest")
+    parser.add_argument("--request-id")
     args = parser.parse_args()
     command = args.command + ("." + args.action.replace("-", "_") if args.action else "")
     try:
@@ -47,6 +55,19 @@ def main():
         else:
             raw = Path(args.payload[1:]).read_text() if args.payload.startswith("@") else args.payload
             payload = json.loads(raw)
+            if command.startswith("resources."):
+                payload.setdefault("scope_id", "authority")
+                if args.source:
+                    payload["source"] = str(args.source)
+                if command == "resources.migrate":
+                    if not (args.dry_run or args.apply):
+                        raise DeliveryError("INPUT_INVALID", "Migration requires --dry-run or --apply")
+                    command = "resources.migrate_plan" if args.dry_run else command
+                    payload["to"] = args.to
+                    if args.apply:
+                        if not args.expected_source_digest:
+                            raise DeliveryError("INPUT_INVALID", "Migration apply requires --expected-source-digest")
+                        payload.update(expected_source_digest=args.expected_source_digest, request_id=args.request_id or str(uuid.uuid4()))
             result = asyncio.run(request(command, payload, home=args.home))
         print(json.dumps(result, ensure_ascii=False, indent=2))
     except (DeliveryError, OSError, ValueError) as exc:

@@ -12,7 +12,7 @@ import uuid
 
 from .core import Caller, Controller, ACTIVE
 from .errors import DeliveryError, require
-from .runner import write_json
+from .runner import request_cancel, write_json
 from .storage import digest
 from .jobs import Jobs
 
@@ -62,12 +62,45 @@ class Daemon:
             request = json.loads(line)
             caller = self.caller(request["token"])
             command, payload = request["command"], request["payload"]
-            if command == "resources.migrate":
+            if command == "workspace.prepare":
+                self.core.authorize(caller, payload["scope_id"], command)
+                from .workspaces import prepare_workspace
+                from .storage import Store
+                def prepare():
+                    store = Store(self.home)
+                    try:
+                        return prepare_workspace(store, payload["scope_id"], payload["task_id"],
+                            expected_revision=payload["expected_revision"], branch=payload["branch"], base_commit=payload["base_commit"])
+                    finally:
+                        store.close()
+                result = self.jobs.submit(command, payload, caller, prepare)
+            elif command in {"pr.open", "pr.refresh", "review.request", "artifacts.fetch", "report.submit", "report.validate", "candidate.freeze"}:
+                from .github_runtime import run_github
+                self.core.authorize(caller, payload["scope_id"], command)
+                if caller.delegated or caller.role not in {"operator", "leader"}:
+                    require(payload.get("task_id") == caller.task_id, "PERMISSION_REQUIRED", "Worker may open only its own PR")
+                work = lambda: run_github(self.home, command, payload, caller)
+                result = (await asyncio.to_thread(work) if command == "report.validate"
+                          else self.jobs.submit(command, payload, caller, work))
+            elif command in {"handoff.keygen", "handoff.export", "handoff.import"}:
+                self.core.authorize(caller, payload["scope_id"], command)
+                require(caller.role == "operator", "PERMISSION_REQUIRED", "Private handoff requires an operator connection")
+                if command != "handoff.export":
+                    require(payload["scope_id"] == "authority", "PERMISSION_REQUIRED", "Key creation and import use authority scope")
+                require("key" not in payload and "password" not in payload, "INPUT_INVALID", "Supply a private key_file reference, never secret bytes")
+                from .handoff import run_handoff
+                result = self.jobs.submit(command, payload, caller, lambda: run_handoff(self.home, command, payload))
+            elif command == "setup.github_apps":
+                require(caller.role == "operator" and payload["scope_id"] == "authority", "PERMISSION_REQUIRED", "Setup requires operator authority")
+                from adapters.github_auth import setup_github_apps
+                result = setup_github_apps(names=payload["names"], homepage=payload["homepage"], redirect_url=payload["redirect_url"],
+                    organization=payload.get("organization"), app_slugs=payload.get("app_slugs"))
+            elif command == "resources.migrate":
                 self.core.authorize(caller, payload["scope_id"], command)
                 require(caller.role == "operator" and payload["scope_id"] == "authority", "PERMISSION_REQUIRED", "Only operator may explicitly migrate resources")
                 require(self.core.resources is not None, "RESOURCE_CONFIG_UNAVAILABLE", "No resource source")
                 from .resources import apply_migration
-                result = self.jobs.submit(command, payload, caller, lambda: apply_migration(self.core.resources.source,
+                result = self.jobs.submit(command, payload, caller, lambda: apply_migration(payload.get("source", self.core.resources.source),
                     expected_source_digest=payload["expected_source_digest"], backup_dir=self.home / "config-backups", to=payload.get("to", 1)))
             elif command in {"specs.validate", "specs.snapshot"}:
                 scope = payload["scope_id"]
@@ -108,7 +141,7 @@ class Daemon:
     async def launch_attempt(self, attempt):
         scope = attempt["project_id"]
         folder = self.home / "spool" / attempt["attempt_id"]
-        if (folder / "receipt.json").exists() or attempt["state"] != "STARTING":
+        if any((folder / name).exists() for name in ("receipt.json", "cancel", "exit.json")) or attempt["state"] != "STARTING" or attempt.get("cancel_requested"):
             return {"attempt_id": attempt["attempt_id"], "state": attempt["state"]}
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         project = self.core.project(scope)
@@ -131,7 +164,16 @@ class Daemon:
         return {"attempt_id": attempt["attempt_id"], "state": "STARTING"}
 
     async def reconcile(self):
+        if self.core.resources is None:
+            await self.reconcile_loop(asyncio.Event())
+        else:
+            from .config_watch import watch_config
+            async with watch_config(self.core.resources.source) as changed:
+                await self.reconcile_loop(changed)
+
+    async def reconcile_loop(self, changed):
         while True:
+            changed.clear()
             if self.core.resources is not None:
                 self.core.refresh_resources()
             for scope, attempt in self.core.store.all("attempt"):
@@ -143,7 +185,10 @@ class Daemon:
                     if getattr(exc, "code", None) == "STATE_CONFLICT":
                         continue
                     self.quarantine(scope, self.core.attempt(scope, attempt["attempt_id"]), str(exc))
-            await asyncio.sleep(0.2)
+            try:
+                await asyncio.wait_for(changed.wait(), timeout=0.2)
+            except TimeoutError:
+                pass
 
     def quarantine(self, scope, attempt, reason):
         if attempt["state"] == "SUSPECT" and attempt.get("reconciliation_error") == reason:
@@ -163,11 +208,12 @@ class Daemon:
         if attempt.get("delegated_start") and attempt["state"] == "STARTING" and not (folder / "receipt.json").exists():
             await self.launch_attempt(attempt)
             attempt = self.core.attempt(scope, attempt["attempt_id"])
+        if attempt["state"] == "CANCEL_REQUESTED" or attempt.get("cancel_requested"):
+            request_cancel(folder, confirm_not_started=attempt.get("delegated_start") is True
+                           and not attempt.get("handle") and not attempt.get("reconciliation_error"))
         if not folder.exists():
             return
         caller = Caller("controller-runner", "operator")
-        if attempt["state"] == "CANCEL_REQUESTED" or attempt.get("cancel_requested"):
-            (folder / "cancel").touch()
         if attempt["state"] == "STARTING" and (folder / "child.json").exists():
             attempt = self.core.execute("subagent.bind", {"scope_id": scope, "request_id": "bind-" + attempt["attempt_id"],
                 "attempt_id": attempt["attempt_id"], "expected_revision": attempt["revision"], "handle": {"spool": attempt["attempt_id"]}}, caller)["result"]

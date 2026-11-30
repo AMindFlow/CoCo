@@ -42,11 +42,11 @@ class Controller:
             for record in self.store.find("authority", "resource_failure"):
                 self.resources.negative(**record["arguments"])
         self.handlers = {name.replace("_", ".", 1): getattr(self, name) for name in (
-            "credential_issue", "project_register", "project_attach", "baseline_confirm", "plan_commit", "run_start", "run_pause", "run_resume",
+            "decision_submit", "credential_issue", "project_register", "project_attach", "baseline_confirm", "plan_commit", "run_start", "run_pause", "run_resume", "run_cancel",
             "subagent_plan_chain", "subagent_reserve", "subagent_begin", "subagent_start", "subagent_bind", "subagent_report_start_failure",
             "subagent_cancel", "subagent_confirm_exit", "subagent_waiting", "subagent_next_fallback",
-            "task_submit_result", "task_complete", "events_ack", "checkpoint_create", "oracle_register", "object_put",
-            "resources_observe", "session_bind", "session_yield")}
+            "task_submit_result", "task_complete", "task_retry", "events_ack", "checkpoint_create", "oracle_register", "object_put",
+            "resources_observe", "harness_observe", "session_bind", "session_yield")}
 
     def refresh_resources(self):
         status = self.resources.reload()
@@ -76,7 +76,7 @@ class Controller:
         require(caller.role == "operator" or caller.role in ROLES, "PERMISSION_REQUIRED", "Unknown connection role")
         require(caller.role == "operator" or caller.project_id == scope, "PERMISSION_REQUIRED", "Connection is scoped to another project")
         if caller.delegated or caller.role not in {"operator", "leader"}:
-            require(command in {"task.submit_result", "object.put", "task.get", "subagent.status"}, "PERMISSION_REQUIRED", "Worker cannot change orchestration state")
+            require(command in {"task.submit_result", "object.put", "task.get", "subagent.status", "pr.open"}, "PERMISSION_REQUIRED", "Worker cannot change orchestration state")
 
     def execute(self, command, payload, caller):
         require(isinstance(payload, dict), "INPUT_INVALID", "Payload must be an object")
@@ -95,6 +95,22 @@ class Controller:
         require(isinstance(request, str) and bool(request), "INPUT_INVALID", "request_id is required")
         fingerprint = digest({"command": command, "payload": payload})
         db = self.store.db
+        previous = db.execute("SELECT digest,response FROM commands WHERE caller=? AND request_id=?", (caller.identity, request)).fetchone()
+        if previous:
+            require(previous["digest"] == fingerprint, "STATE_CONFLICT", "request_id was used for different input")
+            return json.loads(previous["response"])
+        workspace_version = None
+        if command in {"subagent.begin", "subagent.start"}:
+            attempt = self.attempt(scope, payload["attempt_id"])
+            task = self.task(scope, attempt["task_id"])
+            if task["kind"] in {"change", "document"} or task.get("workspace") or (task["role"] == "test" and task["kind"] == "verification"):
+                from .workspaces import validate_workspace
+                prior = [a for a in self.store.find(scope, "attempt") if a["task_id"] == task["task_id"]
+                         and a["attempt_id"] != attempt["attempt_id"] and a.get("began_at")]
+                project = self.project(scope)
+                receipt = validate_workspace(project, task, allow_advanced=bool(prior))
+                require(attempt["workspace"] == receipt["workspace"], "WORKSPACE_CONFLICT", "Launch plan uses another workspace")
+                workspace_version = (project["revision"], task["task_id"], task["revision"])
         db.execute("BEGIN IMMEDIATE")
         try:
             previous = db.execute("SELECT digest,response FROM commands WHERE caller=? AND request_id=?", (caller.identity, request)).fetchone()
@@ -102,6 +118,10 @@ class Controller:
                 require(previous["digest"] == fingerprint, "STATE_CONFLICT", "request_id was used for different input")
                 db.execute("COMMIT")
                 return json.loads(previous["response"])
+            if workspace_version:
+                project_revision, task_id, task_revision = workspace_version
+                require(self.project(scope)["revision"] == project_revision and self.task(scope, task_id)["revision"] == task_revision,
+                        "STATE_CONFLICT", "Workspace binding changed during launch validation")
             result = self.handlers[command](scope, payload, caller)
             seq = self.store.event(scope, command, {"request_id": request, "caller": caller.identity})
             response = {"accepted": True, "result": result, "events_cursor": seq}
@@ -127,6 +147,19 @@ class Controller:
 
     def save(self, scope, kind, key, value):
         return self.store.put(scope, kind, key, value, value["revision"])
+
+    def decision_submit(self, scope, p, caller):
+        project = self.project(scope)
+        require(p.get("expected_revision") == project["baseline_revision"], "STATE_CONFLICT", "Decision baseline changed")
+        require(p.get("kind") == "spec_change", "INPUT_INVALID", "Expected a scoped specification change decision")
+        from .specs import change_set_digest
+        change = p["change_set"]
+        require(change["profile_revision"] == project["spec_profile"]["profile_revision"], "EVIDENCE_STALE", "Decision profile changed")
+        require(bool(p.get("raw_message")) and bool(p.get("actor_id")), "INPUT_INVALID", "Actual user expression and actor are required")
+        key = p["decision_id"]
+        return self.store.put(scope, "decision", key, {"decision_id": key, "change_set_digest": change_set_digest(change),
+            "scope": p["scope"], "source_ref": self.store.object_put(scope, p["raw_message"]), "recorded_by": caller.identity,
+            "actor_id": p["actor_id"], "authentication_source": "operator_cli" if caller.role == "operator" else "leader_attested"}, None)
 
     def credential_issue(self, scope, p, caller):
         require(caller.role == "operator", "PERMISSION_REQUIRED", "Only operator can bind connection capabilities")
@@ -157,7 +190,7 @@ class Controller:
         require(policy.get("permission_mode", "identity") == "identity", "CAPABILITY_UNSUPPORTED", "brokered mode is unsupported; no write credentials issued")
         return self.store.put(scope, "project", scope, {
             "project_id": scope, "name": p["name"], "repository_id": p["repository_id"],
-            "target_branch": p["target_branch"], "workspace": str(workspace), "policy": policy, "spec_profile": profile,
+            "target_branch": p["target_branch"], "workspace": str(workspace), "policy": policy, "spec_profile": profile, "spec_profile_explicit": "spec_profile" in p,
             "state": "DRAFT", "control_status": "RUNNING", "epoch": 1,
             "baseline_revision": 0, "plan_revision": 0, "control_revision": 0,
             "permission_mode": "identity", "permission_boundary": "Same OS user; role tokens and path checks are soft constraints"}, None)
@@ -179,8 +212,25 @@ class Controller:
             require(bool(p.get(key)), "INPUT_INVALID", f"{key} required")
         baseline_ref = self.store.object_put(scope, canonical(p["baseline"]))
         message_ref = self.store.object_put(scope, p["raw_message"])
+        snapshots = {}
+        if project["spec_profile_explicit"]:
+            require(bool(p.get("snapshot_job_ids")), "DEPENDENCY_UNSATISFIED", "Selected profile requires a resolved Git specification snapshot")
+            for job_id in p["snapshot_job_ids"]:
+                job = self.store.get(scope, "job", job_id)
+                require(job["command"] == "specs.snapshot" and job["status"] == "SUCCEEDED", "DEPENDENCY_UNSATISFIED", "Specification snapshot job not ready")
+                snapshot = job["result"]
+                require(snapshot["profile_revision"] == project["spec_profile"]["profile_revision"], "EVIDENCE_STALE", "Snapshot profile changed")
+                snapshots[snapshot["digest"]] = self.store.object_put(scope, canonical(snapshot))
+        else:
+            snapshots["sha256:" + baseline_ref] = baseline_ref
+            for ref in p["baseline"].get("spec_object_refs", []):
+                self.store.object_get(scope, ref)
+                snapshots["sha256:" + ref] = ref
+        for snapshot_digest, ref in snapshots.items():
+            self.store.put(scope, "spec_snapshot", snapshot_digest, {"digest": snapshot_digest, "content_ref": ref,
+                "profile_revision": project["spec_profile"]["profile_revision"], "baseline_ref": baseline_ref}, None)
         project["baseline_revision"] += 1
-        project.update(baseline_ref=baseline_ref, state="BASELINED")
+        project.update(baseline_ref=baseline_ref, state="BASELINED", approved_spec_digests=list(snapshots), effective_specs_digest=next(iter(snapshots)))
         self.store.put(scope, "approval", baseline_ref, {"baseline_ref": baseline_ref, "raw_message_ref": message_ref,
             "actor_id": p["actor_id"], "recorded_by": caller.identity,
             "authentication_source": "operator_cli" if caller.role == "operator" else "leader_attested"}, None)
@@ -197,10 +247,13 @@ class Controller:
         by_id = {}
         for task in tasks:
             validate_task(task)
-            for key in ("task_id", "role", "kind", "goal", "owned_paths", "dependencies", "effective_specs_digest"):
+            for key in ("task_id", "role", "kind", "goal", "owned_paths", "dependencies"):
                 require(key in task, "INPUT_INVALID", f"Task {key} required")
             require(task["role"] in ROLES and task["kind"] in {"analysis", "document", "change", "verification", "release-operation"}, "INPUT_INVALID", "Unsupported task role/kind")
             require(task["task_id"] not in by_id, "INPUT_INVALID", "Duplicate task ID")
+            effective = task.get("effective_specs_digest", project["effective_specs_digest"])
+            require(effective in project["approved_spec_digests"], "EVIDENCE_STALE", "Task must reference an actual approved specification snapshot")
+            self.store.object_get(scope, self.store.get(scope, "spec_snapshot", effective)["content_ref"])
             for path in task["owned_paths"]:
                 resolved = (Path(project["workspace"]) / path).resolve()
                 require(resolved.is_relative_to(Path(project["workspace"])), "PERMISSION_REQUIRED", "Owned path escapes workspace")
@@ -233,6 +286,7 @@ class Controller:
                         require(not (pa.is_relative_to(pb) or pb.is_relative_to(pa)), "WRITE_SCOPE_CONFLICT", f"Overlapping write scopes: {a}, {b}")
         for task in tasks:
             frozen = {**task, "task_revision": 1, "baseline_ref": project["baseline_ref"],
+                      "effective_specs_digest": task.get("effective_specs_digest", project["effective_specs_digest"]),
                       "spec_workflow_profile": {"revision": project["spec_profile"]["profile_revision"]},
                       "state": "PLANNED" if task["dependencies"] else "READY"}
             frozen["brief_digest"] = digest(frozen)
@@ -253,12 +307,52 @@ class Controller:
     def run_resume(self, scope, p, caller):
         return self._control(scope, p, "RUNNING")
 
+    def run_cancel(self, scope, p, caller):
+        project = self.project(scope)
+        require(p.get("expected_revision") == project["control_revision"], "STATE_CONFLICT", "Control revision changed")
+        require(project["state"] not in {"RELEASED", "CANCELLED"}, "STATE_CONFLICT", "Run is terminal")
+        project.update(cancellation_requested=True, control_status="PAUSED", control_revision=project["control_revision"] + 1)
+        self.save(scope, "project", scope, project)
+        for attempt in self.store.find(scope, "attempt"):
+            if attempt["state"] in ACTIVE | {"QUEUED"}:
+                self.subagent_cancel(scope, {"attempt_id": attempt["attempt_id"], "expected_revision": attempt["revision"]}, caller)
+        for task in self.store.find(scope, "task"):
+            if task["state"] not in {"DONE", "SUPERSEDED"}:
+                task["state"] = "CANCELLED"
+                self.save(scope, "task", task["task_id"], task)
+        self._finish_cancel(scope)
+        return self.project(scope)
+
+    def _finish_cancel(self, scope):
+        project = self.project(scope)
+        if project.get("cancellation_requested") and not any(a["state"] in ACTIVE | {"QUEUED"} for a in self.store.find(scope, "attempt")):
+            project["state"] = "CANCELLED"
+            self.save(scope, "project", scope, project)
+            for task in self.store.find(scope, "task"):
+                if task["state"] not in {"DONE", "SUPERSEDED", "CANCELLED"}:
+                    task["state"] = "CANCELLED"
+                    self.save(scope, "task", task["task_id"], task)
+
     def _control(self, scope, p, status):
         project = self.project(scope)
         require(p.get("expected_revision") == project["control_revision"], "STATE_CONFLICT", "Control revision changed")
         require(project["control_status"] != "RECOVERY_READ_ONLY", "AUTHORITY_LOST", "Recovery remains read-only")
         project.update(control_status=status, control_revision=project["control_revision"] + 1)
         return self.save(scope, "project", scope, project)
+
+    def harness_observe(self, scope, p, caller):
+        require(caller.role == "operator" and scope == "authority", "PERMISSION_REQUIRED", "Host observations require operator authority")
+        for field in ("harness", "family", "source", "version"):
+            require(isinstance(p.get(field), str) and bool(p[field]), "INPUT_INVALID", f"Observed {field} required")
+        existing = [record for record in self.store.find(scope, "harness") if record["harness"] == p["harness"]]
+        require(p.get("expected_revision", 0) == (existing[0]["revision"] if existing else 0), "STATE_CONFLICT", "Harness observation changed")
+        return self.store.put(scope, "harness", p["harness"], {"harness": p["harness"], "family": p["family"],
+            "source": p["source"], "version": p["version"], "observed_at": time.time(), "recorded_by": caller.identity},
+            existing[0]["revision"] if existing else None)
+
+    def harness_family(self, option):
+        records = [record for record in self.store.find("authority", "harness") if record["harness"] == option["entry"]["harness"]]
+        return records[0]["family"] if records else None
 
     def resources_observe(self, scope, p, caller):
         require(caller.role == "operator" and scope == "authority", "PERMISSION_REQUIRED", "Resource observations require operator authority")
@@ -296,18 +390,23 @@ class Controller:
         ids = p["ordered_option_ids"]
         require(isinstance(ids, list) and len(ids) > 0 and len(ids) == len(set(ids)), "INPUT_INVALID", "Unique nonempty option chain required")
         require(all(key in by_id for key in ids), "RESOURCE_UNAVAILABLE", "Chain must contain available role candidates")
+        per_candidate = p.get("max_attempts_per_candidate", 1)
+        require(type(per_candidate) is int and per_candidate > 0, "INPUT_INVALID", "Positive candidate attempt limit required")
         maximum = p.get("max_total_attempts", len(ids))
-        require(type(maximum) is int and 0 < maximum <= len(ids), "INPUT_INVALID", "Attempt budget must be positive and bounded by chain")
+        require(type(maximum) is int and 0 < maximum <= len(ids) * per_candidate, "INPUT_INVALID", "Attempt budget must be positive and bounded by chain")
         chain_id = p.get("chain_id", str(uuid.uuid4()))
         return self.store.put(scope, "chain", chain_id, {"chain_id": chain_id, "task_id": task["task_id"],
             "task_revision": task["task_revision"], "options": [by_id[key] for key in ids], "cursor": 0,
             "configuration_revision": candidates["configuration_revision"], "selection_reason": p["selection_reason"],
-            "allow_cross_group": cross, "max_total_attempts": maximum}, None)
+            "allow_cross_group": cross, "max_total_attempts": maximum, "max_attempts_per_candidate": per_candidate}, None)
 
     def _eligibility(self, scope, task, option, attempt_id, invocation):
         project = self.project(scope)
         require(project["state"] == "EXECUTING" and project["control_status"] == "RUNNING", "STATE_CONFLICT", "Project is not dispatching")
         require(task["baseline_ref"] == project["baseline_ref"], "EVIDENCE_STALE", "Task baseline changed")
+        snapshot = self.store.get(scope, "spec_snapshot", task["effective_specs_digest"])
+        require(snapshot["baseline_ref"] == project["baseline_ref"], "EVIDENCE_STALE", "Snapshot approval changed")
+        self.store.object_get(scope, snapshot["content_ref"])
         for dep in task["dependencies"]:
             require(self.task(scope, dep)["state"] == "DONE", "DEPENDENCY_UNSATISFIED", f"Dependency {dep} not done")
         current = self.candidates(task["role"], [option["config_group"]])
@@ -322,9 +421,9 @@ class Controller:
             author_task = self.task(scope, author["task_id"])
             actual = {**author, "role": author_task["role"], "effective_specs_digest": author_task["effective_specs_digest"],
                       "execution_handle_ref": canonical(author["handle"]), "launch_plan_ref": author["plan_digest"],
-                      "harness_family": author["invocation"].get("harness_family")}
+                      "harness_family": author.get("observed_harness_family")}
             validate_oracle(project["spec_profile"], {**task, "effective_specs_snapshot": {"digest": task["effective_specs_digest"]}},
-                oracle, actual, {"attempt_id": attempt_id, "harness_family": invocation.get("harness_family")},
+                oracle, actual, {"attempt_id": attempt_id, "harness_family": self.harness_family(option)},
                 review_decision=self.store.get(scope, "decision", oracle["review"]["decision_ref"]))
         return current
 
@@ -345,6 +444,7 @@ class Controller:
         require(p.get("requested_model") == option["entry"]["model"] and p.get("requested_effort") == option["entry"].get("effort"), "LAUNCH_PLAN_INVALID", "Requested model/effort must match approved option")
         prior = [a for a in self.store.find(scope, "attempt") if a["task_id"] == task["task_id"] and a.get("began_at")]
         require(len(prior) < task.get("max_attempts", chain["max_total_attempts"]), "RETRY_EXHAUSTED", "Task attempt budget exhausted")
+        require(sum(a["option_id"] == option["option_id"] for a in prior) < chain["max_attempts_per_candidate"], "RETRY_EXHAUSTED", "Candidate attempt budget exhausted")
         if prior:
             require(task.get("current_chain_id") == chain["chain_id"], "STATE_CONFLICT", "Retry must follow the current approved chain")
         attempt_id = str(uuid.uuid4())
@@ -358,7 +458,8 @@ class Controller:
             "task_revision": task["task_revision"], "task_brief_digest": task["brief_digest"], "chain_id": chain["chain_id"],
             "option_id": option["option_id"], "config_group": option["config_group"], "option": option,
             "configuration_revision": current["configuration_revision"], "invocation": invocation,
-            "workspace": self.project(scope)["workspace"],
+            "observed_harness_family": self.harness_family(option),
+            "workspace": task.get("workspace", self.project(scope)["workspace"]),
             "requested_model": p["requested_model"], "requested_effort": p["requested_effort"],
             "state": state, "epoch": self.project(scope)["epoch"], "created_at": time.time()}
         attempt["plan_digest"] = digest(attempt)
@@ -487,7 +588,9 @@ class Controller:
         if not succeeded or cancelled:
             task["state"] = "BLOCKED"
             self.save(scope, "task", task["task_id"], task)
-        return self.save(scope, "attempt", attempt["attempt_id"], attempt)
+        result = self.save(scope, "attempt", attempt["attempt_id"], attempt)
+        self._finish_cancel(scope)
+        return result
 
     def subagent_next_fallback(self, scope, p, caller):
         old = self.attempt(scope, p["attempt_id"])
@@ -499,7 +602,7 @@ class Controller:
         chain = self.store.get(scope, "chain", old["chain_id"])
         require(chain["options"][chain["cursor"]]["option_id"] == old["option_id"], "STATE_CONFLICT", "Fallback already advanced")
         index = chain["cursor"] + 1
-        require(index < chain["max_total_attempts"], "RETRY_EXHAUSTED", "Approved fallback budget exhausted")
+        require(index < len(chain["options"]), "RETRY_EXHAUSTED", "Approved fallback chain exhausted")
         option = chain["options"][index]
         task = self.task(scope, old["task_id"])
         self._eligibility(scope, task, option, str(uuid.uuid4()), old["invocation"])
@@ -549,6 +652,23 @@ class Controller:
         self.save(scope, "attempt", attempt["attempt_id"], attempt)
         return self.save(scope, "task", task["task_id"], task)
 
+    def task_retry(self, scope, p, caller):
+        task = self.task(scope, p["task_id"])
+        self.current(task, p)
+        require(bool(task.get("current_attempt_id")), "STATE_CONFLICT", "No previous attempt to retry")
+        attempt = self.attempt(scope, task["current_attempt_id"])
+        require(attempt["state"] in {"FAILED", "CANCELLED"} and attempt.get("terminal_confirmed"), "OPERATION_UNKNOWN", "Previous execution remains unresolved")
+        require((task["state"] == "BLOCKED" or (task["state"] == "READY" and attempt["state"] == "CANCELLED")) and bool(p.get("reason")),
+                "STATE_CONFLICT", "Retry requires a failed or pre-launch-cancelled task and disposition")
+        require(attempt.get("failure_class") in {"RESULT_INVALID", "EXECUTION_FAILED", "EXECUTION_TIMEOUT"} or attempt["state"] == "CANCELLED",
+                "FALLBACK_NOT_ALLOWED", "Resource failures follow the approved fallback protocol")
+        chain = self.store.get(scope, "chain", task["current_chain_id"])
+        prior = [a for a in self.store.find(scope, "attempt") if a["task_id"] == task["task_id"] and a.get("began_at")]
+        require(len(prior) < min(task.get("max_attempts", chain["max_total_attempts"]), chain["max_total_attempts"]), "RETRY_EXHAUSTED", "Task retry budget exhausted")
+        require(sum(a["option_id"] == attempt["option_id"] for a in prior) < chain["max_attempts_per_candidate"], "RETRY_EXHAUSTED", "Candidate retry budget exhausted")
+        task.update(state="READY", retry_reason=p["reason"])
+        return self.save(scope, "task", task["task_id"], task)
+
     def task_complete(self, scope, p, caller):
         task = self.task(scope, p["task_id"])
         self.current(task, p)
@@ -584,7 +704,7 @@ class Controller:
         ready = self.store.event(scope, "oracle.ready", {"oracle_id": key, "author_attempt_id": author["attempt_id"]})
         executor = {"execution_handle_ref": canonical(author["handle"]), "requested_model": author["requested_model"],
                     "requested_effort": author["requested_effort"], "configuration_revision": author["configuration_revision"],
-                    "launch_plan_ref": author["plan_digest"], "harness_family": author["invocation"].get("harness_family")}
+                    "launch_plan_ref": author["plan_digest"], "harness_family": author.get("observed_harness_family")}
         result = self.store.put(scope, "oracle", key, {"oracle_id": key, "task_ids": [task["task_id"]],
             "effective_specs_digest": task["effective_specs_digest"], "profile_revision": self.project(scope)["spec_profile"]["profile_revision"],
             "author_attempt_id": author["attempt_id"], "executor": executor,
@@ -639,6 +759,8 @@ class Controller:
         require(bool(project.get("baseline_ref")), "RECOVERY_INCOMPLETE", "Confirmed baseline required")
         refs = {project["baseline_ref"]: "baseline"}
         tasks = self.store.find(scope, "task")
+        for snapshot in self.store.find(scope, "spec_snapshot"):
+            refs[snapshot["content_ref"]] = "spec"
         for task in tasks:
             for field in ("completion_review_ref", "verified_output_ref"):
                 if task.get(field):
@@ -684,10 +806,10 @@ class Controller:
             require(self.resources is not None, "RESOURCE_CONFIG_UNAVAILABLE", "No resource source")
             from .resources import inspect_schema, plan_migration
             if command == "resources.migrate_plan":
-                return plan_migration(self.resources.source, to=p.get("to", 1))
+                return plan_migration(p.get("source", self.resources.source), to=p.get("to", 1))
             if command == "resources.reload":
                 return self.refresh_resources()
-            return inspect_schema(self.resources.source)
+            return inspect_schema(p.get("source", self.resources.source))
         if command == "job.status":
             return self.store.get(scope, "job", p["job_id"])
         if command == "resources.diagnose":

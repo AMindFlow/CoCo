@@ -25,7 +25,7 @@ _FORMAT_VERSION = 1
 _PORTABLE_KINDS = frozenset({
     "project", "task", "approval", "decision", "oracle", "checkpoint", "candidate",
     "acceptance", "release", "remote_fact", "report", "verification_set", "evidence",
-    "baseline", "contract", "historical_attempt",
+    "baseline", "contract", "historical_attempt", "spec_snapshot",
 })
 _REMOTE_KINDS = {"release", "remote_fact"}
 _REMOTE_OPERATION_KINDS = {
