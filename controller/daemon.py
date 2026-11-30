@@ -94,6 +94,12 @@ class Daemon:
                 from .storage import backup_database
                 backup_id = digest([caller.identity, payload["request_id"]])
                 result = self.jobs.submit(command, payload, caller, lambda: backup_database(self.home, backup_id))
+            elif command == "recover.github":
+                require(caller.role == "operator" and not caller.delegated,
+                        "PERMISSION_REQUIRED", "GitHub-only recovery requires operator authority")
+                from .recovery_github import recover_from_github, validate_github_recovery
+                validate_github_recovery(payload)
+                result = self.jobs.submit(command, payload, caller, lambda: recover_from_github(self.home, payload, caller))
             elif command == "workspace.prepare":
                 self.core.authorize(caller, payload["scope_id"], command)
                 assert_authority(self.core.project(payload["scope_id"]))

@@ -72,6 +72,7 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 | `promotion.open` / `promotion.apply` | 创建晋升 PR 或执行受保护的晋升；candidate_id、当前 Candidate record revision；项目 Leader 或 operator |
 | `session.bind/yield`、`events.read/ack` | 显式 session/project；展示与业务消费游标分开 |
 | `checkpoint.create/list`、`recover.plan` | 固定对象与引用；未知旧 authority 保持只读恢复 |
+| `recover.github` | operator 的 authority scope、request_id、expected_absent=true、target_project_id、数字字符串 repository_id、target_branch；可选 pull_requests 编号与 release_tags，各至多 20 项 |
 
 普通写响应含 `accepted/result/events_cursor`；异步作业返回 `job_id`，以 `job.status` 查询。`resources.migrate_plan` 只读，`resources.migrate` 要求 operator、源摘要和显式请求，先保存意图，再备份/CAS/原子替换。未知结果先对账，不重放写入。
 
@@ -90,6 +91,8 @@ CLI 的 `branch.push` 与 MCP 的 `delivery_command` 调用同一异步作业。
 `pr.integrate`、`promotion.open` 和 `promotion.apply` 同样返回异步 `job_id`。不确定结果用对应的 `.reconcile` 命令核对远端，提交同一任务或 Candidate、原 `original_request_id` 和新的 `request_id`。仅 `promotion.open.reconcile` 同时需要当前 Candidate 的 `expected_revision`。
 
 `handoff.keygen` 在 authority scope 创建私有 AES key_file。`handoff.export` 使用项目 revision、destination 和 key_file；`handoff.import` 使用 authority scope、source、target_project_id、expected_absent 和 key_file。密钥独立传递；导入新命名空间，移除运行权利并保持只读。`recover.plan` 选择输入闭合的检查点；尚未接通跨设备写权接管。
+
+没有私有包时，`recover.github` 返回异步作业。它使用目标仓库的 Leader App 只读权限，记录指定分支、PR 和 Release 的已观察事实。新命名空间保持 `RECOVERY_READ_ONLY`；用 `recover.plan` 读取缺失的可信需求、Oracle、验收和 authority 证据。Release 资产摘要来自 GitHub 元数据，下载后的文件字节仍需核验。
 
 ## 验证和边界
 

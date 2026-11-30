@@ -191,6 +191,16 @@ def _check_scope(project_id):
         _fail("RECOVERY_SCOPE_INVALID", "Provide an explicit project namespace")
 
 
+def require_unused_namespace(store, project_id):
+    existing = store.db.execute(
+        "SELECT 1 FROM records WHERE scope=? UNION SELECT 1 FROM outbox WHERE scope=? "
+        "UNION SELECT 1 FROM events WHERE scope=? LIMIT 1",
+        (project_id, project_id, project_id),
+    ).fetchone()
+    if existing:
+        _fail("RECOVERY_NAMESPACE_EXISTS", "Use an unused target project namespace")
+
+
 def _reference(value):
     if isinstance(value, str):
         return value
@@ -571,13 +581,7 @@ def import_project(store, source, project_id, *, key):
         from .planned_handoff import validate_import_receipt
         validate_import_receipt(prepare, source_project, project_id)
     with _transaction(store.db, write=True):
-        existing = store.db.execute(
-            "SELECT 1 FROM records WHERE scope=? UNION SELECT 1 FROM outbox WHERE scope=? "
-            "UNION SELECT 1 FROM events WHERE scope=? LIMIT 1",
-            (project_id, project_id, project_id),
-        ).fetchone()
-        if existing:
-            _fail("RECOVERY_NAMESPACE_EXISTS", "Use an unused target project namespace")
+        require_unused_namespace(store, project_id)
         for ref, raw in objects.items():
             store.object_put(project_id, raw)
             store.object_get(project_id, ref)
@@ -832,12 +836,16 @@ def plan_recovery(store, project_id, *, remote_facts=(), remote_checkpoints=()):
             ]
         }
         blockers = [item for item in operations.values() if item["status"] not in {"CONFIRMED", "SUCCEEDED", "REJECTED"}]
+        github_only = handoff.get("mode") == "GITHUB_ONLY"
+        actions = ["VERIFY_OLD_WRITER_ISOLATION", "RECONCILE_REMOTE_FACTS", "BIND_CLEAN_WORKSPACE"]
+        if github_only:
+            actions.append("REESTABLISH_APPROVED_REQUIREMENTS_AND_ORACLE")
         return {
             "project_id": project_id, "selected_checkpoint": selected["checkpoint_id"] if selected else None,
             "keep_tasks": keep, "rebuild_tasks": list(rebuild), "rebuild_reasons": rebuild,
             "quarantined_attempts": sorted(quarantine), "missing_inputs": missing, "remote_facts": facts,
             "remote_operations": list(operations.values()), "remote_operations_to_reconcile": blockers,
             "required_reauth": ["RECONCILE_REMOTE_AUTHORITY", "BIND_LOCAL_WORKSPACE", "REBUILD_RESOURCE_OBSERVATIONS"],
-            "authority_status": "RECOVERY_READ_ONLY", "estimated_rework": len(rebuild),
-            "next_actions": ["VERIFY_OLD_WRITER_ISOLATION", "RECONCILE_REMOTE_FACTS", "BIND_CLEAN_WORKSPACE"],
+            "authority_status": "RECOVERY_READ_ONLY", "estimated_rework": None if github_only and not selected else len(rebuild),
+            "next_actions": actions,
         }

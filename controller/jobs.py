@@ -50,6 +50,9 @@ class Jobs:
                 return json.loads(old["response"])
             if scope != "authority" and command != "handoff.export":
                 assert_authority(self.core.project(scope))
+            if command == "recover.github":
+                from .recovery import require_unused_namespace
+                require_unused_namespace(store, payload["target_project_id"])
             job_id = str(uuid.uuid4())
             job = {"job_id": job_id, "command": command, "status": "RUNNING"}
             original_command = _RECONCILIATIONS.get(command)
