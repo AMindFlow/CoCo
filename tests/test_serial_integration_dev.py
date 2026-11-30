@@ -16,6 +16,7 @@ from adapters.github_auth import branch_protection_reader
 from controller import delivery
 from controller.core import Caller
 from controller.errors import DeliveryError
+from controller.github_flow import GitHubFlow
 from controller.release_flow import ReleaseFlow
 from controller.serial_integration import SerialIntegration
 from controller.storage import Store, canonical
@@ -196,6 +197,10 @@ class SerialTest(TestCase):
         self.assertEqual(self.store.get("p", "task", "dev")["state"], "DONE")
         self.assertEqual(self.remote.writes, [(1, self.head)])
         self.assertEqual(self.phase()["result"], result)
+        refresh = GitHubFlow(self.store, self.remote).execute("pr.refresh", {
+            "scope_id": "p", "task_id": "dev", "request_id": "refresh-integrated", "expected_revision": result["revision"],
+        }, self.caller)["result"]
+        self.assertEqual(refresh["integration"]["merge_commit"], self.merge)
 
     def test_same_repository_target_is_locked_across_projects_through_unknown(self):
         self.seed("other")

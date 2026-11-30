@@ -8,7 +8,7 @@ import unittest
 from controller import delivery
 from controller.errors import DeliveryError
 from controller.github_flow import GitHubFlow
-from controller.storage import Store, canonical
+from controller.storage import Store, canonical, digest
 
 
 B, D, T, M, N = (character * 40 for character in "bdace")
@@ -295,6 +295,18 @@ class GitHubFlowTests(unittest.TestCase):
         self.assertEqual(task["verified_git_commits"], [D])
         self.assertNotIn("verified_output_ref", task)
 
+    def test_external_merge_with_current_output_ci_and_review_is_observed_without_completing_task(self):
+        self.github.verified_review = True
+        self.open_pr("dev")
+        self.refresh("dev")
+        self.review("dev")
+        self.github.pulls[1].update(merged=True, merge_commit_sha=M, state="closed")
+        refreshed = self.refresh("dev")
+        self.assertTrue(refreshed["actual_merged"] and refreshed["included_in_phase"] and refreshed["output_matches_head"])
+        self.assertEqual((refreshed["ci"]["status"], refreshed["review"]["status"]), ("PASS", "PASS"))
+        self.assertNotIn("integration", refreshed)
+        self.assertEqual(self.store.get("project", "task", "dev")["state"], "OUTPUT_READY")
+
     def ready_for_candidate(self):
         self.github.verified_review = True
         self.github.by_commit[T][0] = run(T, "test")
@@ -302,7 +314,20 @@ class GitHubFlowTests(unittest.TestCase):
             self.open_pr(task)
             self.refresh(task)
             self.review(task)
-            self.github.pulls[number].update(merged=True, merge_commit_sha=merge_sha, state="closed")
+            pull = self.github.pulls[number]
+            pr = self.store.get("project", "github_pr", task)
+            tested = str(number) * 40
+            head, base = pull["head_sha"], pull["base_sha"]
+            policy = ["integration"]
+            relation = {"kind": "serial_integration", "base_sha": base, "target_sha": head,
+                        "tested_sha": tested, "evidence_ref": pull["url"]}
+            checks = delivery.check_ci(head, policy, [run(tested, "integration")], tested_sha=tested, sha_relationship=relation)
+            self.store.put("project", "github_pr", task, {**pr, "integration": {
+                "number": number, "repository_id": pull["repository_id"], "base_ref": pull["base_ref"],
+                "head_ref": pull["head_ref"], "base_sha": base, "head_sha": head, "tested_sha": tested,
+                "merge_commit": merge_sha, "checks_policy_digest": digest(policy), "checks": checks,
+            }}, pr["revision"])
+            pull.update(merged=True, merge_commit_sha=merge_sha, state="closed")
             self.refresh(task)
             self.assertEqual(self.store.get("project", "task", task)["state"], "DONE")
         self.github.workflow_files = {
@@ -343,8 +368,7 @@ class GitHubFlowTests(unittest.TestCase):
                     integrated=True, passed=True)
         current = self.store.get("project", "github_pr", "dev")
         stale = self.store.put("project", "github_pr", "dev", {
-            **current, "head_sha": N, "output_matches_head": False,
-            "ci": {**current["ci"], "target_sha": N}, "review": {**current["review"], "head_sha": N},
+            **current, "integration": {**current["integration"], "merge_commit": N},
         }, current["revision"])
         self.reject("CANDIDATE_PRS_INCOMPLETE", self.command, "candidate.freeze", report_id="report",
                     expected_revision=1)
