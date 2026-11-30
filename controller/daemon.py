@@ -17,7 +17,7 @@ from .core import Caller, Controller, ACTIVE
 from .errors import DeliveryError, require
 from .observability import correlation, identifier, operation_log, public_error, request_secrets
 from .planned_handoff import assert_authority
-from .runner import request_cancel, write_json
+from .runner import PROOF_LINUX_TREE_ENDED, PROOF_NOT_STARTED, request_cancel, write_json
 from .runner import __file__ as runner_file
 from .schemas import DEFAULT_CLI_WALL_SECONDS, execution_wall_limit
 from .storage import digest
@@ -393,8 +393,14 @@ class Daemon:
             if not (folder / "exit.json").exists():
                 return
         exit_info = json.loads((folder / "exit.json").read_text())
-        if exit_info.get("terminal_confirmed") is not True:
-            self.quarantine(scope, attempt, "Process group termination remains unconfirmed")
+        confirmed = exit_info.get("terminal_confirmed") is True
+        if sys.platform == "linux":
+            proof = exit_info.get("terminal_proof")
+            no_process = exit_info.get("failure_class") == "CANCELLED_BEFORE_START"
+            confirmed = (confirmed and exit_info.get("attempt_id") == attempt["attempt_id"]
+                         and (no_process or proof in {PROOF_LINUX_TREE_ENDED, PROOF_NOT_STARTED}))
+        if not confirmed:
+            self.quarantine(scope, attempt, "Process tree termination remains unconfirmed")
             return
         if exit_info["exit_code"] == 0 and not exit_info.get("failure_class") and attempt["state"] != "CANCEL_REQUESTED" and not attempt.get("cancel_requested"):
             manifest = {}

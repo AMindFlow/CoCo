@@ -83,6 +83,8 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 
 显式执行时限用 Task Brief 的 `budget.max_execution_wall_minutes` 或 `max_execution_wall_seconds`。受托 CLI Runner 在实际子进程启动后计时。当前 native 路径无法强制终止超时的宿主执行，Controller 会拒绝为带显式时限的任务预留或启动 native attempt。
 
+Linux 受托 CLI 需要本机 `/proc`、child subreaper 和 pidfd 支持。Runner 在 Harness 退出、取消或超时时终止该次执行的后代，待内核确认没有剩余子进程才释放名额。缺少整树终止回执的活动 attempt 进入 `SUSPECT` 并保留名额。
+
 `budget.max_attempts` 与顶层 `max_attempts` 表达同一任务修订的尝试上限。Controller 取任务上限与已批准回退链上限的较小值，供预留、重试和回退共同使用。
 
 操作摘要、错误和 Inbox 事件包含适用的 `project_id`、`task_id`、`operation_id`。Operator 或项目 Leader 可用 `metrics.read` 在显式作用域读取本次 daemon 运行的近期 IPC 耗时和结果，也可按任务或操作筛选。Runner 在记录输出前按行遮盖已知连接凭据、有名称的敏感值和 URL 鉴权信息，省略超长行并保留日志字节上限。
@@ -107,4 +109,4 @@ CLI 的 `branch.push` 与 MCP 的 `delivery_command` 调用同一异步作业。
 
 执行 `python -m pytest -q`。测试使用临时状态、合成资源、实际本机子进程、官方 MCP SDK 和合成 GitHub 响应；不调用付费模型或自动写真实 GitHub。远端 CI 结果需实际运行后确认。
 
-完整发布仍需保护规则、真实 CI/Review/集成探针、Candidate 与人工验收。当前测试通过不能替代这些退出条件。Runner 当前验证前台进程组，脱离进程组的后代监管仍未完成。Windows daemon、真实签名安装及跨设备实机恢复尚未验证。
+完整发布仍需保护规则、真实 CI/Review/集成探针、Candidate 与人工验收。macOS Runner 当前只验证前台进程组。Windows daemon、真实签名安装及跨设备实机恢复尚未验证。
