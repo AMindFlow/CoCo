@@ -262,3 +262,36 @@ def setup_github_apps(*, names, homepage, redirect_url, organization=None, app_s
         slug = slugs.get(role)
         plan["installation_url"] = f"https://github.com/apps/{slug}/installations/new" if slug else None
     return plans
+
+
+def branch_protection_reader(config_path, repository_id, *, transport=None):
+    """Bind optional private diagnostics to an independent Administration:read installation."""
+    path = Path(config_path)
+    if not path.exists():
+        return None
+    http = transport or _http
+    provider = InstallationTokenProvider(path, transport=http)
+    identity = provider.identities(repository_id, permissions_by_role={"integrate": {"administration": "read"}})["integrate"]
+
+    def read(endpoint, target, writer):
+        if identity["app_id"] == writer["app_id"]:
+            raise DeliveryError("GITHUB_PROTECTION_READER_REQUIRED", "Branch protection diagnostics require a separate App")
+        token = provider(identity["token_ref"])
+        try:
+            status, _, body = http("GET", "https://api.github.com" + endpoint, {
+                "Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": GITHUB_API_VERSION, "User-Agent": "CoCo",
+            }, None)
+        except OSError:
+            raise DeliveryError("GITHUB_PROTECTION_UNAVAILABLE", "Could not inspect current branch protection") from None
+        if status != 200:
+            raise DeliveryError("GITHUB_PROTECTION_UNAVAILABLE", "Could not inspect current branch protection", status=status)
+        try:
+            decoded = json.loads(body)
+        except (ValueError, UnicodeError):
+            raise DeliveryError("GITHUB_PROTECTION_UNAVAILABLE", "GitHub branch protection response is invalid") from None
+        if not isinstance(decoded, dict):
+            raise DeliveryError("GITHUB_PROTECTION_UNAVAILABLE", "GitHub branch protection response is invalid")
+        return decoded
+
+    return read
