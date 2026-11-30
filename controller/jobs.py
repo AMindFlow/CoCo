@@ -4,6 +4,7 @@ import json
 import uuid
 
 from .errors import require
+from .observability import correlation, public_error
 from .planned_handoff import assert_authority
 from .storage import canonical, digest
 
@@ -13,7 +14,7 @@ PHASE_INTEGRATION_COMMANDS = {"pr.integrate", "pr.integrate.reconcile"}
 _REMOTE_WRITE_IDENTITIES = {"branch.push": "task_id", "pr.integrate": "task_id",
                             "promotion.open": "candidate_id", "promotion.apply": "candidate_id"}
 _RECONCILIATIONS = {command + ".reconcile": command for command in _REMOTE_WRITE_IDENTITIES}
-_OBSERVATION_COMMANDS = {"doctor"} | _RECONCILIATIONS.keys()
+_OBSERVATION_COMMANDS = {"doctor", "release.smoke.observe"} | _RECONCILIATIONS.keys()
 
 
 class Jobs:
@@ -54,7 +55,8 @@ class Jobs:
                 from .recovery import require_unused_namespace
                 require_unused_namespace(store, payload["target_project_id"])
             job_id = str(uuid.uuid4())
-            job = {"job_id": job_id, "command": command, "status": "RUNNING"}
+            fields = correlation(scope, payload, record={"job_id": job_id}, store=store)
+            job = {"job_id": job_id, "command": command, "status": "RUNNING", **fields}
             original_command = _RECONCILIATIONS.get(command)
             if key := _REMOTE_WRITE_IDENTITIES.get(original_command or command):
                 job.update(caller_identity=caller.identity, request_id=request_id, **{key: payload[key]})
@@ -65,7 +67,7 @@ class Jobs:
                            original_request_id=payload["original_request_id"])
             store.put(scope, "job", job_id, job, None)
             store.db.execute("INSERT INTO outbox VALUES(?,?,?,?,?)", (job_id, scope, command, "PREPARED", canonical(payload)))
-            seq = store.event(scope, "job.prepared", {"job_id": job_id})
+            seq = store.event(scope, "job.prepared", {"job_id": job_id, **fields})
             response = {"accepted": True, "job_id": job_id, "events_cursor": seq}
             store.db.execute("INSERT INTO commands VALUES(?,?,?,?)", (caller.identity, request_id, fingerprint, canonical(response)))
             store.db.execute("COMMIT")
@@ -104,7 +106,7 @@ class Jobs:
             # A failed response to a mutating job can follow a successful filesystem
             # or remote side effect. Preserve uncertainty and reconcile, never replay.
             error = getattr(exc, "details", {})
-            status, value = "UNKNOWN", {"error": {"code": getattr(exc, "code", "JOB_OUTCOME_UNKNOWN"), "message": str(exc)}}
+            status, value = "UNKNOWN", {"error": public_error(exc, {}, default_code="JOB_OUTCOME_UNKNOWN")}
         store = self.core.store
         store.db.execute("BEGIN IMMEDIATE")
         try:
@@ -135,9 +137,12 @@ class Jobs:
     def finish(self, scope, job, status, value):
         store = self.core.store
         job_id = job["job_id"]
+        fields = correlation(scope, {}, record=job)
+        if "error" in value:
+            value = {**value, "error": {**value["error"], **fields}}
         job.pop("error", None)
         job.pop("result", None)
         store.put(scope, "job", job_id, {**job, "status": status, **value}, job["revision"])
         outbox_status = {"SUCCEEDED": "CONFIRMED", "FAILED": "REJECTED", "UNKNOWN": "UNKNOWN"}[status]
         store.db.execute("UPDATE outbox SET status=? WHERE id=?", (outbox_status, job_id))
-        store.event(scope, "job.completed", {"job_id": job_id, "status": status})
+        store.event(scope, "job.completed", {"job_id": job_id, "status": status, **fields})

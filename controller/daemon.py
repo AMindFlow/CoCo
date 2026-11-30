@@ -1,6 +1,7 @@
 """Single local authority and authenticated Unix-socket transport."""
 import argparse
 import asyncio
+from collections import deque
 import fcntl
 import json
 import os
@@ -9,10 +10,12 @@ import secrets
 import signal
 import subprocess
 import sys
+import time
 import uuid
 
 from .core import Caller, Controller, ACTIVE
 from .errors import DeliveryError, require
+from .observability import correlation, identifier, operation_log, public_error, request_secrets
 from .planned_handoff import assert_authority
 from .runner import request_cancel, write_json
 from .runner import __file__ as runner_file
@@ -47,6 +50,7 @@ class Daemon:
         self.core = Controller(home, resources)
         self.jobs = Jobs(self.core)
         self.children = set()
+        self.samples = deque(maxlen=1024)
 
     def caller(self, token):
         bindings = json.loads(self.credentials.read_text())
@@ -62,13 +66,47 @@ class Daemon:
         return Caller(entry["identity"], entry["role"], entry["project_id"], entry["task_id"], entry.get("delegated", False))
 
     async def handle(self, reader, writer):
+        began = time.monotonic()
+        fallback = str(uuid.uuid4())
+        token_context = None
+        observed_scope, task_override, command, payload = None, None, None, {}
+        failure_type = None
+
+        def fields(record=None):
+            return correlation(observed_scope, payload if observed_scope else {}, record=record,
+                               store=self.core.store, operation_id=fallback, task_override=task_override)
+
         try:
             line = await asyncio.wait_for(reader.readline(), timeout=10)
             require(len(line) <= MAX_FRAME, "INPUT_INVALID", "Request frame too large")
             request = json.loads(line)
-            caller = self.caller(request["token"])
+            token = request["token"]
+            if isinstance(token, str):
+                token_context = request_secrets.set((token.encode(),))
+            caller = self.caller(token)
             command, payload = request["command"], request["payload"]
-            if command == "doctor":
+            require(isinstance(command, str) and isinstance(payload, dict), "INPUT_INVALID",
+                    "A command and object payload are required")
+            scope = payload.get("scope_id")
+            if isinstance(scope, str) and (caller.role == "operator" or caller.project_id == scope):
+                observed_scope = scope
+                if caller.delegated:
+                    task_override = caller.task_id
+            if command == "metrics.read":
+                require(isinstance(scope, str) and bool(scope.strip()), "INPUT_INVALID", "Explicit scope_id is required")
+                self.core.authorize(caller, scope, command)
+                require(not payload.keys() - {"scope_id", "task_id", "operation_id", "limit"}, "INPUT_INVALID",
+                        "Unexpected metrics filter")
+                task, operation = payload.get("task_id"), payload.get("operation_id")
+                limit = payload.get("limit", 100)
+                require(type(limit) is int and 0 < limit <= self.samples.maxlen
+                        and all(value is None or identifier(value) for value in (task, operation)),
+                        "INPUT_INVALID", "Use an explicit task or operation identifier and a valid sample limit")
+                samples = [sample for sample in self.samples if sample["project_id"] == scope
+                           and (task is None or sample["task_id"] == task)
+                           and (operation is None or sample["operation_id"] == operation)]
+                result = {"scope_id": scope, "samples": samples[-limit:]}
+            elif command == "doctor":
                 from .doctor import run_doctor
                 require(isinstance(payload, dict) and not payload.keys() - {"scope_id", "request_id", "verify_github"},
                         "INPUT_INVALID", "Unexpected doctor input")
@@ -143,6 +181,9 @@ class Daemon:
                 result = self.jobs.submit(command, payload, caller, lambda: run_github(self.home, command, payload, caller))
             elif command in {"pr.open", "pr.refresh", "review.request", "artifacts.fetch", "report.submit", "report.validate", "candidate.freeze"} | RELEASE_COMMANDS:
                 from .github_runtime import run_github
+                if command == "release.smoke.observe":
+                    from .release_flow import validate_release_payload
+                    validate_release_payload(command, payload)
                 self.core.authorize(caller, payload["scope_id"], command)
                 if command not in {"report.validate", "release.status"}:
                     assert_authority(self.core.project(payload["scope_id"]))
@@ -194,14 +235,32 @@ class Daemon:
                 result = await self.start(payload, caller)
             else:
                 result = self.core.execute(command, payload, caller)
+            record = result.get("result", result) if isinstance(result, dict) else None
+            binding = fields(record)
             response = {"ok": True, "data": result}
         except (DeliveryError, ValueError, KeyError, TypeError, TimeoutError) as exc:
-            response = {"ok": False, "error": {"code": getattr(exc, "code", "INPUT_INVALID"), "message": str(exc)}}
-        except Exception:
-            # Internal faults must remain visible, not be translated into success.
-            import traceback
-            traceback.print_exc()
-            response = {"ok": False, "error": {"code": "INTERNAL_ERROR", "message": "Controller fault; inspect daemon log"}}
+            binding = fields(getattr(exc, "details", None))
+            response = {"ok": False, "error": public_error(exc, binding)}
+        except Exception as exc:
+            binding = fields()
+            failure_type = type(exc).__name__
+            response = {"ok": False, "error": {"code": "INTERNAL_ERROR", "message": "Controller fault; inspect daemon log",
+                                               **binding}}
+        finally:
+            command_label = identifier(command) if observed_scope else None
+            if token_context is not None:
+                request_secrets.reset(token_context)
+        if command not in ("daemon.health", "metrics.read"):
+            summary = {"command": command_label,
+                       "status": "SUCCEEDED" if response["ok"] else "FAILED",
+                       "duration_ms": round((time.monotonic() - began) * 1000, 3)}
+            if not response["ok"]:
+                summary["error_code"] = response["error"]["code"]
+            if failure_type:
+                summary["failure_type"] = failure_type
+            if binding["project_id"] is not None:
+                self.samples.append({**binding, **summary})
+            operation_log("ipc.operation", binding, **summary)
         writer.write(json.dumps(response).encode() + b"\n")
         await writer.drain()
         writer.close()
@@ -278,7 +337,7 @@ class Daemon:
                 except (ValueError, OSError, KeyError, TypeError) as exc:
                     if getattr(exc, "code", None) == "STATE_CONFLICT":
                         continue
-                    self.quarantine(scope, self.core.attempt(scope, attempt["attempt_id"]), str(exc))
+                    self.quarantine(scope, self.core.attempt(scope, attempt["attempt_id"]), public_error(exc, {})["message"])
             try:
                 await asyncio.wait_for(changed.wait(), timeout=0.2)
             except TimeoutError:
@@ -291,7 +350,8 @@ class Daemon:
         try:
             attempt.update(state="SUSPECT", reconciliation_error=reason)
             self.core.store.put(scope, "attempt", attempt["attempt_id"], attempt, attempt["revision"])
-            self.core.store.event(scope, "attempt.suspect", {"attempt_id": attempt["attempt_id"], "reason": reason})
+            binding = correlation(scope, {}, record=attempt)
+            self.core.store.event(scope, "attempt.suspect", {"attempt_id": attempt["attempt_id"], "reason": reason, **binding})
             self.core.store.db.execute("COMMIT")
         except BaseException:
             self.core.store.db.execute("ROLLBACK")

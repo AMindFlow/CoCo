@@ -9,6 +9,7 @@ import uuid
 
 from .errors import DeliveryError, require
 from .jobs import BRANCH_COMMANDS, PHASE_INTEGRATION_COMMANDS
+from .observability import correlation, identifier
 from .storage import Store, canonical, digest
 from .specs import validate_profile, validate_oracle
 from .schemas import DEFAULT_CLI_WALL_SECONDS, RESULT, execution_wall_limit, validate_task
@@ -191,7 +192,8 @@ class Controller:
                 result = self.task_submit_result(scope, payload, caller, resolved_outputs=resolved_outputs, output_error=output_error)
             else:
                 result = self.handlers[command](scope, payload, caller)
-            seq = self.store.event(scope, command, {"request_id": request, "caller": caller.identity})
+            fields = correlation(scope, payload, record=result, store=self.store)
+            seq = self.store.event(scope, command, {"request_id": identifier(request), "caller": identifier(caller.identity), **fields})
             response = {"accepted": True, "result": result, "events_cursor": seq}
             db.execute("INSERT INTO commands VALUES(?,?,?,?)", (caller.identity, request, fingerprint, canonical(response)))
             db.execute("COMMIT")

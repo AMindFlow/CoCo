@@ -81,7 +81,9 @@ def main():
                 result = asyncio.run(request(command, payload, home=args.home))
         print(json.dumps(result, ensure_ascii=False, indent=2))
     except (DeliveryError, OSError, ValueError) as exc:
-        print(json.dumps({"error": {"code": getattr(exc, "code", "IO_ERROR"), "message": str(exc)}}, ensure_ascii=False), file=sys.stderr)
+        fields = getattr(exc, "details", {})
+        error = {"code": getattr(exc, "code", "IO_ERROR"), "message": str(exc), **fields}
+        print(json.dumps({"error": error}, ensure_ascii=False), file=sys.stderr)
         raise SystemExit(1)
 
 
