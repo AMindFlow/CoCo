@@ -46,6 +46,8 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 
 也可写点号命令，如 `project.register`。JSON 文件适合复杂 Task Brief，避免 shell 引号转义。写命令使用显式 `scope_id` 和唯一 `request_id`；同身份、同请求、同内容重试返回原响应，不重复执行；同 ID 不同内容拒绝。
 
+`authority` 保留给 Controller 的全局操作，不能用于新项目注册。旧版本已登记的同名项目记录保留，同一历史成功请求的重放仍返回原回执。
+
 | 命令 | 预期版本与关键输入 |
 | --- | --- |
 | `project.register` | operator；`expected_absent=true`、稳定 scope_id、repository_id、name、workspace、target_branch |

@@ -290,6 +290,7 @@ class Controller:
         return {"token": token, "project_id": scope, "role": p["role"], "permission_mode": "identity"}
 
     def project_register(self, scope, p, caller):
+        require(scope != "authority", "INPUT_INVALID", "Scope ID 'authority' is reserved for the Controller authority")
         require(caller.role == "operator" and p.get("expected_absent") is True, "PERMISSION_REQUIRED", "Operator and expected_absent required")
         for key in ("repository_id", "name", "target_branch", "workspace"):
             require(isinstance(p.get(key), str) and bool(p[key]), "INPUT_INVALID", f"{key} required")
