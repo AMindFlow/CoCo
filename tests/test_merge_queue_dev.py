@@ -118,7 +118,7 @@ class MergeQueueTests(TestCase):
         self.flow = MergeQueueFlow(self.store, self.remote)
         current = self.store.get("p", "project", "p")
         current["policy"]["github"]["merge_queue"] = {
-            purpose: {"gate": f"CoCo {purpose} gate", "workflow_id": 51, "workflow_path": WORKFLOW, "workflow_blob": "d" * 40, "producer_job": "checkout-evidence"}
+            purpose: {"gate": f"CoCo {purpose} gate", "workflow_id": 51, "workflow_path": WORKFLOW, "workflow_blob": "d" * 40, "producer_job": "checkout-evidence", "untrusted_step": "Install dependencies"}
             for purpose in ("phase", "promotion")}
         self.store.put("p", "project", "p", current, current["revision"])
 

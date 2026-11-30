@@ -58,13 +58,14 @@ def _queue_policy(project, mode):
     github = project.get("policy", {}).get("github", {})
     configured = github.get("merge_queue")
     settings = configured.get(mode) if isinstance(configured, dict) else None
-    require(isinstance(settings, dict) and settings.keys() == {"gate", "workflow_id", "workflow_path", "workflow_blob", "producer_job"}
+    require(isinstance(settings, dict) and settings.keys() == {"gate", "workflow_id", "workflow_path", "workflow_blob", "producer_job", "untrusted_step"}
             and isinstance(settings["gate"], str) and settings["gate"].strip()
             and type(settings["workflow_id"]) is int and settings["workflow_id"] > 0
             and isinstance(settings["workflow_path"], str)
             and re.fullmatch(r"\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml", settings["workflow_path"])
             and _sha(settings["workflow_blob"])
-            and isinstance(settings["producer_job"], str) and settings["producer_job"].strip(),
+            and isinstance(settings["producer_job"], str) and settings["producer_job"].strip()
+            and isinstance(settings["untrusted_step"], str) and settings["untrusted_step"].strip(),
             "GITHUB_QUEUE_POLICY_REQUIRED", "Configure the protected gate and approved merge group workflow blob")
     return settings
 

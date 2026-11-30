@@ -7,8 +7,12 @@ from controller.storage import canonical
 
 
 B, H, T, BLOB = (key * 40 for key in "bacd")
-WORKFLOW = {"workflow_id": 44, "workflow_path": ".github/workflows/tests.yml", "workflow_blob": BLOB, "producer_job": "checkout-evidence"}
+WORKFLOW = {"workflow_id": 44, "workflow_path": ".github/workflows/tests.yml", "workflow_blob": BLOB, "producer_job": "checkout-evidence", "untrusted_step": "Install dependencies"}
 EVIDENCE = {"workflow_run_id": 55, "run_attempt": 2, "artifact_id": 66}
+
+
+def entry(checkout, artifact_id):
+    return {"checked_out_sha": checkout, "artifact_id": artifact_id, "artifact_digest": "sha256:" + "a" * 64}
 
 
 class Actions:
@@ -18,11 +22,14 @@ class Actions:
     def __init__(self):
         self.workflow_reads = []
         self.workflow_versions = {B: BLOB, H: BLOB, T: BLOB}
-        self.report = {"schema_version": 1, "workflow_run_id": 55, "run_attempt": 2, "producer_check_run_id": 102, "jobs": {"100": T, "101": T}}
+        self.report = {"schema_version": 2, "workflow_run_id": 55, "run_attempt": 2, "producer_check_run_id": 102,
+                       "jobs": {"100": entry(T, 170), "101": entry(T, 171)}}
         self.created = "2026-11-30T08:01:00Z"
         self.artifact_name = "coco-checkout-2-102"
         self.producer_conclusion = "success"
         self.sources_completed = "2026-11-30T08:00:45Z"
+        self.fragment_created = "2026-11-30T08:00:15Z"
+        self.fragment_mismatch = False
 
     def workflow_attempt(self, role, workflow_run_id, run_attempt):
         return {"id": 55, "run_attempt": 2, "status": "completed", "workflow_id": 44,
@@ -35,16 +42,24 @@ class Actions:
         return self.workflow_versions[commit]
 
     def artifact_metadata(self, role, artifact_id):
-        return {"id": 66, "name": self.artifact_name, "expired": False, "created_at": self.created, "workflow_run": {
-            "id": 55, "repository_id": 77, "head_repository_id": 77, "head_sha": H}}
+        parent = artifact_id == 66
+        name = self.artifact_name if parent else f"coco-job-checkout-2-{artifact_id - 70}"
+        return {"id": artifact_id, "name": name, "expired": False, "digest": "sha256:" + "a" * 64,
+                "created_at": self.created if parent else self.fragment_created, "workflow_run": {
+                    "id": 55, "repository_id": 77, "head_repository_id": 77, "head_sha": H}}
 
     def artifact_files(self, role, artifact_id, *, source_commit, workflow_run_id):
-        assert (artifact_id, source_commit, workflow_run_id) == (66, H, 55)
-        return {"coco-checkout.json": canonical(self.report).encode()}
+        assert (source_commit, workflow_run_id) == (H, 55)
+        if artifact_id == 66:
+            return {"coco-checkout.json": canonical(self.report).encode()}
+        check = artifact_id - 70
+        checkout = H if self.fragment_mismatch else self.report["jobs"][str(check)]["checked_out_sha"]
+        return {"checkout.json": canonical({"check_run_id": check, "checked_out_sha": checkout}).encode()}
 
     def workflow_attempt_jobs(self, role, workflow_run_id, run_attempt):
         sources = [{"id": 10 + index, "run_id": 55, "head_sha": H, "status": "completed", "name": name,
-                    "completed_at": self.sources_completed,
+                    "completed_at": self.sources_completed, "started_at": "2026-11-30T08:00:03Z",
+                    "steps": [{"name": "Install dependencies", "started_at": "2026-11-30T08:00:20Z", "conclusion": "success"}],
                     "check_run_url": f"https://api.github.com/repos/actual/work/check-runs/{100 + index}"}
                    for index, name in enumerate(("Linux", "macOS"))]
         return [*sources, {"id": 12, "run_id": 55, "head_sha": H, "status": "completed", "name": "checkout-evidence",
@@ -76,13 +91,13 @@ class CheckoutTests(TestCase):
     def test_green_matrix_requires_evidence_of_each_required_checks_own_checkout(self):
         with self.assertRaisesRegex(delivery.DeliveryError, "Collect checkout evidence"):
             evaluate_checkout(self.required, self.checks, None, self.binding)
-        for jobs in ({"100": T}, {"100": T, "101": H}):
+        for jobs in ({"100": entry(T, 170)}, {"100": entry(T, 170), "101": entry(H, 171)}):
             with self.subTest(jobs=jobs):
                 self.github.report["jobs"] = jobs
                 proof = observe_checkout(self.github, "develop", self.binding, EVIDENCE)
                 with self.assertRaisesRegex(delivery.DeliveryError, "Every required check"):
                     evaluate_checkout(self.required, self.checks, proof, self.binding)
-        self.github.report["jobs"] = {"100": T, "101": T}
+        self.github.report["jobs"] = {"100": entry(T, 170), "101": entry(T, 171)}
         proof = observe_checkout(self.github, "develop", self.binding, EVIDENCE)
         with self.assertRaisesRegex(delivery.DeliveryError, "Every required check"):
             evaluate_checkout(self.required, [*self.checks, registered("macOS", 205)], proof, self.binding)
@@ -117,3 +132,18 @@ class CheckoutTests(TestCase):
         with self.assertRaises(delivery.DeliveryError) as captured:
             evaluate_checkout(self.required, [failed, self.checks[1]], proof, self.binding)
         self.assertEqual(captured.exception.code, "CI_CHECKS_NOT_PASSED")
+
+    def test_later_same_name_fragment_and_different_archived_checkout_do_not_count(self):
+        for created in ("2026-11-30T08:00:20Z", "2026-11-30T08:00:39Z"):
+            with self.subTest(created=created):
+                self.github.fragment_created = created
+                with self.assertRaisesRegex(delivery.DeliveryError, "before this job executes project code"):
+                    observe_checkout(self.github, "develop", self.binding, EVIDENCE)
+        self.github.fragment_created = "2026-11-30T08:00:15Z"
+        self.github.report["jobs"]["100"]["artifact_digest"] = "sha256:" + "b" * 64
+        with self.assertRaisesRegex(delivery.DeliveryError, "fragment digest differs"):
+            observe_checkout(self.github, "develop", self.binding, EVIDENCE)
+        self.github.report["jobs"]["100"] = entry(T, 170)
+        self.github.fragment_mismatch = True
+        with self.assertRaisesRegex(delivery.DeliveryError, "fragment contents differ"):
+            observe_checkout(self.github, "develop", self.binding, EVIDENCE)

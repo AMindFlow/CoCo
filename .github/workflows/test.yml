@@ -45,7 +45,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m pip install -r requirements.lock
+      - name: Install workflow dependencies
+        run: python -m pip install -r requirements.lock
       - run: python -m pip install --no-deps -e .
       - run: python -m pytest -q
       - run: python -m pip wheel --no-deps --wheel-dir dist .
@@ -55,6 +56,8 @@ jobs:
     if: ${{ always() && !cancelled() }}
     needs: behavior
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
     steps:
       - name: Read checkout records
         uses: actions/download-artifact@v4
@@ -65,15 +68,36 @@ jobs:
         shell: bash
         env:
           CHECK_RUN_ID: ${{ job.check_run_id }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           python3 - <<'PYTHON'
           import json
           import os
           from pathlib import Path
           import re
+          from urllib.request import Request, urlopen
 
           root = Path(os.environ["RUNNER_TEMP"])
           attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
+          run_id = int(os.environ["GITHUB_RUN_ID"])
+          api = os.environ["GITHUB_API_URL"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          headers = {"Accept": "application/vnd.github+json", "Authorization": "Bearer " + os.environ["GH_TOKEN"]}
+          artifacts = {}
+          page = 1
+          while True:
+              url = f"{api}/repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100&page={page}"
+              with urlopen(Request(url, headers=headers), timeout=15) as response:
+                  listed = json.load(response)["artifacts"]
+              for item in listed:
+                  name = item["name"]
+                  if name.startswith(f"coco-job-checkout-{attempt}-"):
+                      if name in artifacts:
+                          raise ValueError("Ambiguous checkout artifact name")
+                      artifacts[name] = {"artifact_id": item["id"], "artifact_digest": item["digest"]}
+              if len(listed) < 100:
+                  break
+              page += 1
           jobs = {}
           for path in (root / "checkout-records").glob("*/checkout.json"):
               row = json.loads(path.read_text())
@@ -82,11 +106,11 @@ jobs:
                       or path.parent.name != f"coco-job-checkout-{attempt}-{check}"
                       or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", checkout)):
                   raise ValueError("Invalid checkout record")
-              jobs[str(check)] = checkout
+              jobs[str(check)] = {"checked_out_sha": checkout, **artifacts[path.parent.name]}
           if not jobs:
               raise ValueError("No job recorded a checkout")
           (root / "coco-checkout.json").write_text(json.dumps({
-              "schema_version": 1, "workflow_run_id": int(os.environ["GITHUB_RUN_ID"]),
+              "schema_version": 2, "workflow_run_id": run_id,
               "run_attempt": attempt, "producer_check_run_id": int(os.environ["CHECK_RUN_ID"]), "jobs": jobs,
           }))
           PYTHON
