@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 from contextlib import asynccontextmanager
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -129,6 +130,35 @@ def issue_leader_credential(daemon, project):
         role="leader",
         identity=f"{project}-leader",
     )["result"]["token"]
+
+
+def test_cli_rejects_string_baseline_without_persisting_confirmation(local_delivery):
+    daemon = local_delivery
+    register_project(daemon, "alpha")
+    draft = daemon.cli("project.status", scope_id="alpha")
+    payload = {
+        "scope_id": "alpha",
+        "request_id": "confirm-baseline",
+        "expected_revision": 0,
+        "baseline": "REQ-1",
+        "raw_message": "Approve the fixture baseline.",
+        "actor_id": "fixture-user",
+    }
+
+    rejected = daemon.cli_process("baseline.confirm", payload)
+    assert rejected.returncode != 0
+    assert json.loads(rejected.stderr)["error"]["code"] == "INPUT_INVALID"
+    assert daemon.cli("project.status", scope_id="alpha") == draft
+    for content in (json.dumps(payload["baseline"]), payload["raw_message"]):
+        reference = sha256(content.encode()).hexdigest()
+        lookup = daemon.cli_process("object.get", {"scope_id": "alpha", "object_ref": reference})
+        assert lookup.returncode != 0
+        assert json.loads(lookup.stderr)["error"]["code"] == "RECOVERY_INCOMPLETE"
+
+    confirmed = daemon.cli("baseline.confirm", **(payload | {"baseline": {"requirements": ["REQ-1"]}}))
+    assert confirmed["accepted"] is True
+    assert confirmed["result"]["state"] == "BASELINED"
+    assert confirmed["result"]["baseline_revision"] == 1
 
 
 def test_mcp_tool_calls_require_a_credential_and_honor_its_project_scope(local_delivery):
