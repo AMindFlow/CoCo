@@ -14,7 +14,7 @@ from .storage import Store, canonical, digest
 from .specs import validate_profile, validate_oracle
 from .schemas import DEFAULT_CLI_WALL_SECONDS, RESULT, execution_wall_limit, task_attempt_limit, validate_task
 from . import changes
-from .planned_handoff import assert_authority
+from .planned_handoff import assert_authority, authority_identity
 
 ACTIVE = {"RESERVED", "STARTING", "RUNNING", "WAITING_INPUT", "CANCEL_REQUESTED", "SUSPECT", "LOST"}
 RESOURCE_FAILURES = {"RESOURCE_AUTH", "RESOURCE_UNSUPPORTED", "RESOURCE_TRANSIENT", "START_NOT_CREATED"}
@@ -520,6 +520,9 @@ class Controller:
             info["available_for_admission"] = max(0, info["maxConcurrent"] - sum(counts[k] for k in ("reserved", "confirmed_active", "unknown_active")))
         return result
 
+    def _capacity_scope(self):
+        return {"capacity_scope": "controller_local", **authority_identity(self.store, register=False)}
+
     def subagent_plan_chain(self, scope, p, caller):
         task = self.task(scope, p["task_id"])
         require(p.get("expected_revision") == task["task_revision"], "STATE_CONFLICT", "Task input revision changed")
@@ -1020,7 +1023,7 @@ class Controller:
             require((not caller.delegated and caller.role in {"operator", "leader"}) or caller.task_id == attempt["task_id"], "PERMISSION_REQUIRED", "Attempt is outside connection scope")
             return attempt
         if command == "resources.candidates":
-            return self.candidates(p["role"], p["config_groups"])
+            return self.candidates(p["role"], p["config_groups"]) | self._capacity_scope()
         if command in {"resources.inspect_schema", "resources.validate", "resources.migrate_plan", "resources.reload"}:
             require(caller.role == "operator" and scope == "authority", "PERMISSION_REQUIRED", "Resource administration requires operator authority")
             require(self.resources is not None, "RESOURCE_CONFIG_UNAVAILABLE", "No resource source")
@@ -1042,7 +1045,8 @@ class Controller:
         if command == "resources.diagnose":
             require(caller.role == "operator", "PERMISSION_REQUIRED", "Diagnostics require operator")
             require(self.resources is not None, "RESOURCE_CONFIG_UNAVAILABLE", "No resource source")
-            return self.resources.diagnose(p["role"], p["config_groups"], snapshot_status=self.resource_status)
+            result = self.resources.diagnose(p["role"], p["config_groups"], snapshot_status=self.resource_status)
+            return result | self._capacity_scope()
         if command == "events.read":
             limit = p.get("limit", 100)
             require(type(limit) is int and 0 < limit <= 500, "INPUT_INVALID", "limit must be 1..500")
