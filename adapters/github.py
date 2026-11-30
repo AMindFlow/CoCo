@@ -15,7 +15,7 @@ ROLE_PERMISSIONS = {
     "leader": {"contents": "write", "issues": "write", "pull_requests": "write"},
     "test": {"contents": "write", "pull_requests": "write"},
     "develop": {"contents": "write", "pull_requests": "write"},
-    "integrate": {"contents": "write", "workflows": "write", "pull_requests": "write"},
+    "integrate": {"contents": "write", "workflows": "write", "pull_requests": "write", "actions": "write"},
 }
 GITHUB_API_VERSION = "2026-03-10"
 
