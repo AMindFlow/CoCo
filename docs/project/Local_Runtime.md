@@ -132,6 +132,8 @@ MCP 经 `delivery_command` 提交相同命令和参数。单独的 Test、Develo
 
 `handoff.keygen` 在 authority scope 创建私有 AES key_file。`handoff.export` 使用项目 revision、destination 和 key_file；`handoff.import` 使用 authority scope、source、target_project_id、expected_absent 和 key_file。密钥独立传递；导入新命名空间，移除运行权利并保持只读。`recover.plan` 选择输入闭合的检查点；尚未接通跨设备写权接管。
 
+检查点通过 `rules_snapshot_ref` 保留已采用结果对应的冻结规则，包括公共及角色规则原文、适用的 `AGENTS.md` 路径和内容，以及已记录的 Git 提交。规则快照随私有包传递，原执行工作区留在源端。缺少可验证规则的历史任务及其依赖者进入重做计划。目标端接管时，保留的任务继续引用原规则快照。
+
 没有私有包时，`recover.github` 返回异步作业。它使用目标仓库的 Leader App 只读权限，记录指定分支、PR 和 Release 的已观察事实。新命名空间保持 `RECOVERY_READ_ONLY`；用 `recover.plan` 读取缺失的可信需求、Oracle、验收和 authority 证据。Release 资产摘要来自 GitHub 元数据，下载后的文件字节仍需核验。
 
 ## 验证和边界

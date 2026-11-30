@@ -7,6 +7,7 @@ from unittest.mock import patch
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from controller import recovery
+from controller.context import rules_snapshot_binding
 from controller.errors import DeliveryError
 from controller.storage import Store, canonical
 
@@ -34,6 +35,16 @@ def checkpoint(store, checkpoint_id, *, baseline, **fields):
         **fields,
     }
     store.put(SOURCE, "checkpoint", checkpoint_id, value, None)
+
+
+def with_rules(store, scope, task):
+    task = {"role": "test", "task_revision": 1, "brief_digest": "fixture-brief", "effective_specs_digest": "fixture-spec",
+            "spec_workflow_profile": {"revision": "fixture-profile"}, **task}
+    rules = {"schema_version": 1, **rules_snapshot_binding(task), "instruction_source_commit": None,
+             "role_rules": [{"source": "common.md", "content": "/opt/project-kit/guide.md\n"},
+                            {"source": f"roles/{task['role']}.md", "content": "Review the task requirements."}],
+             "applicable_instructions": []}
+    return {**task, "rules_snapshot_ref": store.object_put(scope, canonical(rules))}
 
 
 class RecoveryTests(unittest.TestCase):
@@ -138,10 +149,10 @@ class RecoveryTests(unittest.TestCase):
     def test_newer_incomplete_checkpoint_falls_back_and_keeps_independent_work(self):
         review = self.old.object_put(SOURCE, b"verified check result")
         output = self.old.object_put(SOURCE, b"verified work product")
-        task = lambda key, deps, evidence=review: {
+        task = lambda key, deps, evidence=review: with_rules(self.old, SOURCE, {
             "task_id": key, "dependencies": deps, "state": "DONE", "task_revision": 1,
             "completion_review_ref": evidence, "required_object_refs": [output], "baseline_ref": self.baseline,
-        }
+        })
         lost = "0" * 64
         frontier = [task("design", []), task("independent", []), task("unfinished", [], evidence=lost),
                     task("dependent", ["unfinished"])]
@@ -194,7 +205,8 @@ class RecoveryTests(unittest.TestCase):
             "outputs": [{"kind": "object", "ref": missing}], "self_checks": ["fixture satisfied"],
         }))
         frontier = [
-            {"task_id": key, "state": "DONE", "completion_review_ref": review, "baseline_ref": self.baseline, **refs}
+            with_rules(self.old, SOURCE, {"task_id": key, "state": "DONE", "completion_review_ref": review,
+                                          "baseline_ref": self.baseline, **refs})
             for key, refs in (
                 ("complete", {"verified_output_ref": ready_manifest}),
                 ("missing-output", {"verified_output_ref": incomplete_manifest}),
@@ -207,6 +219,8 @@ class RecoveryTests(unittest.TestCase):
         recovery.export_project(self.old, SOURCE, self.file, key=KEY)
         recovery.import_project(self.new, self.file, TARGET, key=KEY)
         self.assertEqual(self.new.object_get(TARGET, output), b"reviewed actual output")
+        rules = self.new.object_get(TARGET, frontier[0]["rules_snapshot_ref"])
+        self.assertEqual(json.loads(rules)["role_rules"][0]["content"], "/opt/project-kit/guide.md\n")
         plan = recovery.plan_recovery(self.new, TARGET)
         self.assertEqual(plan["selected_checkpoint"], "closed")
         self.assertEqual(plan["keep_tasks"], ["complete"])
@@ -226,11 +240,11 @@ class RecoveryTests(unittest.TestCase):
             ("kept-old", old, []), ("missing-old", missing, []),
             ("dependent", self.baseline, ["missing-old"]), ("kept-new", self.baseline, []),
         ):
-            task = {
+            task = with_rules(self.old, SOURCE, {
                 "task_id": key, "task_revision": 3, "brief_digest": key, "state": "DONE",
                 "baseline_ref": baseline, "dependencies": deps, "completion_review_ref": review,
                 "required_object_refs": [output],
-            }
+            })
             self.old.put(SOURCE, "task", key, task, None)
             frontier.append(task)
         checkpoint(self.old, "frontier", baseline=self.baseline, task_frontier=frontier)

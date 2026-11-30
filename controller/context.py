@@ -1,4 +1,5 @@
 """Bounded task input packages with one shared rule set and one role."""
+from hashlib import sha256
 from importlib.resources import files
 import json
 from os.path import lexists
@@ -8,10 +9,13 @@ from .errors import require
 from .git_inputs import MarkdownTree
 from .specs import resolve_instruction_refs
 from .storage import canonical
-from .workspaces import _git, _git_value, _repo
+from .workspaces import _COMMIT, _git, _git_value, _repo
 
 
 PLACEHOLDER = "@COCO_CONTEXT@"
+RULES_SNAPSHOT_KIND = "rules_snapshot"
+_RULES_BINDING_FIELDS = {"task_id", "task_revision", "task_brief_digest", "effective_specs_digest",
+                         "spec_profile_revision", "role"}
 _BRIEF_FIELDS = ("inputs", "requirements", "contracts", "architecture", "protected_inputs", "acceptance_criteria",
                  "target_branch", "issue_ref", "spec_entry_refs", "completion_policy", "outputs", "budget",
                  "resource_policy", "required_capabilities",
@@ -69,7 +73,8 @@ def task_context(store, project, task, attempt):
              for name in ("common.md", "roles/" + role + ".md")]
     snapshot = store.get(project["project_id"], "spec_snapshot", task["effective_specs_digest"])
     inputs = {"effective_specs_digest": task["effective_specs_digest"], "spec_object_ref": snapshot["content_ref"],
-              "baseline_ref": task["baseline_ref"], "spec_profile_revision": task["spec_workflow_profile"]["revision"]}
+              "baseline_ref": task["baseline_ref"], "spec_profile_revision": task["spec_workflow_profile"]["revision"],
+              "instruction_source_commit": None}
     source = _task_instruction_tree(store, project, task, snapshot)
     instructions = []
     if source is not None:
@@ -96,6 +101,82 @@ def task_context(store, project, task, attempt):
     require(len(canonical(context).encode("utf-8")) <= budget, "CONTEXT_BUDGET_EXCEEDED",
             "Required task inputs exceed the configured context budget; narrow the task or explicitly revise its budget")
     return context
+
+
+def rules_snapshot_binding(task):
+    profile = task.get("spec_workflow_profile")
+    return {"task_id": task["task_id"], "task_revision": task.get("task_revision"),
+            "task_brief_digest": task.get("brief_digest"), "effective_specs_digest": task.get("effective_specs_digest"),
+            "spec_profile_revision": profile.get("revision") if isinstance(profile, dict) else None, "role": task.get("role")}
+
+
+def rules_snapshot_metadata(value):
+    """Validate rules evidence and return the metadata covered by device portability checks."""
+    fields = _RULES_BINDING_FIELDS | {"schema_version", "instruction_source_commit", "role_rules", "applicable_instructions"}
+    if (not isinstance(value, dict) or value.keys() != fields or type(value["schema_version"]) is not int
+            or value["schema_version"] != 1 or type(value["task_revision"]) is not int or value["task_revision"] < 1
+            or not all(isinstance(value[key], str) and value[key] for key in _RULES_BINDING_FIELDS - {"task_revision"})):
+        return None
+    role_rules, instructions = value["role_rules"], value["applicable_instructions"]
+    if (not isinstance(role_rules, list) or not all(isinstance(item, dict) and item.keys() == {"source", "content"}
+            and isinstance(item["content"], str) for item in role_rules)
+            or [item["source"] for item in role_rules] != ["common.md", f"roles/{value['role']}.md"]):
+        return None
+    commit = value["instruction_source_commit"]
+    if ((commit is not None and (not isinstance(commit, str) or not _COMMIT.fullmatch(commit)))
+            or not isinstance(instructions, list) or (instructions and commit is None)):
+        return None
+    for entry in instructions:
+        if (not isinstance(entry, dict) or entry.keys() != {"path", "scope", "revision", "content"}
+                or not all(isinstance(entry[field], str) for field in ("path", "scope", "content"))
+                or entry["revision"] != "sha256:" + sha256(entry["content"].encode()).hexdigest()):
+            return None
+    return {**value, "role_rules": [{"source": rule["source"]} for rule in role_rules],
+            "applicable_instructions": [{key: val for key, val in rule.items() if key != "content"} for rule in instructions]}
+
+
+def capture_rules_ref(store, scope, task, attempt):
+    """Archive the rule subset of the immutable context for the adopted result."""
+    require(bool(attempt.get("context_ref")), "CONTEXT_REQUIRED", "Attempt has no frozen context")
+    context = json.loads(store.object_get(scope, attempt["context_ref"]))
+    binding = rules_snapshot_binding(task)
+    inputs = context["inputs"]
+    bound = {**{key: context[key] for key in ("task_id", "task_revision", "task_brief_digest", "role")},
+             **{key: inputs[key] for key in ("effective_specs_digest", "spec_profile_revision")}}
+    require(context.get("schema_version") == 1 and bound == binding and context["project_id"] == scope
+            and context["attempt_id"] == attempt["attempt_id"] and context["authority_epoch"] == attempt["epoch"],
+            "EVIDENCE_STALE", "Frozen rules do not match this attempt and task input")
+    require("instruction_source_commit" in inputs or bool(task.get("worktree_base_commit")),
+            "CONTEXT_REQUIRED", "Frozen context did not record the source of project rules")
+    snapshot = {"schema_version": 1, **binding,
+                "instruction_source_commit": inputs.get("instruction_source_commit", task.get("worktree_base_commit")),
+                "role_rules": context["role_rules"], "applicable_instructions": context["applicable_instructions"]}
+    require(rules_snapshot_metadata(snapshot) is not None, "OBJECT_CORRUPT", "Frozen rules evidence is invalid")
+    return store.object_put(scope, canonical(snapshot))
+
+
+def legacy_adopted_rules_ref(store, scope, task):
+    """Recover rules only when the old task's adopted output can be tied to its context."""
+    if task["state"] != "DONE" or not task.get("current_attempt_id") or not task.get("verified_output_ref"):
+        return None
+    try:
+        attempt = store.get(scope, "attempt", task["current_attempt_id"])
+        if attempt["state"] != "SUCCEEDED" or attempt.get("terminal_confirmed") is not True:
+            return None
+        result = json.loads(store.object_get(scope, attempt["result_ref"]))
+        binding = {"project_id": scope, "task_id": task["task_id"], "task_revision": task["task_revision"],
+                   "task_brief_digest": task["brief_digest"], "attempt_id": attempt["attempt_id"],
+                   "authority_epoch": attempt["epoch"], "outcome": "OUTPUT_READY"}
+        if any(result[key] != value for key, value in binding.items()):
+            return None
+        adopted = json.loads(store.object_get(scope, task["verified_output_ref"]))
+        outputs = [("git_commit", item["commit"]) if item.get("source_kind") == "git_commit" else ("object", item["ref"])
+                   for item in adopted["outputs"]]
+        if not outputs or outputs != [(item["kind"], item["ref"]) for item in result["outputs"]]:
+            return None
+        return capture_rules_ref(store, scope, task, attempt)
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return None
 
 
 def resume_brief(store, project):
