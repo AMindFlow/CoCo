@@ -301,6 +301,20 @@ class GitHubTests(unittest.TestCase):
         self.assertEqual(first, next_result)
         self.assertEqual(self.remote.calls.count(("POST", "/issues/1/comments")), 1)
 
+    def test_review_request_only_reconciles_the_requesting_role_app(self):
+        request = dict(head_sha="C", policy_revision="review-1", attempt=1, required_checks=["tests"])
+        marker = delivery.operation_marker("review", repository_id=101, pr_number=1, head_sha="C",
+                                           policy_revision="review-1", attempt=1)
+        self.remote.comments.append({"id": 1001, "performed_via_github_app": {"id": 4},
+                                     "body": f"@codex review\n\n<!-- {marker} -->"})
+        self.assertIsNone(self.adapter.ensure_review_request("develop", 1, **request, reconcile_only=True))
+        self.assertNotIn(("POST", "/issues/1/comments"), self.remote.calls)
+        self.remote.runs = [{**run("C"), "app": {"id": 42}}]
+        own = self.adapter.ensure_review_request("develop", 1, **request)
+        self.assertNotEqual(own["remote_id"], 1001)
+        self.assertEqual(self.adapter.ensure_review_request("develop", 1, **request, reconcile_only=True), own)
+        self.assertEqual(self.remote.calls.count(("POST", "/issues/1/comments")), 1)
+
     def test_adapter_deduplicates_pr_and_keeps_instance_evidence(self):
         create = dict(task_id="task", agent_instance_id="agent", attempt=1, head="feature",
                       base="phase", title="Change", body="Description", draft=True)

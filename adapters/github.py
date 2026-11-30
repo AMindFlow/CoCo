@@ -427,8 +427,7 @@ class GitHubAdapter:
         """Find a previously sent command from the actual configured role actor."""
         found = [
             item for item in self._pages(role, f"/issues/{int(pr_number)}/comments")
-            if (item.get("body") or "").endswith(_comment(marker))
-            and any(self._is_actor(identity, item) for identity in self._identities)
+            if (item.get("body") or "").endswith(_comment(marker)) and self._is_actor(role, item)
         ]
         if len(found) > 1:
             raise DeliveryError("GITHUB_OPERATION_CONFLICT", "Multiple review requests share the operation marker",
