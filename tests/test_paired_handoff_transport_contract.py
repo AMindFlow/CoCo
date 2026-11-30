@@ -121,6 +121,18 @@ def test_paired_handoff_fences_source_and_requires_verified_pairing_before_targe
              expected_revision=fenced["control_revision"])
 
 
+def test_failed_release_smoke_observation_does_not_hold_source_authority(paired):
+    source, project, _, target_id, _, checkpoint = paired
+    evidence = handoff_job(
+        source, "release.smoke.observe", scope_id="alpha", request_id="observe-unconfigured-release",
+        candidate_id="rc1", expected_revision=1, workflow_run_id=44, run_attempt=1, artifact_id=88,
+    )
+    assert evidence["error"]["code"] == "GITHUB_REPOSITORY_UNBOUND"
+    assert evidence["status"] == "FAILED"
+    receipt = source.cli("handoff.prepare", request_id="after-smoke-rejection", **prepare_input(project, target_id))
+    assert receipt["authority_status"] == "RELINQUISHED" and receipt["checkpoint_id"] == checkpoint
+
+
 def test_paired_handoff_refuses_live_then_uncertain_workspace_job(paired):
     source, project, _, target_id, _, _ = paired
     source.close()
