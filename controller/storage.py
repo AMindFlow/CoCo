@@ -1,4 +1,5 @@
 """Single-authority SQLite and content-addressed objects."""
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -7,6 +8,61 @@ import sqlite3
 import tempfile
 
 from .errors import DeliveryError, require
+
+
+SCHEMA_VERSION = 1
+_SCHEMA = {
+    "records": """CREATE TABLE records (
+        scope TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL,
+        revision INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(scope,kind,id))""",
+    "commands": """CREATE TABLE commands (
+        caller TEXT NOT NULL, request_id TEXT NOT NULL, digest TEXT NOT NULL,
+        response TEXT NOT NULL, PRIMARY KEY(caller,request_id))""",
+    "events": """CREATE TABLE events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL)""",
+    "outbox": """CREATE TABLE outbox (
+        id TEXT PRIMARY KEY, scope TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL, data TEXT NOT NULL)""",
+}
+
+
+def _normalized_sql(statement):
+    return "".join(statement.lower().split())
+
+
+_LAYOUT = {name: _normalized_sql(sql) for name, sql in _SCHEMA.items()}
+
+
+def _schema_report(db):
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    report = {"schema_version": version, "supported_versions": [SCHEMA_VERSION], "migration": None}
+    if version not in (0, SCHEMA_VERSION):
+        return report | {"status": "UNSUPPORTED_VERSION"}
+    schema = {name: _normalized_sql(sql) for name, sql in db.execute(
+        "SELECT name,sql FROM sqlite_schema WHERE type IN ('table','view','trigger') AND name NOT GLOB 'sqlite_*'")}
+    if schema == _LAYOUT and version == SCHEMA_VERSION:
+        return report | {"status": "CURRENT"}
+    if version == 0 and (not schema or schema == _LAYOUT):
+        action = "STAMP_CURRENT_LAYOUT" if schema else "INITIALIZE"
+        return report | {"status": "UNVERSIONED", "migration": {"from": 0, "to": SCHEMA_VERSION, "action": action}}
+    return report | {"status": "UNSUPPORTED_LAYOUT"}
+
+
+def _require_schema(report):
+    require(report["status"] in {"CURRENT", "UNVERSIONED"}, "DATABASE_SCHEMA_UNSUPPORTED",
+            f"Cannot open controller database with status {report['status']} and schema {report['schema_version']}")
+
+
+def inspect_database(root):
+    """Report schema eligibility without initializing or modifying the database."""
+    path = Path(root).resolve() / "state.sqlite"
+    if not path.exists():
+        return {"status": "MISSING", "schema_version": None, "supported_versions": [SCHEMA_VERSION], "migration": None}
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            db.execute("BEGIN")
+            return _schema_report(db)
+    except sqlite3.DatabaseError as error:
+        raise DeliveryError("DATABASE_UNREADABLE", "Cannot inspect the SQLite database") from error
 
 
 def canonical(value):
@@ -23,29 +79,27 @@ class Store:
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db = sqlite3.connect(self.root / "state.sqlite", isolation_level=None)
         self.db.row_factory = sqlite3.Row
-        version = self.db.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, 1):
+        try:
+            self.db.execute("BEGIN")
+            report = _schema_report(self.db)
+            _require_schema(report)
+            self.db.execute("COMMIT")
+            self.db.execute("PRAGMA busy_timeout=5000")
+            if report["migration"]:
+                self.db.execute("BEGIN IMMEDIATE")
+                report = _schema_report(self.db)
+                _require_schema(report)
+                if migration := report["migration"]:
+                    if migration["action"] == "INITIALIZE":
+                        for sql in _SCHEMA.values():
+                            self.db.execute(sql)
+                    self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+                self.db.execute("COMMIT")
+            self.db.execute("PRAGMA foreign_keys=ON")
+            self.db.execute("PRAGMA journal_mode=WAL")
+        except BaseException:
             self.db.close()
-            raise DeliveryError("DATABASE_SCHEMA_UNSUPPORTED", f"Unsupported database schema: {version}")
-        self.db.execute("PRAGMA foreign_keys=ON")
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("PRAGMA busy_timeout=5000")
-        self.db.executescript('''
-        CREATE TABLE IF NOT EXISTS records (
-            scope TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL,
-            revision INTEGER NOT NULL, data TEXT NOT NULL,
-            PRIMARY KEY(scope,kind,id));
-        CREATE TABLE IF NOT EXISTS commands (
-            caller TEXT NOT NULL, request_id TEXT NOT NULL, digest TEXT NOT NULL,
-            response TEXT NOT NULL, PRIMARY KEY(caller,request_id));
-        CREATE TABLE IF NOT EXISTS events (
-            seq INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL,
-            kind TEXT NOT NULL, data TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS outbox (
-            id TEXT PRIMARY KEY, scope TEXT NOT NULL, kind TEXT NOT NULL,
-            status TEXT NOT NULL, data TEXT NOT NULL);
-        PRAGMA user_version=1;
-        ''')
+            raise
 
     def close(self):
         self.db.close()
@@ -106,5 +160,38 @@ class Store:
         return raw
 
     def backup(self, destination):
-        with sqlite3.connect(destination) as target:
+        with closing(sqlite3.connect(destination)) as target:
             self.db.backup(target)
+
+
+def backup_database(root, backup_id):
+    """Publish a private, checked snapshot via the SQLite Online Backup API."""
+    directory = Path(root) / "backups"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    destination = directory / (backup_id + ".sqlite")
+    with tempfile.TemporaryDirectory(prefix=".backup-", dir=directory) as staging:
+        snapshot = Path(staging) / "state.sqlite"
+        try:
+            with closing(Store(root)) as store:
+                store.backup(snapshot)
+            snapshot.chmod(0o600)
+            with closing(sqlite3.connect(snapshot)) as db:
+                report = _schema_report(db)
+                require(report["status"] == "CURRENT" and db.execute("PRAGMA quick_check").fetchone()[0] == "ok",
+                        "DATABASE_BACKUP_INVALID", "The SQLite backup failed verification")
+        except sqlite3.DatabaseError as error:
+            raise DeliveryError("DATABASE_BACKUP_INVALID", "The SQLite backup failed verification") from error
+        with snapshot.open("rb") as stream:
+            checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+            os.fsync(stream.fileno())
+        try:
+            os.link(snapshot, destination)
+        except FileExistsError as error:
+            raise DeliveryError("STATE_CONFLICT", "This backup destination already exists") from error
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    return {"path": str(destination), "sha256": checksum, "schema_version": report["schema_version"],
+            "contents": "SQLITE_ONLY"}

@@ -72,7 +72,13 @@ def main():
                         if not args.expected_source_digest:
                             raise DeliveryError("INPUT_INVALID", "Migration apply requires --expected-source-digest")
                         payload.update(expected_source_digest=args.expected_source_digest, request_id=args.request_id or str(uuid.uuid4()))
-            result = asyncio.run(request(command, payload, home=args.home))
+            if command == "database.inspect_schema":
+                from controller.storage import inspect_database
+                if payload not in ({}, {"scope_id": "authority"}):
+                    raise DeliveryError("INPUT_INVALID", "The database inspection uses the local authority database")
+                result = inspect_database(args.home)
+            else:
+                result = asyncio.run(request(command, payload, home=args.home))
         print(json.dumps(result, ensure_ascii=False, indent=2))
     except (DeliveryError, OSError, ValueError) as exc:
         print(json.dumps({"error": {"code": getattr(exc, "code", "IO_ERROR"), "message": str(exc)}}, ensure_ascii=False), file=sys.stderr)
