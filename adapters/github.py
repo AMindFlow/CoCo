@@ -3,6 +3,7 @@
 from hashlib import sha256
 from io import BytesIO
 import json
+import re
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -88,6 +89,23 @@ class GitHubAdapter:
         self._path = f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
         self._api = "https://api.github.com"
 
+    @classmethod
+    def for_repository_id(cls, repository_id, *, role, identities, token_provider, transport=None):
+        """Resolve the current canonical repository name with the scoped role App."""
+        if type(repository_id) is not int or repository_id <= 0:
+            raise DeliveryError("GITHUB_REPOSITORY_UNBOUND", "Expected a numeric GitHub repository ID")
+        adapter = cls("", "", identities=identities, token_provider=token_provider, transport=transport)
+        facts = adapter._request(role, "GET", f"/repositories/{repository_id}")
+        account = facts.get("owner") if isinstance(facts, dict) else None
+        owner = account.get("login") if isinstance(account, dict) else None
+        name = facts.get("name") if isinstance(facts, dict) else None
+        if (
+            not isinstance(owner, str) or not re.fullmatch(r"[A-Za-z0-9-]+", owner) or facts.get("id") != repository_id
+            or not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or name in {".", ".."}
+        ):
+            raise DeliveryError("GITHUB_REPOSITORY_UNBOUND", "GitHub repository identity could not be verified")
+        return cls(owner, name, identities=identities, token_provider=token_provider, transport=transport)
+
     def _identity(self, role):
         identity = self._identities.get(role)
         if (role not in ROLE_PERMISSIONS or not identity or not identity.get("token_ref")
@@ -97,11 +115,16 @@ class GitHubAdapter:
                                 role=role)
         return identity
 
-    def _headers(self, role, accept):
+    def lease_token(self, role):
+        """Return a current scoped token for a Controller-owned HTTP transport."""
         identity = self._identity(role)
         token = self._token_provider(identity["token_ref"])
         if not isinstance(token, str) or not token or any(character.isspace() for character in token):
             raise DeliveryError("GITHUB_TOKEN_UNAVAILABLE", "No valid role installation token", role=role)
+        return token
+
+    def _headers(self, role, accept):
+        token = self.lease_token(role)
         return {
             "Authorization": f"Bearer {token}", "Accept": accept,
             "X-GitHub-Api-Version": GITHUB_API_VERSION, "User-Agent": "CoCo",
@@ -236,6 +259,17 @@ class GitHubAdapter:
 
     def branch_sha(self, role, branch):
         return self._get(role, f"/branches/{quote(branch, safe='')}")["commit"]["sha"]
+
+    def branch_head(self, role, branch):
+        ref = self._get(role, f"/git/ref/heads/{quote(branch, safe='')}", missing=True)
+        if ref is None:
+            return None
+        target = ref.get("object") if isinstance(ref, dict) else None
+        sha = target.get("sha") if isinstance(target, dict) else None
+        if (not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha)
+                or ref.get("ref") != f"refs/heads/{branch}" or target.get("type") != "commit"):
+            raise DeliveryError("GITHUB_REF_UNVERIFIED", "GitHub did not return the exact requested branch")
+        return sha
 
     def commit_tree(self, role, sha):
         return self._get(role, f"/git/commits/{quote(sha, safe='')}")["tree"]["sha"]
