@@ -97,15 +97,13 @@ def observe_checkout(adapter, role, binding, identity, *, run=None):
     _need(isinstance(receipt, dict) and type(receipt.get("schema_version")) is int and receipt["schema_version"] == 1
           and receipt.get("workflow_run_id") == run_id and receipt.get("run_attempt") == attempt
           and isinstance(receipt.get("jobs"), dict), "Checkout receipt does not identify the exact completed workflow attempt")
-    actual = {str(job["id"]): job for job in adapter.workflow_attempt_jobs(role, run_id, attempt)}
+    actual = {str(_check_id(job, adapter)): job for job in adapter.workflow_attempt_jobs(role, run_id, attempt)}
     observed = {}
-    for job_id, checkout in receipt["jobs"].items():
-        job = actual.get(job_id)
+    for check_run_id, checkout in receipt["jobs"].items():
+        job = actual.get(check_run_id)
         _need(job and job.get("run_id") == run_id and job.get("head_sha") == reported and job.get("status") == "completed"
               and isinstance(checkout, str) and _SHA.fullmatch(checkout), "Checkout receipt contains an unverifiable job")
-        check_run_id = _check_id(job, adapter)
-        _need(str(check_run_id) not in observed, "Checkout receipt includes a duplicate check run")
-        observed[str(check_run_id)] = {"job_id": int(job_id), "name": job["name"], "checked_out_sha": checkout}
+        observed[check_run_id] = {"job_id": job["id"], "name": job["name"], "checked_out_sha": checkout}
     return {"binding": binding, **identity, "reported_sha": reported, "checks": observed,
             "receipt_digest": digest(receipt)}
 

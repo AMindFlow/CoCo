@@ -18,7 +18,7 @@ class Actions:
     def __init__(self):
         self.workflow_reads = []
         self.workflow_versions = {B: BLOB, H: BLOB, T: BLOB}
-        self.report = {"schema_version": 1, "workflow_run_id": 55, "run_attempt": 2, "jobs": {"10": T, "11": T}}
+        self.report = {"schema_version": 1, "workflow_run_id": 55, "run_attempt": 2, "jobs": {"100": T, "101": T}}
         self.created = "2026-11-30T08:01:00Z"
 
     def workflow_attempt(self, role, workflow_run_id, run_attempt):
@@ -68,13 +68,13 @@ class CheckoutTests(TestCase):
     def test_green_matrix_requires_evidence_of_each_required_checks_own_checkout(self):
         with self.assertRaisesRegex(delivery.DeliveryError, "Collect checkout evidence"):
             evaluate_checkout(self.required, self.checks, None, self.binding)
-        for jobs in ({"10": T}, {"10": T, "11": H}):
+        for jobs in ({"100": T}, {"100": T, "101": H}):
             with self.subTest(jobs=jobs):
                 self.github.report["jobs"] = jobs
                 proof = observe_checkout(self.github, "develop", self.binding, EVIDENCE)
                 with self.assertRaisesRegex(delivery.DeliveryError, "Every required check"):
                     evaluate_checkout(self.required, self.checks, proof, self.binding)
-        self.github.report["jobs"] = {"10": T, "11": T}
+        self.github.report["jobs"] = {"100": T, "101": T}
         proof = observe_checkout(self.github, "develop", self.binding, EVIDENCE)
         with self.assertRaisesRegex(delivery.DeliveryError, "Every required check"):
             evaluate_checkout(self.required, [*self.checks, registered("macOS", 205)], proof, self.binding)

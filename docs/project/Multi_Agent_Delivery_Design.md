@@ -1470,7 +1470,7 @@ schema 包络、原文件摘要和 JSON pointer 只作来源信息，不参与�
 
 CI 的必需 check 集合由版本化 policy 指定。PR 的分支更新启动 `pull_request` CI；MQ 使用 `merge_group`。若 CI 在测试合并提交上运行，保存其与 PR head/base 的关系。合并组对应的 source PR 集合、base 和测试 SHA 单独记录，不能拿某个旧 run 的成功结论填当前门禁。
 
-GitHub 归属给 CheckRun 的 SHA 和任务实际检出的提交分别保留。按角色在 `policy.github.pre_review_checkout` 配置获批 `workflow_id`、`workflow_path` 和不可变的 `workflow_blob`；合并队列的 workflow 配置也固定同样的 blob。`pr.refresh` 的 `checkout_evidence` 与实际组检查提交都需要 workflow run ID、attempt 及证据 artifact ID。获批工作流应在运行受审代码前记录各必需 job 的 `git rev-parse HEAD`，归档 `coco-checkout.json` 包含 `schema_version: 1`、`workflow_run_id`、`run_attempt`、按 GitHub Actions 数字 job ID 索引的 `jobs` 与真实检出 SHA。Controller 逐个核对当前 CheckRun、实际 job 和同次运行的检出记录，缺记录的矩阵 job 阻塞门禁。选择测试合并提交时还核对实际父序 `[B, H]`；选择源 head 时仍核对获批 workflow 定义来源，合并组只接受对实际 G 的证据。[GitHub Actions 工作流任务](https://docs.github.com/en/rest/actions/workflow-jobs)
+GitHub 归属给 CheckRun 的 SHA 和任务实际检出的提交分别保留。按角色在 `policy.github.pre_review_checkout` 配置获批 `workflow_id`、`workflow_path` 和不可变的 `workflow_blob`；合并队列的 workflow 配置也固定同样的 blob。`pr.refresh` 的 `checkout_evidence` 与实际组检查提交都需要 workflow run ID、attempt 及证据 artifact ID。获批工作流应在运行受审代码前记录各必需 job 的 `git rev-parse HEAD`，归档 `coco-checkout.json` 包含 `schema_version: 1`、`workflow_run_id`、`run_attempt`、按每个作业运行时的 `job.check_run_id` 索引的 `jobs` 与真实检出 SHA。Controller 逐个核对当前 CheckRun、实际 job 和同次运行的检出记录，缺记录的矩阵 job 阻塞门禁。选择测试合并提交时还核对实际父序 `[B, H]`；选择源 head 时仍核对获批 workflow 定义来源，合并组只接受对实际 G 的证据。[GitHub Actions 工作流任务](https://docs.github.com/en/rest/actions/workflow-jobs)
 
 修改获批工作流的 PR 需要独立且未改动的受信验证流程，或由有权用户明确完成引导与验证基线更新。受审 PR 中的策略修改不能授予本 PR 通过门禁的权限。
 
