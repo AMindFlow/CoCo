@@ -42,9 +42,15 @@ async def delivery_project_status(project_id: str) -> dict:
 
 
 @server.tool()
-async def delivery_events_read(project_id: str, cursor: int = 0, limit: int = 100) -> list:
-    """Read bounded, durable project Inbox events after a cursor."""
-    return await delivery_command("events.read", {"scope_id": project_id, "cursor": cursor, "limit": limit})
+async def delivery_events_read(project_id: str, cursor: int | None = None, limit: int = 100,
+                               session_id: str | None = None) -> list:
+    """Read durable Inbox events after an explicit or bound session cursor."""
+    payload = {"scope_id": project_id, "limit": limit}
+    if cursor is not None:
+        payload["cursor"] = cursor
+    if session_id is not None:
+        payload["session_id"] = session_id
+    return await delivery_command("events.read", payload)
 
 
 def main():
