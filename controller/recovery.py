@@ -1,0 +1,686 @@
+"""Single-project encrypted handoff and conservative, read-only recovery planning."""
+
+from base64 import b64decode, b64encode
+from binascii import Error as Base64Error
+from contextlib import contextmanager
+from hashlib import sha256
+import json
+import os
+from pathlib import Path, PureWindowsPath
+import re
+from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit, urlunsplit
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+from .errors import DeliveryError
+from .storage import canonical, digest
+
+
+_MAGIC = b"CoCoProjectExport\x01"
+_NONCE_BYTES = 12
+_FORMAT_VERSION = 1
+_PORTABLE_KINDS = frozenset({
+    "project", "task", "approval", "decision", "oracle", "checkpoint", "candidate",
+    "acceptance", "release", "remote_fact", "report", "verification_set", "evidence",
+    "baseline", "contract", "historical_attempt",
+})
+_REMOTE_KINDS = {"release", "remote_fact"}
+_REMOTE_OPERATION_KINDS = {
+    "artifact", "asset", "check", "draft", "issue", "merge", "publish", "pull_request",
+    "release", "report", "review", "tag",
+}
+_OBJECT_KINDS = frozenset({
+    "artifact", "baseline", "candidate_manifest", "code", "context_summary", "contract",
+    "document", "evidence", "input_manifest", "oracle", "patch", "release_manifest",
+    "report", "requirements", "spec",
+})
+_OBJECT_FIELDS = {
+    "baseline_ref": "baseline", "completion_review_ref": "evidence",
+    "oracle_content_ref": "oracle", "content_ref": "document", "result_ref": "evidence",
+}
+_CHECKPOINT_REFS = (
+    "object_refs", "required_private_inputs", "source_commits", "evidence_refs", "acceptance_refs",
+)
+_UNPORTABLE = frozenset({
+    "workspace", "workspace_root", "worktree", "worktree_path", "cwd", "absolute_path",
+    "path_hint", "spool", "spool_path", "invocation", "handle", "execution_handle_ref",
+    "argv", "env", "environment", "process_identity", "process_start_identity", "process_group",
+    "pid", "pgid", "lease", "leases", "reservation", "reservations", "owned_lease", "expires_at",
+    "authority_epoch", "authority_id", "authority_status", "epoch", "session", "capabilities",
+    "raw_message", "raw_message_ref", "raw_log", "raw_logs", "raw_log_ref", "stdout", "stderr",
+    "transcript", "transcript_ref", "raw_transcript", "chat_history", "session_history",
+    "logs", "log_ref", "logs_ref", "raw_chat", "full_chat", "spool_ref",
+    "auth", "authorization", "runner", "process",
+})
+_PRIVATE_PARTS = {
+    "credential", "credentials", "token", "tokens", "password", "secret", "secrets", "keychain", "pem",
+    "lease", "leases", "pid", "pgid",
+}
+_SECRET_TEXT = re.compile(
+    rb"-----BEGIN [A-Z ]*PRIVATE KEY-----|"
+    rb"\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|"
+    rb"sk-(?:proj-)?[A-Za-z0-9_-]{16,}|AKIA[A-Z0-9]{16})\b"
+)
+_OPEN_ATTEMPTS = {
+    "RESERVED", "STARTING", "RUNNING", "WAITING_INPUT", "CANCEL_REQUESTED",
+    "SUSPECT", "LOST", "QUEUED",
+}
+_CHECKPOINT_RANK = {
+    "integration": 3, "candidate": 3, "release": 3, "baseline": 2, "task_wip": 1,
+}
+_OMIT = object()
+
+
+def _fail(code, message, **details):
+    raise DeliveryError(code, message, details=details)
+
+
+def _name(value):
+    return (
+        isinstance(value, str) and bool(value.strip()) and not _machine_path(value)
+        and not _SECRET_TEXT.search(value.encode("utf-8", errors="surrogatepass"))
+        and not any(ord(character) < 32 for character in value)
+    )
+
+
+def _machine_path(value):
+    return (
+        value.startswith(("/", "~/", "~\\", "file:", "\\\\"))
+        or bool(PureWindowsPath(value).drive)
+    )
+
+
+def _sha(value):
+    return isinstance(value, str) and len(value) == 64 and all(ch in "0123456789abcdef" for ch in value)
+
+
+def _key_name(value):
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", value).lower().replace("-", "_")
+
+
+def _portable(value, project_id):
+    if isinstance(value, dict):
+        if "project_id" in value and value["project_id"] != project_id:
+            return _OMIT
+        result = {}
+        for key, child in value.items():
+            normalized = _key_name(key)
+            if (not _name(key) or normalized in _UNPORTABLE
+                    or normalized.startswith(("lease_", "raw_log", "process_"))
+                    or normalized.endswith(("_token", "_secret", "_password"))
+                    or _PRIVATE_PARTS.intersection(normalized.split("_"))
+                    or normalized in {"api_key", "private_key", "access_key", "bearer"}):
+                continue
+            cleaned = _portable(child, project_id)
+            if cleaned is not _OMIT:
+                result[key] = cleaned
+        return result
+    if isinstance(value, list):
+        result = []
+        for child in value:
+            cleaned = _portable(child, project_id)
+            if cleaned is not _OMIT:
+                result.append(cleaned)
+        return result
+    if isinstance(value, str):
+        if _machine_path(value) or _SECRET_TEXT.search(value.encode("utf-8", errors="surrogatepass")):
+            return _OMIT
+        if value.startswith(("https://", "http://")) and not any(ch.isspace() for ch in value):
+            try:
+                url = urlsplit(value)
+                if url.username is not None or url.password is not None:
+                    return _OMIT
+            except ValueError:
+                return _OMIT
+            return urlunsplit((url.scheme, url.netloc, url.path, "", ""))
+    return value
+
+
+@contextmanager
+def _transaction(db, *, write=False):
+    if db.in_transaction:
+        _fail("RECOVERY_TRANSACTION_ACTIVE", "Handoff operations require their own database transaction")
+    db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+    try:
+        yield
+        db.execute("COMMIT")
+    except BaseException:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
+
+
+def _project_rows(store, project_id):
+    return [
+        {
+            "kind": row["kind"], "id": row["id"], "revision": row["revision"],
+            "data": json.loads(row["data"]),
+        }
+        for row in store.db.execute(
+            "SELECT kind,id,revision,data FROM records WHERE scope=? ORDER BY rowid", (project_id,),
+        )
+    ]
+
+
+def _cipher(key):
+    if not isinstance(key, bytes) or len(key) != 32:
+        _fail("RECOVERY_KEY_INVALID", "Provide a 32-byte handoff encryption key")
+    return AESGCM(key)
+
+
+def _check_scope(project_id):
+    if not _name(project_id) or project_id == "authority":
+        _fail("RECOVERY_SCOPE_INVALID", "Provide an explicit project namespace")
+
+
+def _reference(value):
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        return (value.get("digest") or value.get("ref") or value.get("object_ref")
+                or value.get("sha") or value.get("sha256"))
+    return None
+
+
+def _children(value):
+    if isinstance(value, dict):
+        reference = _reference(value)
+        if reference:
+            yield reference
+        else:
+            for child in value.values():
+                yield from _children(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _children(child)
+    else:
+        yield value
+
+
+def _baseline_refs(manifest):
+    baselines = manifest.get("baselines", {})
+    if isinstance(baselines, dict):
+        for key, ref in baselines.items():
+            if key.endswith(("_ref", "_digest", "_snapshot")) or key in {
+                "requirements", "specs", "contracts", "rules", "oracle", "baseline",
+            }:
+                yield from _children(ref)
+    else:
+        yield from _children(baselines)
+
+
+def _manifest(store, project_id, key, data):
+    if "manifest" in data:
+        manifest = data["manifest"]
+        if data.get("portable_manifest_digest") != digest(manifest):
+            _fail("RECOVERY_CHECKPOINT_CORRUPT", "Portable checkpoint manifest does not match its digest")
+        return manifest
+    if isinstance(data.get("type"), str):
+        manifest = {field: value for field, value in data.items() if field not in {"manifest_digest", "revision"}}
+        if data.get("manifest_digest") and data["manifest_digest"] != digest(manifest):
+            _fail("RECOVERY_CHECKPOINT_CORRUPT", "Checkpoint manifest does not match its digest")
+        return manifest
+    # The original Controller stores baseline snapshots as objects keyed by their byte digest.
+    try:
+        raw = json.loads(store.object_get(project_id, key))
+        project = raw["project"]
+        objects = raw["object_refs"]
+        tasks = raw["tasks"]
+    except (ValueError, KeyError, TypeError) as exc:
+        if isinstance(exc, DeliveryError):
+            raise
+        _fail("RECOVERY_CHECKPOINT_CORRUPT", "Legacy checkpoint object is unreadable")
+    if project.get("project_id") != project_id or objects != data.get("object_refs"):
+        _fail("RECOVERY_CHECKPOINT_CORRUPT", "Legacy checkpoint scope or object references are inconsistent")
+    if not isinstance(tasks, list) or not project.get("baseline_ref"):
+        _fail("RECOVERY_CHECKPOINT_CORRUPT", "Legacy checkpoint is missing its baseline or tasks")
+    return {
+        "checkpoint_id": key, "type": "baseline", "durability": raw.get("durability", "LOCAL_ONLY"),
+        "project_id": project_id, "created_at": raw.get("created_at"), "verified": True,
+        "baselines": {"baseline_ref": project["baseline_ref"]},
+        "object_refs": objects, "task_frontier": tasks,
+    }
+
+
+def _record_object_refs(value):
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if key in _OBJECT_FIELDS and _sha(child):
+                yield child, _OBJECT_FIELDS[key]
+            elif key in {"object_refs", "required_private_inputs", "evidence_refs"} and isinstance(child, list):
+                for item in child:
+                    if (isinstance(item, dict) and isinstance(item.get("kind"), str)
+                            and item["kind"] in _OBJECT_KINDS and _sha(_reference(item))):
+                        yield _reference(item), item["kind"]
+            else:
+                yield from _record_object_refs(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _record_object_refs(child)
+
+
+def _portable_object(scope, data):
+    if _SECRET_TEXT.search(data):
+        return False
+    try:
+        content = json.loads(data)
+    except (UnicodeError, ValueError, RecursionError):
+        return True
+    # Content-addressed objects cannot be rewritten with their original hash.
+    return _portable(content, scope) == content
+
+
+def _project_operations(store, project_id):
+    operations = []
+    for row in store.db.execute("SELECT id,kind,status,data FROM outbox WHERE scope=? ORDER BY rowid", (project_id,)):
+        if row["kind"].partition(".")[0] not in _REMOTE_OPERATION_KINDS:
+            continue
+        item = _portable(dict(row, data=json.loads(row["data"])), project_id)
+        if item is not _OMIT:
+            operations.append(item)
+    return operations
+
+
+def _export_snapshot(store, project_id):
+    rows = _project_rows(store, project_id)
+    if not any(row["kind"] == "project" and row["id"] == project_id for row in rows):
+        _fail("NOT_FOUND", "Project was not found")
+    portable_rows, quarantine = [], []
+    missing = []
+    objects = {}
+    refs = {}
+    historical_attempts = {"attempt_id", "task_id", "state", "result_ref", "failure_class", "created_at"}
+    for row in rows:
+        kind, identifier, value = row["kind"], row["id"], row["data"]
+        if not _name(identifier):
+            continue
+        if kind == "attempt":
+            if value.get("state") in _OPEN_ATTEMPTS:
+                quarantine.append({"attempt_id": identifier, "task_id": value.get("task_id"),
+                                   "reason": "OLD_EXECUTION_UNVERIFIED"})
+                continue
+            value = {key: value[key] for key in historical_attempts if key in value}
+            kind = "historical_attempt"
+        if kind not in _PORTABLE_KINDS:
+            continue
+        if kind == "checkpoint":
+            try:
+                manifest = _portable(_manifest(store, project_id, identifier, value), project_id)
+            except DeliveryError as exc:
+                missing.append({"checkpoint_id": identifier, "reason": exc.code})
+                continue
+            if manifest is _OMIT:
+                missing.append({"checkpoint_id": identifier, "reason": "CHECKPOINT_SCOPE_MISMATCH"})
+                continue
+            value = {
+                "checkpoint_id": identifier, "object_refs": manifest.get("object_refs", []),
+                "manifest": manifest, "portable_manifest_digest": digest(manifest),
+            }
+        cleaned = _portable(value, project_id)
+        if cleaned is _OMIT:
+            continue
+        if kind in {"approval", "acceptance"}:
+            cleaned["requires_reconfirmation"] = True
+        portable_rows.append({**row, "kind": kind, "data": cleaned})
+        for ref, ref_kind in _record_object_refs(cleaned):
+            refs.setdefault(ref, ref_kind)
+    for ref, ref_kind in refs.items():
+        try:
+            raw = store.object_get(project_id, ref)
+        except DeliveryError as exc:
+            missing.append({"ref": ref, "kind": ref_kind, "reason": exc.code})
+            continue
+        if not _portable_object(project_id, raw):
+            missing.append({"ref": ref, "kind": ref_kind, "reason": "NONPORTABLE_OBJECT"})
+            continue
+        objects[ref] = {"kind": ref_kind, "data": b64encode(raw).decode("ascii")}
+    for row in portable_rows:
+        if row["kind"] == "checkpoint":
+            for ref in row["data"]["manifest"].get("object_refs", []):
+                key = _reference(ref)
+                if key and key not in refs:
+                    missing.append({"checkpoint_id": row["id"], "ref": key, "reason": "OBJECT_PROVENANCE_REQUIRED"})
+    return {
+        "schema_version": _FORMAT_VERSION, "source_project_id": project_id,
+        "records": portable_rows, "objects": objects, "operations": _project_operations(store, project_id),
+        "quarantined_attempts": _portable(quarantine, project_id), "missing_inputs": missing,
+    }
+
+
+def export_project(store, project_id, destination, *, key):
+    """Write an AES-256-GCM handoff using a fixed read snapshot and no-overwrite commit."""
+    _check_scope(project_id)
+    cipher = _cipher(key)
+    destination = Path(destination).expanduser()
+    with _transaction(store.db):
+        payload = _export_snapshot(store, project_id)
+    nonce = os.urandom(_NONCE_BYTES)
+    snapshot_digest = digest(payload)
+    cleartext = canonical({**payload, "snapshot_digest": snapshot_digest}).encode("utf-8")
+    bundle = _MAGIC + nonce + cipher.encrypt(nonce, cleartext, _MAGIC)
+    try:
+        with TemporaryDirectory(prefix=".coco-handoff-", dir=destination.parent) as temp:
+            staged = Path(temp) / "bundle"
+            descriptor = os.open(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(descriptor, "wb") as output:
+                output.write(bundle)
+                output.flush()
+                os.fsync(output.fileno())
+            os.link(staged, destination)
+            if os.name == "posix":
+                parent = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(parent)
+                finally:
+                    os.close(parent)
+    except FileExistsError:
+        _fail("RECOVERY_DESTINATION_EXISTS", "Handoff destination already exists")
+    return {
+        "project_id": project_id, "bundle_digest": sha256(bundle).hexdigest(),
+        "snapshot_digest": snapshot_digest, "record_count": len(payload["records"]),
+        "object_count": len(payload["objects"]), "missing_inputs": payload["missing_inputs"],
+    }
+
+
+def _unseal(source, cipher):
+    bundle = Path(source).expanduser().read_bytes()
+    start = len(_MAGIC)
+    if not bundle.startswith(_MAGIC) or len(bundle) <= start + _NONCE_BYTES:
+        _fail("RECOVERY_BUNDLE_UNSUPPORTED", "This is not a supported CoCo handoff file")
+    nonce, ciphertext = bundle[start:start + _NONCE_BYTES], bundle[start + _NONCE_BYTES:]
+    try:
+        payload = json.loads(cipher.decrypt(nonce, ciphertext, _MAGIC))
+    except InvalidTag:
+        _fail("RECOVERY_AUTHENTICATION_FAILED", "Handoff authentication failed")
+    except (ValueError, UnicodeError, RecursionError):
+        _fail("RECOVERY_BUNDLE_INVALID", "Handoff contains an invalid snapshot")
+    if not isinstance(payload, dict) or type(payload.get("schema_version")) is not int:
+        _fail("RECOVERY_BUNDLE_INVALID", "Handoff snapshot is malformed")
+    if payload["schema_version"] != _FORMAT_VERSION:
+        _fail("RECOVERY_BUNDLE_UNSUPPORTED", "Unsupported handoff schema")
+    declared_digest = payload.pop("snapshot_digest", None)
+    if digest(payload) != declared_digest:
+        _fail("RECOVERY_BUNDLE_CORRUPT", "Handoff snapshot digest does not match")
+    return payload, declared_digest, sha256(bundle).hexdigest()
+
+
+def _validated_content(payload):
+    source_project = payload.get("source_project_id")
+    _check_scope(source_project)
+    records = payload.get("records")
+    packed = payload.get("objects")
+    if not isinstance(records, list) or not isinstance(packed, dict):
+        _fail("RECOVERY_BUNDLE_INVALID", "Handoff records and objects are required")
+    seen = set()
+    for row in records:
+        if (
+            not isinstance(row, dict) or set(row) != {"kind", "id", "revision", "data"}
+            or not isinstance(row["kind"], str) or row["kind"] not in _PORTABLE_KINDS or not _name(row["id"])
+            or type(row["revision"]) is not int or row["revision"] < 1
+            or not isinstance(row["data"], dict) or _portable(row["data"], source_project) != row["data"]
+        ):
+            _fail("RECOVERY_BUNDLE_INVALID", "Handoff contains a nonportable record")
+        key = (row["kind"], row["id"])
+        if key in seen:
+            _fail("RECOVERY_BUNDLE_INVALID", "Handoff contains duplicate record identities")
+        seen.add(key)
+        if row["kind"] == "checkpoint":
+            value = row["data"]
+            if not isinstance(value.get("manifest"), dict) or digest(value["manifest"]) != value.get("portable_manifest_digest"):
+                _fail("RECOVERY_BUNDLE_CORRUPT", "Handoff checkpoint manifest digest differs", checkpoint_id=row["id"])
+    if {key for key in seen if key[0] == "project"} != {("project", source_project)}:
+        _fail("RECOVERY_BUNDLE_INVALID", "Handoff must contain exactly its declared project")
+    history = {}
+    for field in ("operations", "quarantined_attempts", "missing_inputs"):
+        value = payload.get(field)
+        if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+            _fail("RECOVERY_BUNDLE_INVALID", "Handoff history is malformed", field=field)
+        if _portable(value, source_project) != value:
+            _fail("RECOVERY_BUNDLE_INVALID", "Handoff contains nonportable history", field=field)
+        history[field] = value
+    objects = {}
+    for ref, item in packed.items():
+        if (not _sha(ref) or not isinstance(item, dict) or not isinstance(item.get("kind"), str)
+                or item["kind"] not in _OBJECT_KINDS
+                or not isinstance(item.get("data"), str)):
+            _fail("RECOVERY_BUNDLE_INVALID", "Handoff contains an invalid object manifest")
+        try:
+            raw = b64decode(item["data"], validate=True)
+        except (ValueError, Base64Error):
+            _fail("RECOVERY_BUNDLE_CORRUPT", "Handoff object cannot be decoded", ref=ref)
+        if sha256(raw).hexdigest() != ref or not _portable_object(source_project, raw):
+            _fail("RECOVERY_BUNDLE_CORRUPT", "Handoff object failed verification", ref=ref)
+        objects[ref] = raw
+    return records, objects, history
+
+
+def import_project(store, source, project_id, *, key):
+    """Restore a validated snapshot to an absent project namespace in read-only mode."""
+    _check_scope(project_id)
+    payload, snapshot_digest, bundle_digest = _unseal(source, _cipher(key))
+    records, objects, history = _validated_content(payload)
+    source_project = payload["source_project_id"]
+    with _transaction(store.db, write=True):
+        existing = store.db.execute(
+            "SELECT 1 FROM records WHERE scope=? UNION SELECT 1 FROM outbox WHERE scope=? "
+            "UNION SELECT 1 FROM events WHERE scope=? LIMIT 1",
+            (project_id, project_id, project_id),
+        ).fetchone()
+        if existing:
+            _fail("RECOVERY_NAMESPACE_EXISTS", "Use an unused target project namespace")
+        for ref, raw in objects.items():
+            store.object_put(project_id, raw)
+            store.object_get(project_id, ref)
+        for row in records:
+            kind, identifier, data = row["kind"], row["id"], row["data"]
+            if kind == "project":
+                identifier = project_id
+                data = {
+                    **data, "project_id": project_id, "workspace": None,
+                    "state": data.get("state", "DRAFT"),
+                    "workspace_binding_required": True, "authority_status": "RECOVERY_READ_ONLY",
+                    "control_status": "RECOVERY_READ_ONLY", "epoch": 0,
+                }
+            if kind in {"approval", "acceptance"}:
+                data = {**data, "requires_reconfirmation": True}
+            store.db.execute("INSERT INTO records VALUES(?,?,?,?,?)",
+                             (project_id, kind, identifier, row["revision"], canonical(data)))
+        store.put(
+            project_id, "handoff", "import",
+            {**history, "source_project_id": source_project, "bundle_digest": bundle_digest,
+             "snapshot_digest": snapshot_digest, "authority_status": "RECOVERY_READ_ONLY"},
+            None,
+        )
+    return {
+        "project_id": project_id, "source_project_id": source_project,
+        "bundle_digest": bundle_digest, "snapshot_digest": snapshot_digest,
+        "record_count": len(records), "object_count": len(objects),
+        "workspace_binding_required": True, "authority_status": "RECOVERY_READ_ONLY",
+        "missing_inputs": history["missing_inputs"],
+        "quarantined_attempts": [entry["attempt_id"] for entry in history["quarantined_attempts"]],
+    }
+
+
+def _available(store, project_id, ref, remote, *, local_only=False):
+    if not _name(ref):
+        return False
+    if not local_only and ref in remote:
+        return True
+    if _sha(ref):
+        try:
+            store.object_get(project_id, ref)
+            return True
+        except DeliveryError:
+            return False
+    return False
+
+
+def _frontier(value):
+    if isinstance(value, dict):
+        return {
+            key: {**item, "task_id": key}
+            for key, item in value.items() if _name(key) and isinstance(item, dict)
+        }
+    if isinstance(value, list):
+        tasks = {}
+        for item in value:
+            if isinstance(item, dict) and _name(item.get("task_id")):
+                tasks[item["task_id"]] = item
+            elif _name(item):
+                tasks[item] = {"task_id": item}
+        return tasks
+    return {}
+
+
+def _evidence_values(task):
+    refs = [_reference(item) for item in task.get("evidence_refs", [])]
+    refs.extend(task.get(field) for field in ("completion_review_ref", "verified_output_ref") if task.get(field))
+    return refs
+
+
+def _checkpoint_type(checkpoint):
+    value = checkpoint.get("type")
+    return value.lower().replace("-", "_") if isinstance(value, str) else ""
+
+
+def _task_plan(snapshot, current, available):
+    frontier = _frontier(snapshot.get("task_frontier")) if snapshot else {}
+    keep = set()
+    reasons = {}
+    awaiting = {}
+    for task_id, task in frontier.items():
+        latest = current.get(task_id, {})
+        if latest and any(
+            task.get(field) != latest.get(field) for field in ("task_revision", "baseline_ref", "brief_digest")
+        ):
+            reasons[task_id] = "TASK_INPUTS_CHANGED"
+            continue
+        if task.get("state") != "DONE":
+            reasons[task_id] = "TASK_NOT_VERIFIED"
+            continue
+        evidence = _evidence_values(task)
+        if not evidence or not all(available(ref) for ref in evidence):
+            reasons[task_id] = "TASK_EVIDENCE_MISSING"
+            continue
+        awaiting[task_id] = set(task.get("dependencies", []))
+    while ready := {task_id for task_id, dependencies in awaiting.items() if dependencies <= keep}:
+        keep.update(ready)
+        for task_id in ready:
+            del awaiting[task_id]
+    reasons.update({task_id: "TASK_DEPENDENCY_UNAVAILABLE" for task_id in awaiting})
+    for task_id in (current.keys() | frontier.keys()) - keep:
+        reasons.setdefault(task_id, "OUTSIDE_SELECTED_CHECKPOINT")
+    return sorted(keep), {task_id: reasons[task_id] for task_id in sorted(reasons)}
+
+
+def _checkpoint_missing(checkpoint, checkpoints, available, visiting, cache):
+    key = checkpoint["checkpoint_id"]
+    if key in cache:
+        return cache[key]
+    if key in visiting:
+        return [{"checkpoint_id": key, "ref": key, "reason": "CHECKPOINT_DEPENDENCY_CYCLE"}]
+    missing = []
+    checkpoint_type = _checkpoint_type(checkpoint)
+    if checkpoint.get("verified") is not True or checkpoint_type not in _CHECKPOINT_RANK:
+        missing.append({"checkpoint_id": key, "reason": "CHECKPOINT_NOT_VERIFIED"})
+    baselines = list(_baseline_refs(checkpoint))
+    if checkpoint_type != "task_wip" and not baselines:
+        missing.append({"checkpoint_id": key, "reason": "CHECKPOINT_BASELINE_MISSING"})
+    for ref in baselines:
+        if not available(_reference(ref)):
+            missing.append({"checkpoint_id": key, "ref": _reference(ref), "reason": "BASELINE_UNAVAILABLE"})
+    for field in _CHECKPOINT_REFS:
+        for item in checkpoint.get(field, []):
+            ref = _reference(item)
+            if not available(ref, local_only=field == "required_private_inputs"):
+                missing.append({"checkpoint_id": key, "ref": ref, "reason": "CHECKPOINT_INPUT_UNAVAILABLE",
+                                "field": field})
+    for parent in checkpoint.get("checkpoint_dependencies", []):
+        dependency = checkpoints.get(parent)
+        if dependency is None:
+            missing.append({"checkpoint_id": key, "ref": parent, "reason": "CHECKPOINT_DEPENDENCY_UNAVAILABLE"})
+        elif _checkpoint_missing(dependency, checkpoints, available, visiting | {key}, cache):
+            missing.append({"checkpoint_id": key, "ref": parent, "reason": "CHECKPOINT_DEPENDENCY_NOT_CLOSED"})
+    cache[key] = missing
+    return missing
+
+
+def plan_recovery(store, project_id, *, remote_facts=(), remote_checkpoints=()):
+    """Find a dependency-closed frontier while leaving scheduling and remote writes disabled."""
+    _check_scope(project_id)
+    with _transaction(store.db):
+        rows = _project_rows(store, project_id)
+        handoff = next((row["data"] for row in rows if row["kind"] == "handoff"), {})
+        origin = handoff.get("source_project_id", project_id)
+        current = {row["id"]: row["data"] for row in rows if row["kind"] == "task"}
+        history = [
+            row["data"] for row in rows if row["kind"] in _REMOTE_KINDS
+        ]
+        missing = list(handoff.get("missing_inputs", []))
+        checkpoints = {}
+        for row in rows:
+            if row["kind"] != "checkpoint":
+                continue
+            try:
+                manifest = _manifest(store, project_id, row["id"], row["data"])
+            except DeliveryError as exc:
+                missing.append({"checkpoint_id": row["id"], "reason": exc.code})
+                continue
+            if manifest.get("checkpoint_id") != row["id"] or manifest.get("project_id") not in (origin, project_id):
+                missing.append({"checkpoint_id": row["id"], "reason": "CHECKPOINT_SCOPE_MISMATCH"})
+                continue
+            checkpoints[row["id"]] = manifest
+        for checkpoint in remote_checkpoints:
+            if isinstance(checkpoint, dict) and _name(checkpoint.get("checkpoint_id")):
+                canonical_checkpoint = _portable(checkpoint, project_id)
+                if canonical_checkpoint is not _OMIT:
+                    checkpoints.setdefault(checkpoint["checkpoint_id"], canonical_checkpoint)
+        facts = []
+        for fact in [*history, *remote_facts]:
+            if not isinstance(fact, dict):
+                continue
+            fact_scope = fact.get("project_id", project_id)
+            if fact_scope in (origin, project_id):
+                cleaned = _portable(fact, fact_scope)
+                if cleaned is not _OMIT:
+                    facts.append(cleaned)
+        verified = {
+            ref for fact in facts if fact.get("verified") is True
+            for ref in (_reference(fact), fact.get("id")) if _name(ref)
+        }
+
+        def available(ref, *, local_only=False):
+            return _available(store, project_id, ref, verified, local_only=local_only)
+
+        selected = None
+        cache = {}
+        ranked = sorted(
+            reversed(tuple(checkpoints.values())), key=lambda point: _CHECKPOINT_RANK.get(_checkpoint_type(point), 0),
+            reverse=True,
+        )
+        for checkpoint in ranked:
+            issues = _checkpoint_missing(checkpoint, checkpoints, available, set(), cache)
+            if issues:
+                missing.extend(issues)
+            elif selected is None:
+                selected = checkpoint
+        keep, rebuild = _task_plan(selected, current, available)
+        quarantine = {
+            row["id"] for row in rows if row["kind"] == "attempt" and row["data"].get("state") in _OPEN_ATTEMPTS
+        }
+        quarantine.update(item["attempt_id"] for item in handoff.get("quarantined_attempts", []))
+        operations = {
+            item["id"]: item for item in [*handoff.get("operations", []), *_project_operations(store, project_id)]
+        }
+        blockers = [item for item in operations.values() if item["status"] not in {"CONFIRMED", "SUCCEEDED"}]
+        return {
+            "project_id": project_id, "selected_checkpoint": selected["checkpoint_id"] if selected else None,
+            "keep_tasks": keep, "rebuild_tasks": list(rebuild), "rebuild_reasons": rebuild,
+            "quarantined_attempts": sorted(quarantine), "missing_inputs": missing, "remote_facts": facts,
+            "remote_operations": list(operations.values()), "remote_operations_to_reconcile": blockers,
+            "required_reauth": ["RECONCILE_REMOTE_AUTHORITY", "BIND_LOCAL_WORKSPACE", "REBUILD_RESOURCE_OBSERVATIONS"],
+            "authority_status": "RECOVERY_READ_ONLY", "estimated_rework": len(rebuild),
+            "next_actions": ["VERIFY_OLD_WRITER_ISOLATION", "RECONCILE_REMOTE_FACTS", "BIND_CLEAN_WORKSPACE"],
+        }
