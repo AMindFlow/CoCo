@@ -69,7 +69,7 @@ def _resource_checks(resources, observed):
 
 
 def _missing_permissions(required, granted):
-    return {name: level for name, level in required.items() if granted.get(name) not in (level, "write")}
+    return {name: level for name, level in required.items() if granted.get(name) not in (level, "write", "admin")}
 
 
 def _github_role_failure(provider, role, required, error):
