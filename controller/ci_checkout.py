@@ -1,0 +1,134 @@
+"""Keep GitHub check attribution separate from a workflow's actual checkout."""
+
+from datetime import datetime
+import json
+import re
+from urllib.parse import urlsplit
+
+from .delivery import DeliveryError, check_ci
+from .storage import digest
+
+
+_CODE = "CI_CHECKOUT_UNVERIFIED"
+_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_PATH = re.compile(r"\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml")
+
+
+def _need(condition, message):
+    if not condition:
+        raise DeliveryError(_CODE, message)
+
+
+def checkout_selection(value):
+    fields = {"workflow_run_id", "run_attempt", "artifact_id"}
+    if not (isinstance(value, dict) and value.keys() == fields
+            and all(type(value[field]) is int and value[field] > 0 for field in fields)):
+        raise DeliveryError("INPUT_INVALID", "Supply the exact workflow run, attempt, and checkout artifact IDs")
+    return value
+
+
+def checkout_binding(policy, *, repository_id, head_sha, base_sha, tested_sha, workflow_commits, pr_number=None, group_ref=None):
+    _need(isinstance(policy, dict) and type(policy.get("workflow_id")) is int and policy["workflow_id"] > 0
+          and isinstance(policy.get("workflow_path"), str) and _PATH.fullmatch(policy["workflow_path"])
+          and isinstance(policy.get("workflow_blob"), str) and _SHA.fullmatch(policy["workflow_blob"]),
+          "Configure the trusted checkout workflow ID, path, and approved Git blob ID")
+    return {"repository_id": repository_id, "head_sha": head_sha, "base_sha": base_sha, "tested_sha": tested_sha,
+            "workflow_commits": list(dict.fromkeys(workflow_commits)), "pr_number": pr_number, "group_ref": group_ref,
+            "workflow_id": policy["workflow_id"], "workflow_path": policy["workflow_path"], "workflow_blob": policy["workflow_blob"]}
+
+
+def _instant(value):
+    try:
+        timestamp = datetime.fromisoformat(value)
+        if timestamp.utcoffset() is not None:
+            return timestamp
+    except (ValueError, TypeError):
+        pass
+    raise DeliveryError(_CODE, "GitHub did not report a verifiable checkout evidence timestamp")
+
+
+def _check_id(job, adapter):
+    target = urlsplit(job.get("check_run_url") or "")
+    expected = f"/repos/{adapter.owner}/{adapter.repo}/check-runs/"
+    candidate = target.path.removeprefix(expected)
+    _need(target.scheme == "https" and target.netloc == "api.github.com" and target.path.startswith(expected)
+          and candidate.isascii() and candidate.isdecimal() and int(candidate) > 0,
+          "GitHub job does not identify a check run in this repository")
+    return int(candidate)
+
+
+def observe_checkout(adapter, role, binding, identity, *, run=None):
+    """Bind the approved workflow, attempt, immutable artifact and executed jobs."""
+    run_id, attempt, artifact_id = (identity[key] for key in ("workflow_run_id", "run_attempt", "artifact_id"))
+    if run is None:
+        run = adapter.workflow_attempt(role, run_id, attempt)
+    reported = run.get("head_sha")
+    path = run.get("path")
+    repository = binding["repository_id"]
+    _need(run.get("id") == run_id and run.get("run_attempt") == attempt and run.get("status") == "completed"
+          and run.get("workflow_id") == binding["workflow_id"] and isinstance(path, str)
+          and path.split("@", 1)[0] == binding["workflow_path"]
+          and (run.get("repository") or {}).get("id") == repository == (run.get("head_repository") or {}).get("id"),
+          "Checkout evidence needs the configured completed workflow attempt in this repository")
+    if binding["group_ref"]:
+        _need(run.get("event") == "merge_group" and run.get("head_branch") == binding["group_ref"]
+              and reported == binding["tested_sha"], "Checkout evidence belongs to another native merge group")
+    else:
+        requests = run.get("pull_requests") or []
+        _need(run.get("event") == "pull_request" and reported in {binding["head_sha"], binding["tested_sha"]}
+              and any(pr.get("number") == binding["pr_number"] for pr in requests),
+              "Checkout evidence belongs to another pull request or version")
+    _need(all(adapter.workflow_blob(role, binding["workflow_path"], commit) == binding["workflow_blob"]
+              for commit in binding["workflow_commits"]),
+          "The actual workflow inputs must use the operator-approved workflow definition")
+    item = adapter.artifact_metadata(role, artifact_id)
+    from_run = item.get("workflow_run") or {}
+    _need(item.get("id") == artifact_id and item.get("expired") is False and from_run.get("id") == run_id
+          and from_run.get("repository_id") == repository == from_run.get("head_repository_id")
+          and from_run.get("head_sha") == reported
+          and _instant(run.get("run_started_at")) <= _instant(item.get("created_at")) <= _instant(run.get("updated_at")),
+          "Checkout artifact must belong to the current workflow attempt")
+    files = adapter.artifact_files(role, artifact_id, source_commit=reported, workflow_run_id=run_id)
+    _need(files.keys() == {"coco-checkout.json"}, "Expected one coco-checkout.json evidence file")
+    try:
+        receipt = json.loads(files["coco-checkout.json"])
+    except (ValueError, UnicodeError):
+        raise DeliveryError(_CODE, "Checkout receipt must be readable JSON") from None
+    _need(isinstance(receipt, dict) and type(receipt.get("schema_version")) is int and receipt["schema_version"] == 1
+          and receipt.get("workflow_run_id") == run_id and receipt.get("run_attempt") == attempt
+          and isinstance(receipt.get("jobs"), dict), "Checkout receipt does not identify the exact completed workflow attempt")
+    actual = {str(job["id"]): job for job in adapter.workflow_attempt_jobs(role, run_id, attempt)}
+    observed = {}
+    for job_id, checkout in receipt["jobs"].items():
+        job = actual.get(job_id)
+        _need(job and job.get("run_id") == run_id and job.get("head_sha") == reported and job.get("status") == "completed"
+              and isinstance(checkout, str) and _SHA.fullmatch(checkout), "Checkout receipt contains an unverifiable job")
+        check_run_id = _check_id(job, adapter)
+        _need(str(check_run_id) not in observed, "Checkout receipt includes a duplicate check run")
+        observed[str(check_run_id)] = {"job_id": int(job_id), "name": job["name"], "checked_out_sha": checkout}
+    return {"binding": binding, **identity, "reported_sha": reported, "checks": observed,
+            "receipt_digest": digest(receipt)}
+
+
+def evaluate_checkout(required, runs, proof, binding):
+    """Select the latest registered checks, then require their actual checkout evidence."""
+    _need(proof and proof.get("binding") == binding, "Collect checkout evidence for the current PR or merge group")
+    reported = proof["reported_sha"]
+    actual = binding["tested_sha"]
+
+    def registered(ids):
+        return all((job := proof["checks"].get(str(check["id"]))) and job["checked_out_sha"] == actual
+                   and job["name"] == check["name"] for check in ids)
+
+    try:
+        verified = check_ci(reported, required, runs)
+    except DeliveryError as error:
+        _need(registered(error.details.get("blocked", [])), "Required check result lacks real checkout evidence for this version")
+        raise
+    _need(registered(verified["checks"]), "Every required check needs evidence of its own actual checkout")
+    relationship = {}
+    if binding["group_ref"] or binding["head_sha"] != actual:
+        relationship = {"kind": "merge_group" if binding["group_ref"] else "test_merge", "target_sha": binding["head_sha"],
+                        "tested_sha": actual, "base_sha": binding["base_sha"], "evidence_ref": proof["receipt_digest"]}
+    return {**verified, "target_sha": binding["head_sha"], "tested_sha": actual, "reported_sha": reported,
+            "sha_relationship": relationship, "checkout_evidence": proof}

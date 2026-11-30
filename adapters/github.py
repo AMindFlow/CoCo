@@ -11,6 +11,7 @@ from uuid import UUID
 from zipfile import BadZipFile, ZipFile
 
 from controller.delivery import DeliveryError, check_ci, operation_marker
+from controller.ci_checkout import evaluate_checkout, observe_checkout
 
 
 ROLE_PERMISSIONS = {
@@ -455,7 +456,7 @@ class GitHubAdapter:
         return _result(found[0], marker) if found else None
 
     def ensure_review_request(self, role, pr_number, *, head_sha, policy_revision, attempt,
-                              required_checks, tested_sha=None, reconcile_only=False):
+                              required_checks, tested_sha=None, reconcile_only=False, checkout_proof=None):
         number = int(pr_number)
         marker = operation_marker(
             "review", repository_id=self._repo_id(role), pr_number=number, head_sha=head_sha,
@@ -476,12 +477,23 @@ class GitHubAdapter:
                 "kind": "test_merge", "target_sha": head_sha, "tested_sha": tested_sha,
                 "base_sha": pull["base"]["sha"], "evidence_ref": pull["url"],
             }
-        check_ci(head_sha, required_checks, self.check_runs(role, tested_sha or head_sha),
-                 tested_sha=tested_sha, sha_relationship=relationship)
+        if checkout_proof:
+            binding = checkout_proof["binding"]
+            if (binding["repository_id"] != self._repo_id(role) or binding["pr_number"] != number
+                    or binding["head_sha"] != head_sha or binding["base_sha"] != pull["base"]["sha"]
+                    or binding["tested_sha"] != (tested_sha or head_sha)
+                    or pull.get("merge_commit_sha") != binding["workflow_commits"][-1]):
+                raise DeliveryError("CI_CHECKOUT_UNVERIFIED", "Checkout evidence no longer matches the current pull request")
+            evaluate_checkout(required_checks, self.check_runs(role, checkout_proof["reported_sha"]), checkout_proof, binding)
+        else:
+            check_ci(head_sha, required_checks, self.check_runs(role, tested_sha or head_sha),
+                     tested_sha=tested_sha, sha_relationship=relationship)
         current = self._pr(role, number)
         if (current["head"]["sha"] != head_sha or current["state"] != "open"
                 or relationship and (current.get("merge_commit_sha") != tested_sha
-                                     or current["base"]["sha"] != relationship["base_sha"])):
+                                     or current["base"]["sha"] != relationship["base_sha"])
+                or checkout_proof and (current["base"]["sha"] != binding["base_sha"]
+                                       or current.get("merge_commit_sha") != binding["workflow_commits"][-1])):
             raise DeliveryError("GITHUB_PR_HEAD_CHANGED", "PR SHA relationship changed before the review request")
         comment = self._request(
             role, "POST", self._path + f"/issues/{number}/comments",
@@ -571,6 +583,13 @@ class GitHubAdapter:
 
     def workflow_attempt_jobs(self, role, workflow_run_id, run_attempt):
         return list(self._pages(role, f"/actions/runs/{int(workflow_run_id)}/attempts/{int(run_attempt)}/jobs", key="jobs"))
+
+    def workflow_blob(self, role, path, commit):
+        item = self._get(role, f"/contents/{quote(path, safe='/')}?{urlencode({'ref': commit})}")
+        return item.get("sha") if isinstance(item, dict) and item.get("type") == "file" and item.get("path") == path else None
+
+    def checkout_evidence(self, role, binding, identity, *, run=None):
+        return observe_checkout(self, role, binding, identity, run=run)
 
     def tag_commit(self, role, tag):
         ref = self._get(role, f"/git/ref/tags/{quote(tag, safe='')}", missing=True)

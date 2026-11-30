@@ -6,6 +6,7 @@ import json
 import re
 
 from . import delivery
+from .ci_checkout import checkout_binding, checkout_selection, evaluate_checkout
 from .errors import DeliveryError, require
 from .storage import canonical, digest
 from .path_scope import changed_paths
@@ -15,7 +16,7 @@ _READ = {"report.validate"}
 _REMOTE_WRITES = {"pr.open", "review.request"}
 _ROUTES = _READ | _REMOTE_WRITES | {"pr.refresh", "artifacts.fetch", "report.submit", "candidate.freeze"}
 _DEFINITE_NO_WRITE = {
-    "CI_CHECKS_NOT_PASSED", "CI_SHA_RELATIONSHIP_UNVERIFIED", "GITHUB_PR_HEAD_CHANGED",
+    "CI_CHECKS_NOT_PASSED", "CI_SHA_RELATIONSHIP_UNVERIFIED", "CI_CHECKOUT_UNVERIFIED", "GITHUB_PR_HEAD_CHANGED",
     "GITHUB_ROLE_UNCONFIGURED", "GITHUB_APP_AUTH_REJECTED", "GITHUB_TOKEN_UNAVAILABLE",
     "GITHUB_READ_UNAVAILABLE", "GITHUB_HTTP_ERROR", "PR_DIFF_INCOMPLETE", "PR_TREE_MODE_UNSUPPORTED",
     "GITHUB_TREE_INCOMPLETE", "PR_DIFF_STATUS_UNSUPPORTED", "PR_PATH_SCOPE_VIOLATION",
@@ -25,7 +26,7 @@ _DEFINITE_NO_WRITE = {
 }
 _PLAIN_FIELDS = {
     "pr.open": {"task_id", "title", "body", "draft", "expected_failure"},
-    "pr.refresh": {"task_id"},
+    "pr.refresh": {"task_id", "checkout_evidence"},
     "review.request": {"task_id"},
     "artifacts.fetch": {"artifact_id", "workflow_run_id", "run_attempt", "source_commit"},
     "report.submit": {"report_id", "report_ref"},
@@ -67,6 +68,7 @@ def _verified_integration(pr, facts, repository_id, policy):
     gate = proof.get("gate_receipt") or {}
     native = (mode == "native_merge_queue" and relation["kind"] == "merge_group" and proof.get("entry_id")
               and _positive(gate.get("id")) and gate.get("head_sha") == proof["tested_sha"]
+              and (checks.get("checkout_evidence") or {}).get("binding", {}).get("tested_sha") == proof["tested_sha"]
               and proof.get("queue_policy_digest") == digest(policy.get("merge_queue", {}).get("phase")))
     if (proof["number"] == pr["number"] and proof["base_ref"] == pr["base_ref"] and proof["head_ref"] == pr["head_ref"]
             and _repo_matches(repository_id, proof["repository_id"])
@@ -332,8 +334,13 @@ class GitHubFlow:
             require(pr["revision"] == expected, "STATE_CONFLICT", "PR revision changed")
             checks, policy_revision = self._check_policy(project, task["role"])
             ci = pr.get("ci", {})
+            checkout = ci.get("checkout_evidence") or {}
+            binding = checkout.get("binding") or {}
+            policy = (self._policy(project).get("pre_review_checkout") or {}).get(task["role"], {})
             require(ci.get("status") == "PASS" and ci.get("target_sha") == pr.get("head_sha")
                     and ci.get("checks_policy_digest") == digest(checks) and pr.get("paths_valid") is True
+                    and checkout and all(binding.get(field) == policy.get(field) for field in
+                                         ("workflow_id", "workflow_path", "workflow_blob"))
                     and pr.get("remote_state") == "open", "CI_CHECKS_NOT_PASSED",
                     "Refresh the current PR and pass its required pre-review checks first")
             intent = {
@@ -341,13 +348,18 @@ class GitHubFlow:
                 "task_brief_digest": task["brief_digest"],
                 "attempt_id": pr["attempt_id"], "number": pr["number"], "head_sha": pr["head_sha"],
                 "tested_sha": ci["tested_sha"], "review_policy_revision": policy_revision,
-                "checks": checks, "attempt": 1,
+                "checks": checks, "attempt": 1, "checkout_proof": checkout,
             }
             key = {"number": pr["number"], "head_sha": pr["head_sha"], "policy": policy_revision, "attempt": 1}
         operation_id = delivery.operation_marker(command.replace(".", "-"), scope=scope, **key)
         operation = self._load_operation(operation_id)
         if operation is not None:
-            require(operation["intent"] == intent, "STATE_CONFLICT", "GitHub operation is already bound to other input")
+            current, previous_intent = intent, operation["intent"]
+            if command == "review.request":
+                checks_fields = {"checks", "tested_sha", "checkout_proof"}
+                current = {key: value for key, value in intent.items() if key not in checks_fields}
+                previous_intent = {key: value for key, value in previous_intent.items() if key not in checks_fields}
+            require(previous_intent == current, "STATE_CONFLICT", "GitHub operation is already bound to other input")
             if operation["status"] != "REJECTED":
                 return operation, True
         operation = {
@@ -377,11 +389,12 @@ class GitHubFlow:
                     reconcile_only=reconcile_only,
                 )
             else:
+                checkout = {"checkout_proof": intent["checkout_proof"]} if intent.get("checkout_proof") else {}
                 remote = self.adapter.ensure_review_request(
                     intent["role"], intent["number"], head_sha=intent["head_sha"],
                     policy_revision=intent["review_policy_revision"], attempt=intent["attempt"],
                     required_checks=intent["checks"], tested_sha=intent["tested_sha"],
-                    reconcile_only=reconcile_only,
+                    reconcile_only=reconcile_only, **checkout,
                 )
         except (delivery.DeliveryError, OSError) as exc:
             error = _gate_error(exc) if isinstance(exc, delivery.DeliveryError) else _error(
@@ -488,7 +501,13 @@ class GitHubFlow:
             waiting = (self.store.get(scope, "task", expected_failure["waiting_on_task_id"])
                        if expected_failure else None)
             attempt = self.store.get(scope, "attempt", pr["attempt_id"])
-            return {"task": task, "pr": pr, "waiting": waiting, "attempt": attempt}
+            selection = None
+            if "checkout_evidence" in payload:
+                try:
+                    selection = checkout_selection(payload["checkout_evidence"])
+                except delivery.DeliveryError as error:
+                    raise _gate_error(error) from None
+            return {"task": task, "pr": pr, "waiting": waiting, "attempt": attempt, "checkout_selection": selection}
         require(project["revision"] == expected, "STATE_CONFLICT", "Project revision changed")
         if command == "artifacts.fetch":
             identity = {key: payload.get(key) for key in ("artifact_id", "workflow_run_id", "run_attempt")}
@@ -554,36 +573,44 @@ class GitHubFlow:
             return error.code
         return None
 
-    def _ci_facts(self, task, pr, remote, checks, policy, waiting):
+    def _ci_facts(self, task, pr, remote, checks, policy, waiting, selection):
         head = remote["head_sha"]
-        tested = head
-        relationship = None
-        if policy.get("pre_review_context") == "test_merge":
-            if not remote["merged"] and remote.get("merge_commit_sha"):
-                tested = remote["merge_commit_sha"]
-                if self.adapter.commit_parents(task["role"], tested) != [remote["base_sha"], head]:
-                    return {"status": "BLOCKED", "code": "CI_SHA_RELATIONSHIP_UNVERIFIED"}, []
-                relationship = {
-                    "target_sha": head, "tested_sha": tested, "kind": "test_merge",
-                    "base_sha": remote["base_sha"], "evidence_ref": remote["url"],
-                }
-            elif remote["merged"] and pr.get("ci", {}).get("target_sha") == head:
-                previous = pr["ci"]
-                relationship = previous.get("sha_relationship") or None
-                if relationship is not None:
-                    require(relationship["base_sha"] == remote["base_sha"], "CI_SHA_RELATIONSHIP_UNVERIFIED",
-                            "Merged PR no longer matches its verified test-merge base")
-                    tested = relationship["tested_sha"]
-            if relationship is None:
-                return {"status": "BLOCKED", "code": "CI_SHA_RELATIONSHIP_UNVERIFIED"}, []
-        runs = self.adapter.check_runs(task["role"], tested)
+        role = task["role"]
+        proof = pr.get("ci", {}).get("checkout_evidence")
+        runs = []
+        binding = None
         try:
-            result = delivery.check_ci(head, checks, runs, tested_sha=tested, sha_relationship=relationship)
+            if not proof and not selection:
+                raise delivery.DeliveryError("CI_CHECKOUT_UNVERIFIED", "Collect checkout evidence for the current PR version")
+            if remote["merged"] and proof and not selection:
+                previous = proof["binding"]
+                base = previous["base_sha"]
+                prospective = previous["workflow_commits"][-1]
+            else:
+                base = remote["base_sha"]
+                prospective = remote.get("merge_commit_sha")
+                if (remote["merged"] or not _sha(prospective)
+                        or self.adapter.commit_parents(role, prospective) != [base, head]):
+                    raise delivery.DeliveryError("CI_SHA_RELATIONSHIP_UNVERIFIED",
+                                                 "GitHub has not verified the current PR test-merge composition")
+            tested = prospective if policy.get("pre_review_context") == "test_merge" else head
+            binding = checkout_binding((policy.get("pre_review_checkout") or {}).get(role),
+                repository_id=remote["repository_id"], head_sha=head, base_sha=base, tested_sha=tested,
+                workflow_commits=[base, head, prospective], pr_number=remote["number"])
+            if selection:
+                proof = self.adapter.checkout_evidence(role, binding, selection)
+            if not proof or proof.get("binding") != binding:
+                raise delivery.DeliveryError("CI_CHECKOUT_UNVERIFIED", "Collect checkout evidence for the current PR version")
+            runs = self.adapter.check_runs(role, proof["reported_sha"])
+            result = evaluate_checkout(checks, runs, proof, binding)
         except delivery.DeliveryError as error:
             failed = error.details.get("blocked", [])
             verdict = "FAIL" if any(item.get("conclusion") == "failure" for item in failed) else "BLOCKED"
-            result = {"status": verdict, "target_sha": head, "tested_sha": tested,
-                      "sha_relationship": relationship or {}, "code": error.code, "details": error.details}
+            result = {"status": verdict, "target_sha": head, "code": error.code, "details": error.details}
+            if proof and binding and proof.get("binding") == binding:
+                result.update(checkout_evidence=proof, reported_sha=proof["reported_sha"])
+                if verdict == "FAIL":
+                    result["tested_sha"] = binding["tested_sha"]
             declaration = pr.get("expected_failure")
             if (verdict == "FAIL" and declaration and waiting["state"] != "DONE" and not error.details.get("missing")
                     and {item["name"] for item in failed} <= set(declaration["check_names"])
@@ -621,7 +648,7 @@ class GitHubFlow:
         require(self._matches_pr(project, pr, remote), "PR_SCOPE_MISMATCH",
                 "Remote pull request does not match the repository and task refs")
         files = self.adapter.pull_files(task["role"], pr["number"])
-        ci, runs = self._ci_facts(task, pr, remote, checks, policy, lookup["waiting"])
+        ci, runs = self._ci_facts(task, pr, remote, checks, policy, lookup["waiting"], lookup.get("checkout_selection"))
         raw_review = self.adapter.review_facts(task["role"], pr["number"])
         require(raw_review["head_sha"] == remote["head_sha"] and raw_review["base_sha"] == remote["base_sha"],
                 "EVIDENCE_STALE", "PR refs changed while reading review facts")
@@ -800,6 +827,7 @@ class GitHubFlow:
                 and pr.get("merge_commit") and pr.get("paths_valid") is True
                 and pr.get("output_matches_head") is True and pr.get("head_sha") in task.get("verified_git_commits", [])
                 and pr.get("ci", {}).get("status") == "PASS" and pr["ci"].get("target_sha") == pr.get("head_sha")
+                and pr["ci"].get("checkout_evidence")
                 and pr["ci"].get("checks_policy_digest") == digest(checks)
                 and pr.get("review", {}).get("status") == "PASS" and pr["review"].get("head_sha") == pr["head_sha"]
                 and pr["review"].get("policy_revision") == review_policy_revision

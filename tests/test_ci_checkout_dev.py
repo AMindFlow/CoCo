@@ -1,0 +1,89 @@
+from hashlib import sha256
+from unittest import TestCase
+
+from controller import delivery
+from controller.ci_checkout import checkout_binding, evaluate_checkout, observe_checkout
+from controller.storage import canonical
+
+
+B, H, T, BLOB = (key * 40 for key in "bacd")
+WORKFLOW = {"workflow_id": 44, "workflow_path": ".github/workflows/tests.yml", "workflow_blob": BLOB}
+EVIDENCE = {"workflow_run_id": 55, "run_attempt": 2, "artifact_id": 66}
+
+
+class Actions:
+    owner = "actual"
+    repo = "work"
+
+    def __init__(self):
+        self.workflow_reads = []
+        self.workflow_versions = {B: BLOB, H: BLOB, T: BLOB}
+        self.report = {"schema_version": 1, "workflow_run_id": 55, "run_attempt": 2, "jobs": {"10": T, "11": T}}
+        self.created = "2026-11-30T08:01:00Z"
+
+    def workflow_attempt(self, role, workflow_run_id, run_attempt):
+        return {"id": 55, "run_attempt": 2, "status": "completed", "workflow_id": 44,
+                "path": WORKFLOW["workflow_path"] + "@refs/pull/3/merge", "repository": {"id": 77},
+                "head_repository": {"id": 77}, "head_sha": H, "event": "pull_request", "pull_requests": [{"number": 3}],
+                "run_started_at": "2026-11-30T08:00:00Z", "updated_at": "2026-11-30T08:02:00Z"}
+
+    def workflow_blob(self, role, path, commit):
+        self.workflow_reads.append((path, commit))
+        return self.workflow_versions[commit]
+
+    def artifact_metadata(self, role, artifact_id):
+        return {"id": 66, "expired": False, "created_at": self.created, "workflow_run": {
+            "id": 55, "repository_id": 77, "head_repository_id": 77, "head_sha": H}}
+
+    def artifact_files(self, role, artifact_id, *, source_commit, workflow_run_id):
+        assert (artifact_id, source_commit, workflow_run_id) == (66, H, 55)
+        return {"coco-checkout.json": canonical(self.report).encode()}
+
+    def workflow_attempt_jobs(self, role, workflow_run_id, run_attempt):
+        return [{"id": 10 + index, "run_id": 55, "head_sha": H, "status": "completed", "name": name,
+                 "check_run_url": f"https://api.github.com/repos/actual/work/check-runs/{100 + index}"}
+                for index, name in enumerate(("Linux", "macOS"))]
+
+
+def registered(name, number):
+    return {"id": number, "name": name, "app_id": 1, "head_sha": H, "status": "completed", "conclusion": "success"}
+
+
+class CheckoutTests(TestCase):
+    def setUp(self):
+        self.github = Actions()
+        self.binding = checkout_binding(WORKFLOW, repository_id=77, head_sha=H, base_sha=B, tested_sha=T,
+                                       workflow_commits=[B, H, T], pr_number=3)
+        self.required = ["Linux", "macOS"]
+        self.checks = [registered("Linux", 100), registered("macOS", 101)]
+
+    def test_real_checkout_t_and_reported_h_have_distinct_meaning(self):
+        proof = observe_checkout(self.github, "develop", self.binding, EVIDENCE)
+        observation = evaluate_checkout(self.required, self.checks, proof, self.binding)
+        self.assertEqual((observation["target_sha"], observation["reported_sha"], observation["tested_sha"]), (H, H, T))
+        self.assertEqual(observation["sha_relationship"]["kind"], "test_merge")
+        self.assertEqual([run["head_sha"] for run in self.checks], [H, H])
+        self.assertCountEqual(self.github.workflow_reads, [(WORKFLOW["workflow_path"], sha) for sha in (B, H, T)])
+
+    def test_green_matrix_requires_evidence_of_each_required_checks_own_checkout(self):
+        with self.assertRaisesRegex(delivery.DeliveryError, "Collect checkout evidence"):
+            evaluate_checkout(self.required, self.checks, None, self.binding)
+        for jobs in ({"10": T}, {"10": T, "11": H}):
+            with self.subTest(jobs=jobs):
+                self.github.report["jobs"] = jobs
+                proof = observe_checkout(self.github, "develop", self.binding, EVIDENCE)
+                with self.assertRaisesRegex(delivery.DeliveryError, "Every required check"):
+                    evaluate_checkout(self.required, self.checks, proof, self.binding)
+        self.github.report["jobs"] = {"10": T, "11": T}
+        proof = observe_checkout(self.github, "develop", self.binding, EVIDENCE)
+        with self.assertRaisesRegex(delivery.DeliveryError, "Every required check"):
+            evaluate_checkout(self.required, [*self.checks, registered("macOS", 205)], proof, self.binding)
+
+    def test_same_head_cannot_substitute_old_attempt_or_modified_workflow_definition(self):
+        self.github.created = "2026-11-30T07:51:00Z"
+        with self.assertRaisesRegex(delivery.DeliveryError, "current workflow attempt"):
+            observe_checkout(self.github, "develop", self.binding, EVIDENCE)
+        self.github.created = "2026-11-30T08:01:00Z"
+        self.github.workflow_versions[T] = sha256(b"unapproved definition").hexdigest()[:40]
+        with self.assertRaisesRegex(delivery.DeliveryError, "approved workflow definition"):
+            observe_checkout(self.github, "develop", self.binding, EVIDENCE)

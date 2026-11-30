@@ -14,12 +14,16 @@ from adapters.github import GitHubAdapter
 from adapters.github_auth import branch_protection_reader
 
 from controller import delivery
+from controller.ci_checkout import checkout_binding
 from controller.core import Caller
 from controller.errors import DeliveryError
 from controller.github_flow import GitHubFlow
 from controller.release_flow import ReleaseFlow
 from controller.serial_integration import SerialIntegration
-from controller.storage import Store, canonical
+from controller.storage import Store, canonical, digest
+
+
+CHECKOUT_POLICY = {"workflow_id": 15, "workflow_path": ".github/workflows/review.yml", "workflow_blob": "d" * 40}
 
 
 def run(root, *args):
@@ -27,7 +31,7 @@ def run(root, *args):
 
 
 def check(name, sha):
-    return {"id": 91, "name": name, "head_sha": sha, "app_id": 27, "status": "completed", "conclusion": "success"}
+    return {"id": sum(name.encode()), "name": name, "head_sha": sha, "app_id": 27, "status": "completed", "conclusion": "success"}
 
 
 class Remote:
@@ -78,6 +82,12 @@ class Remote:
     def check_runs(self, role, sha):
         self.outside()
         return self.checks.get(sha, [])
+
+    def checkout_evidence(self, role, binding, identity, *, run=None):
+        reported = run["head_sha"] if run else binding["head_sha"]
+        return {**identity, "binding": binding, "reported_sha": reported, "receipt_digest": digest(identity),
+                "checks": {str(check["id"]): {"job_id": check["id"], "name": check["name"],
+                           "checked_out_sha": binding["tested_sha"]} for check in self.check_runs(role, reported)}}
 
     def pull_files(self, role, number):
         self.outside()
@@ -163,6 +173,7 @@ class SerialTest(TestCase):
         project = self.store.put(scope, "project", scope, {
             "project_id": scope, "repository_id": "34", "target_branch": "phase/current", "epoch": 5,
             "control_status": "ACTIVE", "policy": {"github": {"pre_review_checks": {"develop": ["worker"]},
+                "pre_review_checkout": {"develop": CHECKOUT_POLICY},
                 "review_actor": "reviewer", "review_policy_revision": "v1", "integration_checks": ["integration"],
                 "promotion_checks": ["promotion"]}},
         }, None)
@@ -174,8 +185,12 @@ class SerialTest(TestCase):
             "current_attempt_id": "attempt", "brief_digest": "brief", "verified_git_commits": [self.head],
             "output_manifest_ref": output, "owned_paths": ["owned.txt"], "dependencies": [],
         }, None)
+        binding = checkout_binding(CHECKOUT_POLICY, repository_id=34, head_sha=self.head, base_sha=self.base,
+                                   tested_sha=self.head, workflow_commits=[self.base, self.head, self.tested], pr_number=1)
+        receipt = self.remote.checkout_evidence("develop", binding, {"workflow_run_id": 91, "run_attempt": 1, "artifact_id": 22})
         self.store.put(scope, "github_pr", "dev", {"number": 1, "head_ref": "feature/dev", "base_ref": "phase/current",
             "task_revision": 1, "task_brief_digest": "brief", "attempt_id": "attempt", "task_id": "dev",
+            "ci": {"checkout_evidence": receipt},
             "review_requests": [{"head_sha": self.head, "policy_revision": "v1", "remote_id": 501}]}, None)
         return project
 
