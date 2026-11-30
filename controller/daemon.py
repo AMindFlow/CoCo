@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import secrets
 import signal
+import subprocess
 import sys
 import uuid
 
@@ -199,11 +200,11 @@ class Daemon:
             "attempt_id": attempt["attempt_id"]}, Caller("controller-runner", "operator"))["result"]["token"]
         env = {key: value for key, value in os.environ.items() if key in {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT"}}
         env.update(COCO_TOKEN=credential, COCO_HOME=str(self.home))
-        process = await asyncio.create_subprocess_exec(sys.executable, str(Path(runner_file).resolve()), str(folder), env=env,
-            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
-        watcher = asyncio.create_task(process.wait())
-        self.children.add(watcher)
-        watcher.add_done_callback(self.children.discard)
+        # The wrapper owns its lifetime after launch. An asyncio subprocess
+        # transport can kill its child when the daemon's loop shuts down.
+        process = subprocess.Popen([sys.executable, str(Path(runner_file).resolve()), str(folder)], env=env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        self.children.add(process)
         return {"attempt_id": attempt["attempt_id"], "state": "STARTING"}
 
     async def reconcile(self):
@@ -217,6 +218,7 @@ class Daemon:
     async def reconcile_loop(self, changed):
         while True:
             changed.clear()
+            self.children = {child for child in self.children if child.poll() is None}
             if self.core.resources is not None:
                 self.core.refresh_resources()
             for scope, attempt in self.core.store.all("attempt"):
