@@ -12,7 +12,7 @@ from .jobs import BRANCH_COMMANDS, PHASE_INTEGRATION_COMMANDS
 from .observability import correlation, identifier
 from .storage import Store, canonical, digest
 from .specs import validate_profile, validate_oracle
-from .schemas import DEFAULT_CLI_WALL_SECONDS, RESULT, execution_wall_limit, validate_task
+from .schemas import DEFAULT_CLI_WALL_SECONDS, RESULT, execution_wall_limit, task_attempt_limit, validate_task
 from . import changes
 from .planned_handoff import assert_authority
 
@@ -575,6 +575,14 @@ class Controller:
                 review_decision=self.store.get(scope, "decision", oracle["review"]["decision_ref"]))
         return current
 
+    def _require_attempt_budget(self, scope, task, chain):
+        prior = [a for a in self.store.find(scope, "attempt") if a["task_id"] == task["task_id"]
+                 and a["task_revision"] == task["task_revision"] and a.get("began_at")]
+        chain_limit = chain["max_total_attempts"]
+        require(len(prior) < min(task_attempt_limit(task) or chain_limit, chain_limit),
+                "RETRY_EXHAUSTED", "Task or approved chain attempt budget exhausted")
+        return prior
+
     def subagent_reserve(self, scope, p, caller, *, prepared_context):
         from .context import context_budget, context_dependencies
         task = self.task(scope, p["task_id"])
@@ -596,9 +604,7 @@ class Controller:
         if invocation["mode"] == "native":
             require(isinstance(invocation.get("arguments"), dict) and bool(invocation.get("tool")), "LAUNCH_PLAN_INVALID", "Native tool and arguments required")
         require(p.get("requested_model") == option["entry"]["model"] and p.get("requested_effort") == option["entry"].get("effort"), "LAUNCH_PLAN_INVALID", "Requested model/effort must match approved option")
-        prior = [a for a in self.store.find(scope, "attempt") if a["task_id"] == task["task_id"]
-                 and a["task_revision"] == task["task_revision"] and a.get("began_at")]
-        require(len(prior) < task.get("max_attempts", chain["max_total_attempts"]), "RETRY_EXHAUSTED", "Task attempt budget exhausted")
+        prior = self._require_attempt_budget(scope, task, chain)
         require(sum(a["option_id"] == option["option_id"] for a in prior) < chain["max_attempts_per_candidate"], "RETRY_EXHAUSTED", "Candidate attempt budget exhausted")
         if prior:
             require(task.get("current_chain_id") == chain["chain_id"], "STATE_CONFLICT", "Retry must follow the current approved chain")
@@ -776,10 +782,10 @@ class Controller:
         require(task.get("current_attempt_id") == old["attempt_id"] and task["state"] == "BLOCKED", "STATE_CONFLICT", "Failure is no longer the current task attempt")
         chain = self.store.get(scope, "chain", old["chain_id"])
         require(chain["options"][chain["cursor"]]["option_id"] == old["option_id"], "STATE_CONFLICT", "Fallback already advanced")
+        self._require_attempt_budget(scope, task, chain)
         index = chain["cursor"] + 1
         require(index < len(chain["options"]), "RETRY_EXHAUSTED", "Approved fallback chain exhausted")
         option = chain["options"][index]
-        task = self.task(scope, old["task_id"])
         self._eligibility(scope, task, option, str(uuid.uuid4()), old["invocation"])
         if option["config_group"] != old["config_group"]:
             require(chain["allow_cross_group"] and self.project(scope)["policy"].get("allow_cross_group") is True, "PERMISSION_REQUIRED", "Cross-group policy revoked")
@@ -851,9 +857,7 @@ class Controller:
         require(attempt.get("failure_class") in {"RESULT_INVALID", "EXECUTION_FAILED", "EXECUTION_TIMEOUT"} or attempt["state"] == "CANCELLED",
                 "FALLBACK_NOT_ALLOWED", "Resource failures follow the approved fallback protocol")
         chain = self.store.get(scope, "chain", task["current_chain_id"])
-        prior = [a for a in self.store.find(scope, "attempt") if a["task_id"] == task["task_id"]
-                 and a["task_revision"] == task["task_revision"] and a.get("began_at")]
-        require(len(prior) < min(task.get("max_attempts", chain["max_total_attempts"]), chain["max_total_attempts"]), "RETRY_EXHAUSTED", "Task retry budget exhausted")
+        prior = self._require_attempt_budget(scope, task, chain)
         require(sum(a["option_id"] == attempt["option_id"] for a in prior) < chain["max_attempts_per_candidate"], "RETRY_EXHAUSTED", "Candidate retry budget exhausted")
         task.update(state="READY", retry_reason=p["reason"])
         return self.save(scope, "task", task["task_id"], task)
