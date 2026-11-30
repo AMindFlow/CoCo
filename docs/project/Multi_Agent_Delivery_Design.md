@@ -1499,7 +1499,7 @@ Review Bot 主要报告 P0/P1 不等于检查了全部验收要求；需求覆�
 
 不可用时首版用 Controller 串行集成：持有目标分支集成租约 → 获取最新 target → 为候选 PR 形成集成提交并执行检查 → 再次确认 target 没变 → 按保护规则合并 → 对账真实 merge commit。target 已改变就重新构建验证组合；不能只把老 PR 的绿灯直接合入。
 
-首版串行执行按仓库数字 ID 和目标 ref 持久锁定，使用 GitHub PR 的实际测试合并提交，并核对两个父提交和受保护检查来源。部署需为目标启用经典分支保护，写入者限制为由 Controller 独占使用的 Integrate App，启用管理员约束与严格必需检查，且允许保留历史的 merge commit。Controller 用单独的 `github-protection-app.json` 安装凭据读取保护配置，令牌按仓库缩小为 `Administration: read`。保护读取或检查来源无法核实时阻塞。合并响应不确定时保留锁，使用原操作只读对账；完整确认后释放锁。
+串行集成按仓库数字 ID 和目标 ref 在单个 Controller Store 内持有锁，核对 GitHub 实际测试合并提交的两个父提交和受保护检查来源。Controller 可用 `github-protection-app.json` 中的独立安装凭据诊断经典分支保护，令牌按仓库缩小为 `Administration: read`。经典保护可以限制写入 App 身份，共享 App 安装仍可被多个 Controller 使用。GitHub 的直接合并接口只比较 PR 的 head。真实写入必须由可验证的原子 base 检查或原生队列保护；缺此能力时 phase 合并和 main 晋升均阻塞。合并响应不确定时保留操作锁，通过实际远端事实对账。
 
 `pr.refresh` 保留 GitHub 上已经合并的事实。任务完成及 Candidate 冻结还要求该 PR、当前 head、受保护目标、已测试组合和实际 merge commit 共同绑定的工程证据。
 
@@ -1587,6 +1587,8 @@ candidate_report_ref: <immutable-report-id>
 发布工作流只取回原始已批准资产并校验每个文件 SHA256，不再执行 build/sign/package。可以先建 Draft Release 并放好资产，再发布；可用 Immutable Releases 保护发布后资产和 Tag。[E4]
 
 按以下逻辑操作分别记账：`ensure_tag(C)`、`ensure_draft_release(tag)`、`ensure_assets(candidate_digest_set)`、`publish_release`、`verify_downloaded_assets`、`verify_install_smoke`、`update_project_records`、`finalize_report`。每步固定目标与幂等键，不把它们作为一次无法恢复的长脚本。
+
+发布后安装验证使用项目配置 `policy.github.release_smoke_workflow` 声明的 GitHub Actions workflow ID、仓库内 `.github/workflows/` 路径和各平台的必需 job。项目 workflow 从已发布的 Release 下载资产并实际安装、启动，可在发布时运行或对 Release Tag 手动触发。`release.smoke.observe` 接收 workflow run、attempt 和 receipt artifact ID。归档仅包含 `release-smoke.json`，记录 `schema_version: 1`、`release_id`、`tag`、`source_commit`、`workflow_run_id`、`run_attempt`，以及按文件名索引的 `installations`。每个文件记录 `asset_id`、`sha256`、`size_bytes`、`platform`、GitHub `job_id` 和 `installed`/`launched` 实际结果。workflow 应在失败时也上传回执。Controller 核对发布时间、指定 job、运行版本和下载字节，`release.advance` 消费匹配当前发布和策略的证据。[GitHub Actions 工作流运行与任务](https://docs.github.com/en/rest/actions/workflow-jobs)
 
 若同名 Tag/Release 已存在，先检查 C、版本及资产摘要是否一致；一致则复用实际对象，不一致则阻塞，不能覆盖。若发布 API 返回不确定，按 Tag/Release ID 查询对账后继续。若发布后安装验证失败，保留“已经发布”的事实，健康状态设失败，按已批准策略处理修复版本或撤回；不能伪造未发布或自动删除已发布资产。
 

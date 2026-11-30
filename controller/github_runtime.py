@@ -23,7 +23,9 @@ def run_github(home, command, payload, caller):
                     "GITHUB_REPOSITORY_UNBOUND", "Bind the numeric GitHub repository ID")
             repository_id = int(configured)
             provider = InstallationTokenProvider(store.root / "github-apps.json")
-            identities = provider.identities(repository_id)
+            smoke_permissions = {"integrate": {"contents": "read", "actions": "read"}}
+            identities = provider.identities(repository_id,
+                permissions_by_role=smoke_permissions if command == "release.smoke.observe" else None)
             role = (store.get(payload["scope_id"], "task", payload["task_id"])["role"] if command == "pr.open"
                     else "integrate" if command in RELEASE_COMMANDS | SERIAL_COMMANDS else "leader")
             require(role in identities, "GITHUB_ROLE_UNCONFIGURED", "The project role App is not configured")

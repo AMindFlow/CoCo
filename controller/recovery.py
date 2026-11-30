@@ -46,7 +46,7 @@ _OBJECT_FIELDS = {
     "git_output_receipt_ref": "git_output_receipt",
     "previous_task_ref": "evidence", "evidence_ref": "evidence", "report_ref": "report",
     "candidate_report_ref": "report", "download_evidence_ref": "evidence",
-    "smoke_evidence_ref": "evidence", "smoke_observation_ref": "evidence",
+    "smoke_evidence_ref": "evidence", "smoke_observation_ref": "evidence", "workflow_smoke_ref": "evidence",
 }
 _CHECKPOINT_REFS = (
     "object_refs", "required_private_inputs", "source_commits", "evidence_refs", "acceptance_refs",
