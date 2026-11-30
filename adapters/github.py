@@ -313,9 +313,15 @@ class GitHubAdapter:
                 "first_entry_id": entries[0].get("id") if entries else None, "entry": pr.get("mergeQueueEntry")}
 
     def enqueue_native_pull(self, number, head_sha, operation):
-        response = self._request("integrate", "PUT", self._path + f"/pulls/{int(number)}/merge-async",
-                                 payload={"sha": head_sha, "merge_action": "merge_queue", "bypass_rules": False},
-                                 allowed=(200, 202), operation=operation)
+        status, _, data = self._request("integrate", "PUT", self._path + f"/pulls/{int(number)}/merge-async",
+                                       payload={"sha": head_sha, "merge_action": "merge_queue", "bypass_rules": False},
+                                       allowed=(200, 202, 409), operation=operation, raw=True)
+        try:
+            response = json.loads(data)
+        except (ValueError, UnicodeError):
+            raise DeliveryError("GITHUB_WRITE_UNKNOWN", "GitHub did not return an asynchronous enqueue receipt", status=status) from None
+        if status == 409 and (not isinstance(response, dict) or response.get("status") != "pending"):
+            raise DeliveryError("GITHUB_WRITE_UNKNOWN", "An existing asynchronous enqueue request could not be identified", status=status)
         return self._native_enqueue_receipt(response, head_sha)
 
     def native_enqueue_status(self, number, request_uuid, head_sha):

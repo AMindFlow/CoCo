@@ -166,7 +166,8 @@ class MergeQueueTests(TestCase):
     def test_enqueue_response_loss_only_reads_same_native_entry_during_reconcile(self):
         operation = self.start()
         self.remote.lost_step = "enqueue"
-        self.denied("OPERATION_UNKNOWN", self.advance, operation, "lost-enqueue")
+        unknown = self.denied("OPERATION_UNKNOWN", self.advance, operation, "lost-enqueue")
+        self.assertEqual(unknown.details["cause_code"], "GITHUB_WRITE_UNKNOWN")
         result = self.reconcile(operation)
         self.assertEqual(result["state"], "QUEUED")
         self.assertEqual(result["entry_id"], "entry1")
@@ -288,10 +289,12 @@ class MergeQueueTests(TestCase):
         head = "a" * 40
         calls = []
 
+        submit_status = 202
+
         def transport(method, url, headers, body):
             calls.append((method, url, json.loads(body) if body else None))
             if method == "PUT":
-                return 202, {}, json.dumps({"status": "pending", "details": {"uuid": REQUEST_UUID,
+                return submit_status, {}, json.dumps({"status": "pending", "details": {"uuid": REQUEST_UUID,
                     "expected_head_sha": head, "merge_action": "merge_queue", "bypass_rules": False}}).encode()
             return 200, {}, b'{"status":"enqueued"}'
 
@@ -307,3 +310,8 @@ class MergeQueueTests(TestCase):
              {"sha": head, "merge_action": "merge_queue", "bypass_rules": False}),
             ("GET", f"https://api.github.com/repos/owner/repo/pulls/5/merge-async/{REQUEST_UUID}", None),
         ])
+        submit_status = 409
+        self.assertEqual(adapter.enqueue_native_pull(5, head, "same-intent"), accepted)
+        with self.assertRaises(delivery.DeliveryError) as wrong:
+            adapter.enqueue_native_pull(5, "b" * 40, "different-intent")
+        self.assertEqual(wrong.exception.code, "GITHUB_WRITE_UNKNOWN")
