@@ -2,6 +2,7 @@
 
 from base64 import b64decode, b64encode
 from binascii import Error as Base64Error
+from collections import deque
 from contextlib import contextmanager
 from hashlib import sha256
 import json
@@ -34,11 +35,12 @@ _REMOTE_OPERATION_KINDS = {
 _OBJECT_KINDS = frozenset({
     "artifact", "baseline", "candidate_manifest", "code", "context_summary", "contract",
     "document", "evidence", "input_manifest", "oracle", "patch", "release_manifest",
-    "report", "requirements", "spec",
+    "report", "requirements", "spec", "output_manifest",
 })
 _OBJECT_FIELDS = {
     "baseline_ref": "baseline", "completion_review_ref": "evidence",
     "oracle_content_ref": "oracle", "content_ref": "document", "result_ref": "evidence",
+    "review_ref": "evidence", "verified_output_ref": "output_manifest",
 }
 _CHECKPOINT_REFS = (
     "object_refs", "required_private_inputs", "source_commits", "evidence_refs", "acceptance_refs",
@@ -100,9 +102,9 @@ def _key_name(value):
     return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", value).lower().replace("-", "_")
 
 
-def _portable(value, project_id):
+def _portable(value, project_ids):
     if isinstance(value, dict):
-        if "project_id" in value and value["project_id"] != project_id:
+        if "project_id" in value and value["project_id"] not in project_ids:
             return _OMIT
         result = {}
         for key, child in value.items():
@@ -113,14 +115,14 @@ def _portable(value, project_id):
                     or _PRIVATE_PARTS.intersection(normalized.split("_"))
                     or normalized in {"api_key", "private_key", "access_key", "bearer"}):
                 continue
-            cleaned = _portable(child, project_id)
+            cleaned = _portable(child, project_ids)
             if cleaned is not _OMIT:
                 result[key] = cleaned
         return result
     if isinstance(value, list):
         result = []
         for child in value:
-            cleaned = _portable(child, project_id)
+            cleaned = _portable(child, project_ids)
             if cleaned is not _OMIT:
                 result.append(cleaned)
         return result
@@ -162,6 +164,13 @@ def _project_rows(store, project_id):
             "SELECT kind,id,revision,data FROM records WHERE scope=? ORDER BY rowid", (project_id,),
         )
     ]
+
+
+def _lineage(project_id, handoff):
+    previous = handoff.get("project_lineage")
+    if previous is None:
+        previous = [handoff["source_project_id"]] if handoff.get("source_project_id") else []
+    return list(dict.fromkeys([*previous, project_id]))
 
 
 def _cipher(key):
@@ -249,6 +258,12 @@ def _record_object_refs(value):
         for key, child in value.items():
             if key in _OBJECT_FIELDS and _sha(child):
                 yield child, _OBJECT_FIELDS[key]
+            elif key == "required_object_refs" and isinstance(child, list):
+                for item in child:
+                    reference = _reference(item)
+                    if _sha(reference):
+                        kind = item.get("kind") if isinstance(item, dict) else None
+                        yield reference, kind if isinstance(kind, str) and kind in _OBJECT_KINDS else "artifact"
             elif key in {"object_refs", "required_private_inputs", "evidence_refs"} and isinstance(child, list):
                 for item in child:
                     if (isinstance(item, dict) and isinstance(item.get("kind"), str)
@@ -261,7 +276,7 @@ def _record_object_refs(value):
             yield from _record_object_refs(child)
 
 
-def _portable_object(scope, data):
+def _portable_object(project_ids, data):
     if _SECRET_TEXT.search(data):
         return False
     try:
@@ -269,15 +284,26 @@ def _portable_object(scope, data):
     except (UnicodeError, ValueError, RecursionError):
         return True
     # Content-addressed objects cannot be rewritten with their original hash.
-    return _portable(content, scope) == content
+    return _portable(content, project_ids) == content
 
 
-def _project_operations(store, project_id):
+def _output_manifest_refs(data):
+    try:
+        value = json.loads(data)
+    except (ValueError, UnicodeError, RecursionError):
+        return None
+    if not isinstance(value, dict) or "outputs" not in value:
+        return None
+    outputs = value["outputs"]
+    return [_reference(item) for item in outputs] if isinstance(outputs, list) else []
+
+
+def _project_operations(store, project_id, project_ids):
     operations = []
     for row in store.db.execute("SELECT id,kind,status,data FROM outbox WHERE scope=? ORDER BY rowid", (project_id,)):
         if row["kind"].partition(".")[0] not in _REMOTE_OPERATION_KINDS:
             continue
-        item = _portable(dict(row, data=json.loads(row["data"])), project_id)
+        item = _portable(dict(row, data=json.loads(row["data"])), project_ids)
         if item is not _OMIT:
             operations.append(item)
     return operations
@@ -287,7 +313,10 @@ def _export_snapshot(store, project_id):
     rows = _project_rows(store, project_id)
     if not any(row["kind"] == "project" and row["id"] == project_id for row in rows):
         _fail("NOT_FOUND", "Project was not found")
-    portable_rows, quarantine = [], []
+    handoff = next((row["data"] for row in rows if row["kind"] == "handoff"), {})
+    project_ids = _lineage(project_id, handoff)
+    portable_rows = []
+    quarantine = {item["attempt_id"]: item for item in handoff.get("quarantined_attempts", [])}
     missing = []
     objects = {}
     refs = {}
@@ -298,8 +327,8 @@ def _export_snapshot(store, project_id):
             continue
         if kind == "attempt":
             if value.get("state") in _OPEN_ATTEMPTS:
-                quarantine.append({"attempt_id": identifier, "task_id": value.get("task_id"),
-                                   "reason": "OLD_EXECUTION_UNVERIFIED"})
+                quarantine[identifier] = {"attempt_id": identifier, "task_id": value.get("task_id"),
+                                          "reason": "OLD_EXECUTION_UNVERIFIED"}
                 continue
             value = {key: value[key] for key in historical_attempts if key in value}
             kind = "historical_attempt"
@@ -307,7 +336,7 @@ def _export_snapshot(store, project_id):
             continue
         if kind == "checkpoint":
             try:
-                manifest = _portable(_manifest(store, project_id, identifier, value), project_id)
+                manifest = _portable(_manifest(store, project_id, identifier, value), project_ids)
             except DeliveryError as exc:
                 missing.append({"checkpoint_id": identifier, "reason": exc.code})
                 continue
@@ -318,34 +347,54 @@ def _export_snapshot(store, project_id):
                 "checkpoint_id": identifier, "object_refs": manifest.get("object_refs", []),
                 "manifest": manifest, "portable_manifest_digest": digest(manifest),
             }
-        cleaned = _portable(value, project_id)
+        cleaned = _portable(value, project_ids)
         if cleaned is _OMIT:
             continue
         if kind in {"approval", "acceptance"}:
             cleaned["requires_reconfirmation"] = True
         portable_rows.append({**row, "kind": kind, "data": cleaned})
         for ref, ref_kind in _record_object_refs(cleaned):
-            refs.setdefault(ref, ref_kind)
-    for ref, ref_kind in refs.items():
+            if ref not in refs or ref_kind == "output_manifest":
+                refs[ref] = ref_kind
+    pending = deque(refs)
+    while pending:
+        ref = pending.popleft()
+        ref_kind = refs[ref]
         try:
             raw = store.object_get(project_id, ref)
         except DeliveryError as exc:
             missing.append({"ref": ref, "kind": ref_kind, "reason": exc.code})
             continue
-        if not _portable_object(project_id, raw):
+        if not _portable_object(project_ids, raw):
             missing.append({"ref": ref, "kind": ref_kind, "reason": "NONPORTABLE_OBJECT"})
             continue
         objects[ref] = {"kind": ref_kind, "data": b64encode(raw).decode("ascii")}
+        if ref_kind == "output_manifest":
+            for output_ref in _output_manifest_refs(raw) or []:
+                if _sha(output_ref) and output_ref not in refs:
+                    refs[output_ref] = "artifact"
+                    pending.append(output_ref)
     for row in portable_rows:
         if row["kind"] == "checkpoint":
             for ref in row["data"]["manifest"].get("object_refs", []):
                 key = _reference(ref)
                 if key and key not in refs:
                     missing.append({"checkpoint_id": row["id"], "ref": key, "reason": "OBJECT_PROVENANCE_REQUIRED"})
+    known_missing = {digest(item) for item in missing}
+    for item in handoff.get("missing_inputs", []):
+        ref = item.get("ref")
+        if (not _sha(ref) or ref not in objects) and digest(item) not in known_missing:
+            missing.append(item)
+            known_missing.add(digest(item))
+    operations = {
+        operation["id"]: operation for operation in [
+            *handoff.get("operations", []), *_project_operations(store, project_id, project_ids),
+        ]
+    }
     return {
-        "schema_version": _FORMAT_VERSION, "source_project_id": project_id,
-        "records": portable_rows, "objects": objects, "operations": _project_operations(store, project_id),
-        "quarantined_attempts": _portable(quarantine, project_id), "missing_inputs": missing,
+        "schema_version": _FORMAT_VERSION, "source_project_id": project_id, "project_lineage": project_ids,
+        "records": portable_rows, "objects": objects, "operations": list(operations.values()),
+        "quarantined_attempts": _portable(list(quarantine.values()), project_ids), "missing_inputs": missing,
     }
 
 
@@ -409,6 +458,13 @@ def _unseal(source, cipher):
 def _validated_content(payload):
     source_project = payload.get("source_project_id")
     _check_scope(source_project)
+    project_ids = payload.get("project_lineage", [source_project])
+    if (
+        not isinstance(project_ids, list) or source_project not in project_ids
+        or not all(_name(item) and item != "authority" for item in project_ids)
+        or len(set(project_ids)) != len(project_ids)
+    ):
+        _fail("RECOVERY_BUNDLE_INVALID", "Handoff project lineage is malformed")
     records = payload.get("records")
     packed = payload.get("objects")
     if not isinstance(records, list) or not isinstance(packed, dict):
@@ -419,7 +475,7 @@ def _validated_content(payload):
             not isinstance(row, dict) or set(row) != {"kind", "id", "revision", "data"}
             or not isinstance(row["kind"], str) or row["kind"] not in _PORTABLE_KINDS or not _name(row["id"])
             or type(row["revision"]) is not int or row["revision"] < 1
-            or not isinstance(row["data"], dict) or _portable(row["data"], source_project) != row["data"]
+            or not isinstance(row["data"], dict) or _portable(row["data"], project_ids) != row["data"]
         ):
             _fail("RECOVERY_BUNDLE_INVALID", "Handoff contains a nonportable record")
         key = (row["kind"], row["id"])
@@ -437,7 +493,7 @@ def _validated_content(payload):
         value = payload.get(field)
         if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
             _fail("RECOVERY_BUNDLE_INVALID", "Handoff history is malformed", field=field)
-        if _portable(value, source_project) != value:
+        if _portable(value, project_ids) != value:
             _fail("RECOVERY_BUNDLE_INVALID", "Handoff contains nonportable history", field=field)
         history[field] = value
     objects = {}
@@ -450,17 +506,17 @@ def _validated_content(payload):
             raw = b64decode(item["data"], validate=True)
         except (ValueError, Base64Error):
             _fail("RECOVERY_BUNDLE_CORRUPT", "Handoff object cannot be decoded", ref=ref)
-        if sha256(raw).hexdigest() != ref or not _portable_object(source_project, raw):
+        if sha256(raw).hexdigest() != ref or not _portable_object(project_ids, raw):
             _fail("RECOVERY_BUNDLE_CORRUPT", "Handoff object failed verification", ref=ref)
         objects[ref] = raw
-    return records, objects, history
+    return records, objects, history, project_ids
 
 
 def import_project(store, source, project_id, *, key):
     """Restore a validated snapshot to an absent project namespace in read-only mode."""
     _check_scope(project_id)
     payload, snapshot_digest, bundle_digest = _unseal(source, _cipher(key))
-    records, objects, history = _validated_content(payload)
+    records, objects, history, project_ids = _validated_content(payload)
     source_project = payload["source_project_id"]
     with _transaction(store.db, write=True):
         existing = store.db.execute(
@@ -489,7 +545,8 @@ def import_project(store, source, project_id, *, key):
                              (project_id, kind, identifier, row["revision"], canonical(data)))
         store.put(
             project_id, "handoff", "import",
-            {**history, "source_project_id": source_project, "bundle_digest": bundle_digest,
+            {**history, "source_project_id": source_project, "project_lineage": project_ids,
+             "bundle_digest": bundle_digest,
              "snapshot_digest": snapshot_digest, "authority_status": "RECOVERY_READ_ONLY"},
             None,
         )
@@ -536,8 +593,28 @@ def _frontier(value):
 
 def _evidence_values(task):
     refs = [_reference(item) for item in task.get("evidence_refs", [])]
-    refs.extend(task.get(field) for field in ("completion_review_ref", "verified_output_ref") if task.get(field))
+    refs.extend(task.get(field) for field in ("completion_review_ref", "review_ref") if task.get(field))
     return refs
+
+
+def _outputs_ready(task, available, get_object):
+    reference = _reference(task.get("verified_output_ref"))
+    required = task.get("required_object_refs", [])
+    if not isinstance(required, list) or not (reference or required):
+        return False
+    refs = [_reference(ref) for ref in required]
+    if reference:
+        refs.append(reference)
+        if _sha(reference):
+            try:
+                outputs = _output_manifest_refs(get_object(reference))
+            except DeliveryError:
+                return False
+            if outputs == []:
+                return False
+            if outputs is not None:
+                refs.extend(outputs)
+    return all(available(ref) for ref in refs)
 
 
 def _checkpoint_type(checkpoint):
@@ -545,7 +622,7 @@ def _checkpoint_type(checkpoint):
     return value.lower().replace("-", "_") if isinstance(value, str) else ""
 
 
-def _task_plan(snapshot, current, available):
+def _task_plan(snapshot, current, available, get_object):
     frontier = _frontier(snapshot.get("task_frontier")) if snapshot else {}
     keep = set()
     reasons = {}
@@ -563,6 +640,9 @@ def _task_plan(snapshot, current, available):
         evidence = _evidence_values(task)
         if not evidence or not all(available(ref) for ref in evidence):
             reasons[task_id] = "TASK_EVIDENCE_MISSING"
+            continue
+        if not _outputs_ready(task, available, get_object):
+            reasons[task_id] = "TASK_OUTPUTS_UNAVAILABLE"
             continue
         awaiting[task_id] = set(task.get("dependencies", []))
     while ready := {task_id for task_id, dependencies in awaiting.items() if dependencies <= keep}:
@@ -613,7 +693,7 @@ def plan_recovery(store, project_id, *, remote_facts=(), remote_checkpoints=()):
     with _transaction(store.db):
         rows = _project_rows(store, project_id)
         handoff = next((row["data"] for row in rows if row["kind"] == "handoff"), {})
-        origin = handoff.get("source_project_id", project_id)
+        project_ids = _lineage(project_id, handoff)
         current = {row["id"]: row["data"] for row in rows if row["kind"] == "task"}
         history = [
             row["data"] for row in rows if row["kind"] in _REMOTE_KINDS
@@ -628,13 +708,13 @@ def plan_recovery(store, project_id, *, remote_facts=(), remote_checkpoints=()):
             except DeliveryError as exc:
                 missing.append({"checkpoint_id": row["id"], "reason": exc.code})
                 continue
-            if manifest.get("checkpoint_id") != row["id"] or manifest.get("project_id") not in (origin, project_id):
+            if manifest.get("checkpoint_id") != row["id"] or manifest.get("project_id") not in project_ids:
                 missing.append({"checkpoint_id": row["id"], "reason": "CHECKPOINT_SCOPE_MISMATCH"})
                 continue
             checkpoints[row["id"]] = manifest
         for checkpoint in remote_checkpoints:
             if isinstance(checkpoint, dict) and _name(checkpoint.get("checkpoint_id")):
-                canonical_checkpoint = _portable(checkpoint, project_id)
+                canonical_checkpoint = _portable(checkpoint, project_ids)
                 if canonical_checkpoint is not _OMIT:
                     checkpoints.setdefault(checkpoint["checkpoint_id"], canonical_checkpoint)
         facts = []
@@ -642,8 +722,8 @@ def plan_recovery(store, project_id, *, remote_facts=(), remote_checkpoints=()):
             if not isinstance(fact, dict):
                 continue
             fact_scope = fact.get("project_id", project_id)
-            if fact_scope in (origin, project_id):
-                cleaned = _portable(fact, fact_scope)
+            if fact_scope in project_ids:
+                cleaned = _portable(fact, project_ids)
                 if cleaned is not _OMIT:
                     facts.append(cleaned)
         verified = {
@@ -666,13 +746,15 @@ def plan_recovery(store, project_id, *, remote_facts=(), remote_checkpoints=()):
                 missing.extend(issues)
             elif selected is None:
                 selected = checkpoint
-        keep, rebuild = _task_plan(selected, current, available)
+        keep, rebuild = _task_plan(selected, current, available, lambda ref: store.object_get(project_id, ref))
         quarantine = {
             row["id"] for row in rows if row["kind"] == "attempt" and row["data"].get("state") in _OPEN_ATTEMPTS
         }
         quarantine.update(item["attempt_id"] for item in handoff.get("quarantined_attempts", []))
         operations = {
-            item["id"]: item for item in [*handoff.get("operations", []), *_project_operations(store, project_id)]
+            item["id"]: item for item in [
+                *handoff.get("operations", []), *_project_operations(store, project_id, project_ids),
+            ]
         }
         blockers = [item for item in operations.values() if item["status"] not in {"CONFIRMED", "SUCCEEDED"}]
         return {
