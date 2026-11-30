@@ -28,17 +28,21 @@ def checkout_selection(value):
     return value
 
 
-def checkout_binding(policy, *, repository_id, head_sha, base_sha, tested_sha, workflow_commits, pr_number=None, group_ref=None):
+def checkout_binding(policy, *, repository_id, head_sha, base_sha, tested_sha, workflow_commits,
+                     pr_number=None, group_ref=None, verification_ref=None):
     _need(isinstance(policy, dict) and type(policy.get("workflow_id")) is int and policy["workflow_id"] > 0
           and isinstance(policy.get("workflow_path"), str) and _PATH.fullmatch(policy["workflow_path"])
           and isinstance(policy.get("workflow_blob"), str) and _SHA.fullmatch(policy["workflow_blob"])
           and isinstance(policy.get("producer_job"), str) and policy["producer_job"].strip()
           and isinstance(policy.get("untrusted_step"), str) and policy["untrusted_step"].strip(),
           "Configure the approved checkout workflow, producer job, and first step that executes project code")
-    return {"repository_id": repository_id, "head_sha": head_sha, "base_sha": base_sha, "tested_sha": tested_sha,
+    binding = {"repository_id": repository_id, "head_sha": head_sha, "base_sha": base_sha, "tested_sha": tested_sha,
             "workflow_commits": list(dict.fromkeys(workflow_commits)), "pr_number": pr_number, "group_ref": group_ref,
             "workflow_id": policy["workflow_id"], "workflow_path": policy["workflow_path"], "workflow_blob": policy["workflow_blob"],
             "producer_job": policy["producer_job"], "untrusted_step": policy["untrusted_step"]}
+    if verification_ref is not None:
+        binding["verification_ref"] = verification_ref
+    return binding
 
 
 def _instant(value):
@@ -94,6 +98,9 @@ def observe_checkout(adapter, role, binding, identity, *, run=None):
     if binding["group_ref"]:
         _need(run.get("event") == "merge_group" and run.get("head_branch") == binding["group_ref"]
               and reported == binding["tested_sha"], "Checkout evidence belongs to another native merge group")
+    elif binding.get("verification_ref"):
+        _need(run.get("event") in {"push", "workflow_dispatch"} and run.get("head_branch") == binding["verification_ref"]
+              and reported == binding["tested_sha"], "Checkout evidence belongs to another combination verification ref")
     else:
         requests = run.get("pull_requests") or []
         _need(run.get("event") == "pull_request" and reported in {binding["head_sha"], binding["tested_sha"]}

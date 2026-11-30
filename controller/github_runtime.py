@@ -9,11 +9,14 @@ from .merge_queue import MergeQueueFlow, COMMANDS as QUEUE_COMMANDS, validate_qu
 from .release_flow import ReleaseFlow, COMMANDS as RELEASE_COMMANDS
 from .serial_integration import SerialIntegration, COMMANDS as SERIAL_COMMANDS
 from .storage import Store
+from .verification import VerificationFlow, COMMANDS as VERIFICATION_COMMANDS, validate_verification_payload
 
 
 def run_github(home, command, payload, caller):
     if command in QUEUE_COMMANDS:
         validate_queue_payload(command, payload)
+    if command in VERIFICATION_COMMANDS:
+        validate_verification_payload(command, payload)
     store = Store(home)
     dispatched_to_flow = False
     try:
@@ -31,9 +34,16 @@ def run_github(home, command, payload, caller):
                 permissions = {"integrate": {"contents": "read", "actions": "read"}}
             elif command in QUEUE_COMMANDS:
                 permissions = {"integrate": {"contents": "write", "pull_requests": "read", "actions": "read", "checks": "write"}}
+            elif command in VERIFICATION_COMMANDS:
+                grants = {"contents": "read", "pull_requests": "read"}
+                if command == "verification.prepare":
+                    grants["contents"] = "write"
+                elif command == "verification.observe":
+                    grants.update(actions="read", checks="read")
+                permissions = {"integrate": grants}
             identities = provider.identities(repository_id, permissions_by_role=permissions)
             role = (store.get(payload["scope_id"], "task", payload["task_id"])["role"] if command == "pr.open"
-                    else "integrate" if command in RELEASE_COMMANDS | SERIAL_COMMANDS | QUEUE_COMMANDS else "leader")
+                    else "integrate" if command in RELEASE_COMMANDS | SERIAL_COMMANDS | QUEUE_COMMANDS | VERIFICATION_COMMANDS else "leader")
             require(role in identities, "GITHUB_ROLE_UNCONFIGURED", "The project role App is not configured")
             reader = (branch_protection_reader(store.root / "github-protection-app.json", repository_id)
                       if command in {"pr.integrate", "promotion.prepare", "promotion.apply"} | QUEUE_COMMANDS else None)
@@ -46,6 +56,8 @@ def run_github(home, command, payload, caller):
             return MergeQueueFlow(store, adapter).execute(command, inner, caller)
         if command in SERIAL_COMMANDS:
             return SerialIntegration(store, adapter).execute(command, inner, caller)
+        if command in VERIFICATION_COMMANDS:
+            return VerificationFlow(store, adapter).execute(command, inner, caller)
         flow = ReleaseFlow(store, adapter) if command in RELEASE_COMMANDS else GitHubFlow(store, adapter)
         return flow.execute(command, inner, caller)
     except (DeliveryError, delivery.DeliveryError) as exc:

@@ -12,6 +12,7 @@ from .planned_handoff import assert_authority
 from .release_flow import ReleaseFlow
 from .serial_integration import _lease, _LEASE_KIND
 from .storage import canonical, digest
+from .verification import VerificationFlow
 
 
 COMMANDS = {"merge_queue.start", "merge_queue.advance", "merge_queue.reconcile"}
@@ -139,7 +140,7 @@ class MergeQueueFlow:
                     and all(self.store.get(scope, "task", dep)["state"] == "DONE" for dep in task["dependencies"]),
                     "DEPENDENCY_UNSATISFIED", "Require a verified task attempt and completed integration dependencies")
             github = self.github._policy(project)
-            require(github.get("pre_review_context", "head") == "head" and not github.get("combined_verification_required"),
+            require(github.get("pre_review_context", "head") == "head",
                     "GITHUB_QUEUE_HEAD_POLICY_REQUIRED", "This queue route requires independent PR head CI and Review")
             target = _require_branch(project["target_branch"])
             require(target.startswith("phase/") and target == pr["base_ref"], "INTEGRATION_TARGET_INVALID",
@@ -202,7 +203,9 @@ class MergeQueueFlow:
             require(facts["raw"]["pull_request"] == remote and facts["paths_valid"] and facts["ci"]["status"] == "PASS"
                     and facts["review"]["status"] == "PASS" and head in task.get("verified_git_commits", []),
                     "INTEGRATION_PR_GATE_BLOCKED", "Require trusted current PR head CI, Review and task Git output")
-            return facts
+            verification = VerificationFlow(self.store, self.adapter).required_record(
+                scope, inputs["project"], task["task_id"], base_sha=remote["base_sha"], head_sha=head)
+            return {**facts, "verification_evidence_ref": verification}
         candidate = inputs["context"]["candidate"]
         require(self.adapter.commit_tree(_ROLE, head) == candidate["source_tree"]
                 and self.adapter.is_ancestor(_ROLE, candidate["main_base_sha"], head),
@@ -270,6 +273,10 @@ class MergeQueueFlow:
         require(self._entry(op) == snapshot and self.adapter.branch_sha(_ROLE, op["target"]) == base
                 and self.adapter.branch_head(_ROLE, branch) == group, "GITHUB_QUEUE_GROUP_UNVERIFIED",
                 "The merge group or target changed during verification")
+        if ref := head_facts.get("verification_evidence_ref"):
+            current = VerificationFlow(self.store, self.adapter).required_record(
+                scope, inputs["project"], inputs["selection"]["task_id"], base_sha=base, head_sha=op["head_sha"])
+            require(current == ref, "EVIDENCE_STALE", "Combined verification changed before signing the native group")
         return proof
 
     def _register(self, scope, caller, request, fingerprint, inputs, remote, snapshot, protection):
@@ -434,7 +441,8 @@ class MergeQueueFlow:
         if op["mode"] == "phase":
             queue_proof = {**group, "write_mode": "native_merge_queue", "number": op["number"], "base_ref": op["target"],
                            "head_ref": op["source"], "repository_id": op["repository_id"], "merge_commit": merge,
-                           "checks_policy_digest": op["checks_policy_digest"], "queue_policy_digest": digest(op["policy"])}
+                           "checks_policy_digest": op["checks_policy_digest"], "queue_policy_digest": digest(op["policy"]),
+                           "verification_evidence_ref": op["head_facts"].get("verification_evidence_ref")}
             pr = {**op["head_facts"], "actual_merged": True, "remote_state": "closed", "included_in_phase": True,
                   "merge_commit": merge, "integration": queue_proof}
             pr["raw"] = {**pr["raw"], "actual_merge": remote}

@@ -7,6 +7,7 @@ from .errors import DeliveryError, require
 from .github_flow import GitHubFlow, _gate_error, _require_branch, _required_text, _sha, _write_transaction
 from .planned_handoff import assert_authority
 from .storage import canonical, digest
+from .verification import VerificationFlow
 
 
 COMMANDS = {"pr.integrate", "pr.integrate.reconcile", "promotion.apply", "promotion.apply.reconcile"}
@@ -127,8 +128,6 @@ class SerialIntegration:
                     and all(self.store.get(scope, "task", dep)["state"] == "DONE" for dep in task["dependencies"]),
                     "DEPENDENCY_UNSATISFIED", "The current attempt and all integration prerequisites must be complete")
             policy = self.github._policy(project)
-            require(not policy.get("combined_verification_required"), "INTEGRATION_COMBINATION_UNVERIFIED",
-                    "This project requires an independently verified PR combination")
             target = _require_branch(project["target_branch"])
             require(target.startswith("phase/") and pr["base_ref"] == target,
                     "INTEGRATION_TARGET_INVALID", "Task PRs may merge only into their protected phase")
@@ -203,6 +202,8 @@ class SerialIntegration:
         if facts:
             require(facts["raw"]["pull_request"] == combination["pr"], "EVIDENCE_STALE",
                     "The PR changed between source and integration checks")
+            combination["verification_evidence_ref"] = VerificationFlow(self.store, self.adapter).required_record(
+                scope, inputs["project"], task["task_id"], base_sha=combination["base_sha"], head_sha=head)
         else:
             candidate = inputs["release"]["candidate"]
             require(self.adapter.commit_tree(_ROLE, head) == candidate["source_tree"], "PROMOTION_SOURCE_MISMATCH",

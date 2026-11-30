@@ -813,7 +813,8 @@ class GitHubFlow:
         return {"valid": True, "report_id": report_id, "report_ref": report["report_ref"],
                 "source_commit": report["source_commit"], "candidate_id": report["candidate_id"]}
 
-    def _phase_pairs(self, tasks, prs, policy, current_sha, read_role, review_policy_revision, repository_id):
+    def _phase_pairs(self, scope, project, tasks, prs, policy, current_sha, read_role, review_policy_revision):
+        from .verification import verifies_integration
         by_task = {pr["task_id"]: pr for pr in prs}
         tracked = {}
         for task in tasks:
@@ -821,6 +822,7 @@ class GitHubFlow:
                 continue
             pr = by_task[task["task_id"]]
             checks = policy.get("pre_review_checks", {}).get(task["role"])
+            integration = _verified_integration(pr, pr, project["repository_id"], policy)
             require(
                 task["task_revision"] == pr["task_revision"] and task["brief_digest"] == pr["task_brief_digest"]
                 and pr.get("actual_merged") is True and pr.get("included_in_phase") is True
@@ -832,13 +834,14 @@ class GitHubFlow:
                 and pr.get("review", {}).get("status") == "PASS" and pr["review"].get("head_sha") == pr["head_sha"]
                 and pr["review"].get("policy_revision") == review_policy_revision
                 and pr["review"].get("actor") == policy.get("review_actor") and pr.get("evidence_ref")
-                and _verified_integration(pr, pr, repository_id, policy)
+                and integration and verifies_integration(self.store, scope, project, task, pr, integration)
                 and self.adapter.is_ancestor(read_role, pr["merge_commit"], current_sha),
                 "CANDIDATE_PRS_INCOMPLETE", "A required task PR has no valid reviewed integration evidence",
             )
             tracked[task["task_id"]] = {
                 "role": task["role"], "number": pr["number"], "head_sha": pr["head_sha"], "integrated": True,
                 "merge_commit": pr["merge_commit"], "included_in_source": True,
+                "verification_evidence_ref": integration.get("verification_evidence_ref"),
             }
         test = {task_id for task_id, pr in tracked.items() if pr["role"] == "test"}
         develop = {task_id for task_id, pr in tracked.items() if pr["role"] == "develop"}
@@ -849,8 +852,7 @@ class GitHubFlow:
             isinstance(pairs, list) and bool(pairs)
             and all(isinstance(item, dict) for item in pairs)
             and {item.get("test_task_id") for item in pairs} == test
-            and {item.get("develop_task_id") for item in pairs} == develop
-            and not policy.get("combined_verification_required"),
+            and {item.get("develop_task_id") for item in pairs} == develop,
             "CANDIDATE_PRS_INCOMPLETE", "Configure the required independent PR pairs and verified combination policy",
         )
         return [{"test": tracked[row["test_task_id"]], "develop": tracked[row["develop_task_id"]]} for row in pairs]
@@ -870,7 +872,7 @@ class GitHubFlow:
         runs = self.adapter.check_runs(role, source)
         integration = delivery.check_ci(source, policy.get("integration_checks"), runs)
         revision = _required_text(policy, "review_policy_revision")
-        pairs = self._phase_pairs(tasks, prs, policy, source, role, revision, project["repository_id"])
+        pairs = self._phase_pairs(scope, project, tasks, prs, policy, source, role, revision)
         exact = next((pr for pr in prs if pr.get("head_sha") == source and pr.get("evidence_ref")), None)
         if exact is None:
             verifier = getattr(self.adapter, "integration_review_evidence", None)
@@ -923,7 +925,8 @@ class GitHubFlow:
                 "input_manifest": build["object_ref"],
             },
             "evidence_refs": [*final_refs, *(str(check["id"]) for check in integration["checks"]),
-                              *(pr["evidence_ref"] for pr in prs)],
+                              *(pr["evidence_ref"] for pr in prs),
+                              *(ref for pair in pairs for item in pair.values() if (ref := item.get("verification_evidence_ref")))],
         }
         self.store.object_get(scope, manifest["baseline_refs"]["contracts"])
         needs_sdd = project.get("spec_profile_explicit") is True
@@ -973,7 +976,10 @@ class GitHubFlow:
 
         task, pr, attempt = (lookup[key] for key in ("task", "pr", "attempt"))
         project = self.store.get(scope, "project", scope)
+        from .verification import verifies_integration
         integration = _verified_integration(pr, facts, project["repository_id"], self._policy(project))
+        if integration and not verifies_integration(self.store, scope, project, task, pr, integration):
+            integration = None
         if integration:
             facts["integration"] = integration
         else:

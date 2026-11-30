@@ -1531,6 +1531,8 @@ Integrate App 需要现有 Contents、Pull requests、Actions 权限及 Checks �
 
 VerificationSet 是关联验证记录，不是新的 PR、角色或发布单元。它固定 `test_pr + test_head_sha`、`develop_pr + develop_head_sha`、`base_sha`、相关基线/policy 版本和验证证据。若需执行尚未合并的组合，Integrate/程序创建临时验证 ref，记录构造顺序、实际测试 SHA 和结果；源提交及 PR 归属保持不变。临时 ref 不直接进入 main，也不代替任何源 PR 的 CI、Review 或集成门禁。任一 head/base 变化后，组合证据必须重新建立对应关系，不能仅凭旧 VerificationSet 通过就接受新组合。
 
+启用 `policy.github.combined_verification_required` 时，在 `pr_pairs` 为每个 Test 和 Develop 任务配置一个独立配对，用 `verification_checkout` 固定同上所述的工作流与证据配置，用 `verification_checks` 固定必需检查。`verification.prepare` 以 Integrate App 创建只含该组合的独立 `verification/*` ref，默认按 Develop、Test 的顺序构造；已通过受保护集成进入当前基线的 Develop 保留来源引用。`verification.observe` 绑定该 ref 的实际检出及 workflow run、attempt 和 artifact。推送回执未知时用 `verification.reconcile` 核对远端提交，保留实际确认方式。阶段集成引用当时通过的组合证据，Candidate 仍逐个核验两条 PR 自身的合入与 Review。
+
 无循环依赖的默认顺序：
 
 1. Test 根据已确认需求/契约提出独立 draft PR，必要时展示旧实现上的失败复现。

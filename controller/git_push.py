@@ -54,11 +54,15 @@ def _git_environment():
             "GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1", "NETRC": os.devnull, "GIT_TERMINAL_PROMPT": "0"}
 
 
-def _local_git(root, *args, check=True):
+def _local_git(root, *args, check=True, input_bytes=None, commit_time=None):
+    environment = _git_environment()
+    if commit_time is not None:
+        environment["GIT_AUTHOR_DATE"] = environment["GIT_COMMITTER_DATE"] = f"@{commit_time} +0000"
+    input_options = {"stdin": subprocess.DEVNULL} if input_bytes is None else {"input": input_bytes}
     try:
-        result = subprocess.run([*_git_command(root), *args], env=_git_environment(),
-                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                timeout=120, check=False)
+        result = subprocess.run([*_git_command(root), *args], env=environment,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                timeout=120, check=False, **input_options)
     except (OSError, subprocess.TimeoutExpired):
         raise DeliveryError("BRANCH_SOURCE_UNAVAILABLE", "Cannot read the pinned Git objects") from None
     require(not check or result.returncode == 0, "BRANCH_SOURCE_UNAVAILABLE", "Cannot read the pinned Git objects")
