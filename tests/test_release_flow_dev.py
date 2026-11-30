@@ -1,6 +1,7 @@
 import asyncio
 from copy import deepcopy
 from dataclasses import dataclass
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -298,8 +299,16 @@ class ReleaseFlowTests(unittest.TestCase):
         bad = self.store.object_put("project", canonical({**report, "assets": {}}))
         self.reject("REPORT_EVIDENCE_MISMATCH", "release.finalize", report_ref=bad)
         authored = self.store.object_put("project", canonical(report))
-        self.assertEqual(self.command("release.finalize", report_ref=authored)["stage"], "COMPLETE")
-        self.assertEqual(self.store.get("project", "project", "project")["state"], "RELEASED")
+        finalized = self.command("release.finalize", report_ref=authored)
+        self.assertEqual(finalized["stage"], "COMPLETE")
+        self.assertEqual(finalized["authored_report_ref"], authored)
+        effective = json.loads(self.store.object_get("project", finalized["report_ref"]))
+        self.assertEqual(effective["permission_mode"], "identity")
+        self.assertIn("repository-scoped", effective["permission_boundary"])
+        self.assertEqual(json.loads(self.store.object_get("project", authored)), report)
+        project = self.store.get("project", "project", "project")
+        self.assertEqual(project["state"], "RELEASED")
+        self.assertEqual(project["release_report_ref"], finalized["report_ref"])
 
     def test_unknown_tag_absence_only_reconciles_and_conflicting_tag_is_never_replaced(self):
         self.promote()

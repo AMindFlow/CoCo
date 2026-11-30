@@ -45,6 +45,7 @@ _OBJECT_FIELDS = {
     "output_manifest_ref": "output_manifest",
     "git_output_receipt_ref": "git_output_receipt",
     "previous_task_ref": "evidence", "evidence_ref": "evidence", "report_ref": "report",
+    "authored_report_ref": "report", "release_report_ref": "report",
     "candidate_report_ref": "report", "download_evidence_ref": "evidence",
     "verification_evidence_ref": "evidence",
     "smoke_evidence_ref": "evidence", "smoke_observation_ref": "evidence", "workflow_smoke_ref": "evidence",

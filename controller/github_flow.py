@@ -8,6 +8,7 @@ import re
 from . import delivery
 from .ci_checkout import checkout_binding, checkout_selection, evaluate_checkout
 from .errors import DeliveryError, require
+from .permissions import bind_report_permissions, require_supported_permission
 from .storage import canonical, digest
 from .path_scope import changed_paths
 
@@ -158,8 +159,7 @@ class GitHubFlow:
         if command not in _READ:
             require(project["control_status"] != "RECOVERY_READ_ONLY", "AUTHORITY_LOST",
                     "Recovery remains read-only until authority is re-established")
-            require(project.get("permission_mode", "identity") == "identity", "CAPABILITY_UNSUPPORTED",
-                    "GitHub flow requires a supported project permission mode")
+            require_supported_permission(project)
         return project
 
     def _command(self, caller, request_id, fingerprint):
@@ -517,7 +517,7 @@ class GitHubFlow:
         if command == "candidate.freeze":
             report_id = _required_text(payload, "report_id")
             report = self.store.get(scope, "report", report_id)
-            body = self._report_body(scope, report["report_ref"])
+            body = self._bound_report_body(scope, project, report)
             binding = self._report_binding(scope, project, body)
             require(binding == report["binding"], "EVIDENCE_STALE", "Candidate report no longer matches its inputs")
             tasks = [task for task in self.store.find(scope, "task") if task["kind"] != "release-operation"]
@@ -796,21 +796,30 @@ class GitHubFlow:
     def _submit_report(self, scope, payload, caller, project):
         report_id = _required_text(payload, "report_id")
         reference = _required_text(payload, "report_ref")
-        body = self._report_body(scope, reference)
+        body = bind_report_permissions(project, self._report_body(scope, reference))
         binding = self._report_binding(scope, project, body)
+        effective_ref = self.store.object_put(scope, canonical(body))
         return self.store.put(scope, "report", report_id, {
-            "report_id": report_id, "report_ref": reference, "author": caller.identity,
+            "report_id": report_id, "report_ref": effective_ref, "authored_report_ref": reference, "author": caller.identity,
             "candidate_id": body["candidate_id"], "source_commit": body["source_commit"],
             "main_base_sha": body["main_base_sha"], "binding": binding,
         }, None)
 
+    def _bound_report_body(self, scope, project, report):
+        body = self._report_body(scope, report["report_ref"])
+        require("authored_report_ref" in report and bind_report_permissions(project, body) == body,
+                "REPORT_PERMISSION_UNVERIFIED", "Submit a report with the verified project permission boundary")
+        self.store.object_get(scope, report["authored_report_ref"])
+        return body
+
     def _validate_saved_report(self, scope, report_id):
         project = self.store.get(scope, "project", scope)
         report = self.store.get(scope, "report", report_id)
-        body = self._report_body(scope, report["report_ref"])
+        body = self._bound_report_body(scope, project, report)
         require(self._report_binding(scope, project, body) == report["binding"], "EVIDENCE_STALE",
                 "Report no longer covers the current candidate inputs")
         return {"valid": True, "report_id": report_id, "report_ref": report["report_ref"],
+                "authored_report_ref": report["authored_report_ref"],
                 "source_commit": report["source_commit"], "candidate_id": report["candidate_id"]}
 
     def _phase_pairs(self, scope, project, tasks, prs, policy, current_sha, read_role, review_policy_revision):

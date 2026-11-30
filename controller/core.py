@@ -10,6 +10,7 @@ import uuid
 from .errors import DeliveryError, require
 from .jobs import BRANCH_COMMANDS, PHASE_INTEGRATION_COMMANDS
 from .observability import correlation, identifier
+from .permissions import permission_view, require_supported_permission
 from .storage import Store, canonical, digest
 from .specs import validate_profile, validate_oracle
 from .schemas import DEFAULT_CLI_WALL_SECONDS, RESULT, execution_wall_limit, task_attempt_limit, validate_task
@@ -102,6 +103,8 @@ class Controller:
         require(isinstance(scope, str) and bool(scope), "INPUT_INVALID", "Explicit scope_id is required")
         self.authorize(caller, scope, command)
         self.require_mutation_authority(scope, command)
+        if command == "credential.issue":
+            require_supported_permission(self.project(scope))
         if self.resources is not None and (command.startswith(("resources.", "subagent.")) or command == "session.yield"):
             self.refresh_resources()
         if command not in self.handlers:
@@ -269,16 +272,15 @@ class Controller:
         workspace = Path(p["workspace"]).resolve(strict=True)
         require(workspace.is_dir(), "INPUT_INVALID", "workspace must be a directory")
         policy = p.get("policy", {})
+        permission = require_supported_permission({"policy": policy})
         profile = validate_profile(p.get("spec_profile", {"profile_id": "dimension-sdd-v1",
             "issue_link_required_for_implementation": False,
             "oracle_independence": policy.get("oracle_independence", "separate_attempt")}))
-        require(policy.get("permission_mode", "identity") == "identity", "CAPABILITY_UNSUPPORTED", "brokered mode is unsupported; no write credentials issued")
         return self.store.put(scope, "project", scope, {
             "project_id": scope, "name": p["name"], "repository_id": p["repository_id"],
             "target_branch": p["target_branch"], "workspace": str(workspace), "policy": policy, "spec_profile": profile, "spec_profile_explicit": "spec_profile" in p,
             "state": "DRAFT", "control_status": "RUNNING", "epoch": 1,
-            "baseline_revision": 0, "plan_revision": 0, "control_revision": 0,
-            "permission_mode": "identity", "permission_boundary": "Same OS user; role tokens and path checks are soft constraints"}, None)
+            "baseline_revision": 0, "plan_revision": 0, "control_revision": 0, **permission}, None)
 
     def project_attach(self, scope, p, caller):
         project = self.project(scope)
@@ -1014,7 +1016,9 @@ class Controller:
             kind = command.split(".")[0]
             return self.store.get(scope, kind, p[kind + "_id"])
         if command == "project.status":
-            return {"project": self.project(scope), "tasks": self.store.find(scope, "task"), "attempts": self.store.find(scope, "attempt")}
+            project = self.project(scope)
+            return {"project": project | permission_view(project), "tasks": self.store.find(scope, "task"),
+                    "attempts": self.store.find(scope, "attempt")}
         if command == "task.get":
             require((not caller.delegated and caller.role in {"operator", "leader"}) or caller.task_id == p["task_id"], "PERMISSION_REQUIRED", "Task is outside connection scope")
             return self.task(scope, p["task_id"])

@@ -16,6 +16,7 @@ import uuid
 from .core import Caller, Controller, ACTIVE
 from .errors import DeliveryError, require
 from .observability import correlation, identifier, operation_log, public_error, request_secrets
+from .permissions import require_supported_permission
 from .planned_handoff import assert_authority
 from .runner import PROOF_LINUX_TREE_ENDED, PROOF_NOT_STARTED, request_cancel, write_json
 from .runner import __file__ as runner_file
@@ -161,7 +162,7 @@ class Daemon:
                 scope = payload["scope_id"]
                 self.core.authorize(caller, scope, command)
                 require(scope != "authority", "PERMISSION_REQUIRED", "Branch operations require a project scope")
-                assert_authority(self.core.project(scope))
+                self.require_github_authority(scope)
                 task = self.core.task(scope, payload["task_id"])
                 if caller.delegated or caller.role not in {"operator", "leader"}:
                     require(caller.task_id == task["task_id"] and caller.role == task["role"],
@@ -179,7 +180,7 @@ class Daemon:
                 scope = payload["scope_id"]
                 self.core.authorize(caller, scope, command)
                 require(scope != "authority", "PERMISSION_REQUIRED", "Protected integration requires a project scope")
-                assert_authority(self.core.project(scope))
+                self.require_github_authority(scope)
                 result = self.jobs.submit(command, payload, caller, lambda: run_github(self.home, command, payload, caller))
             elif command in QUEUE_COMMANDS:
                 from .github_runtime import run_github
@@ -187,7 +188,7 @@ class Daemon:
                 scope = payload["scope_id"]
                 self.core.authorize(caller, scope, command)
                 require(scope != "authority", "PERMISSION_REQUIRED", "Native merge queue requires a project scope")
-                assert_authority(self.core.project(scope))
+                self.require_github_authority(scope)
                 result = self.jobs.submit(command, payload, caller, lambda: run_github(self.home, command, payload, caller))
             elif command in VERIFICATION_COMMANDS:
                 from .github_runtime import run_github
@@ -195,7 +196,7 @@ class Daemon:
                 scope = payload["scope_id"]
                 self.core.authorize(caller, scope, command)
                 require(scope != "authority", "PERMISSION_REQUIRED", "Combined verification requires a project scope")
-                assert_authority(self.core.project(scope))
+                self.require_github_authority(scope)
                 result = self.jobs.submit(command, payload, caller, lambda: run_github(self.home, command, payload, caller))
             elif command in {"pr.open", "pr.refresh", "review.request", "artifacts.fetch", "report.submit", "report.validate", "candidate.freeze"} | RELEASE_COMMANDS:
                 from .github_runtime import run_github
@@ -204,7 +205,7 @@ class Daemon:
                     validate_release_payload(command, payload)
                 self.core.authorize(caller, payload["scope_id"], command)
                 if command not in {"report.validate", "release.status"}:
-                    assert_authority(self.core.project(payload["scope_id"]))
+                    self.require_github_authority(payload["scope_id"])
                 if caller.delegated or caller.role not in {"operator", "leader"}:
                     require(payload.get("task_id") == caller.task_id, "PERMISSION_REQUIRED", "Worker may open only its own PR")
                 work = lambda: run_github(self.home, command, payload, caller)
@@ -283,6 +284,11 @@ class Daemon:
         await writer.drain()
         writer.close()
         await writer.wait_closed()
+
+    def require_github_authority(self, scope):
+        project = self.core.project(scope)
+        assert_authority(project)
+        require_supported_permission(project)
 
     def run_handoff_job(self, command, payload, caller, resource_source):
         from .handoff import run_handoff

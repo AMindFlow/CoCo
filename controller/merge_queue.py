@@ -8,6 +8,7 @@ from .ci_checkout import checkout_binding, checkout_selection, evaluate_checkout
 from .errors import DeliveryError, require
 from .github_flow import GitHubFlow, _gate_error, _require_branch, _required_text, _sha, _write_transaction
 from .observability import correlation
+from .permissions import require_supported_permission
 from .planned_handoff import assert_authority
 from .release_flow import ReleaseFlow
 from .serial_integration import _lease, _LEASE_KIND
@@ -124,8 +125,7 @@ class MergeQueueFlow:
         configured = project["repository_id"]
         require(configured.isascii() and configured.isdecimal() and int(configured) > 0,
                 "GITHUB_REPOSITORY_UNBOUND", "Bind the numeric GitHub repository ID")
-        require(project.get("permission_mode", "identity") == "identity", "CAPABILITY_UNSUPPORTED",
-                "Native queue requires configured GitHub role Apps")
+        require_supported_permission(project)
         return project
 
     def _inputs(self, scope, selection):
