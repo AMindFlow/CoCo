@@ -55,7 +55,8 @@ def _verified_promotion(promotion):
     require(not promotion.get("serial_pr_number") or verified.get("write_mode") == "atomic_base",
             "RELEASE_SOURCE_UNCONFIRMED", "Recorded serial promotion lacks proof of atomic main base enforcement")
     require(not promotion.get("native_queue_operation_id") or verified.get("write_mode") == "native_merge_queue"
-            and verified.get("entry_id") and (verified.get("gate_receipt") or {}).get("head_sha") == verified.get("tested_sha"),
+            and verified.get("entry_id") and _sha(verified.get("checkout_receipt_digest"))
+            and (verified.get("gate_receipt") or {}).get("head_sha") == verified.get("tested_sha"),
             "RELEASE_SOURCE_UNCONFIRMED", "Recorded queue promotion lacks its verified merge group check")
     return verified
 

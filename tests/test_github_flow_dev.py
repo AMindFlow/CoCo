@@ -12,6 +12,7 @@ from controller.storage import Store, canonical, digest
 
 
 B, D, T, M, N = (character * 40 for character in "bdace")
+CHECKOUT_POLICY = {"workflow_id": 87, "workflow_path": ".github/workflows/review.yml", "workflow_blob": "b" * 40}
 
 
 @dataclass(frozen=True)
@@ -90,7 +91,23 @@ class GitHubFixture:
 
     def pull_request(self, role, pr_number):
         self.observe("pull-read", role=role, number=pr_number)
-        return {**self.pulls[pr_number], "changed_files": len(self.files[pr_number])}
+        pull = {**self.pulls[pr_number], "changed_files": len(self.files[pr_number])}
+        if not pull["merged"]:
+            pull["merge_commit_sha"] = digest([pull["base_sha"], pull["head_sha"]])[:40]
+        return pull
+
+    def commit_parents(self, role, sha):
+        for number in self.pulls:
+            pull = self.pull_request(role, number)
+            if pull["merge_commit_sha"] == sha:
+                return [pull["base_sha"], pull["head_sha"]]
+        return []
+
+    def checkout_evidence(self, role, binding, identity):
+        sha = binding["head_sha"]
+        return {**identity, "binding": binding, "reported_sha": sha, "receipt_digest": digest(identity),
+                "checks": {str(check["id"]): {"job_id": check["id"], "name": check["name"],
+                           "checked_out_sha": binding["tested_sha"]} for check in self.check_runs(role, sha)}}
 
     def check_runs(self, role, sha):
         self.observe("checks", role=role, sha=sha)
@@ -102,7 +119,7 @@ class GitHubFixture:
                 "review_comments": [], "issue_comments": [self.comments[pr_number]] if pr_number in self.comments else []}
 
     def ensure_review_request(self, role, pr_number, *, head_sha, policy_revision, attempt,
-                              required_checks, tested_sha, reconcile_only):
+                              required_checks, tested_sha, reconcile_only, checkout_proof=None):
         self.observe("review", role=role, number=pr_number, head_sha=head_sha, reconcile_only=reconcile_only)
         if reconcile_only:
             return self.comments.get(pr_number)
@@ -164,6 +181,7 @@ class GitHubFlowTests(unittest.TestCase):
             "plan_revision": 1,
             "policy": {"github": {
                 "pre_review_checks": {"test": ["test"], "develop": ["develop"]}, "review_policy_revision": "rev1",
+                "pre_review_checkout": {"test": CHECKOUT_POLICY, "develop": CHECKOUT_POLICY},
                 "review_actor": "trusted-codex[bot]", "release_workflow_id": 87, "contract_ref": self.contract,
                 "integration_checks": ["integration"], "installation_checks": {"macos-arm64": "launch-macos"},
                 "required_platforms": ["macos-arm64"],
@@ -195,7 +213,9 @@ class GitHubFlowTests(unittest.TestCase):
 
     def refresh(self, task, *, request=None):
         pr = self.store.get("project", "github_pr", task)
-        return self.command("pr.refresh", task_id=task, expected_revision=pr["revision"], request=request)
+        checkout = {} if self.github.pulls[pr["number"]]["merged"] else {
+            "checkout_evidence": {"workflow_run_id": 170, "run_attempt": 1, "artifact_id": 85}}
+        return self.command("pr.refresh", task_id=task, expected_revision=pr["revision"], request=request, **checkout)
 
     def review(self, task, *, request=None, revision=None):
         pr = self.store.get("project", "github_pr", task)

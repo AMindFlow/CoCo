@@ -4,6 +4,7 @@ from datetime import datetime
 import re
 
 from . import delivery
+from .ci_checkout import checkout_binding, checkout_selection, evaluate_checkout
 from .errors import DeliveryError, require
 from .github_flow import GitHubFlow, _gate_error, _require_branch, _required_text, _sha, _write_transaction
 from .observability import correlation
@@ -34,10 +35,12 @@ def validate_queue_payload(command, payload):
         fields.add("expected_revision")
         require(type(payload.get("expected_revision")) is int and payload["expected_revision"] > 0,
                 "INPUT_INVALID", "Supply the current row revision")
-    if command == "merge_queue.advance" and payload.keys() & {"workflow_run_id", "run_attempt"}:
-        fields |= {"workflow_run_id", "run_attempt"}
-        require(all(type(payload.get(key)) is int and payload[key] > 0 for key in ("workflow_run_id", "run_attempt")),
-                "INPUT_INVALID", "Supply the merge group workflow run ID and attempt")
+    if command == "merge_queue.advance" and payload.keys() & {"workflow_run_id", "run_attempt", "artifact_id"}:
+        fields |= {"workflow_run_id", "run_attempt", "artifact_id"}
+        try:
+            checkout_selection({key: payload.get(key) for key in ("workflow_run_id", "run_attempt", "artifact_id")})
+        except delivery.DeliveryError as error:
+            raise _gate_error(error) from None
     require(payload.keys() == fields, "INPUT_INVALID", "Use the exact native queue command fields")
 
 
@@ -55,12 +58,13 @@ def _queue_policy(project, mode):
     github = project.get("policy", {}).get("github", {})
     configured = github.get("merge_queue")
     settings = configured.get(mode) if isinstance(configured, dict) else None
-    require(isinstance(settings, dict) and settings.keys() == {"gate", "workflow_id", "workflow_path"}
+    require(isinstance(settings, dict) and settings.keys() == {"gate", "workflow_id", "workflow_path", "workflow_blob"}
             and isinstance(settings["gate"], str) and settings["gate"].strip()
             and type(settings["workflow_id"]) is int and settings["workflow_id"] > 0
             and isinstance(settings["workflow_path"], str)
-            and re.fullmatch(r"\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml", settings["workflow_path"]),
-            "GITHUB_QUEUE_POLICY_REQUIRED", "Configure the protected gate and merge group CI workflow")
+            and re.fullmatch(r"\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml", settings["workflow_path"])
+            and _sha(settings["workflow_blob"]),
+            "GITHUB_QUEUE_POLICY_REQUIRED", "Configure the protected gate and approved merge group workflow blob")
     return settings
 
 
@@ -220,8 +224,8 @@ class MergeQueueFlow:
         return entry["id"]
 
     def _group(self, scope, op, inputs, payload):
-        run_id, attempt = payload.get("workflow_run_id"), payload.get("run_attempt")
-        require(run_id and attempt, "INPUT_INVALID", "Identify the completed merge group workflow attempt")
+        identity = checkout_selection({key: payload.get(key) for key in ("workflow_run_id", "run_attempt", "artifact_id")})
+        run_id, attempt = identity["workflow_run_id"], identity["run_attempt"]
         remote = self._remote(inputs)
         require(remote["head_sha"] == op["head_sha"], "GITHUB_QUEUE_PR_CHANGED", "Pull request head changed")
         head_facts = self._head(scope, inputs, remote)
@@ -247,10 +251,10 @@ class MergeQueueFlow:
                 and self.adapter.commit_parents(_ROLE, group) == [base, op["head_sha"]],
                 "GITHUB_QUEUE_GROUP_UNVERIFIED", "Merge group must consist solely of the current base and reviewed pull request")
         tree = self.adapter.commit_tree(_ROLE, group)
-        relationship = {"kind": "merge_group", "target_sha": op["head_sha"], "tested_sha": group,
-                        "base_sha": base, "evidence_ref": run.get("html_url")}
-        checks = delivery.check_ci(op["head_sha"], inputs["checks"], self.adapter.check_runs(_ROLE, group),
-                                   tested_sha=group, sha_relationship=relationship)
+        binding = checkout_binding(op["policy"], repository_id=op["repository_id"], head_sha=op["head_sha"],
+                                   base_sha=base, tested_sha=group, workflow_commits=[base, op["head_sha"], group], group_ref=branch)
+        receipt = self.adapter.checkout_evidence(_ROLE, binding, identity, run=run)
+        checks = evaluate_checkout(inputs["checks"], self.adapter.check_runs(_ROLE, receipt["reported_sha"]), receipt, binding)
         require(all([item["name"], item["app_id"]] in op["protection"]["required_checks"] for item in checks["checks"]),
                 "GITHUB_QUEUE_PROTECTION_UNVERIFIED", "The tested combination checks must be required from their exact Apps")
         proof = {"base_sha": base, "head_sha": op["head_sha"], "tested_sha": group, "tree": tree,
@@ -443,7 +447,8 @@ class MergeQueueFlow:
                 "authority_epoch": op["authority_epoch"], "acceptance_ref": approval["acceptance_ref"],
                 "release_authority_ref": op["approval_ref"], "native_queue_operation_id": op["operation_id"]})
             self.release._save_promotion(scope, {**context, "promotion": prepared}, {**proof, "write_mode": "native_merge_queue",
-                                         "entry_id": op["entry_id"], "gate_receipt": group["gate_receipt"]})
+                                         "entry_id": op["entry_id"], "gate_receipt": group["gate_receipt"],
+                                         "checkout_receipt_digest": group["checks"]["checkout_evidence"]["receipt_digest"]})
         return saved
 
     def execute(self, command, payload, caller):

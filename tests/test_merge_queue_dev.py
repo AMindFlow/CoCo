@@ -118,7 +118,7 @@ class MergeQueueTests(TestCase):
         self.flow = MergeQueueFlow(self.store, self.remote)
         current = self.store.get("p", "project", "p")
         current["policy"]["github"]["merge_queue"] = {
-            purpose: {"gate": f"CoCo {purpose} gate", "workflow_id": 51, "workflow_path": WORKFLOW}
+            purpose: {"gate": f"CoCo {purpose} gate", "workflow_id": 51, "workflow_path": WORKFLOW, "workflow_blob": "d" * 40}
             for purpose in ("phase", "promotion")}
         self.store.put("p", "project", "p", current, current["revision"])
 
@@ -153,7 +153,7 @@ class MergeQueueTests(TestCase):
         self.assertEqual(operation["state"], "QUEUED")
         self.assertEqual(self.remote.branches["phase/current"], self.fixture.base)
         self.assertEqual(self.store.get("p", "task", "dev")["state"], "OUTPUT_READY")
-        operation = self.advance(operation, "check-group", workflow_run_id=101, run_attempt=1)
+        operation = self.advance(operation, "check-group", workflow_run_id=101, run_attempt=1, artifact_id=77)
         self.assertEqual(operation["state"], "GROUP_VERIFIED")
         result = self.reconcile(operation)
         self.assertEqual(result["merge_commit"], self.fixture.merge)
@@ -199,7 +199,7 @@ class MergeQueueTests(TestCase):
     def test_group_check_lost_response_is_reconciled_before_adopting_merge(self):
         operation = self.advance(self.start(), "enqueue")
         self.remote.lost_step = "check"
-        self.denied("OPERATION_UNKNOWN", self.advance, operation, "lost-group", workflow_run_id=101, run_attempt=1)
+        self.denied("OPERATION_UNKNOWN", self.advance, operation, "lost-group", workflow_run_id=101, run_attempt=1, artifact_id=77)
         self.assertEqual(self.store.get("p", "task", "dev")["state"], "OUTPUT_READY")
         receipt = self.reconcile(operation)
         self.assertEqual(receipt["state"], "GROUP_VERIFIED")
@@ -216,7 +216,7 @@ class MergeQueueTests(TestCase):
             self.remote.entries[1]["headCommit"]["oid"] = unexpected
 
         self.remote.before_check = rebuild
-        old_group = self.advance(operation, "old-group", workflow_run_id=101, run_attempt=1)
+        old_group = self.advance(operation, "old-group", workflow_run_id=101, run_attempt=1, artifact_id=77)
         self.assertEqual(old_group["state"], "GROUP_VERIFIED")
         result = self.reconcile(old_group)
         self.assertEqual(result["state"], "QUEUED")
@@ -245,7 +245,7 @@ class MergeQueueTests(TestCase):
         op = self.flow.execute("merge_queue.start", {**common, "expected_revision": revision, "request_id": "prepare"}, self.caller)["result"]
         op = self.advance(op, "enqueue")
         self.remote.branches["main"] = self.fixture.head
-        self.denied("PROMOTION_MAIN_MOVED", self.advance, op, "moved", workflow_run_id=101, run_attempt=1)
+        self.denied("PROMOTION_MAIN_MOVED", self.advance, op, "moved", workflow_run_id=101, run_attempt=1, artifact_id=77)
         self.assertNotIn(("check", self.fixture.tested), self.remote.writes)
         self.remote.branches["main"] = self.fixture.base
         old = self.remote.group_sha
@@ -254,11 +254,11 @@ class MergeQueueTests(TestCase):
         self.remote.group_sha = wrong
         self.remote.entries[2]["headCommit"]["oid"] = wrong
         self.remote.checks[wrong] = [check("promotion", wrong)]
-        self.denied("PROMOTION_SOURCE_MISMATCH", self.advance, op, "wrong-tree", workflow_run_id=101, run_attempt=1)
+        self.denied("PROMOTION_SOURCE_MISMATCH", self.advance, op, "wrong-tree", workflow_run_id=101, run_attempt=1, artifact_id=77)
         self.assertNotIn(("check", wrong), self.remote.writes)
         self.remote.group_sha = old
         self.remote.entries[2]["headCommit"]["oid"] = old
-        result = self.reconcile(self.advance(op, "actual", workflow_run_id=101, run_attempt=1))
+        result = self.reconcile(self.advance(op, "actual", workflow_run_id=101, run_attempt=1, artifact_id=77))
         self.assertEqual(result["state"], "MERGED")
         self.assertEqual(self.store.get(scope, "spec_activation", name)["activation_commit"], self.fixture.merge)
 

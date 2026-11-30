@@ -1470,6 +1470,10 @@ schema 包络、原文件摘要和 JSON pointer 只作来源信息，不参与�
 
 CI 的必需 check 集合由版本化 policy 指定。PR 的分支更新启动 `pull_request` CI；MQ 使用 `merge_group`。若 CI 在测试合并提交上运行，保存其与 PR head/base 的关系。合并组对应的 source PR 集合、base 和测试 SHA 单独记录，不能拿某个旧 run 的成功结论填当前门禁。
 
+GitHub 归属给 CheckRun 的 SHA 和任务实际检出的提交分别保留。按角色在 `policy.github.pre_review_checkout` 配置获批 `workflow_id`、`workflow_path` 和不可变的 `workflow_blob`；合并队列的 workflow 配置也固定同样的 blob。`pr.refresh` 的 `checkout_evidence` 与实际组检查提交都需要 workflow run ID、attempt 及证据 artifact ID。获批工作流应在运行受审代码前记录各必需 job 的 `git rev-parse HEAD`，归档 `coco-checkout.json` 包含 `schema_version: 1`、`workflow_run_id`、`run_attempt`、按 GitHub Actions 数字 job ID 索引的 `jobs` 与真实检出 SHA。Controller 逐个核对当前 CheckRun、实际 job 和同次运行的检出记录，缺记录的矩阵 job 阻塞门禁。选择测试合并提交时还核对实际父序 `[B, H]`；选择源 head 时仍核对获批 workflow 定义来源，合并组只接受对实际 G 的证据。[GitHub Actions 工作流任务](https://docs.github.com/en/rest/actions/workflow-jobs)
+
+修改获批工作流的 PR 需要独立且未改动的受信验证流程，或由有权用户明确完成引导与验证基线更新。受审 PR 中的策略修改不能授予本 PR 通过门禁的权限。
+
 检查集合必须分层：`pre_review_checks` 仅包含触发审阅前的自动检查；`review_gate` 依赖审阅结果；`integration_checks` 覆盖实际合并组合；`promotion_checks` 验证获批 Candidate 晋升。分支 required checks 可以包含后几类，但不能要求 review_gate 先通过才能请求 Review。若 MQ 要求 review_gate，由 Controller 基于合并组成员 PR 当前有效 Review 证据，在对应 merge_group SHA 上生成聚合门禁，不等待 Codex 自动审临时分支。
 
 严格模式在该 PR 完整的 pre_review_checks 通过后审阅。尚未实现功能导致 Test PR 的预期失败只是一项归因，不转换为 PASS，不触发通过门禁，也不豁免 required checks。Develop PR 使用预先定义的自身检查集；不能临时删除检查来制造“实现先合”的机会。后续可选 Fast CI 通过后 Full CI 与 Review 并行，但这是显式策略变更，不是首版默认。
@@ -1507,10 +1511,12 @@ merge_queue:
     gate: CoCo phase gate
     workflow_id: 101
     workflow_path: .github/workflows/test.yml
+    workflow_blob: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
   promotion:
     gate: CoCo promotion gate
     workflow_id: 101
     workflow_path: .github/workflows/test.yml
+    workflow_blob: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 ```
 
 Integrate App 需要现有 Contents、Pull requests、Actions 权限及 Checks 写入权限，并配置实际 bot 登录名。Controller 通过生效 rules 和精确 ref 的分支保护字段读取部署证据。入队通过 GitHub 异步 merge API 的 `merge_queue` 动作，绑定 PR head 并记录返回的请求 UUID；是否真实入队以可核验的队列条目为准。M0 需确认实际授权安装能读取保护字段、入队及发布 Check，并验证远端重组后旧组的绿色结果无法放行新组。[GitHub 分支保护](https://docs.github.com/en/graphql/reference/branches) [GitHub PR REST API](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request-asynchronously)
