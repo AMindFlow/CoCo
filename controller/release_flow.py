@@ -6,6 +6,7 @@ import re
 from . import delivery
 from .errors import DeliveryError, require
 from .github_flow import _branch, _gate_error, _nonempty, _repo_matches, _require_branch, _required_text, _sha, _write_transaction
+from .permissions import bind_report_permissions, permission_view, require_supported_permission
 from .planned_handoff import assert_authority
 from .release_smoke import current_release_smoke, newer_release_smoke, observe_release_smoke, smoke_policy
 from .storage import canonical, digest
@@ -124,8 +125,7 @@ class ReleaseFlow:
     def _project(self, scope):
         project = self.store.get(scope, "project", scope)
         assert_authority(project)
-        require(project.get("permission_mode", "identity") == "identity", "CAPABILITY_UNSUPPORTED",
-                "GitHub release requires a supported project permission mode")
+        require_supported_permission(project)
         return project
 
     def _previous(self, caller, request, fingerprint):
@@ -167,6 +167,7 @@ class ReleaseFlow:
             raise _gate_error(error) from None
 
     def _status(self, scope, candidate_id):
+        project = self.store.get(scope, "project", scope)
         candidate = self.store.get(scope, "candidate", candidate_id)
         control = self._find(scope, "candidate_control", candidate_id)
         decision = self._find(scope, "approval", control["acceptance_ref"]) if control else None
@@ -183,7 +184,7 @@ class ReleaseFlow:
                     "file_name": operation["file_name"], "error_code": operation.get("error_code"),
                 })
         return {
-            "candidate_id": candidate_id, "candidate_revision": candidate["revision"],
+            "candidate_id": candidate_id, "candidate_revision": candidate["revision"], **permission_view(project),
             "decision": control["status"] if control else "FROZEN",
             "hold": bool(decision and decision["decision"] == "accepted_hold" and not control.get("release_approval_ref")),
             "acceptance_ref": control.get("acceptance_ref") if control else None,
@@ -869,11 +870,12 @@ class ReleaseFlow:
         )
         for field in ("download_evidence_ref", "smoke_evidence_ref"):
             self.store.object_get(scope, fields[field])
+        effective_ref = self.store.object_put(scope, canonical(bind_report_permissions(project, report)))
         result = self.store.put(scope, "release", release["candidate_id"], {
-            **release, "stage": "COMPLETE", "report_ref": reference,
+            **release, "stage": "COMPLETE", "report_ref": effective_ref, "authored_report_ref": reference,
         }, release["revision"])
         self.store.put(scope, "project", scope, {
             **project, "state": "RELEASED", "released_candidate_id": candidate["candidate_id"],
-            "release_report_ref": reference,
+            "release_report_ref": effective_ref,
         }, project["revision"])
         return result

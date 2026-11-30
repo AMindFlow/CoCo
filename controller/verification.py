@@ -10,6 +10,7 @@ from .errors import DeliveryError, require
 from .git_push import _local_git, _push_git, _task_lock
 from .github_flow import GitHubFlow, _gate_error, _require_branch, _required_text, _requires_pr, _sha, _write_transaction
 from .observability import correlation
+from .permissions import require_supported_permission
 from .planned_handoff import assert_authority
 from .storage import canonical, digest
 
@@ -101,8 +102,7 @@ class VerificationFlow:
         repository = project["repository_id"]
         require(repository.isascii() and repository.isdecimal() and int(repository) > 0,
                 "GITHUB_REPOSITORY_UNBOUND", "Bind the numeric GitHub repository ID")
-        require(project.get("permission_mode", "identity") == "identity", "CAPABILITY_UNSUPPORTED",
-                "Verification refs require the repository Integrate App")
+        require_supported_permission(project)
         return project
 
     def _inputs(self, scope, project, test_task_id, develop_task_id):

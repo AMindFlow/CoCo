@@ -9,6 +9,7 @@ from adapters.github import GitHubAdapter, ROLE_PERMISSIONS, role_app_permission
 from adapters.github_auth import InstallationTokenProvider
 
 from .delivery import DeliveryError as GitHubError
+from .permissions import permission_view
 from .resources import READER_VERSIONS, ResourceManager
 from .storage import SCHEMA_VERSION, Store
 
@@ -194,6 +195,16 @@ def run_doctor(home, scope, resource_source, last_valid, *, verify_github):
             if last_valid["snapshot"] is not None:
                 resources.restore(last_valid["snapshot"], last_valid["last_successful_load_at"])
             Controller.restore_resource_observations(store, resources)
-    checks = [*_resource_checks(resources, observed),
-              *_github_checks(home / "github-apps.json", project, verify_github)]
-    return {"scope_id": scope, "runtime": runtime_info(), "checks": checks}
+    runtime = runtime_info()
+    checks = list(_resource_checks(resources, observed))
+    if project is not None:
+        permission = permission_view(project)
+        runtime.update(permission)
+        if permission["permission_status"] != "SUPPORTED":
+            checks.append(_check("project.permission_mode", "BLOCKED", actor="local_operator",
+                reason=permission["permission_status"], action="Resolve the project permission policy before requesting write access.",
+                verify="Run doctor again and confirm the project is configured for an approved supported mode.", **permission))
+            return {"scope_id": scope, "runtime": runtime, "checks": checks}
+        checks.append({"check_id": "project.permission_mode", "status": "VERIFIED", **permission})
+    checks.extend(_github_checks(home / "github-apps.json", project, verify_github))
+    return {"scope_id": scope, "runtime": runtime, "checks": checks}

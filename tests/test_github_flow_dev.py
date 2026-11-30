@@ -381,10 +381,19 @@ class GitHubFlowTests(unittest.TestCase):
         placeholder = self.store.object_put("project", canonical({**report, "summary": "<fill me>"}))
         self.reject("REPORT_INCOMPLETE", self.command, "report.submit", report_id="placeholder",
                     report_ref=placeholder, expected_revision=1)
+        incorrect = self.store.object_put("project", canonical({**report, "permission_mode": "brokered"}))
+        self.reject("REPORT_EVIDENCE_MISMATCH", self.command, "report.submit", report_id="incorrect-mode",
+                    report_ref=incorrect, expected_revision=1)
         authored = self.store.object_put("project", canonical(report))
-        self.command("report.submit", report_id="report", report_ref=authored, expected_revision=1)
-        self.assertTrue(self.flow.execute("report.validate", {"scope_id": "project", "report_id": "report"},
-                                          self.caller)["valid"])
+        submitted = self.command("report.submit", report_id="report", report_ref=authored, expected_revision=1)
+        validated = self.flow.execute("report.validate", {"scope_id": "project", "report_id": "report"}, self.caller)
+        self.assertTrue(validated["valid"])
+        self.assertEqual(validated["authored_report_ref"], authored)
+        self.assertEqual(validated["report_ref"], submitted["report_ref"])
+        effective = json.loads(self.store.object_get("project", submitted["report_ref"]))
+        self.assertEqual(effective["permission_mode"], "identity")
+        self.assertIn("repository-scoped", effective["permission_boundary"])
+        self.assertEqual(json.loads(self.store.object_get("project", authored)), report)
         self.reject("INPUT_INVALID", self.command, "candidate.freeze", report_id="report", expected_revision=1,
                     integrated=True, passed=True)
         current = self.store.get("project", "github_pr", "dev")
@@ -400,7 +409,7 @@ class GitHubFlowTests(unittest.TestCase):
         self.assertEqual(candidate["source_commit"], T)
         self.assertEqual(candidate["main_base_sha"], B)
         self.assertEqual(candidate["artifacts"][0]["sha256"], receipt["files"]["app.dmg"]["sha256"])
-        self.assertEqual(candidate["candidate_report_ref"], authored)
+        self.assertEqual(candidate["candidate_report_ref"], submitted["report_ref"])
 
     def test_worker_can_only_open_its_own_role_pr(self):
         worker = Caller("dev-worker", "develop", "project", "dev", True)

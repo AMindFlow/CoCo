@@ -6,6 +6,7 @@ from . import delivery
 from .errors import DeliveryError, require
 from .github_flow import GitHubFlow
 from .merge_queue import MergeQueueFlow, COMMANDS as QUEUE_COMMANDS, validate_queue_payload
+from .permissions import require_supported_permission
 from .release_flow import ReleaseFlow, COMMANDS as RELEASE_COMMANDS
 from .serial_integration import SerialIntegration, COMMANDS as SERIAL_COMMANDS
 from .storage import Store
@@ -21,9 +22,11 @@ def run_github(home, command, payload, caller):
     dispatched_to_flow = False
     try:
         adapter = None
+        if command not in {"report.validate", "release.status"}:
+            project = store.get(payload["scope_id"], "project", payload["scope_id"])
+            require_supported_permission(project)
         if command not in {"report.submit", "report.validate", "candidate.accept", "candidate.reject", "release.approve",
                            "release.request", "release.finalize", "release.status"}:
-            project = store.get(payload["scope_id"], "project", payload["scope_id"])
             configured = project["repository_id"]
             require(configured.isascii() and configured.isdecimal() and int(configured) > 0,
                     "GITHUB_REPOSITORY_UNBOUND", "Bind the numeric GitHub repository ID")

@@ -5,6 +5,7 @@ import json
 from . import delivery
 from .errors import DeliveryError, require
 from .github_flow import GitHubFlow, _gate_error, _require_branch, _required_text, _sha, _write_transaction
+from .permissions import require_supported_permission
 from .planned_handoff import assert_authority
 from .storage import canonical, digest
 from .verification import VerificationFlow
@@ -111,8 +112,7 @@ class SerialIntegration:
         repository = project["repository_id"]
         require(repository.isascii() and repository.isdecimal() and int(repository) > 0,
                 "GITHUB_REPOSITORY_UNBOUND", "Bind the numeric GitHub repository ID")
-        require(project.get("permission_mode", "identity") == "identity", "CAPABILITY_UNSUPPORTED",
-                "Serial merge requires a protected role App")
+        require_supported_permission(project)
         return project, int(repository)
 
     def _read_inputs(self, command, scope, ident, expected):

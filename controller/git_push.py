@@ -17,6 +17,7 @@ from .errors import DeliveryError, require
 from .github_flow import _require_branch, _required_text, _requires_pr, _sha, _write_transaction
 from .outputs import validate_git_changes
 from .planned_handoff import assert_authority
+from .permissions import require_supported_permission
 from .storage import Store, canonical, digest
 from .workspaces import validate_workspace
 
@@ -150,8 +151,7 @@ class GitBranchPush:
         coordinator = caller.role in {"leader", "operator"} and not caller.delegated
         own_task = caller.role == task["role"] and caller.task_id == task_id
         require(coordinator or own_task, "PERMISSION_REQUIRED", "Caller cannot push this task's branch")
-        require(project.get("permission_mode", "identity") == "identity", "CAPABILITY_UNSUPPORTED",
-                "Branch push requires a repository-scoped role App")
+        require_supported_permission(project)
         return project, task
 
     def _lookup(self, caller, request, fingerprint):
