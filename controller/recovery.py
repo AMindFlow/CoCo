@@ -47,7 +47,7 @@ _OBJECT_FIELDS = {
     "previous_task_ref": "evidence", "evidence_ref": "evidence", "report_ref": "report",
     "authored_report_ref": "report", "release_report_ref": "report",
     "candidate_report_ref": "report", "download_evidence_ref": "evidence",
-    "verification_evidence_ref": "evidence",
+    "verification_evidence_ref": "evidence", "integration_checkout_ref": "evidence",
     "smoke_evidence_ref": "evidence", "smoke_observation_ref": "evidence", "workflow_smoke_ref": "evidence",
 }
 _CHECKPOINT_REFS = (

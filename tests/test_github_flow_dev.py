@@ -43,6 +43,7 @@ class GitHubFixture:
         self.modes = {}
         self.verified_review = False
         self.workflow_files = {}
+        self.phase_checkout = None
         self.branch_heads = {"main": B, "phase": T, "feature/dev": D, "feature/test": T}
         self.by_commit = {
             D: [run(D, "develop")],
@@ -105,9 +106,10 @@ class GitHubFixture:
 
     def checkout_evidence(self, role, binding, identity):
         sha = binding["head_sha"]
+        actual = self.phase_checkout if self.phase_checkout and binding.get("phase_ref") else binding["tested_sha"]
         return {**identity, "binding": binding, "reported_sha": sha, "receipt_digest": digest(identity),
                 "checks": {str(check["id"]): {"job_id": check["id"], "name": check["name"],
-                           "checked_out_sha": binding["tested_sha"]} for check in self.check_runs(role, sha)}}
+                           "checked_out_sha": actual} for check in self.check_runs(role, sha)}}
 
     def check_runs(self, role, sha):
         self.observe("checks", role=role, sha=sha)
@@ -183,7 +185,7 @@ class GitHubFlowTests(unittest.TestCase):
                 "pre_review_checks": {"test": ["test"], "develop": ["develop"]}, "review_policy_revision": "rev1",
                 "pre_review_checkout": {"test": CHECKOUT_POLICY, "develop": CHECKOUT_POLICY},
                 "review_actor": "trusted-codex[bot]", "release_workflow_id": 87, "contract_ref": self.contract,
-                "integration_checks": ["integration"], "installation_checks": {"macos-arm64": "launch-macos"},
+                "integration_checks": ["integration"], "integration_checkout": CHECKOUT_POLICY, "installation_checks": {"macos-arm64": "launch-macos"},
                 "required_platforms": ["macos-arm64"],
             }},
         }, None)
@@ -396,16 +398,31 @@ class GitHubFlowTests(unittest.TestCase):
         self.assertEqual(json.loads(self.store.object_get("project", authored)), report)
         self.reject("INPUT_INVALID", self.command, "candidate.freeze", report_id="report", expected_revision=1,
                     integrated=True, passed=True)
+        selection = {"workflow_run_id": 61, "run_attempt": 2, "artifact_id": 70}
+        self.reject("CI_CHECKOUT_UNVERIFIED", self.command, "candidate.freeze", report_id="report", expected_revision=1)
+        self.github.phase_checkout = B
+        self.reject("CI_CHECKOUT_UNVERIFIED", self.command, "candidate.freeze", report_id="report", expected_revision=1,
+                    checkout_evidence=selection)
+        self.assertEqual(self.store.find("project", "candidate"), [])
+        self.github.phase_checkout = T
         current = self.store.get("project", "github_pr", "dev")
         stale = self.store.put("project", "github_pr", "dev", {
             **current, "integration": {**current["integration"], "write_mode": "head_only"},
         }, current["revision"])
         self.reject("CANDIDATE_PRS_INCOMPLETE", self.command, "candidate.freeze", report_id="report",
-                    expected_revision=1)
+                    expected_revision=1, checkout_evidence=selection)
         self.store.put("project", "github_pr", "dev", current, stale["revision"])
-        candidate = self.command("candidate.freeze", report_id="report", expected_revision=1, request="candidate")
+        candidate = self.command("candidate.freeze", report_id="report", expected_revision=1, request="candidate",
+                                 checkout_evidence=selection)
         self.assertEqual(candidate, self.command("candidate.freeze", report_id="report", expected_revision=1,
-                                                 request="candidate"))
+                                                 request="candidate", checkout_evidence=selection))
+        ref = candidate["integration_checkout_ref"]
+        ci = json.loads(self.store.object_get("project", ref))
+        self.assertIn(ref, candidate["evidence_refs"])
+        self.assertEqual((ci["target_sha"], ci["tested_sha"], ci["reported_sha"]), (T, T, T))
+        proof = ci["checkout_evidence"]
+        self.assertEqual(proof["binding"]["phase_ref"], "phase")
+        self.assertEqual({name: proof[name] for name in selection}, selection)
         self.assertEqual(candidate["source_commit"], T)
         self.assertEqual(candidate["main_base_sha"], B)
         self.assertEqual(candidate["artifacts"][0]["sha256"], receipt["files"]["app.dmg"]["sha256"])

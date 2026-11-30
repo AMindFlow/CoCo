@@ -32,7 +32,7 @@ _PLAIN_FIELDS = {
     "artifacts.fetch": {"artifact_id", "workflow_run_id", "run_attempt", "source_commit"},
     "report.submit": {"report_id", "report_ref"},
     "report.validate": {"report_id"},
-    "candidate.freeze": {"report_id"},
+    "candidate.freeze": {"report_id", "checkout_evidence"},
 }
 
 
@@ -525,7 +525,13 @@ class GitHubFlow:
             prs = [self.store.get(scope, "github_pr", task["task_id"]) for task in tasks if _requires_pr(task)]
             require(all(self._task_current(scope, task) for task in tasks), "CANDIDATE_PHASE_INCOMPLETE",
                     "Required tasks or their completion evidence are missing")
-            return {"report": report, "body": body, "binding": binding, "tasks": tasks, "prs": prs}
+            require("checkout_evidence" in payload, "CI_CHECKOUT_UNVERIFIED", "Collect checkout evidence on the final phase commit")
+            try:
+                selection = checkout_selection(payload["checkout_evidence"])
+            except delivery.DeliveryError as error:
+                raise _gate_error(error) from None
+            return {"report": report, "body": body, "binding": binding, "tasks": tasks, "prs": prs,
+                    "checkout_selection": selection}
         return {}
 
     def _task_current(self, scope, task):
@@ -878,8 +884,13 @@ class GitHubFlow:
                 and self.adapter.is_ancestor(role, base, source), "CANDIDATE_SOURCE_STALE",
                 "Final source must match the phase and incorporate the current main base")
         source_tree = self.adapter.commit_tree(role, source)
+        checkout = checkout_binding(policy.get("integration_checkout"), repository_id=int(project["repository_id"]),
+                                    head_sha=source, base_sha=base, tested_sha=source, workflow_commits=[base, source],
+                                    phase_ref=phase_branch)
+        checkout_proof = self.adapter.checkout_evidence(role, checkout, lookup["checkout_selection"])
         runs = self.adapter.check_runs(role, source)
-        integration = delivery.check_ci(source, policy.get("integration_checks"), runs)
+        integration = evaluate_checkout(policy.get("integration_checks"), runs, checkout_proof, checkout)
+        integration_ref = digest(integration)
         revision = _required_text(policy, "review_policy_revision")
         pairs = self._phase_pairs(scope, project, tasks, prs, policy, source, role, revision)
         exact = next((pr for pr in prs if pr.get("head_sha") == source and pr.get("evidence_ref")), None)
@@ -923,6 +934,7 @@ class GitHubFlow:
             "schema_version": 1, "candidate_id": body["candidate_id"], "version": body["version"],
             "project_id": scope, "phase_id": phase_branch, "source_commit": source, "source_tree": source_tree,
             "main_base_sha": base, "candidate_report_ref": report["report_ref"], "artifacts": artifacts,
+            "integration_checkout_ref": integration_ref,
             "baseline_refs": {
                 "requirements": project["baseline_ref"],
                 "specs": project.get("effective_specs_digest") or project["baseline_ref"],
@@ -933,7 +945,7 @@ class GitHubFlow:
                 "workflow_revision": f"{source}:{build['workflow_path'].split('@', 1)[0]}",
                 "input_manifest": build["object_ref"],
             },
-            "evidence_refs": [*final_refs, *(str(check["id"]) for check in integration["checks"]),
+            "evidence_refs": [integration_ref, *final_refs, *(str(check["id"]) for check in integration["checks"]),
                               *(pr["evidence_ref"] for pr in prs),
                               *(ref for pair in pairs for item in pair.values() if (ref := item.get("verification_evidence_ref")))],
         }
@@ -957,10 +969,11 @@ class GitHubFlow:
         }
         require(self.adapter.branch_sha(role, phase_branch) == source and self.adapter.branch_sha(role, main_branch) == base,
                 "CANDIDATE_SOURCE_STALE", "Phase or main changed during candidate evaluation")
-        return delivery.freeze_candidate(
+        candidate = delivery.freeze_candidate(
             manifest, phase=phase, integration_ci=integration, required_platforms=binding["platforms"],
             review={"status": "PASS", "head_sha": source, "evidence_refs": final_refs}, artifact_bytes=raw,
         )
+        return candidate, integration
 
     def _save_observation(self, scope, command, facts, lookup):
         if command == "artifacts.fetch":
@@ -981,7 +994,9 @@ class GitHubFlow:
                 return previous
             return self.store.put(scope, "artifact", key, record, None)
         if command == "candidate.freeze":
-            return self.store.put(scope, "candidate", facts["candidate_id"], facts, None)
+            candidate, integration = facts
+            self.store.object_put(scope, canonical(integration))
+            return self.store.put(scope, "candidate", candidate["candidate_id"], candidate, None)
 
         task, pr, attempt = (lookup[key] for key in ("task", "pr", "attempt"))
         project = self.store.get(scope, "project", scope)
