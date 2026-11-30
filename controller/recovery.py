@@ -25,22 +25,27 @@ _FORMAT_VERSION = 1
 _PORTABLE_KINDS = frozenset({
     "project", "task", "approval", "decision", "oracle", "checkpoint", "candidate",
     "acceptance", "release", "remote_fact", "report", "verification_set", "evidence",
-    "baseline", "contract", "historical_attempt", "spec_snapshot",
+    "baseline", "contract", "historical_attempt", "spec_snapshot", "github_pr", "artifact",
+    "candidate_control", "promotion", "spec_activation", "change", "feedback",
 })
-_REMOTE_KINDS = {"release", "remote_fact"}
+_REMOTE_KINDS = {"release", "remote_fact", "github_pr", "promotion", "spec_activation"}
 _REMOTE_OPERATION_KINDS = {
-    "artifact", "asset", "check", "draft", "issue", "merge", "publish", "pull_request",
+    "artifact", "artifacts", "asset", "check", "draft", "issue", "merge", "pr", "publish", "pull_request",
     "release", "report", "review", "tag",
 }
 _OBJECT_KINDS = frozenset({
     "artifact", "baseline", "candidate_manifest", "code", "context_summary", "contract",
     "document", "evidence", "input_manifest", "oracle", "patch", "release_manifest",
-    "report", "requirements", "spec", "output_manifest",
+    "report", "requirements", "spec", "output_manifest", "git_output_receipt",
 })
 _OBJECT_FIELDS = {
     "baseline_ref": "baseline", "completion_review_ref": "evidence",
     "oracle_content_ref": "oracle", "content_ref": "document", "result_ref": "evidence",
     "review_ref": "evidence", "verified_output_ref": "output_manifest",
+    "output_manifest_ref": "output_manifest",
+    "previous_task_ref": "evidence", "evidence_ref": "evidence", "report_ref": "report",
+    "candidate_report_ref": "report", "download_evidence_ref": "evidence",
+    "smoke_evidence_ref": "evidence", "smoke_observation_ref": "evidence",
 }
 _CHECKPOINT_REFS = (
     "object_refs", "required_private_inputs", "source_commits", "evidence_refs", "acceptance_refs",
@@ -55,6 +60,7 @@ _UNPORTABLE = frozenset({
     "transcript", "transcript_ref", "raw_transcript", "chat_history", "session_history",
     "logs", "log_ref", "logs_ref", "raw_chat", "full_chat", "spool_ref",
     "auth", "authorization", "runner", "process",
+    "worktree_common_dir", "handoff_prepare_id",
 })
 _PRIVATE_PARTS = {
     "credential", "credentials", "token", "tokens", "password", "secret", "secrets", "keychain", "pem",
@@ -287,15 +293,51 @@ def _portable_object(project_ids, data):
     return _portable(content, project_ids) == content
 
 
-def _output_manifest_refs(data):
+def _typed_output_refs(data, kind):
     try:
         value = json.loads(data)
     except (ValueError, UnicodeError, RecursionError):
-        return None
+        return [] if kind == "git_output_receipt" else None
+    if kind == "git_output_receipt":
+        if (not isinstance(value, dict) or value.get("schema_version") != 1
+                or value.get("kind") != "git_commit" or not isinstance(value.get("objects"), list)):
+            return []
+        objects = value["objects"]
+        if not objects or not all(
+            isinstance(item, dict) and item.get("kind") == "patch" and _sha(_reference(item)) for item in objects
+        ):
+            return []
+        return [(_reference(item), "patch") for item in objects]
     if not isinstance(value, dict) or "outputs" not in value:
         return None
     outputs = value["outputs"]
-    return [_reference(item) for item in outputs] if isinstance(outputs, list) else []
+    if not isinstance(outputs, list):
+        return []
+    refs = []
+    for item in outputs:
+        if not isinstance(item, dict) or item.get("kind") != "object" or not _sha(_reference(item)):
+            return []
+        refs.append((_reference(item), "git_output_receipt" if item.get("source_kind") == "git_commit" else "artifact"))
+        required = item.get("required_object_refs", [])
+        if not isinstance(required, list) or not all(map(_sha, required)):
+            return []
+        refs.extend((ref, "artifact") for ref in required)
+    return refs
+
+
+def _delivery_objects(kind, value):
+    if kind == "candidate":
+        files = value.get("artifacts", [])
+        manifest = (value.get("build") or {}).get("input_manifest")
+        if _sha(manifest):
+            yield manifest, "input_manifest"
+    elif kind == "artifact":
+        files = value.get("files", {}).values()
+    else:
+        return
+    for file in files:
+        if isinstance(file, dict) and _sha(file.get("object_ref")) and file["object_ref"] == file.get("sha256"):
+            yield file["object_ref"], "artifact"
 
 
 def _project_operations(store, project_id, project_ids):
@@ -353,8 +395,8 @@ def _export_snapshot(store, project_id):
         if kind in {"approval", "acceptance"}:
             cleaned["requires_reconfirmation"] = True
         portable_rows.append({**row, "kind": kind, "data": cleaned})
-        for ref, ref_kind in _record_object_refs(cleaned):
-            if ref not in refs or ref_kind == "output_manifest":
+        for ref, ref_kind in (*_record_object_refs(cleaned), *_delivery_objects(kind, cleaned)):
+            if ref not in refs or ref_kind in {"output_manifest", "git_output_receipt"}:
                 refs[ref] = ref_kind
     pending = deque(refs)
     while pending:
@@ -369,10 +411,10 @@ def _export_snapshot(store, project_id):
             missing.append({"ref": ref, "kind": ref_kind, "reason": "NONPORTABLE_OBJECT"})
             continue
         objects[ref] = {"kind": ref_kind, "data": b64encode(raw).decode("ascii")}
-        if ref_kind == "output_manifest":
-            for output_ref in _output_manifest_refs(raw) or []:
-                if _sha(output_ref) and output_ref not in refs:
-                    refs[output_ref] = "artifact"
+        if ref_kind in {"output_manifest", "git_output_receipt"}:
+            for output_ref, output_kind in _typed_output_refs(raw, ref_kind) or []:
+                if output_ref not in refs or (output_kind == "git_output_receipt" and refs[output_ref] != output_kind):
+                    refs[output_ref] = output_kind
                     pending.append(output_ref)
     for row in portable_rows:
         if row["kind"] == "checkpoint":
@@ -398,15 +440,20 @@ def _export_snapshot(store, project_id):
     }
 
 
-def export_project(store, project_id, destination, *, key):
+def export_project(store, project_id, destination, *, key, prepare_id=None):
     """Write an AES-256-GCM handoff using a fixed read snapshot and no-overwrite commit."""
     _check_scope(project_id)
     cipher = _cipher(key)
     destination = Path(destination).expanduser()
     with _transaction(store.db):
         payload = _export_snapshot(store, project_id)
+    if prepare_id is not None:
+        from .planned_handoff import bind_export
+        with _transaction(store.db, write=True):
+            payload, snapshot_digest = bind_export(store, project_id, prepare_id, payload)
+    else:
+        snapshot_digest = digest(payload)
     nonce = os.urandom(_NONCE_BYTES)
-    snapshot_digest = digest(payload)
     cleartext = canonical({**payload, "snapshot_digest": snapshot_digest}).encode("utf-8")
     bundle = _MAGIC + nonce + cipher.encrypt(nonce, cleartext, _MAGIC)
     try:
@@ -518,6 +565,10 @@ def import_project(store, source, project_id, *, key):
     payload, snapshot_digest, bundle_digest = _unseal(source, _cipher(key))
     records, objects, history, project_ids = _validated_content(payload)
     source_project = payload["source_project_id"]
+    prepare = payload.get("prepared_handoff")
+    if prepare is not None:
+        from .planned_handoff import validate_import_receipt
+        validate_import_receipt(prepare, source_project, project_id)
     with _transaction(store.db, write=True):
         existing = store.db.execute(
             "SELECT 1 FROM records WHERE scope=? UNION SELECT 1 FROM outbox WHERE scope=? "
@@ -546,6 +597,7 @@ def import_project(store, source, project_id, *, key):
         store.put(
             project_id, "handoff", "import",
             {**history, "source_project_id": source_project, "project_lineage": project_ids,
+             "prepared_handoff": prepare,
              "bundle_digest": bundle_digest,
              "snapshot_digest": snapshot_digest, "authority_status": "RECOVERY_READ_ONLY"},
             None,
@@ -607,13 +659,23 @@ def _outputs_ready(task, available, get_object):
         refs.append(reference)
         if _sha(reference):
             try:
-                outputs = _output_manifest_refs(get_object(reference))
+                outputs = _typed_output_refs(get_object(reference), "output_manifest")
             except DeliveryError:
                 return False
             if outputs == []:
                 return False
             if outputs is not None:
-                refs.extend(outputs)
+                for ref, kind in outputs:
+                    refs.append(ref)
+                    if kind == "git_output_receipt":
+                        try:
+                            children = _typed_output_refs(get_object(ref), kind)
+                        except DeliveryError:
+                            return False
+                        if not children:
+                            return False
+                        if not all(available(child, local_only=True) for child, _ in children):
+                            return False
     return all(available(ref) for ref in refs)
 
 
@@ -756,7 +818,7 @@ def plan_recovery(store, project_id, *, remote_facts=(), remote_checkpoints=()):
                 *handoff.get("operations", []), *_project_operations(store, project_id, project_ids),
             ]
         }
-        blockers = [item for item in operations.values() if item["status"] not in {"CONFIRMED", "SUCCEEDED"}]
+        blockers = [item for item in operations.values() if item["status"] not in {"CONFIRMED", "SUCCEEDED", "REJECTED"}]
         return {
             "project_id": project_id, "selected_checkpoint": selected["checkpoint_id"] if selected else None,
             "keep_tasks": keep, "rebuild_tasks": list(rebuild), "rebuild_reasons": rebuild,
