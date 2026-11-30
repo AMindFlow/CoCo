@@ -70,6 +70,7 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 | `branch.push.reconcile` | 同一 scope_id、task_id、原推送的 original_request_id，加本次新 request_id；读取远端分支并登记可确认结果 |
 | `pr.integrate` | phase 集成；task_id、当前 PR record revision；项目 Leader、operator 或具名非委派 Integrate |
 | `promotion.open` / `promotion.apply` | 创建晋升 PR 或执行受保护的晋升；candidate_id、当前 Candidate record revision；项目 Leader 或 operator |
+| `verification.prepare` / `verification.observe` / `verification.reconcile` | 项目 Leader 或 operator 异步构造、观察或对账独立 Test/Develop PR 的组合。参见[组合验证](#组合验证)。 |
 | `merge_queue.start` / `merge_queue.advance` / `merge_queue.reconcile` | 原生队列异步作业；start 固定 task_id 或 candidate_id 和当前记录版本，advance 使用队列 operation_id 和当前版本，reconcile 按 operation_id 读取远端事实 |
 | `session.bind/yield`、`events.read/ack` | 显式 session/project；展示与业务消费游标分开 |
 | `checkpoint.create/list`、`recover.plan` | 固定对象与引用；未知旧 authority 保持只读恢复 |
@@ -99,7 +100,19 @@ CLI 的 `branch.push` 与 MCP 的 `delivery_command` 调用同一异步作业。
 
 `pr.integrate`、`promotion.open` 和 `promotion.apply` 同样返回异步 `job_id`。不确定结果用对应的 `.reconcile` 命令核对远端，提交同一任务或 Candidate、原 `original_request_id` 和新的 `request_id`。仅 `promotion.open.reconcile` 同时需要当前 Candidate 的 `expected_revision`。
 
-原生队列命令返回本地 `job_id`。通过 `job.status` 读取队列操作状态和版本。验证合并组时，`merge_queue.advance` 还需要 `workflow_run_id` 和 `run_attempt`。不确定的写入附带持久的 `remote_operation_id`；用 `merge_queue.reconcile` 提交该值及新的 `request_id`。只有内层待确认步骤已经对账才关闭相关未知作业，队列等待期间仍保留实际远端状态。
+原生队列命令返回本地 `job_id`。通过 `job.status` 读取队列操作状态和版本。验证合并组时，`merge_queue.advance` 还需要 `workflow_run_id`、`run_attempt` 和 `artifact_id`。不确定的写入附带持久的 `remote_operation_id`；用 `merge_queue.reconcile` 提交该值及新的 `request_id`。只有内层待确认步骤已经对账才关闭相关未知作业，队列等待期间仍保留实际远端状态。
+
+### 组合验证
+
+在 `policy.github` 配置 `combined_verification_required=true`、`pr_pairs`、`verification_checks` 和 `verification_checkout`。每个任务只属于一个 Test/Develop 配对，`pr_pairs` 项使用 `test_task_id` 和 `develop_task_id`。指定 `verification_checkout` 的 `workflow_id`、`workflow_path`、`workflow_blob`、`producer_job`、`untrusted_step`，让获批工作流在 `verification/*` 分支上执行并上传真实检出证据。两条 PR 已关联当前已验证的任务输出，且当前阶段基线和两条 PR 的提交可从项目本地 Git 读取后，按以下顺序操作。
+
+1. `deliveryctl verification.prepare --payload '{"scope_id":"project","request_id":"verify-1","expected_revision":7,"test_task_id":"tests","develop_task_id":"feature"}'`。`expected_revision` 是当前项目记录版本。命令返回 `job_id`，轮询 `job.status` 读取结果中的 `verification_id`、`revision`、`branch` 和 `tested_sha`。
+2. `deliveryctl verification.observe --payload '{"scope_id":"project","request_id":"observe-1","verification_id":"<verification_id>","expected_revision":2,"workflow_run_id":123,"run_attempt":1,"artifact_id":456}'`。填写当前组合记录版本和该临时分支的实际工作流、尝试及汇总证据归档。`job.status` 的结果包含组合 `PASS`、`FAIL` 或 `BLOCKED`。
+3. 如果 prepare 作业为 `UNKNOWN`，先用 `verification.reconcile` 提交同一 `scope_id`、作业记录中的 `verification_id` 和新的 `request_id`。确认远端引用后，原作业也会收敛。远端引用尚未确认时，继续用新的对账请求观察。
+
+MCP 经 `delivery_command` 提交相同命令和参数。单独的 Test、Develop PR 仍需各自的 CI、Review 和实际集成。任一来源 head、基线或策略变化后重新 prepare 并观察对应版本；Develop 已合入当前 phase 时可保留其来源 PR 并针对新基线重新验证 Test。
+
+### 私有交接
 
 `handoff.keygen` 在 authority scope 创建私有 AES key_file。`handoff.export` 使用项目 revision、destination 和 key_file；`handoff.import` 使用 authority scope、source、target_project_id、expected_absent 和 key_file。密钥独立传递；导入新命名空间，移除运行权利并保持只读。`recover.plan` 选择输入闭合的检查点；尚未接通跨设备写权接管。
 

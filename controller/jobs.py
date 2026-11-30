@@ -8,6 +8,7 @@ from .observability import correlation, public_error
 from .planned_handoff import assert_authority
 from .release_flow import release_operation_receipt
 from .storage import canonical, digest
+from .verification import verification_operation
 
 
 BRANCH_COMMANDS = {"branch.push", "branch.push.reconcile"}
@@ -17,7 +18,10 @@ _REMOTE_WRITE_IDENTITIES = {"branch.push": "task_id", "pr.integrate": "task_id",
 _RECONCILIATIONS = {command + ".reconcile": command for command in _REMOTE_WRITE_IDENTITIES}
 _QUEUE_WRITES = {"merge_queue.start", "merge_queue.advance"}
 _QUEUE_RECONCILE = "merge_queue.reconcile"
-_OBSERVATION_COMMANDS = {"doctor", "release.smoke.observe", _QUEUE_RECONCILE} | _RECONCILIATIONS.keys()
+_VERIFICATION_WRITE = "verification.prepare"
+_VERIFICATION_RECONCILE = "verification.reconcile"
+_OBSERVATION_COMMANDS = {"doctor", "release.smoke.observe", "verification.observe", _VERIFICATION_RECONCILE,
+                         _QUEUE_RECONCILE} | _RECONCILIATIONS.keys()
 
 
 class Jobs:
@@ -34,6 +38,15 @@ class Jobs:
                     error = job.get("error", {"code": "JOB_INTERRUPTED", "message": "Check the release operation"})
                     status, value = self._release_write_outcome(scope, job, "UNKNOWN", {"error": error})
                     if status != job["status"] or original_operation_id != job.get("remote_operation_id"):
+                        self.finish(scope, job, status, value)
+            elif job["command"] == _VERIFICATION_WRITE and job["status"] in {"RUNNING", "UNKNOWN"}:
+                store = self.core.store
+                with store.db:
+                    store.db.execute("BEGIN IMMEDIATE")
+                    error = job.get("error", {"code": "JOB_INTERRUPTED", "message": "Observe the verification ref"})
+                    before = job.copy()
+                    status, value = self._verification_write_outcome(scope, job, "UNKNOWN", {"error": error})
+                    if status != before["status"] or job != before:
                         self.finish(scope, job, status, value)
             elif job["status"] == "RUNNING":
                 if job["command"] in _OBSERVATION_COMMANDS | _QUEUE_WRITES:
@@ -78,8 +91,11 @@ class Jobs:
                 record["task_id"] = operation.get("task_id")
             fields = correlation(scope, payload, record=record, store=store)
             job = {"job_id": job_id, "command": command, "status": "RUNNING", **fields}
-            if command in _QUEUE_WRITES:
+            if command in _QUEUE_WRITES or command == _VERIFICATION_WRITE:
                 job.update(caller_identity=caller.identity, request_id=request_id)
+            if command in {"verification.observe", _VERIFICATION_RECONCILE}:
+                operation = store.get(scope, "verification_set", payload["verification_id"])
+                job.update(verification_id=operation["verification_id"], remote_operation_id=operation["operation_id"])
             if command in {"merge_queue.advance", _QUEUE_RECONCILE}:
                 job["remote_operation_id"] = payload["operation_id"]
             original_command = _RECONCILIATIONS.get(command)
@@ -150,6 +166,37 @@ class Jobs:
                     and original.get("remote_operation_id") == operation_id):
                 status, value = self._queue_write_outcome(scope, original, "UNKNOWN", {"error": original["error"]})
                 self.finish(scope, original, status, value)
+
+    def _verification_write_outcome(self, scope, job, status, value):
+        if status == "SUCCEEDED":
+            result = value["result"]["result"]
+            job.update(verification_id=result["verification_id"], remote_operation_id=result["operation_id"])
+            return status, value
+        store = self.core.store
+        # The prepare flow links this authenticated request before it can push.
+        row = store.db.execute(
+            "SELECT COALESCE(json_extract(response,'$.operation_id'),json_extract(response,'$.result.operation_id')) AS id"
+            " FROM commands WHERE caller=? AND request_id=?",
+            (job["caller_identity"], "github-flow:" + job["request_id"]),
+        ).fetchone()
+        if not row or not row["id"]:
+            return "FAILED", value
+        receipt = verification_operation(store, scope, row["id"])
+        require(receipt is not None, "STATE_CONFLICT", "Verification request lost its durable outbox intent")
+        job.update(verification_id=receipt["verification_id"], remote_operation_id=row["id"])
+        if receipt["status"] == "CONFIRMED":
+            return "SUCCEEDED", {"result": receipt["response"]}
+        if receipt["status"] == "REJECTED":
+            return "FAILED", {"error": {"code": "VERIFICATION_REF_CONFLICT", "message": "The verification ref push was rejected"}}
+        return "UNKNOWN", value
+
+    def _close_observed_verifications(self, scope, operation_id):
+        for original in self.core.store.find(scope, "job"):
+            if (original["command"] == _VERIFICATION_WRITE and original["status"] == "UNKNOWN"
+                    and original.get("remote_operation_id") == operation_id):
+                status, value = self._verification_write_outcome(scope, original, "UNKNOWN", {"error": original["error"]})
+                if status != "UNKNOWN":
+                    self.finish(scope, original, status, value)
 
     def _release_write_outcome(self, scope, job, status, value):
         store = self.core.store
@@ -223,6 +270,10 @@ class Jobs:
                 status, value = self._queue_write_outcome(scope, job, status, value)
             elif job["command"] == _QUEUE_RECONCILE and status == "SUCCEEDED":
                 self._close_observed_queue_writes(scope, job)
+            elif job["command"] == _VERIFICATION_WRITE:
+                status, value = self._verification_write_outcome(scope, job, status, value)
+            elif job["command"] == _VERIFICATION_RECONCILE and status == "SUCCEEDED":
+                self._close_observed_verifications(scope, job["remote_operation_id"])
             elif job["command"] == "release.advance":
                 status, value = self._release_write_outcome(scope, job, status, value)
                 if status == "SUCCEEDED" and job.get("remote_operation_id"):
@@ -241,6 +292,8 @@ class Jobs:
             value = {**value, "error": {**value["error"], **fields}}
             if job.get("remote_operation_id"):
                 value["error"]["remote_operation_id"] = job["remote_operation_id"]
+            if job.get("verification_id"):
+                value["error"]["verification_id"] = job["verification_id"]
         job.pop("error", None)
         job.pop("result", None)
         store.put(scope, "job", job_id, {**job, "status": status, **value}, job["revision"])

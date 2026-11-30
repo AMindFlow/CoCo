@@ -13,7 +13,7 @@ CoCo 由角色 Skill、独立运行的本地 Controller、CLI/MCP 和 Harness �
 
 ## 当前状态
 
-当前开发版本已有本地 Controller、CLI/MCP、资源与规格模块、受控进程 Runner 和四角色 Skill。安装及公开命令见[本地运行](docs/project/Local_Runtime.md)。GitHub 工程闭环、迁移和真实端到端验收仍在实施，尚未达到 v1.0 完成定义。
+当前开发版本已有本地 Controller、CLI/MCP、资源与规格模块、受控进程 Runner 和四角色 Skill。安装及公开命令见[本地运行](docs/project/Local_Runtime.md)。项目可用 `verification.prepare` 和 `verification.observe` 核验独立 Test 与 Develop PR 的组合结果。命令参数及未知推送的对账方式见[组合验证](docs/project/Local_Runtime.md#组合验证)。GitHub 工程闭环、迁移和真实端到端验收仍在实施，尚未达到 v1.0 完成定义。
 
 ## 开发入口
 
