@@ -192,6 +192,48 @@ class GitHubAdapter:
     def _repo_id(self, role):
         return self._get(role, "")["id"]
 
+    def pull_request(self, role, pr_number):
+        """Return the GitHub-bound PR identity, refs, and actual merge state."""
+        pull = self._pr(role, pr_number)
+        return {
+            "number": pull["number"], "state": pull["state"], "draft": pull["draft"],
+            "merged": pull["merged"], "merge_commit_sha": pull["merge_commit_sha"],
+            "head_sha": pull["head"]["sha"], "head_ref": pull["head"]["ref"],
+            "head_repository_id": pull["head"]["repo"]["id"] if pull["head"]["repo"] else None,
+            "base_sha": pull["base"]["sha"], "base_ref": pull["base"]["ref"],
+            "repository_id": pull["base"]["repo"]["id"], "repository_full_name": pull["base"]["repo"]["full_name"],
+            "url": pull["html_url"], "changed_files": pull["changed_files"],
+        }
+
+    def pull_files(self, role, pr_number):
+        return [
+            {"filename": item["filename"], "previous_filename": item.get("previous_filename"),
+             "status": item["status"]}
+            for item in self._pages(role, f"/pulls/{int(pr_number)}/files")
+        ]
+
+    def compare_diff(self, role, base_sha, head_sha):
+        contrast = self._get(
+            role, f"/compare/{quote(base_sha, safe='')}...{quote(head_sha, safe='')}",
+        )
+        files = contrast["files"]
+        return {
+            "base_sha": contrast["merge_base_commit"]["sha"],
+            "head_sha": head_sha,
+            "complete": len(files) < 300,
+            "files": [{
+                "filename": item["filename"], "previous_filename": item.get("previous_filename"),
+                "status": item["status"],
+            } for item in files],
+        }
+
+    def file_modes(self, role, sha, paths):
+        tree_sha = self.commit_tree(role, sha)
+        tree = self._get(role, f"/git/trees/{quote(tree_sha, safe='')}?recursive=1")
+        if tree["truncated"]:
+            raise DeliveryError("GITHUB_TREE_INCOMPLETE", "GitHub tree listing exceeded its completeness limits")
+        return {item["path"]: item["mode"] for item in tree["tree"] if item["path"] in paths}
+
     def branch_sha(self, role, branch):
         return self._get(role, f"/branches/{quote(branch, safe='')}")["commit"]["sha"]
 
@@ -331,6 +373,12 @@ class GitHubAdapter:
         except BadZipFile as exc:
             raise DeliveryError("GITHUB_ARTIFACT_LAYOUT_INVALID", "GitHub artifact archive is invalid") from exc
         return files
+
+    def artifact_metadata(self, role, artifact_id):
+        return self._get(role, f"/actions/artifacts/{int(artifact_id)}")
+
+    def workflow_attempt(self, role, workflow_run_id, run_attempt):
+        return self._get(role, f"/actions/runs/{int(workflow_run_id)}/attempts/{int(run_attempt)}")
 
     def tag_commit(self, role, tag):
         ref = self._get(role, f"/git/ref/tags/{quote(tag, safe='')}", missing=True)
