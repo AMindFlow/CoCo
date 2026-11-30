@@ -4,11 +4,41 @@ from pathlib import Path
 import stat
 
 from .errors import require
+from .planned_handoff import apply_recovery, authority_identity, prepare_handoff
 from .recovery import export_project, import_project
 from .storage import Store
 
 
-def run_handoff(home, command, payload):
+def run_handoff(home, command, payload, *, caller=None, resource_manager=None):
+    if command in {"handoff.authority", "handoff.prepare", "recover.apply"}:
+        require(caller is not None and caller.role == "operator" and not getattr(caller, "delegated", False),
+                "PERMISSION_REQUIRED", "Planned handoff requires an authenticated operator")
+        common = {"scope_id", "request_id", "expected_revision"}
+        fields = {
+            "handoff.authority": {"scope_id", "request_id"},
+            "handoff.prepare": common | {"target_authority_id", "target_project_id"},
+            "recover.apply": common | {"checkpoint_id"},
+        }
+        require(not payload.keys() - fields[command], "INPUT_INVALID",
+                "Unexpected fields in the planned handoff request")
+        store = Store(home)
+        try:
+            if command == "handoff.authority":
+                require(payload["scope_id"] == "authority", "PERMISSION_REQUIRED", "Pairing uses authority scope")
+                return authority_identity(store)
+            request = {field: payload[field] for field in ("expected_revision",)}
+            request.update(request_id="handoff-flow:" + payload["request_id"], caller=caller)
+            if command == "handoff.prepare":
+                return prepare_handoff(
+                    store, payload["scope_id"], target_authority_id=payload["target_authority_id"],
+                    target_project_id=payload["target_project_id"], **request,
+                )
+            return apply_recovery(
+                store, payload["scope_id"], checkpoint_id=payload["checkpoint_id"],
+                resource_manager=resource_manager, **request,
+            )
+        finally:
+            store.close()
     key_path = Path(payload["key_file"]).expanduser()
     if command == "handoff.keygen":
         fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -29,7 +59,8 @@ def run_handoff(home, command, payload):
         if command == "handoff.export":
             project = store.get(payload["scope_id"], "project", payload["scope_id"])
             require(project["revision"] == payload["expected_revision"], "STATE_CONFLICT", "Project changed before export")
-            return export_project(store, payload["scope_id"], payload["destination"], key=key)
+            return export_project(store, payload["scope_id"], payload["destination"], key=key,
+                                  prepare_id=payload.get("prepare_id"))
         require(command == "handoff.import", "COMMAND_UNSUPPORTED", "Unknown handoff job")
         require(payload.get("expected_absent") is True, "INPUT_INVALID", "Import requires a new project namespace")
         return import_project(store, payload["source"], payload["target_project_id"], key=key)
