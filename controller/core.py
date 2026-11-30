@@ -700,6 +700,15 @@ class Controller:
             waiting.append((scope, attempt))
         return sorted(waiting, key=lambda item: item[1]["created_at"])
 
+    def _admission_window(self, group):
+        waiters = self._eligible_waiters(group)
+        if not waiters:
+            return waiters, set()
+        limit = self.resource_status["snapshot"]["groups"][group]["maxConcurrent"]
+        active = sum(a["config_group"] == group and a["state"] in ACTIVE - {"RESERVED"}
+                     for _, a in self.store.all("attempt"))
+        return waiters, {a["attempt_id"] for _, a in waiters[:max(0, limit - active)]}
+
     def subagent_begin(self, scope, p, caller):
         require(self.attempt(scope, p["attempt_id"])["invocation"]["mode"] == "native", "LAUNCH_PLAN_INVALID", "Use subagent.start for delegated CLI execution")
         return self._begin_attempt(scope, p, caller)
@@ -727,11 +736,7 @@ class Controller:
                 ), "EVIDENCE_STALE", "Frozen context no longer matches the task inputs")
         chain = self.store.get(scope, "chain", attempt["chain_id"])
         current = self._eligibility(scope, task, chain, attempt["option"], attempt["attempt_id"], attempt["invocation"])
-        limit = current["capacity_by_group"][attempt["config_group"]]["maxConcurrent"]
-        active = sum(a["config_group"] == attempt["config_group"] and a["state"] in ACTIVE - {"RESERVED"}
-                     for _, a in self.store.all("attempt"))
-        waiters = self._eligible_waiters(attempt["config_group"])
-        admitted = {a["attempt_id"] for _, a in waiters[:max(0, limit - active)]}
+        waiters, admitted = self._admission_window(attempt["config_group"])
         require(attempt["attempt_id"] in admitted, "SLOT_UNAVAILABLE", "Capacity or earlier eligible request blocks startup")
         for other_scope, other in waiters:
             if other["state"] == "RESERVED" and other["attempt_id"] not in admitted:
@@ -1031,11 +1036,12 @@ class Controller:
         attempts = self.store.find(scope, "attempt")
         require(not any(t["state"] in {"READY", "OUTPUT_READY"} for t in tasks.values()), "ACTIONABLE_WORK", "Project has actionable work")
         pending = [a for a in attempts if a["state"] in {"QUEUED", "RESERVED"}]
-        for attempt in pending:
-            task, group = tasks[attempt["task_id"]], attempt["config_group"]
-            if attempt["state"] == "RESERVED" or self.candidates(task["role"], [group], project=self.project(scope),
-                                                                 task=task)["capacity_by_group"][group]["available_for_admission"] > 0:
-                raise DeliveryError("ACTIONABLE_WORK", "A pending ticket can still be advanced")
+        require(not any(a["state"] == "RESERVED" for a in pending), "ACTIONABLE_WORK",
+                "Handle the pending reservation before yielding")
+        queued_ids = {a["attempt_id"] for a in pending}
+        for group in {a["config_group"] for a in pending}:
+            _, admitted = self._admission_window(group)
+            require(queued_ids.isdisjoint(admitted), "ACTIONABLE_WORK", "A pending ticket can still be started")
 
         current_failures = {a["attempt_id"] for a in attempts if a["state"] == "FAILED"
                             and tasks[a["task_id"]]["state"] == "BLOCKED"
