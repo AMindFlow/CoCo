@@ -147,3 +147,22 @@ class CheckoutTests(TestCase):
         self.github.fragment_mismatch = True
         with self.assertRaisesRegex(delivery.DeliveryError, "fragment contents differ"):
             observe_checkout(self.github, "develop", self.binding, EVIDENCE)
+
+    def test_phase_proof_requires_exact_protected_branch_and_checkout_sha(self):
+        binding = checkout_binding(WORKFLOW, repository_id=77, head_sha=H, base_sha=B, tested_sha=H,
+                                   workflow_commits=[B, H], phase_ref="phase/delivery")
+        workflow = self.github.workflow_attempt("leader", 55, 2)
+        self.github.workflow_attempt = lambda *args: workflow
+        with self.assertRaisesRegex(delivery.DeliveryError, "another protected workflow ref"):
+            observe_checkout(self.github, "leader", binding, EVIDENCE)
+        workflow.update(event="push", head_branch="phase/other")
+        with self.assertRaisesRegex(delivery.DeliveryError, "another protected workflow ref"):
+            observe_checkout(self.github, "leader", binding, EVIDENCE)
+        workflow["head_branch"] = "phase/delivery"
+        wrong_checkout = observe_checkout(self.github, "leader", binding, EVIDENCE)
+        with self.assertRaisesRegex(delivery.DeliveryError, "required check needs evidence"):
+            evaluate_checkout(self.required, self.checks, wrong_checkout, binding)
+        self.github.report["jobs"] = {"100": entry(H, 170), "101": entry(H, 171)}
+        checkout = observe_checkout(self.github, "leader", binding, EVIDENCE)
+        result = evaluate_checkout(self.required, self.checks, checkout, binding)
+        self.assertEqual(result["tested_sha"], H)

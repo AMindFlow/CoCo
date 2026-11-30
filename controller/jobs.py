@@ -20,7 +20,7 @@ _QUEUE_WRITES = {"merge_queue.start", "merge_queue.advance"}
 _QUEUE_RECONCILE = "merge_queue.reconcile"
 _VERIFICATION_WRITE = "verification.prepare"
 _VERIFICATION_RECONCILE = "verification.reconcile"
-_OBSERVATION_COMMANDS = {"doctor", "release.smoke.observe", "verification.observe", _VERIFICATION_RECONCILE,
+_OBSERVATION_COMMANDS = {"doctor", "release.smoke.observe", "candidate.freeze", "verification.observe", _VERIFICATION_RECONCILE,
                          _QUEUE_RECONCILE} | _RECONCILIATIONS.keys()
 
 

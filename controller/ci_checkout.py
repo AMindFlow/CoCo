@@ -29,7 +29,7 @@ def checkout_selection(value):
 
 
 def checkout_binding(policy, *, repository_id, head_sha, base_sha, tested_sha, workflow_commits,
-                     pr_number=None, group_ref=None, verification_ref=None):
+                     pr_number=None, group_ref=None, verification_ref=None, phase_ref=None):
     _need(isinstance(policy, dict) and type(policy.get("workflow_id")) is int and policy["workflow_id"] > 0
           and isinstance(policy.get("workflow_path"), str) and _PATH.fullmatch(policy["workflow_path"])
           and isinstance(policy.get("workflow_blob"), str) and _SHA.fullmatch(policy["workflow_blob"])
@@ -42,6 +42,8 @@ def checkout_binding(policy, *, repository_id, head_sha, base_sha, tested_sha, w
             "producer_job": policy["producer_job"], "untrusted_step": policy["untrusted_step"]}
     if verification_ref is not None:
         binding["verification_ref"] = verification_ref
+    if phase_ref is not None:
+        binding["phase_ref"] = phase_ref
     return binding
 
 
@@ -98,9 +100,9 @@ def observe_checkout(adapter, role, binding, identity, *, run=None):
     if binding["group_ref"]:
         _need(run.get("event") == "merge_group" and run.get("head_branch") == binding["group_ref"]
               and reported == binding["tested_sha"], "Checkout evidence belongs to another native merge group")
-    elif binding.get("verification_ref"):
-        _need(run.get("event") in {"push", "workflow_dispatch"} and run.get("head_branch") == binding["verification_ref"]
-              and reported == binding["tested_sha"], "Checkout evidence belongs to another combination verification ref")
+    elif branch := binding.get("verification_ref") or binding.get("phase_ref"):
+        _need(run.get("event") in {"push", "workflow_dispatch"} and run.get("head_branch") == branch
+              and reported == binding["tested_sha"], "Checkout evidence belongs to another protected workflow ref or commit")
     else:
         requests = run.get("pull_requests") or []
         _need(run.get("event") == "pull_request" and reported in {binding["head_sha"], binding["tested_sha"]}
