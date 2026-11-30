@@ -41,9 +41,9 @@ def _schema_report(db):
         "SELECT name,sql FROM sqlite_schema WHERE type IN ('table','view','trigger') AND name NOT GLOB 'sqlite_*'")}
     if schema == _LAYOUT and version == SCHEMA_VERSION:
         return report | {"status": "CURRENT"}
-    if version == 0 and (not schema or schema == _LAYOUT):
-        action = "STAMP_CURRENT_LAYOUT" if schema else "INITIALIZE"
-        return report | {"status": "UNVERSIONED", "migration": {"from": 0, "to": SCHEMA_VERSION, "action": action}}
+    if version == 0 and not schema:
+        return report | {"status": "UNVERSIONED",
+                         "migration": {"from": 0, "to": SCHEMA_VERSION, "action": "INITIALIZE"}}
     return report | {"status": "UNSUPPORTED_LAYOUT"}
 
 
@@ -89,10 +89,9 @@ class Store:
                 self.db.execute("BEGIN IMMEDIATE")
                 report = _schema_report(self.db)
                 _require_schema(report)
-                if migration := report["migration"]:
-                    if migration["action"] == "INITIALIZE":
-                        for sql in _SCHEMA.values():
-                            self.db.execute(sql)
+                if report["migration"]:
+                    for sql in _SCHEMA.values():
+                        self.db.execute(sql)
                     self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
                 self.db.execute("COMMIT")
             self.db.execute("PRAGMA foreign_keys=ON")
