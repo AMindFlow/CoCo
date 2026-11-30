@@ -1,0 +1,246 @@
+"""Single local authority and authenticated Unix-socket transport."""
+import argparse
+import asyncio
+import fcntl
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import sys
+import uuid
+
+from .core import Caller, Controller, ACTIVE
+from .errors import DeliveryError, require
+from .runner import write_json
+from .storage import digest
+from .jobs import Jobs
+
+MAX_FRAME = 2 * 1024 * 1024
+
+
+def default_home():
+    return Path(os.environ.get("COCO_HOME", Path.home() / ".agent" / "delivery"))
+
+
+class Daemon:
+    def __init__(self, home, resources=None):
+        self.home = Path(home)
+        self.home.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.lock = (self.home / "daemon.lock").open("a")
+        try:
+            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            self.lock.close()
+            raise DeliveryError("AUTHORITY_CONFLICT", "A daemon already owns this state directory") from exc
+        credentials = self.home / "connections.json"
+        if not credentials.exists():
+            write_json(credentials, {secrets.token_urlsafe(32): {"identity": "local-operator", "role": "operator"}})
+            credentials.chmod(0o600)
+        self.credentials = credentials
+        self.core = Controller(home, resources)
+        self.jobs = Jobs(self.core)
+        self.children = set()
+
+    def caller(self, token):
+        bindings = json.loads(self.credentials.read_text())
+        if token in bindings:
+            return Caller(**bindings[token])
+        matches = [entry for entry in self.core.store.find("authority", "credential") if entry["token_digest"] == digest(token)]
+        require(len(matches) == 1, "AUTH_REQUIRED", "Unknown connection credential")
+        entry = matches[0]
+        require(self.core.project(entry["project_id"])["epoch"] == entry["epoch"], "AUTHORITY_LOST", "Credential belongs to an old authority")
+        if entry.get("delegated") or entry["role"] != "leader":
+            require(self.core.task(entry["project_id"], entry["task_id"]).get("current_attempt_id") == entry["attempt_id"],
+                    "PERMISSION_REQUIRED", "Credential belongs to an old attempt")
+        return Caller(entry["identity"], entry["role"], entry["project_id"], entry["task_id"], entry.get("delegated", False))
+
+    async def handle(self, reader, writer):
+        try:
+            line = await asyncio.wait_for(reader.readline(), timeout=10)
+            require(len(line) <= MAX_FRAME, "INPUT_INVALID", "Request frame too large")
+            request = json.loads(line)
+            caller = self.caller(request["token"])
+            command, payload = request["command"], request["payload"]
+            if command == "resources.migrate":
+                self.core.authorize(caller, payload["scope_id"], command)
+                require(caller.role == "operator" and payload["scope_id"] == "authority", "PERMISSION_REQUIRED", "Only operator may explicitly migrate resources")
+                require(self.core.resources is not None, "RESOURCE_CONFIG_UNAVAILABLE", "No resource source")
+                from .resources import apply_migration
+                result = self.jobs.submit(command, payload, caller, lambda: apply_migration(self.core.resources.source,
+                    expected_source_digest=payload["expected_source_digest"], backup_dir=self.home / "config-backups", to=payload.get("to", 1)))
+            elif command in {"specs.validate", "specs.snapshot"}:
+                scope = payload["scope_id"]
+                self.core.authorize(caller, scope, command)
+                require(caller.role in {"operator", "leader"}, "PERMISSION_REQUIRED", "Leader prepares specification snapshots")
+                project = self.core.project(scope)
+                from .git_inputs import validate_git_specs, snapshot_git_specs
+                if command == "specs.validate":
+                    work = lambda: validate_git_specs(project["workspace"], project["spec_profile"], payload["dimensions"], payload["commit"])
+                else:
+                    decisions = {d["decision_id"]: d for d in self.core.store.find(scope, "decision")}
+                    work = lambda: snapshot_git_specs(project["workspace"], project["spec_profile"], payload["dimensions"], payload["official_commit"], payload["changes"], decisions)
+                result = self.jobs.submit(command, payload, caller, work)
+            elif command == "subagent.start":
+                result = await self.start(payload, caller)
+            else:
+                result = self.core.execute(command, payload, caller)
+            response = {"ok": True, "data": result}
+        except (DeliveryError, ValueError, KeyError, TypeError, TimeoutError) as exc:
+            response = {"ok": False, "error": {"code": getattr(exc, "code", "INPUT_INVALID"), "message": str(exc)}}
+        except Exception:
+            # Internal faults must remain visible, not be translated into success.
+            import traceback
+            traceback.print_exc()
+            response = {"ok": False, "error": {"code": "INTERNAL_ERROR", "message": "Controller fault; inspect daemon log"}}
+        writer.write(json.dumps(response).encode() + b"\n")
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    async def start(self, payload, caller):
+        response = self.core.execute("subagent.start", payload, caller)
+        attempt = self.core.attempt(payload["scope_id"], payload["attempt_id"])
+        if attempt["state"] == "STARTING":
+            await self.launch_attempt(attempt)
+        return response
+
+    async def launch_attempt(self, attempt):
+        scope = attempt["project_id"]
+        folder = self.home / "spool" / attempt["attempt_id"]
+        if (folder / "receipt.json").exists() or attempt["state"] != "STARTING":
+            return {"attempt_id": attempt["attempt_id"], "state": attempt["state"]}
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        project = self.core.project(scope)
+        task = self.core.task(scope, attempt["task_id"])
+        write_json(folder / "context.json", {"project_id": scope, "task_id": task["task_id"], "task_revision": task["task_revision"],
+            "task_brief_digest": task["brief_digest"], "attempt_id": attempt["attempt_id"], "authority_epoch": project["epoch"], "goal": task["goal"]})
+        write_json(folder / "plan.json", {"attempt_id": attempt["attempt_id"], "argv": attempt["invocation"]["argv"],
+            "cwd": attempt["workspace"], "wall_seconds": task.get("max_execution_wall_seconds", 5400),
+            "log_limit": project["policy"].get("log_limit_bytes", 1024 * 1024)})
+        credential = self.core.execute("credential.issue", {"scope_id": scope, "request_id": "worker-token:" + attempt["attempt_id"],
+            "role": task["role"], "identity": "worker:" + attempt["attempt_id"], "task_id": task["task_id"],
+            "attempt_id": attempt["attempt_id"]}, Caller("controller-runner", "operator"))["result"]["token"]
+        env = {key: value for key, value in os.environ.items() if key in {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT"}}
+        env.update(COCO_TOKEN=credential, COCO_HOME=str(self.home))
+        process = await asyncio.create_subprocess_exec(sys.executable, "-m", "controller.runner", str(folder), env=env,
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
+        watcher = asyncio.create_task(process.wait())
+        self.children.add(watcher)
+        watcher.add_done_callback(self.children.discard)
+        return {"attempt_id": attempt["attempt_id"], "state": "STARTING"}
+
+    async def reconcile(self):
+        while True:
+            if self.core.resources is not None:
+                self.core.refresh_resources()
+            for scope, attempt in self.core.store.all("attempt"):
+                if attempt["invocation"]["mode"] != "cli" or attempt["state"] not in ACTIVE:
+                    continue
+                try:
+                    await self.reconcile_attempt(scope, attempt)
+                except (ValueError, OSError, KeyError, TypeError) as exc:
+                    if getattr(exc, "code", None) == "STATE_CONFLICT":
+                        continue
+                    self.quarantine(scope, self.core.attempt(scope, attempt["attempt_id"]), str(exc))
+            await asyncio.sleep(0.2)
+
+    def quarantine(self, scope, attempt, reason):
+        if attempt["state"] == "SUSPECT" and attempt.get("reconciliation_error") == reason:
+            return
+        self.core.store.db.execute("BEGIN IMMEDIATE")
+        try:
+            attempt.update(state="SUSPECT", reconciliation_error=reason)
+            self.core.store.put(scope, "attempt", attempt["attempt_id"], attempt, attempt["revision"])
+            self.core.store.event(scope, "attempt.suspect", {"attempt_id": attempt["attempt_id"], "reason": reason})
+            self.core.store.db.execute("COMMIT")
+        except BaseException:
+            self.core.store.db.execute("ROLLBACK")
+            raise
+
+    async def reconcile_attempt(self, scope, attempt):
+        folder = self.home / "spool" / attempt["attempt_id"]
+        if attempt.get("delegated_start") and attempt["state"] == "STARTING" and not (folder / "receipt.json").exists():
+            await self.launch_attempt(attempt)
+            attempt = self.core.attempt(scope, attempt["attempt_id"])
+        if not folder.exists():
+            return
+        caller = Caller("controller-runner", "operator")
+        if attempt["state"] == "CANCEL_REQUESTED" or attempt.get("cancel_requested"):
+            (folder / "cancel").touch()
+        if attempt["state"] == "STARTING" and (folder / "child.json").exists():
+            attempt = self.core.execute("subagent.bind", {"scope_id": scope, "request_id": "bind-" + attempt["attempt_id"],
+                "attempt_id": attempt["attempt_id"], "expected_revision": attempt["revision"], "handle": {"spool": attempt["attempt_id"]}}, caller)["result"]
+        if not (folder / "exit.json").exists():
+            if (folder / "receipt.json").exists():
+                with (folder / "launch.lock").open("a") as lock:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        return
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                if not (folder / "exit.json").exists():
+                    self.quarantine(scope, attempt, "Wrapper exited without a terminal receipt")
+            if not (folder / "exit.json").exists():
+                return
+        exit_info = json.loads((folder / "exit.json").read_text())
+        if exit_info.get("terminal_confirmed") is not True:
+            self.quarantine(scope, attempt, "Process group termination remains unconfirmed")
+            return
+        if exit_info["exit_code"] == 0 and not exit_info.get("failure_class") and attempt["state"] != "CANCEL_REQUESTED" and not attempt.get("cancel_requested"):
+            manifest = {}
+            if (folder / "result.json").exists():
+                try:
+                    manifest = json.loads((folder / "result.json").read_text())
+                except (ValueError, UnicodeError):
+                    manifest = {}
+            task = self.core.task(scope, attempt["task_id"])
+            self.core.execute("task.submit_result", {"scope_id": scope, "request_id": "result-" + attempt["attempt_id"],
+                "attempt_id": attempt["attempt_id"], "expected_revision": task["task_revision"], "manifest": manifest,
+                "execution_ended": True, "exit_code": exit_info["exit_code"]}, caller)
+        else:
+            self.core.execute("subagent.confirm_exit", {"scope_id": scope, "request_id": "exit-" + attempt["attempt_id"],
+                "attempt_id": attempt["attempt_id"], "expected_revision": attempt["revision"], "exit_code": exit_info["exit_code"],
+                "evidence_ref": str(folder / "exit.json"), "failure_class": exit_info.get("failure_class", "EXECUTION_FAILED")}, caller)
+
+    async def serve(self):
+        socket = self.home / "delivery.sock"
+        # Lock ownership proves no live daemon owns this stale socket.
+        if socket.exists():
+            socket.unlink()
+        server = await asyncio.start_unix_server(self.handle, path=str(socket), limit=MAX_FRAME)
+        socket.chmod(0o600)
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(sig, stop.set)
+        reconcile = asyncio.create_task(self.reconcile())
+        stopper = asyncio.create_task(stop.wait())
+        try:
+            async with server:
+                done, _ = await asyncio.wait({reconcile, stopper}, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    task.result()
+        finally:
+            reconcile.cancel()
+            stopper.cancel()
+            await asyncio.gather(reconcile, stopper, return_exceptions=True)
+            if self.jobs.running:
+                await asyncio.gather(*self.jobs.running)
+            self.core.close()
+            socket.unlink(missing_ok=True)
+            self.lock.close()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--home", type=Path, default=default_home())
+    parser.add_argument("--resources", type=Path, default=Path.home() / ".agent" / "resources" / "orchestrator.json")
+    args = parser.parse_args()
+    if os.name != "posix":
+        parser.error("POSIX daemon supported; Windows transport is not yet verified")
+    asyncio.run(Daemon(args.home, args.resources).serve())
+
+
+if __name__ == "__main__":
+    main()

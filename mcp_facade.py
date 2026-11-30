@@ -1,0 +1,41 @@
+"""Official MCP SDK facade. Disconnecting it cannot stop deliveryd."""
+import json
+import os
+
+from mcp.server.fastmcp import FastMCP
+from cli.client import request
+from controller.errors import DeliveryError
+
+server = FastMCP("CoCo Delivery")
+
+
+@server.tool()
+async def delivery_command(command: str, payload: dict) -> dict:
+    """Call a scoped delivery command. Mutations require request_id and expected revision.
+
+    Scope and authority are bound to COCO_TOKEN, never to a role supplied in payload.
+    Read project.status/task.get/events.read before planning a mutation.
+    """
+    if not os.environ.get("COCO_TOKEN"):
+        raise DeliveryError("AUTH_REQUIRED", "MCP requires an explicitly scoped COCO_TOKEN")
+    return await request(command, payload, token=os.environ["COCO_TOKEN"])
+
+
+@server.tool()
+async def delivery_project_status(project_id: str) -> dict:
+    """Return current project summary without synchronous external calls."""
+    return await delivery_command("project.status", {"scope_id": project_id})
+
+
+@server.tool()
+async def delivery_events_read(project_id: str, cursor: int = 0, limit: int = 100) -> list:
+    """Read bounded, durable project Inbox events after a cursor."""
+    return await delivery_command("events.read", {"scope_id": project_id, "cursor": cursor, "limit": limit})
+
+
+def main():
+    server.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()

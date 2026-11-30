@@ -13,7 +13,7 @@ CoCo 由角色 Skill、独立运行的本地 Controller、CLI/MCP 和 Harness �
 
 ## 当前状态
 
-当前工作区包含 v1.0 规格、开发规则和组件目录占位。产品尚不可安装运行。实施从 M0 开始，验证实际选用的 Harness、会话等待与恢复、项目规范接入和 GitHub Review 身份。
+当前开发版本已有本地 Controller、CLI/MCP、资源与规格模块、受控进程 Runner 和四角色 Skill。安装及公开命令见[本地运行](docs/project/Local_Runtime.md)。GitHub 工程闭环、迁移和真实端到端验收仍在实施，尚未达到 v1.0 完成定义。
 
 ## 开发入口
 

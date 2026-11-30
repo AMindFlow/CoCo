@@ -1,0 +1,58 @@
+"""deliveryctl: JSON command interface to the one local authority."""
+import argparse
+import asyncio
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+from controller.daemon import default_home
+from controller.errors import DeliveryError
+from .client import request
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--home", type=Path, default=default_home())
+    parser.add_argument("--json", action="store_true", help="JSON output (also the default)")
+    parser.add_argument("command", help="domain.action or domain action")
+    parser.add_argument("action", nargs="?")
+    parser.add_argument("--payload", default="{}", help="JSON object; use @path for a UTF-8 JSON file")
+    parser.add_argument("--resources", type=Path)
+    args = parser.parse_args()
+    command = args.command + ("." + args.action.replace("-", "_") if args.action else "")
+    try:
+        if command == "daemon.start":
+            args.home.mkdir(parents=True, exist_ok=True, mode=0o700)
+            try:
+                result = asyncio.run(request("doctor", {"scope_id": "authority"}, home=args.home))
+            except (FileNotFoundError, ConnectionRefusedError):
+                argv = [sys.executable, "-m", "controller.daemon", "--home", str(args.home)]
+                if args.resources:
+                    argv.extend(["--resources", str(args.resources)])
+                with (args.home / "daemon.log").open("ab") as log:
+                    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+                for _ in range(100):
+                    if process.poll() is not None:
+                        raise DeliveryError("DAEMON_START_FAILED", "See daemon.log")
+                    try:
+                        result = asyncio.run(request("doctor", {"scope_id": "authority"}, home=args.home))
+                        break
+                    except (FileNotFoundError, ConnectionRefusedError):
+                        time.sleep(0.05)
+                else:
+                    raise DeliveryError("DAEMON_START_UNKNOWN", "Daemon readiness unknown; inspect daemon.log before retrying")
+        else:
+            raw = Path(args.payload[1:]).read_text() if args.payload.startswith("@") else args.payload
+            payload = json.loads(raw)
+            result = asyncio.run(request(command, payload, home=args.home))
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    except (DeliveryError, OSError, ValueError) as exc:
+        print(json.dumps({"error": {"code": getattr(exc, "code", "IO_ERROR"), "message": str(exc)}}, ensure_ascii=False), file=sys.stderr)
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

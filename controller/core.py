@@ -1,0 +1,714 @@
+"""Transactional application commands, shared by CLI and MCP."""
+from dataclasses import dataclass
+import json
+import secrets
+from pathlib import Path
+import time
+import uuid
+
+from .errors import DeliveryError, require
+from .storage import Store, canonical, digest
+from .specs import validate_profile, validate_oracle
+from .schemas import RESULT, validate_task
+
+ACTIVE = {"RESERVED", "STARTING", "RUNNING", "WAITING_INPUT", "CANCEL_REQUESTED", "SUSPECT", "LOST"}
+RESOURCE_FAILURES = {"RESOURCE_AUTH", "RESOURCE_UNSUPPORTED", "RESOURCE_TRANSIENT", "START_NOT_CREATED"}
+ROLES = {"leader", "test", "develop", "integrate"}
+
+
+@dataclass(frozen=True)
+class Caller:
+    identity: str
+    role: str
+    project_id: str | None = None
+    task_id: str | None = None
+    delegated: bool = False
+
+
+class Controller:
+    def __init__(self, state_dir, resource_source=None):
+        self.store = Store(state_dir)
+        self.resources = None
+        self.resource_status = None
+        if resource_source is not None:
+            from .resources import ResourceManager
+            self.resources = ResourceManager(resource_source)
+            pointers = self.store.find("authority", "resource_source")
+            if pointers:
+                saved = self.store.get("authority", "resource_snapshot", pointers[0]["configuration_revision"])
+                self.resources.restore(saved["snapshot"], saved["loaded_at"])
+            for record in self.store.find("authority", "observation"):
+                self.resources.observe(**record["arguments"])
+            for record in self.store.find("authority", "resource_failure"):
+                self.resources.negative(**record["arguments"])
+        self.handlers = {name.replace("_", ".", 1): getattr(self, name) for name in (
+            "credential_issue", "project_register", "project_attach", "baseline_confirm", "plan_commit", "run_start", "run_pause", "run_resume",
+            "subagent_plan_chain", "subagent_reserve", "subagent_begin", "subagent_start", "subagent_bind", "subagent_report_start_failure",
+            "subagent_cancel", "subagent_confirm_exit", "subagent_waiting", "subagent_next_fallback",
+            "task_submit_result", "task_complete", "events_ack", "checkpoint_create", "oracle_register", "object_put",
+            "resources_observe", "session_bind", "session_yield")}
+
+    def refresh_resources(self):
+        status = self.resources.reload()
+        if status["loaded"]:
+            key = status["configuration_revision"]
+            pointers = self.store.find("authority", "resource_source")
+            if not pointers or pointers[0]["configuration_revision"] != key:
+                self.store.db.execute("BEGIN IMMEDIATE")
+                try:
+                    if not any(record["snapshot"]["configuration_revision"] == key for record in self.store.find("authority", "resource_snapshot")):
+                        self.store.put("authority", "resource_snapshot", key, {"snapshot": status["snapshot"],
+                            "loaded_at": status["last_successful_load_at"]}, None)
+                    self.store.put("authority", "resource_source", "current", {"configuration_revision": key},
+                                   pointers[0]["revision"] if pointers else None)
+                    self.store.event("authority", "resources.reloaded", {"configuration_revision": key})
+                    self.store.db.execute("COMMIT")
+                except BaseException:
+                    self.store.db.execute("ROLLBACK")
+                    raise
+        self.resource_status = status
+        return status
+
+    def close(self):
+        self.store.close()
+
+    def authorize(self, caller, scope, command):
+        require(caller.role == "operator" or caller.role in ROLES, "PERMISSION_REQUIRED", "Unknown connection role")
+        require(caller.role == "operator" or caller.project_id == scope, "PERMISSION_REQUIRED", "Connection is scoped to another project")
+        if caller.delegated or caller.role not in {"operator", "leader"}:
+            require(command in {"task.submit_result", "object.put", "task.get", "subagent.status"}, "PERMISSION_REQUIRED", "Worker cannot change orchestration state")
+
+    def execute(self, command, payload, caller):
+        require(isinstance(payload, dict), "INPUT_INVALID", "Payload must be an object")
+        scope = payload.get("scope_id")
+        require(isinstance(scope, str) and bool(scope), "INPUT_INVALID", "Explicit scope_id is required")
+        self.authorize(caller, scope, command)
+        if command in self.handlers and command != "project.register" and scope != "authority":
+            project = self.project(scope)
+            require(project["control_status"] != "RECOVERY_READ_ONLY" or command in {"project.attach", "object.put"},
+                    "AUTHORITY_LOST", "Imported project remains read-only until authority is re-established")
+        if self.resources is not None and (command.startswith(("resources.", "subagent.")) or command == "session.yield"):
+            self.refresh_resources()
+        if command not in self.handlers:
+            return self.query(command, payload, caller)
+        request = payload.get("request_id")
+        require(isinstance(request, str) and bool(request), "INPUT_INVALID", "request_id is required")
+        fingerprint = digest({"command": command, "payload": payload})
+        db = self.store.db
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            previous = db.execute("SELECT digest,response FROM commands WHERE caller=? AND request_id=?", (caller.identity, request)).fetchone()
+            if previous:
+                require(previous["digest"] == fingerprint, "STATE_CONFLICT", "request_id was used for different input")
+                db.execute("COMMIT")
+                return json.loads(previous["response"])
+            result = self.handlers[command](scope, payload, caller)
+            seq = self.store.event(scope, command, {"request_id": request, "caller": caller.identity})
+            response = {"accepted": True, "result": result, "events_cursor": seq}
+            db.execute("INSERT INTO commands VALUES(?,?,?,?)", (caller.identity, request, fingerprint, canonical(response)))
+            db.execute("COMMIT")
+            return response
+        except BaseException:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
+
+    def project(self, scope):
+        return self.store.get(scope, "project", scope)
+
+    def task(self, scope, task_id):
+        return self.store.get(scope, "task", task_id)
+
+    def attempt(self, scope, attempt_id):
+        return self.store.get(scope, "attempt", attempt_id)
+
+    def current(self, record, payload):
+        require(payload.get("expected_revision") == record["revision"], "STATE_CONFLICT", "Expected revision does not match")
+
+    def save(self, scope, kind, key, value):
+        return self.store.put(scope, kind, key, value, value["revision"])
+
+    def credential_issue(self, scope, p, caller):
+        require(caller.role == "operator", "PERMISSION_REQUIRED", "Only operator can bind connection capabilities")
+        self.project(scope)
+        require(p.get("role") in ROLES and bool(p.get("identity")) and p["identity"] != "controller-runner", "INPUT_INVALID", "Explicit role and identity required")
+        if p["role"] != "leader" or p.get("attempt_id"):
+            task = self.task(scope, p["task_id"])
+            require(task["role"] == p["role"], "PERMISSION_REQUIRED", "Credential role must match task")
+            attempt = self.attempt(scope, p["attempt_id"])
+            require(attempt["task_id"] == task["task_id"] and task.get("current_attempt_id") == attempt["attempt_id"] and attempt["state"] in ACTIVE,
+                    "PERMISSION_REQUIRED", "Worker credential requires the current active attempt")
+        token = secrets.token_urlsafe(32)
+        self.store.put("authority", "credential", digest(token), {"identity": p["identity"], "role": p["role"],
+            "project_id": scope, "task_id": p.get("task_id"), "attempt_id": p.get("attempt_id"),
+            "epoch": self.project(scope)["epoch"], "delegated": bool(p.get("attempt_id")), "token_digest": digest(token)}, None)
+        return {"token": token, "project_id": scope, "role": p["role"], "permission_mode": "identity"}
+
+    def project_register(self, scope, p, caller):
+        require(caller.role == "operator" and p.get("expected_absent") is True, "PERMISSION_REQUIRED", "Operator and expected_absent required")
+        for key in ("repository_id", "name", "target_branch", "workspace"):
+            require(isinstance(p.get(key), str) and bool(p[key]), "INPUT_INVALID", f"{key} required")
+        workspace = Path(p["workspace"]).resolve(strict=True)
+        require(workspace.is_dir(), "INPUT_INVALID", "workspace must be a directory")
+        policy = p.get("policy", {})
+        profile = validate_profile(p.get("spec_profile", {"profile_id": "dimension-sdd-v1",
+            "issue_link_required_for_implementation": False,
+            "oracle_independence": policy.get("oracle_independence", "separate_attempt")}))
+        require(policy.get("permission_mode", "identity") == "identity", "CAPABILITY_UNSUPPORTED", "brokered mode is unsupported; no write credentials issued")
+        return self.store.put(scope, "project", scope, {
+            "project_id": scope, "name": p["name"], "repository_id": p["repository_id"],
+            "target_branch": p["target_branch"], "workspace": str(workspace), "policy": policy, "spec_profile": profile,
+            "state": "DRAFT", "control_status": "RUNNING", "epoch": 1,
+            "baseline_revision": 0, "plan_revision": 0, "control_revision": 0,
+            "permission_mode": "identity", "permission_boundary": "Same OS user; role tokens and path checks are soft constraints"}, None)
+
+    def project_attach(self, scope, p, caller):
+        project = self.project(scope)
+        self.current(project, p)
+        require(project["control_status"] == "RECOVERY_READ_ONLY" or not self.store.find(scope, "task"), "STATE_CONFLICT", "Attach with a committed plan requires recovery and input revalidation")
+        path = Path(p["workspace"]).resolve(strict=True)
+        require(path.is_dir(), "INPUT_INVALID", "workspace must be a directory")
+        project["workspace"] = str(path)
+        return self.save(scope, "project", scope, project)
+
+    def baseline_confirm(self, scope, p, caller):
+        project = self.project(scope)
+        require(p.get("expected_revision") == project["baseline_revision"], "STATE_CONFLICT", "Baseline changed")
+        require(project["state"] == "DRAFT", "STATE_CONFLICT", "Existing baseline requires a versioned change operation")
+        for key in ("baseline", "raw_message", "actor_id"):
+            require(bool(p.get(key)), "INPUT_INVALID", f"{key} required")
+        baseline_ref = self.store.object_put(scope, canonical(p["baseline"]))
+        message_ref = self.store.object_put(scope, p["raw_message"])
+        project["baseline_revision"] += 1
+        project.update(baseline_ref=baseline_ref, state="BASELINED")
+        self.store.put(scope, "approval", baseline_ref, {"baseline_ref": baseline_ref, "raw_message_ref": message_ref,
+            "actor_id": p["actor_id"], "recorded_by": caller.identity,
+            "authentication_source": "operator_cli" if caller.role == "operator" else "leader_attested"}, None)
+        return self.save(scope, "project", scope, project)
+
+    def plan_commit(self, scope, p, caller):
+        project = self.project(scope)
+        require(project["state"] in {"BASELINED", "EXECUTING"}, "DEPENDENCY_UNSATISFIED", "Confirm baseline first")
+        require(p.get("expected_revision") == project["plan_revision"], "STATE_CONFLICT", "Plan changed")
+        require(p.get("baseline_ref") == project["baseline_ref"], "EVIDENCE_STALE", "Plan baseline mismatch")
+        tasks = p.get("tasks")
+        require(isinstance(tasks, list) and bool(tasks), "INPUT_INVALID", "Nonempty tasks required")
+        require(not self.store.find(scope, "task"), "STATE_CONFLICT", "Existing plan requires an explicit change operation")
+        by_id = {}
+        for task in tasks:
+            validate_task(task)
+            for key in ("task_id", "role", "kind", "goal", "owned_paths", "dependencies", "effective_specs_digest"):
+                require(key in task, "INPUT_INVALID", f"Task {key} required")
+            require(task["role"] in ROLES and task["kind"] in {"analysis", "document", "change", "verification", "release-operation"}, "INPUT_INVALID", "Unsupported task role/kind")
+            require(task["task_id"] not in by_id, "INPUT_INVALID", "Duplicate task ID")
+            for path in task["owned_paths"]:
+                resolved = (Path(project["workspace"]) / path).resolve()
+                require(resolved.is_relative_to(Path(project["workspace"])), "PERMISSION_REQUIRED", "Owned path escapes workspace")
+            by_id[task["task_id"]] = task
+        visiting, visited = set(), set()
+        def visit(key):
+            require(key in by_id, "DEPENDENCY_UNSATISFIED", f"Missing dependency {key}")
+            require(key not in visiting, "DEPENDENCY_CYCLE", f"Cycle at {key}")
+            if key in visited:
+                return
+            visiting.add(key)
+            for dep in by_id[key]["dependencies"]:
+                visit(dep)
+            visiting.remove(key)
+            visited.add(key)
+        for key in by_id:
+            visit(key)
+        def ancestors(key):
+            result = set(by_id[key]["dependencies"])
+            for parent in tuple(result):
+                result |= ancestors(parent)
+            return result
+        for i, left in enumerate(tasks):
+            for right in tasks[i + 1:]:
+                if left["task_id"] in ancestors(right["task_id"]) or right["task_id"] in ancestors(left["task_id"]):
+                    continue
+                for a in left["owned_paths"]:
+                    for b in right["owned_paths"]:
+                        pa, pb = (Path(project["workspace"]) / a).resolve(), (Path(project["workspace"]) / b).resolve()
+                        require(not (pa.is_relative_to(pb) or pb.is_relative_to(pa)), "WRITE_SCOPE_CONFLICT", f"Overlapping write scopes: {a}, {b}")
+        for task in tasks:
+            frozen = {**task, "task_revision": 1, "baseline_ref": project["baseline_ref"],
+                      "spec_workflow_profile": {"revision": project["spec_profile"]["profile_revision"]},
+                      "state": "PLANNED" if task["dependencies"] else "READY"}
+            frozen["brief_digest"] = digest(frozen)
+            self.store.put(scope, "task", task["task_id"], frozen, None)
+        project["plan_revision"] += 1
+        return self.save(scope, "project", scope, project)
+
+    def run_start(self, scope, p, caller):
+        project = self.project(scope)
+        require(p.get("expected_revision") == project["control_revision"], "STATE_CONFLICT", "Control revision changed")
+        require(project["state"] == "BASELINED" and project["plan_revision"] > 0, "DEPENDENCY_UNSATISFIED", "Committed plan required")
+        project.update(state="EXECUTING", control_status="RUNNING", control_revision=project["control_revision"] + 1)
+        return self.save(scope, "project", scope, project)
+
+    def run_pause(self, scope, p, caller):
+        return self._control(scope, p, "PAUSED")
+
+    def run_resume(self, scope, p, caller):
+        return self._control(scope, p, "RUNNING")
+
+    def _control(self, scope, p, status):
+        project = self.project(scope)
+        require(p.get("expected_revision") == project["control_revision"], "STATE_CONFLICT", "Control revision changed")
+        require(project["control_status"] != "RECOVERY_READ_ONLY", "AUTHORITY_LOST", "Recovery remains read-only")
+        project.update(control_status=status, control_revision=project["control_revision"] + 1)
+        return self.save(scope, "project", scope, project)
+
+    def resources_observe(self, scope, p, caller):
+        require(caller.role == "operator" and scope == "authority", "PERMISSION_REQUIRED", "Resource observations require operator authority")
+        require(self.resources is not None, "RESOURCE_CONFIG_UNAVAILABLE", "No resource source configured")
+        arguments = p["observation"]
+        # Persist the observation before publishing it to the in-memory resource reader.
+        observation = self.resources.observe(**arguments)
+        arguments = {**arguments, "checked_at": observation["checked_at"]}
+        self.store.put(scope, "observation", p["request_id"], {"arguments": arguments}, None)
+        return observation
+
+    def candidates(self, role, groups):
+        require(self.resources is not None, "RESOURCE_CONFIG_UNAVAILABLE", "No resource source configured")
+        result = self.resources.candidates(role, groups, snapshot_status=self.resource_status)
+        for group, info in result["capacity_by_group"].items():
+            attempts = [a for _, a in self.store.all("attempt") if a["config_group"] == group]
+            counts = {"reserved": sum(a["state"] == "RESERVED" for a in attempts),
+                      "confirmed_active": sum(a["state"] in {"RUNNING", "WAITING_INPUT", "CANCEL_REQUESTED"} for a in attempts),
+                      "unknown_active": sum(a["state"] in {"STARTING", "SUSPECT", "LOST"} for a in attempts),
+                      "queued": sum(a["state"] == "QUEUED" for a in attempts)}
+            info.update(counts)
+            info["available_for_admission"] = max(0, info["maxConcurrent"] - sum(counts[k] for k in ("reserved", "confirmed_active", "unknown_active")))
+        return result
+
+    def subagent_plan_chain(self, scope, p, caller):
+        task = self.task(scope, p["task_id"])
+        require(p.get("expected_revision") == task["task_revision"], "STATE_CONFLICT", "Task input revision changed")
+        require(bool(p.get("selection_reason")), "INPUT_INVALID", "Selection reason required")
+        groups = p["config_groups"]
+        project = self.project(scope)
+        cross = len(set(groups)) > 1
+        require(not cross or (p.get("allow_cross_group") is True and project["policy"].get("allow_cross_group") is True), "PERMISSION_REQUIRED", "Cross-group fallback is not authorized")
+        candidates = self.candidates(task["role"], groups)
+        by_id = {c["option_id"]: c for c in candidates["candidates"]}
+        ids = p["ordered_option_ids"]
+        require(isinstance(ids, list) and len(ids) > 0 and len(ids) == len(set(ids)), "INPUT_INVALID", "Unique nonempty option chain required")
+        require(all(key in by_id for key in ids), "RESOURCE_UNAVAILABLE", "Chain must contain available role candidates")
+        maximum = p.get("max_total_attempts", len(ids))
+        require(type(maximum) is int and 0 < maximum <= len(ids), "INPUT_INVALID", "Attempt budget must be positive and bounded by chain")
+        chain_id = p.get("chain_id", str(uuid.uuid4()))
+        return self.store.put(scope, "chain", chain_id, {"chain_id": chain_id, "task_id": task["task_id"],
+            "task_revision": task["task_revision"], "options": [by_id[key] for key in ids], "cursor": 0,
+            "configuration_revision": candidates["configuration_revision"], "selection_reason": p["selection_reason"],
+            "allow_cross_group": cross, "max_total_attempts": maximum}, None)
+
+    def _eligibility(self, scope, task, option, attempt_id, invocation):
+        project = self.project(scope)
+        require(project["state"] == "EXECUTING" and project["control_status"] == "RUNNING", "STATE_CONFLICT", "Project is not dispatching")
+        require(task["baseline_ref"] == project["baseline_ref"], "EVIDENCE_STALE", "Task baseline changed")
+        for dep in task["dependencies"]:
+            require(self.task(scope, dep)["state"] == "DONE", "DEPENDENCY_UNSATISFIED", f"Dependency {dep} not done")
+        current = self.candidates(task["role"], [option["config_group"]])
+        require(option["option_id"] in {c["option_id"] for c in current["candidates"]}, "RESOURCE_UNAVAILABLE", "Option removed or no longer expected available")
+        if task["role"] == "develop" and task["kind"] == "change":
+            oracle_id = task.get("oracle_ref")
+            require(bool(oracle_id), "ORACLE_NOT_READY", "Develop requires a reviewed Oracle")
+            oracle = self.store.get(scope, "oracle", oracle_id)
+            self.store.object_get(scope, oracle["oracle_content_ref"])
+            self.store.object_get(scope, oracle["review"]["evidence_ref"])
+            author = self.attempt(scope, oracle["author_attempt_id"])
+            author_task = self.task(scope, author["task_id"])
+            actual = {**author, "role": author_task["role"], "effective_specs_digest": author_task["effective_specs_digest"],
+                      "execution_handle_ref": canonical(author["handle"]), "launch_plan_ref": author["plan_digest"],
+                      "harness_family": author["invocation"].get("harness_family")}
+            validate_oracle(project["spec_profile"], {**task, "effective_specs_snapshot": {"digest": task["effective_specs_digest"]}},
+                oracle, actual, {"attempt_id": attempt_id, "harness_family": invocation.get("harness_family")},
+                review_decision=self.store.get(scope, "decision", oracle["review"]["decision_ref"]))
+        return current
+
+    def subagent_reserve(self, scope, p, caller):
+        task = self.task(scope, p["task_id"])
+        require(p.get("expected_revision") == task["task_revision"], "STATE_CONFLICT", "Task input revision changed")
+        require(task["state"] == "READY", "STATE_CONFLICT", "Task is not ready; resolve the recorded failure first")
+        chain = self.store.get(scope, "chain", p["chain_id"])
+        require(chain["task_id"] == task["task_id"] and chain["task_revision"] == task["task_revision"], "STATE_CONFLICT", "Chain is bound to another task revision")
+        option = chain["options"][chain["cursor"]]
+        invocation = p["invocation"]
+        require(invocation.get("mode") in {"native", "cli"}, "LAUNCH_PLAN_INVALID", "Invocation requires native or cli mode")
+        if invocation["mode"] == "cli":
+            argv = invocation.get("argv")
+            require(isinstance(argv, list) and bool(argv) and all(isinstance(x, str) and x for x in argv), "LAUNCH_PLAN_INVALID", "CLI requires explicit argv")
+        else:
+            require(isinstance(invocation.get("arguments"), dict) and bool(invocation.get("tool")), "LAUNCH_PLAN_INVALID", "Native tool and arguments required")
+        require(p.get("requested_model") == option["entry"]["model"] and p.get("requested_effort") == option["entry"].get("effort"), "LAUNCH_PLAN_INVALID", "Requested model/effort must match approved option")
+        prior = [a for a in self.store.find(scope, "attempt") if a["task_id"] == task["task_id"] and a.get("began_at")]
+        require(len(prior) < task.get("max_attempts", chain["max_total_attempts"]), "RETRY_EXHAUSTED", "Task attempt budget exhausted")
+        if prior:
+            require(task.get("current_chain_id") == chain["chain_id"], "STATE_CONFLICT", "Retry must follow the current approved chain")
+        attempt_id = str(uuid.uuid4())
+        current = self._eligibility(scope, task, option, attempt_id, invocation)
+        active = [a for _, a in self.store.all("attempt") if a["state"] in ACTIVE | {"QUEUED"}]
+        require(not any(a["project_id"] == scope and a["task_id"] == task["task_id"] for a in active), "STATE_CONFLICT", "Task already has an unresolved attempt")
+        capacity = current["capacity_by_group"][option["config_group"]]["available_for_admission"]
+        waiting = self._eligible_waiters(option["config_group"])
+        state = "RESERVED" if capacity > 0 and not waiting else "QUEUED"
+        attempt = {"attempt_id": attempt_id, "ticket": str(uuid.uuid4()), "project_id": scope, "task_id": task["task_id"],
+            "task_revision": task["task_revision"], "task_brief_digest": task["brief_digest"], "chain_id": chain["chain_id"],
+            "option_id": option["option_id"], "config_group": option["config_group"], "option": option,
+            "configuration_revision": current["configuration_revision"], "invocation": invocation,
+            "workspace": self.project(scope)["workspace"],
+            "requested_model": p["requested_model"], "requested_effort": p["requested_effort"],
+            "state": state, "epoch": self.project(scope)["epoch"], "created_at": time.time()}
+        attempt["plan_digest"] = digest(attempt)
+        result = self.store.put(scope, "attempt", attempt_id, attempt, None)
+        task.update(state="ACTIVE", current_attempt_id=attempt_id, current_chain_id=chain["chain_id"])
+        self.save(scope, "task", task["task_id"], task)
+        return result
+
+    def _eligible_waiters(self, group):
+        waiting = []
+        for scope, attempt in self.store.all("attempt"):
+            if attempt["config_group"] != group or attempt["state"] not in {"QUEUED", "RESERVED"}:
+                continue
+            task = self.task(scope, attempt["task_id"])
+            try:
+                self._eligibility(scope, task, attempt["option"], attempt["attempt_id"], attempt["invocation"])
+            except ValueError as exc:
+                if not hasattr(exc, "code"):
+                    raise
+                continue
+            waiting.append((scope, attempt))
+        return sorted(waiting, key=lambda item: item[1]["created_at"])
+
+    def subagent_begin(self, scope, p, caller):
+        require(self.attempt(scope, p["attempt_id"])["invocation"]["mode"] == "native", "LAUNCH_PLAN_INVALID", "Use subagent.start for delegated CLI execution")
+        return self._begin_attempt(scope, p, caller)
+
+    def _begin_attempt(self, scope, p, caller):
+        attempt = self.attempt(scope, p["attempt_id"])
+        self.current(attempt, p)
+        require(attempt["state"] in {"RESERVED", "QUEUED"}, "STATE_CONFLICT", "Attempt has already begun")
+        require(p.get("ticket") == attempt["ticket"] and p.get("plan_digest") == attempt["plan_digest"], "LAUNCH_PLAN_INVALID", "Ticket/plan mismatch")
+        task = self.task(scope, attempt["task_id"])
+        current = self._eligibility(scope, task, attempt["option"], attempt["attempt_id"], attempt["invocation"])
+        limit = current["capacity_by_group"][attempt["config_group"]]["maxConcurrent"]
+        active = sum(a["config_group"] == attempt["config_group"] and a["state"] in ACTIVE - {"RESERVED"}
+                     for _, a in self.store.all("attempt"))
+        waiters = self._eligible_waiters(attempt["config_group"])
+        admitted = {a["attempt_id"] for _, a in waiters[:max(0, limit - active)]}
+        require(attempt["attempt_id"] in admitted, "SLOT_UNAVAILABLE", "Capacity or earlier eligible request blocks startup")
+        for other_scope, other in waiters:
+            if other["state"] == "RESERVED" and other["attempt_id"] not in admitted:
+                other["state"] = "QUEUED"
+                self.save(other_scope, "attempt", other["attempt_id"], other)
+        attempt["state"] = "STARTING"
+        attempt["began_at"] = time.time()
+        attempt["start_configuration_revision"] = current["configuration_revision"]
+        result = self.save(scope, "attempt", attempt["attempt_id"], attempt)
+        self.store.db.execute("INSERT INTO outbox VALUES(?,?,?,?,?)", (attempt["attempt_id"], scope, "launch", "PREPARED", canonical({"attempt_id": attempt["attempt_id"]})))
+        return result
+
+    def subagent_start(self, scope, p, caller):
+        attempt = self.attempt(scope, p["attempt_id"])
+        require(attempt["invocation"]["mode"] == "cli", "LAUNCH_PLAN_INVALID", "start requires CLI invocation")
+        result = self._begin_attempt(scope, p, caller)
+        result["delegated_start"] = True
+        return self.save(scope, "attempt", result["attempt_id"], result)
+
+    def subagent_bind(self, scope, p, caller):
+        attempt = self.attempt(scope, p["attempt_id"])
+        self.current(attempt, p)
+        require(attempt["state"] in {"STARTING", "SUSPECT"}, "STATE_CONFLICT", "Attempt is not awaiting binding")
+        require(attempt["invocation"]["mode"] != "cli" or caller.identity == "controller-runner", "PERMISSION_REQUIRED", "CLI binding requires a Runner receipt")
+        require(bool(p.get("handle")), "INPUT_INVALID", "Actual execution handle required")
+        attempt.update(state="RUNNING", handle=p["handle"], observation_source="leader_attested" if caller.role == "leader" else "operator_cli")
+        self.store.db.execute("UPDATE outbox SET status='CONFIRMED' WHERE id=?", (attempt["attempt_id"],))
+        return self.save(scope, "attempt", attempt["attempt_id"], attempt)
+
+    def subagent_report_start_failure(self, scope, p, caller):
+        attempt = self.attempt(scope, p["attempt_id"])
+        self.current(attempt, p)
+        require(attempt["state"] in {"STARTING", "SUSPECT", "RESERVED"}, "STATE_CONFLICT", "Not in launch window")
+        require(attempt["invocation"]["mode"] != "cli" or caller.identity == "controller-runner", "PERMISSION_REQUIRED", "CLI start outcome is observed by Runner")
+        failure = p["failure_class"]
+        require(failure in RESOURCE_FAILURES, "INPUT_INVALID", "Not a classified invocation failure")
+        require(bool(p.get("evidence_ref")), "INPUT_INVALID", "Start failure evidence required")
+        ended = p.get("confirmed_not_created") is True
+        attempt.update(state="FAILED" if ended else "SUSPECT", failure_class=failure, failure_evidence=p["evidence_ref"], terminal_confirmed=ended)
+        if ended:
+            negative = {"option_id": attempt["option_id"], "failure": failure, "source": "execution:" + attempt["attempt_id"]}
+            observed = self.resources.negative(**negative)
+            negative["checked_at"] = observed["checked_at"]
+            self.store.put("authority", "resource_failure", attempt["attempt_id"], {"arguments": negative}, None)
+            task = self.task(scope, attempt["task_id"])
+            task["state"] = "BLOCKED"
+            self.save(scope, "task", task["task_id"], task)
+        return self.save(scope, "attempt", attempt["attempt_id"], attempt)
+
+    def subagent_cancel(self, scope, p, caller):
+        attempt = self.attempt(scope, p["attempt_id"])
+        self.current(attempt, p)
+        require(attempt["state"] in ACTIVE | {"QUEUED"}, "STATE_CONFLICT", "Attempt is terminal")
+        if attempt["state"] in {"QUEUED", "RESERVED"}:
+            attempt.update(state="CANCELLED", terminal_confirmed=True)
+            task = self.task(scope, attempt["task_id"])
+            task["state"] = "READY"
+            self.save(scope, "task", task["task_id"], task)
+        else:
+            attempt.update(state="CANCEL_REQUESTED", cancel_requested=True)
+        return self.save(scope, "attempt", attempt["attempt_id"], attempt)
+
+    def subagent_waiting(self, scope, p, caller):
+        attempt = self.attempt(scope, p["attempt_id"])
+        self.current(attempt, p)
+        require(attempt["state"] in {"RUNNING", "WAITING_INPUT"}, "STATE_CONFLICT", "Attempt cannot wait")
+        require(bool(p.get("reason")), "INPUT_INVALID", "Wait reason required")
+        attempt.update(state="WAITING_INPUT", wait_reason=p["reason"])
+        return self.save(scope, "attempt", attempt["attempt_id"], attempt)
+
+    def subagent_confirm_exit(self, scope, p, caller):
+        attempt = self.attempt(scope, p["attempt_id"])
+        self.current(attempt, p)
+        require(attempt["state"] in ACTIVE, "STATE_CONFLICT", "Attempt is not active")
+        require(attempt["invocation"]["mode"] != "cli" or caller.identity == "controller-runner", "PERMISSION_REQUIRED", "CLI termination is confirmed by the Runner receipt")
+        require(bool(p.get("evidence_ref")), "INPUT_INVALID", "Termination evidence required")
+        task = self.task(scope, attempt["task_id"])
+        succeeded = p["exit_code"] == 0 and task["state"] == "OUTPUT_READY" and bool(attempt.get("result_ref"))
+        cancelled = attempt["state"] == "CANCEL_REQUESTED" or attempt.get("cancel_requested") is True
+        attempt.update(state="CANCELLED" if cancelled else ("SUCCEEDED" if succeeded else "FAILED"), terminal_confirmed=True,
+                       exit_code=p["exit_code"], failure_class=p.get("failure_class", "EXECUTION_FAILED"), exit_evidence=p["evidence_ref"])
+        if attempt["state"] == "FAILED" and attempt["failure_class"] in RESOURCE_FAILURES:
+            negative = {"option_id": attempt["option_id"], "failure": attempt["failure_class"], "source": "execution:" + attempt["attempt_id"]}
+            observed = self.resources.negative(**negative)
+            negative["checked_at"] = observed["checked_at"]
+            self.store.put("authority", "resource_failure", attempt["attempt_id"], {"arguments": negative}, None)
+        if not succeeded or cancelled:
+            task["state"] = "BLOCKED"
+            self.save(scope, "task", task["task_id"], task)
+        return self.save(scope, "attempt", attempt["attempt_id"], attempt)
+
+    def subagent_next_fallback(self, scope, p, caller):
+        old = self.attempt(scope, p["attempt_id"])
+        self.current(old, p)
+        require(old["state"] == "FAILED" and old.get("terminal_confirmed") is True, "OPERATION_UNKNOWN", "Previous execution must be confirmed ended")
+        require(old.get("failure_class") in RESOURCE_FAILURES, "FALLBACK_NOT_ALLOWED", "Business failure does not permit resource fallback")
+        task = self.task(scope, old["task_id"])
+        require(task.get("current_attempt_id") == old["attempt_id"] and task["state"] == "BLOCKED", "STATE_CONFLICT", "Failure is no longer the current task attempt")
+        chain = self.store.get(scope, "chain", old["chain_id"])
+        require(chain["options"][chain["cursor"]]["option_id"] == old["option_id"], "STATE_CONFLICT", "Fallback already advanced")
+        index = chain["cursor"] + 1
+        require(index < chain["max_total_attempts"], "RETRY_EXHAUSTED", "Approved fallback budget exhausted")
+        option = chain["options"][index]
+        task = self.task(scope, old["task_id"])
+        self._eligibility(scope, task, option, str(uuid.uuid4()), old["invocation"])
+        if option["config_group"] != old["config_group"]:
+            require(chain["allow_cross_group"] and self.project(scope)["policy"].get("allow_cross_group") is True, "PERMISSION_REQUIRED", "Cross-group policy revoked")
+        chain["cursor"] = index
+        task["state"] = "READY"
+        self.save(scope, "task", task["task_id"], task)
+        return self.save(scope, "chain", chain["chain_id"], chain)
+
+    def task_submit_result(self, scope, p, caller):
+        attempt = self.attempt(scope, p["attempt_id"])
+        task = self.task(scope, attempt["task_id"])
+        require(caller.role in {"operator", "leader"} or caller.task_id == task["task_id"], "PERMISSION_REQUIRED", "Worker is bound to another task")
+        require(p.get("expected_revision") == task["task_revision"], "STATE_CONFLICT", "Task input changed")
+        require(attempt["state"] in {"RUNNING", "WAITING_INPUT"} or (attempt["state"] == "SUSPECT" and caller.identity == "controller-runner" and not attempt.get("cancel_requested")), "STATE_CONFLICT", "Attempt is not accepting output")
+        require(attempt["invocation"]["mode"] != "cli" or not p.get("execution_ended") or caller.identity == "controller-runner",
+                "PERMISSION_REQUIRED", "CLI termination is confirmed by the Runner receipt")
+        manifest = p["manifest"]
+        if not isinstance(manifest, dict):
+            manifest = {"invalid_manifest": manifest}
+        valid = (RESULT.is_valid(manifest) and p.get("exit_code") in (None, 0) and task["baseline_ref"] == self.project(scope)["baseline_ref"]
+                 and manifest.get("project_id") == scope and manifest.get("task_id") == task["task_id"]
+                 and manifest.get("attempt_id") == attempt["attempt_id"] and manifest.get("task_revision") == task["task_revision"]
+                 and manifest.get("task_brief_digest") == task["brief_digest"] and manifest.get("authority_epoch") == self.project(scope)["epoch"]
+                 and manifest.get("outcome") == "OUTPUT_READY" and bool(manifest.get("outputs")))
+        outputs = manifest.get("outputs", [])
+        if not isinstance(outputs, list):
+            valid = False
+            outputs = []
+        for output in outputs:
+            if isinstance(output, dict) and output.get("kind") == "object":
+                try:
+                    self.store.object_get(scope, output.get("ref", ""))
+                except DeliveryError:
+                    valid = False
+            else:
+                valid = False  # Git/remote objects require a trusted adapter before adoption.
+        attempt["result_ref"] = self.store.object_put(scope, canonical(manifest))
+        ended = p.get("execution_ended") is True and caller.role in {"operator", "leader"} and not caller.delegated
+        attempt.update(state=("SUCCEEDED" if valid else "FAILED") if ended else "RUNNING", terminal_confirmed=ended, exit_code=p.get("exit_code"))
+        task["state"] = "OUTPUT_READY" if valid else "BLOCKED"
+        if valid:
+            task["output_manifest_ref"] = self.store.object_put(scope, canonical({"outputs": manifest["outputs"], "summary": manifest.get("summary", "")}))
+        if not valid:
+            attempt["failure_class"] = "RESULT_INVALID"
+        self.save(scope, "attempt", attempt["attempt_id"], attempt)
+        return self.save(scope, "task", task["task_id"], task)
+
+    def task_complete(self, scope, p, caller):
+        task = self.task(scope, p["task_id"])
+        self.current(task, p)
+        require(task["kind"] in {"analysis", "document"}, "DEPENDENCY_UNSATISFIED", "This task kind requires independent execution/integration evidence")
+        require(task["state"] == "OUTPUT_READY" and bool(p.get("review_ref")), "DEPENDENCY_UNSATISFIED", "Reviewed output required")
+        self.store.object_get(scope, p["review_ref"])
+        require(not any(a["task_id"] == task["task_id"] and a["state"] in ACTIVE for a in self.store.find(scope, "attempt")), "OPERATION_UNKNOWN", "Execution remains active")
+        task.update(state="DONE", completion_review_ref=p["review_ref"], verified_output_ref=task["output_manifest_ref"])
+        result = self.save(scope, "task", task["task_id"], task)
+        for other in self.store.find(scope, "task"):
+            if other["state"] == "PLANNED" and all(self.task(scope, dep)["state"] == "DONE" for dep in other["dependencies"]):
+                other["state"] = "READY"
+                self.save(scope, "task", other["task_id"], other)
+        return result
+
+    def oracle_register(self, scope, p, caller):
+        task = self.task(scope, p["task_id"])
+        require(p.get("expected_revision") == task["task_revision"], "STATE_CONFLICT", "Task inputs changed")
+        author = self.attempt(scope, p["author_attempt_id"])
+        author_task = self.task(scope, author["task_id"])
+        require(author_task["role"] == "test" and author["state"] == "SUCCEEDED", "ORACLE_NOT_READY", "Successful independent Test author required")
+        require(author_task["effective_specs_digest"] == task["effective_specs_digest"], "EVIDENCE_STALE", "Oracle author baseline differs")
+        self.store.object_get(scope, p["content_ref"])
+        self.store.object_get(scope, p["review_ref"])
+        result_manifest = json.loads(self.store.object_get(scope, author["result_ref"]))
+        require(any(output == {"kind": "object", "ref": p["content_ref"]} for output in result_manifest["outputs"]),
+                "ORACLE_NOT_READY", "Oracle must be an output of the independent author")
+        key = p["oracle_id"]
+        decision_id = "oracle-review:" + key
+        decision = {"decision_id": decision_id, "reviewer_role": "leader", "outcome": "accepted",
+                    "oracle_id": key, "evidence_ref": p["review_ref"], "recorded_by": caller.identity}
+        self.store.put(scope, "decision", decision_id, decision, None)
+        ready = self.store.event(scope, "oracle.ready", {"oracle_id": key, "author_attempt_id": author["attempt_id"]})
+        executor = {"execution_handle_ref": canonical(author["handle"]), "requested_model": author["requested_model"],
+                    "requested_effort": author["requested_effort"], "configuration_revision": author["configuration_revision"],
+                    "launch_plan_ref": author["plan_digest"], "harness_family": author["invocation"].get("harness_family")}
+        result = self.store.put(scope, "oracle", key, {"oracle_id": key, "task_ids": [task["task_id"]],
+            "effective_specs_digest": task["effective_specs_digest"], "profile_revision": self.project(scope)["spec_profile"]["profile_revision"],
+            "author_attempt_id": author["attempt_id"], "executor": executor,
+            "oracle_content_ref": p["content_ref"], "oracle_content_sha256": p["content_ref"],
+            "review": {"reviewer_role": "leader", "decision_ref": decision_id, "outcome": "accepted", "evidence_ref": p["review_ref"]},
+            "ready_event_id": ready}, None)
+        task["oracle_ref"] = key
+        self.save(scope, "task", task["task_id"], task)
+        return result
+
+    def object_put(self, scope, p, caller):
+        self.project(scope)
+        require(isinstance(p.get("content"), str), "INPUT_INVALID", "Text object required")
+        return {"object_ref": self.store.object_put(scope, p["content"])}
+
+    def session_bind(self, scope, p, caller):
+        self.project(scope)
+        key = p["session_id"]
+        return self.store.put(scope, "session", key, {"session_id": key, "harness": p["harness"], "caller": caller.identity,
+            "displayed_cursor": 0, "consumed_cursor": 0, "capabilities": p["capabilities"]}, None)
+
+    def events_ack(self, scope, p, caller):
+        session = self.store.get(scope, "session", p["session_id"])
+        require(session["caller"] == caller.identity, "PERMISSION_REQUIRED", "Session belongs to another caller")
+        self.current(session, p)
+        cursor = p["cursor"]
+        require(type(cursor) is int and cursor >= 0, "INPUT_INVALID", "Nonnegative cursor required")
+        if cursor:
+            require(self.store.db.execute("SELECT 1 FROM events WHERE scope=? AND seq=?", (scope, cursor)).fetchone() is not None, "INPUT_INVALID", "Cursor is not a project event")
+        field = "consumed_cursor" if p.get("consumed") is True else "displayed_cursor"
+        session[field] = max(session[field], cursor)
+        return self.save(scope, "session", session["session_id"], session)
+
+    def session_yield(self, scope, p, caller):
+        session = self.store.get(scope, "session", p["session_id"])
+        self.current(session, p)
+        require(session["caller"] == caller.identity, "PERMISSION_REQUIRED", "Session belongs to another caller")
+        require(not any(t["state"] in {"READY", "OUTPUT_READY"} for t in self.store.find(scope, "task")), "ACTIONABLE_WORK", "Project has actionable work")
+        require(bool(p.get("resume_trigger")) and bool(p.get("waiting_on")), "DEPENDENCY_UNSATISFIED", "Explicit wait and resume trigger required")
+        pending = [a for a in self.store.find(scope, "attempt") if a["state"] in {"QUEUED", "RESERVED"}]
+        for attempt in pending:
+            if attempt["state"] == "RESERVED" or self.candidates(self.task(scope, attempt["task_id"])["role"], [attempt["config_group"]])["capacity_by_group"][attempt["config_group"]]["available_for_admission"] > 0:
+                raise DeliveryError("ACTIONABLE_WORK", "A pending ticket can still be advanced")
+        live = [a for a in self.store.find(scope, "attempt") if a["state"] in ACTIVE]
+        require(all(a["invocation"]["mode"] == "cli" or session["capabilities"].get("workers_survive_turn") is True for a in live), "CAPABILITY_UNSUPPORTED", "Live native worker survival not established")
+        session.update(waiting_on=p["waiting_on"], resume_trigger=p["resume_trigger"])
+        return self.save(scope, "session", session["session_id"], session)
+
+    def checkpoint_create(self, scope, p, caller):
+        project = self.project(scope)
+        self.current(project, p)
+        require(bool(project.get("baseline_ref")), "RECOVERY_INCOMPLETE", "Confirmed baseline required")
+        refs = {project["baseline_ref"]: "baseline"}
+        tasks = self.store.find(scope, "task")
+        for task in tasks:
+            for field in ("completion_review_ref", "verified_output_ref"):
+                if task.get(field):
+                    refs[task[field]] = "evidence"
+            if task.get("verified_output_ref"):
+                output = json.loads(self.store.object_get(scope, task["verified_output_ref"]))
+                task["required_object_refs"] = [item["ref"] for item in output["outputs"] if item["kind"] == "object"]
+                for ref in task["required_object_refs"]:
+                    refs[ref] = "document"
+        for oracle in self.store.find(scope, "oracle"):
+            refs[oracle["oracle_content_ref"]] = "oracle"
+            refs[oracle["review"]["evidence_ref"]] = "evidence"
+        for item in p.get("object_refs", []):
+            if isinstance(item, dict):
+                refs[item["digest"]] = item["kind"]
+            else:
+                require(item in refs, "OBJECT_PROVENANCE_REQUIRED", "Additional checkpoint objects need an explicit kind")
+        for ref in refs:
+            self.store.object_get(scope, ref)
+        key = str(uuid.uuid4())
+        snapshot = {"checkpoint_id": key, "project_id": scope, "type": "baseline", "verified": True,
+                    "baselines": {"baseline_ref": project["baseline_ref"]}, "task_frontier": tasks,
+                    "object_refs": [{"kind": kind, "digest": ref} for ref, kind in sorted(refs.items())],
+                    "created_at": time.time(), "durability": "LOCAL_ONLY"}
+        return self.store.put(scope, "checkpoint", key, {"checkpoint_id": key, "manifest": snapshot,
+            "portable_manifest_digest": digest(snapshot)}, None)
+
+    def query(self, command, p, caller):
+        scope = p["scope_id"]
+        if command == "project.status":
+            return {"project": self.project(scope), "tasks": self.store.find(scope, "task"), "attempts": self.store.find(scope, "attempt")}
+        if command == "task.get":
+            require(caller.role in {"operator", "leader"} or caller.task_id == p["task_id"], "PERMISSION_REQUIRED", "Task is outside connection scope")
+            return self.task(scope, p["task_id"])
+        if command == "subagent.status":
+            attempt = self.attempt(scope, p["attempt_id"])
+            require(caller.role in {"operator", "leader"} or caller.task_id == attempt["task_id"], "PERMISSION_REQUIRED", "Attempt is outside connection scope")
+            return attempt
+        if command == "resources.candidates":
+            return self.candidates(p["role"], p["config_groups"])
+        if command in {"resources.inspect_schema", "resources.validate", "resources.migrate_plan", "resources.reload"}:
+            require(caller.role == "operator" and scope == "authority", "PERMISSION_REQUIRED", "Resource administration requires operator authority")
+            require(self.resources is not None, "RESOURCE_CONFIG_UNAVAILABLE", "No resource source")
+            from .resources import inspect_schema, plan_migration
+            if command == "resources.migrate_plan":
+                return plan_migration(self.resources.source, to=p.get("to", 1))
+            if command == "resources.reload":
+                return self.refresh_resources()
+            return inspect_schema(self.resources.source)
+        if command == "job.status":
+            return self.store.get(scope, "job", p["job_id"])
+        if command == "resources.diagnose":
+            require(caller.role == "operator", "PERMISSION_REQUIRED", "Diagnostics require operator")
+            require(self.resources is not None, "RESOURCE_CONFIG_UNAVAILABLE", "No resource source")
+            return self.resources.diagnose(p["role"], p["config_groups"], snapshot_status=self.resource_status)
+        if command == "events.read":
+            limit = p.get("limit", 100)
+            require(type(limit) is int and 0 < limit <= 500, "INPUT_INVALID", "limit must be 1..500")
+            return [dict(seq=r["seq"], kind=r["kind"], data=json.loads(r["data"])) for r in self.store.db.execute(
+                "SELECT * FROM events WHERE scope=? AND seq>? ORDER BY seq LIMIT ?", (scope, p.get("cursor", 0), limit))]
+        if command == "checkpoint.list":
+            return self.store.find(scope, "checkpoint")
+        if command == "recover.plan":
+            from .recovery import plan_recovery
+            return plan_recovery(self.store, scope)
+        if command == "doctor":
+            import platform
+            import sqlite3
+            return {"python": platform.python_version(), "sqlite": sqlite3.sqlite_version, "database_schema": 1,
+                    "permission_mode": "identity", "platform": platform.system(), "resource_readers": ["legacy-v0", 1],
+                    "github_role_apps": "NOT_CONFIGURED", "github_review": "UNVERIFIED",
+                    "boundary": "Single local authority; no cross-device fencing or same-user sandbox"}
+        raise DeliveryError("COMMAND_UNSUPPORTED", f"Unknown command {command}")

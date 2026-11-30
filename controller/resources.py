@@ -258,6 +258,12 @@ class ResourceManager:
         self._observations = {}
         self._failures = {}
 
+    def restore(self, snapshot, last_loaded):
+        """Restore a trusted Controller snapshot before reading a changed source."""
+        with self._lock:
+            self._snapshot = deepcopy(snapshot)
+            self._last_loaded = last_loaded
+
     def reload(self):
         with self._lock:
             try:
@@ -409,7 +415,7 @@ class ResourceManager:
         }
 
     def candidates(self, role, config_groups, *, policy_revision=None, constraints=None,
-                   include_unavailable=False):
+                   include_unavailable=False, snapshot_status=None):
         """Return the CandidateSet for the caller's already authorized group scope."""
         groups = [config_groups] if isinstance(config_groups, str) else config_groups
         if (not _name(role) or not isinstance(groups, (list, tuple)) or not groups
@@ -418,8 +424,8 @@ class ResourceManager:
         config_groups = list(dict.fromkeys(groups))
         constraints = _selection_constraints(constraints)
         with self._lock:
-            status = self.reload()
-            snapshot = self._snapshot
+            status = self.reload() if snapshot_status is None else snapshot_status
+            snapshot = status["snapshot"]
             if snapshot is None:
                 raise ResourceError("RESOURCE_CONFIG_UNAVAILABLE", "Load a valid resource configuration",
                                     diagnostic=status["diagnostic"])

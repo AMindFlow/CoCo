@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools==80.9.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "coco-delivery"
+version = "0.1.0"
+description = "Local multi-agent delivery controller"
+requires-python = ">=3.12"
+dependencies = ["mcp==1.26.0", "jsonschema==4.26.0", "cryptography==50.0.2", "PyJWT==2.15.1"]
+
+[project.optional-dependencies]
+test = ["pytest==9.0.2", "hypothesis==6.151.9"]
+
+[project.scripts]
+deliveryctl = "cli.main:main"
+deliveryd = "controller.daemon:main"
+delivery-mcp = "mcp_facade:main"
+
+[tool.setuptools]
+py-modules = ["mcp_facade"]
+
+[tool.setuptools.packages.find]
+include = ["controller*", "cli*", "adapters*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.setuptools.data-files]
+"share/coco-delivery/skills" = ["skills/SKILL.md", "skills/common.md"]
+"share/coco-delivery/skills/roles" = ["skills/roles/*.md"]
+"share/coco-delivery/skills/procedures" = ["skills/procedures/*.md"]
