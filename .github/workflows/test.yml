@@ -1,6 +1,8 @@
 name: controller-tests
 on:
   pull_request:
+  push:
+    branches: [verification/**]
   merge_group:
   workflow_dispatch:
 permissions:
@@ -8,6 +10,7 @@ permissions:
 jobs:
   behavior:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
         python: ['3.12']
@@ -16,6 +19,29 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Record actual checkout
+        shell: bash
+        env:
+          CHECK_RUN_ID: ${{ job.check_run_id }}
+        run: |
+          python3 - <<'PYTHON'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+
+          check = int(os.environ["CHECK_RUN_ID"])
+          checkout = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          receipt = Path(os.environ["RUNNER_TEMP"]) / "checkout.json"
+          receipt.write_text(json.dumps({"check_run_id": check, "checked_out_sha": checkout}))
+          PYTHON
+      - name: Save checkout before testing
+        uses: actions/upload-artifact@v4
+        with:
+          name: coco-job-checkout-${{ github.run_attempt }}-${{ job.check_run_id }}
+          path: ${{ runner.temp }}/checkout.json
+          if-no-files-found: error
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
@@ -23,3 +49,50 @@ jobs:
       - run: python -m pip install --no-deps -e .
       - run: python -m pytest -q
       - run: python -m pip wheel --no-deps --wheel-dir dist .
+
+  checkout-evidence:
+    name: checkout-evidence
+    if: ${{ always() && !cancelled() }}
+    needs: behavior
+    runs-on: ubuntu-latest
+    steps:
+      - name: Read checkout records
+        uses: actions/download-artifact@v4
+        with:
+          pattern: coco-job-checkout-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/checkout-records
+      - name: Collect checkout evidence
+        shell: bash
+        env:
+          CHECK_RUN_ID: ${{ job.check_run_id }}
+        run: |
+          python3 - <<'PYTHON'
+          import json
+          import os
+          from pathlib import Path
+          import re
+
+          root = Path(os.environ["RUNNER_TEMP"])
+          attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
+          jobs = {}
+          for path in (root / "checkout-records").glob("*/checkout.json"):
+              row = json.loads(path.read_text())
+              check, checkout = row["check_run_id"], row["checked_out_sha"]
+              if (type(check) is not int or check < 1 or str(check) in jobs
+                      or path.parent.name != f"coco-job-checkout-{attempt}-{check}"
+                      or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", checkout)):
+                  raise ValueError("Invalid checkout record")
+              jobs[str(check)] = checkout
+          if not jobs:
+              raise ValueError("No job recorded a checkout")
+          (root / "coco-checkout.json").write_text(json.dumps({
+              "schema_version": 1, "workflow_run_id": int(os.environ["GITHUB_RUN_ID"]),
+              "run_attempt": attempt, "producer_check_run_id": int(os.environ["CHECK_RUN_ID"]), "jobs": jobs,
+          }))
+          PYTHON
+      - name: Save checkout evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: coco-checkout-${{ github.run_attempt }}-${{ job.check_run_id }}
+          path: ${{ runner.temp }}/coco-checkout.json
+          if-no-files-found: error

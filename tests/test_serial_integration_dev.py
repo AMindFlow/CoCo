@@ -23,7 +23,7 @@ from controller.serial_integration import SerialIntegration
 from controller.storage import Store, canonical, digest
 
 
-CHECKOUT_POLICY = {"workflow_id": 15, "workflow_path": ".github/workflows/review.yml", "workflow_blob": "d" * 40}
+CHECKOUT_POLICY = {"workflow_id": 15, "workflow_path": ".github/workflows/review.yml", "workflow_blob": "d" * 40, "producer_job": "checkout-evidence"}
 
 
 def run(root, *args):

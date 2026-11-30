@@ -30,11 +30,13 @@ def checkout_selection(value):
 def checkout_binding(policy, *, repository_id, head_sha, base_sha, tested_sha, workflow_commits, pr_number=None, group_ref=None):
     _need(isinstance(policy, dict) and type(policy.get("workflow_id")) is int and policy["workflow_id"] > 0
           and isinstance(policy.get("workflow_path"), str) and _PATH.fullmatch(policy["workflow_path"])
-          and isinstance(policy.get("workflow_blob"), str) and _SHA.fullmatch(policy["workflow_blob"]),
-          "Configure the trusted checkout workflow ID, path, and approved Git blob ID")
+          and isinstance(policy.get("workflow_blob"), str) and _SHA.fullmatch(policy["workflow_blob"])
+          and isinstance(policy.get("producer_job"), str) and policy["producer_job"].strip(),
+          "Configure the trusted checkout workflow ID, path, approved Git blob ID, and producer job")
     return {"repository_id": repository_id, "head_sha": head_sha, "base_sha": base_sha, "tested_sha": tested_sha,
             "workflow_commits": list(dict.fromkeys(workflow_commits)), "pr_number": pr_number, "group_ref": group_ref,
-            "workflow_id": policy["workflow_id"], "workflow_path": policy["workflow_path"], "workflow_blob": policy["workflow_blob"]}
+            "workflow_id": policy["workflow_id"], "workflow_path": policy["workflow_path"], "workflow_blob": policy["workflow_blob"],
+            "producer_job": policy["producer_job"]}
 
 
 def _instant(value):
@@ -81,13 +83,24 @@ def observe_checkout(adapter, role, binding, identity, *, run=None):
     _need(all(adapter.workflow_blob(role, binding["workflow_path"], commit) == binding["workflow_blob"]
               for commit in binding["workflow_commits"]),
           "The actual workflow inputs must use the operator-approved workflow definition")
+    jobs = adapter.workflow_attempt_jobs(role, run_id, attempt)
+    producers = [job for job in jobs if job.get("name") == binding["producer_job"]]
+    _need(len(producers) == 1, "Configured checkout evidence producer is missing or ambiguous")
+    producer = producers[0]
+    producer_check = _check_id(producer, adapter)
+    _need(producer.get("run_id") == run_id and producer.get("head_sha") == reported
+          and producer.get("status") == "completed" and producer.get("conclusion") == "success",
+          "The checkout evidence producer must complete successfully in this workflow attempt")
     item = adapter.artifact_metadata(role, artifact_id)
     from_run = item.get("workflow_run") or {}
+    created = _instant(item.get("created_at"))
     _need(item.get("id") == artifact_id and item.get("expired") is False and from_run.get("id") == run_id
           and from_run.get("repository_id") == repository == from_run.get("head_repository_id")
           and from_run.get("head_sha") == reported
-          and _instant(run.get("run_started_at")) <= _instant(item.get("created_at")) <= _instant(run.get("updated_at")),
-          "Checkout artifact must belong to the current workflow attempt")
+          and _instant(run.get("run_started_at")) <= created <= _instant(run.get("updated_at"))
+          and _instant(producer.get("started_at")) <= created <= _instant(producer.get("completed_at"))
+          and item.get("name") == f"coco-checkout-{attempt}-{producer_check}",
+          "Checkout artifact must be created by the current workflow attempt producer")
     files = adapter.artifact_files(role, artifact_id, source_commit=reported, workflow_run_id=run_id)
     _need(files.keys() == {"coco-checkout.json"}, "Expected one coco-checkout.json evidence file")
     try:
@@ -96,16 +109,19 @@ def observe_checkout(adapter, role, binding, identity, *, run=None):
         raise DeliveryError(_CODE, "Checkout receipt must be readable JSON") from None
     _need(isinstance(receipt, dict) and type(receipt.get("schema_version")) is int and receipt["schema_version"] == 1
           and receipt.get("workflow_run_id") == run_id and receipt.get("run_attempt") == attempt
-          and isinstance(receipt.get("jobs"), dict), "Checkout receipt does not identify the exact completed workflow attempt")
-    actual = {str(_check_id(job, adapter)): job for job in adapter.workflow_attempt_jobs(role, run_id, attempt)}
+          and receipt.get("producer_check_run_id") == producer_check
+          and isinstance(receipt.get("jobs"), dict) and receipt["jobs"],
+          "Checkout receipt does not identify the exact completed workflow attempt and producer")
+    actual = {str(_check_id(job, adapter)): job for job in jobs if job is not producer and job.get("check_run_url")}
     observed = {}
     for check_run_id, checkout in receipt["jobs"].items():
         job = actual.get(check_run_id)
         _need(job and job.get("run_id") == run_id and job.get("head_sha") == reported and job.get("status") == "completed"
+              and _instant(job.get("completed_at")) < created
               and isinstance(checkout, str) and _SHA.fullmatch(checkout), "Checkout receipt contains an unverifiable job")
         observed[check_run_id] = {"job_id": job["id"], "name": job["name"], "checked_out_sha": checkout}
     return {"binding": binding, **identity, "reported_sha": reported, "checks": observed,
-            "receipt_digest": digest(receipt)}
+            "producer_check_run_id": producer_check, "receipt_digest": digest(receipt)}
 
 
 def evaluate_checkout(required, runs, proof, binding):

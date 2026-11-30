@@ -7,7 +7,7 @@ from controller.storage import canonical
 
 
 B, H, T, BLOB = (key * 40 for key in "bacd")
-WORKFLOW = {"workflow_id": 44, "workflow_path": ".github/workflows/tests.yml", "workflow_blob": BLOB}
+WORKFLOW = {"workflow_id": 44, "workflow_path": ".github/workflows/tests.yml", "workflow_blob": BLOB, "producer_job": "checkout-evidence"}
 EVIDENCE = {"workflow_run_id": 55, "run_attempt": 2, "artifact_id": 66}
 
 
@@ -18,8 +18,11 @@ class Actions:
     def __init__(self):
         self.workflow_reads = []
         self.workflow_versions = {B: BLOB, H: BLOB, T: BLOB}
-        self.report = {"schema_version": 1, "workflow_run_id": 55, "run_attempt": 2, "jobs": {"100": T, "101": T}}
+        self.report = {"schema_version": 1, "workflow_run_id": 55, "run_attempt": 2, "producer_check_run_id": 102, "jobs": {"100": T, "101": T}}
         self.created = "2026-11-30T08:01:00Z"
+        self.artifact_name = "coco-checkout-2-102"
+        self.producer_conclusion = "success"
+        self.sources_completed = "2026-11-30T08:00:45Z"
 
     def workflow_attempt(self, role, workflow_run_id, run_attempt):
         return {"id": 55, "run_attempt": 2, "status": "completed", "workflow_id": 44,
@@ -32,7 +35,7 @@ class Actions:
         return self.workflow_versions[commit]
 
     def artifact_metadata(self, role, artifact_id):
-        return {"id": 66, "expired": False, "created_at": self.created, "workflow_run": {
+        return {"id": 66, "name": self.artifact_name, "expired": False, "created_at": self.created, "workflow_run": {
             "id": 55, "repository_id": 77, "head_repository_id": 77, "head_sha": H}}
 
     def artifact_files(self, role, artifact_id, *, source_commit, workflow_run_id):
@@ -40,9 +43,14 @@ class Actions:
         return {"coco-checkout.json": canonical(self.report).encode()}
 
     def workflow_attempt_jobs(self, role, workflow_run_id, run_attempt):
-        return [{"id": 10 + index, "run_id": 55, "head_sha": H, "status": "completed", "name": name,
-                 "check_run_url": f"https://api.github.com/repos/actual/work/check-runs/{100 + index}"}
-                for index, name in enumerate(("Linux", "macOS"))]
+        sources = [{"id": 10 + index, "run_id": 55, "head_sha": H, "status": "completed", "name": name,
+                    "completed_at": self.sources_completed,
+                    "check_run_url": f"https://api.github.com/repos/actual/work/check-runs/{100 + index}"}
+                   for index, name in enumerate(("Linux", "macOS"))]
+        return [*sources, {"id": 12, "run_id": 55, "head_sha": H, "status": "completed", "name": "checkout-evidence",
+                           "conclusion": self.producer_conclusion, "started_at": "2026-11-30T08:00:50Z",
+                           "completed_at": "2026-11-30T08:01:10Z",
+                           "check_run_url": "https://api.github.com/repos/actual/work/check-runs/102"}]
 
 
 def registered(name, number):
@@ -81,9 +89,31 @@ class CheckoutTests(TestCase):
 
     def test_same_head_cannot_substitute_old_attempt_or_modified_workflow_definition(self):
         self.github.created = "2026-11-30T07:51:00Z"
-        with self.assertRaisesRegex(delivery.DeliveryError, "current workflow attempt"):
+        with self.assertRaisesRegex(delivery.DeliveryError, "current workflow attempt producer"):
             observe_checkout(self.github, "develop", self.binding, EVIDENCE)
         self.github.created = "2026-11-30T08:01:00Z"
         self.github.workflow_versions[T] = sha256(b"unapproved definition").hexdigest()[:40]
         with self.assertRaisesRegex(delivery.DeliveryError, "approved workflow definition"):
             observe_checkout(self.github, "develop", self.binding, EVIDENCE)
+
+
+    def test_github_artifact_needs_the_successful_producer_and_comes_after_source_jobs(self):
+        for field, value, message in (
+            ("producer_conclusion", "failure", "must complete successfully"),
+            ("artifact_name", "coco-checkout-2-101", "current workflow attempt producer"),
+            ("created", "2026-11-30T08:00:49Z", "current workflow attempt producer"),
+            ("created", "2026-11-30T08:01:11Z", "current workflow attempt producer"),
+            ("sources_completed", "2026-11-30T08:01:00Z", "unverifiable job"),
+        ):
+            with self.subTest(field=field, value=value):
+                self.github = Actions()
+                setattr(self.github, field, value)
+                with self.assertRaisesRegex(delivery.DeliveryError, message):
+                    observe_checkout(self.github, "develop", self.binding, EVIDENCE)
+        self.github = Actions()
+        proof = observe_checkout(self.github, "develop", self.binding, EVIDENCE)
+        self.assertEqual(proof["producer_check_run_id"], 102)
+        failed = {**self.checks[0], "conclusion": "failure"}
+        with self.assertRaises(delivery.DeliveryError) as captured:
+            evaluate_checkout(self.required, [failed, self.checks[1]], proof, self.binding)
+        self.assertEqual(captured.exception.code, "CI_CHECKS_NOT_PASSED")
