@@ -15,6 +15,7 @@ from .errors import DeliveryError, require
 from .runner import request_cancel, write_json
 from .storage import digest
 from .jobs import Jobs
+from .release_flow import COMMANDS as RELEASE_COMMANDS
 
 MAX_FRAME = 2 * 1024 * 1024
 
@@ -74,13 +75,13 @@ class Daemon:
                     finally:
                         store.close()
                 result = self.jobs.submit(command, payload, caller, prepare)
-            elif command in {"pr.open", "pr.refresh", "review.request", "artifacts.fetch", "report.submit", "report.validate", "candidate.freeze"}:
+            elif command in {"pr.open", "pr.refresh", "review.request", "artifacts.fetch", "report.submit", "report.validate", "candidate.freeze"} | RELEASE_COMMANDS:
                 from .github_runtime import run_github
                 self.core.authorize(caller, payload["scope_id"], command)
                 if caller.delegated or caller.role not in {"operator", "leader"}:
                     require(payload.get("task_id") == caller.task_id, "PERMISSION_REQUIRED", "Worker may open only its own PR")
                 work = lambda: run_github(self.home, command, payload, caller)
-                result = (await asyncio.to_thread(work) if command == "report.validate"
+                result = (await asyncio.to_thread(work) if command in {"report.validate", "release.status"}
                           else self.jobs.submit(command, payload, caller, work))
             elif command in {"handoff.keygen", "handoff.export", "handoff.import"}:
                 self.core.authorize(caller, payload["scope_id"], command)
@@ -132,6 +133,18 @@ class Daemon:
         await writer.wait_closed()
 
     async def start(self, payload, caller):
+        self.core.authorize(caller, payload["scope_id"], "subagent.start")
+        attempt = self.core.attempt(payload["scope_id"], payload["attempt_id"])
+        if attempt["state"] in {"RESERVED", "QUEUED"}:
+            from .context import task_context
+            project = self.core.project(payload["scope_id"])
+            task = self.core.task(payload["scope_id"], attempt["task_id"])
+            context = task_context(self.core.store, project, task, attempt)
+            context_ref = self.core.store.object_put(payload["scope_id"], json.dumps(context, ensure_ascii=False))
+            records = self.core.store.find(payload["scope_id"], "execution_context")
+            if not any(item["attempt_id"] == attempt["attempt_id"] for item in records):
+                self.core.store.put(payload["scope_id"], "execution_context", attempt["attempt_id"],
+                    {"attempt_id": attempt["attempt_id"], "task_brief_digest": task["brief_digest"], "content_ref": context_ref}, None)
         response = self.core.execute("subagent.start", payload, caller)
         attempt = self.core.attempt(payload["scope_id"], payload["attempt_id"])
         if attempt["state"] == "STARTING":
@@ -146,8 +159,9 @@ class Daemon:
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         project = self.core.project(scope)
         task = self.core.task(scope, attempt["task_id"])
-        write_json(folder / "context.json", {"project_id": scope, "task_id": task["task_id"], "task_revision": task["task_revision"],
-            "task_brief_digest": task["brief_digest"], "attempt_id": attempt["attempt_id"], "authority_epoch": project["epoch"], "goal": task["goal"]})
+        context = self.core.store.get(scope, "execution_context", attempt["attempt_id"])
+        require(context["task_brief_digest"] == task["brief_digest"], "STATE_CONFLICT", "Prepared context belongs to an old task input")
+        write_json(folder / "context.json", json.loads(self.core.store.object_get(scope, context["content_ref"])))
         write_json(folder / "plan.json", {"attempt_id": attempt["attempt_id"], "argv": attempt["invocation"]["argv"],
             "cwd": attempt["workspace"], "wall_seconds": task.get("max_execution_wall_seconds", 5400),
             "log_limit": project["policy"].get("log_limit_bytes", 1024 * 1024)})

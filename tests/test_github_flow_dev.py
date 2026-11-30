@@ -175,6 +175,7 @@ class GitHubFlowTests(unittest.TestCase):
                 "task_id": task_id, "role": role, "kind": "change" if task_id == "dev" else "verification",
                 "task_revision": 1, "brief_digest": f"brief-{task_id}", "current_attempt_id": f"attempt-{task_id}",
                 "state": "OUTPUT_READY", "output_manifest_ref": result, "owned_paths": [directory], "dependencies": [],
+                "verified_git_commits": [D if task_id == "dev" else T],
             }, None)
             self.store.put("project", "attempt", f"attempt-{task_id}", {
                 "task_id": task_id, "task_revision": 1, "task_brief_digest": f"brief-{task_id}",

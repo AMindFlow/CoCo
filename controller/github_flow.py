@@ -2,13 +2,13 @@
 
 from contextlib import contextmanager
 from datetime import datetime
-from pathlib import PurePosixPath
 import json
 import re
 
 from . import delivery
 from .errors import DeliveryError, require
 from .storage import canonical, digest
+from .path_scope import changed_paths
 
 
 _READ = {"report.validate"}
@@ -284,7 +284,7 @@ class GitHubFlow:
                     and attempt.get("began_at") and task["state"] not in {"DONE", "CANCELLED"},
                     "DEPENDENCY_UNSATISFIED", "PR creation requires a current executing or completed task attempt")
             require(task["role"] in {"test", "develop", "integrate", "leader"}, "INPUT_INVALID", "Unknown PR role")
-            head = _require_branch(task.get("branch", f"feature/{task_id}"))
+            head = _require_branch(task.get("worktree_branch", task.get("branch", f"feature/{task_id}")))
             require(head.startswith("feature/") and head != _branch(project["target_branch"]),
                     "PERMISSION_REQUIRED", "Task PR must originate from its feature branch")
             base = _require_branch(project["target_branch"])
@@ -515,28 +515,10 @@ class GitHubFlow:
         )
 
     def _scope_paths(self, task, files, remote):
-        allowed = [PurePosixPath(path) for path in task["owned_paths"]]
-        if remote["changed_files"] != len(files):
-            return "PR_DIFF_INCOMPLETE"
-        old_paths, new_paths = set(), set()
-        for item in files:
-            status = item["status"]
-            if status not in {"added", "removed", "modified", "changed", "renamed", "copied"}:
-                return "PR_DIFF_STATUS_UNSUPPORTED"
-            current = item["filename"]
-            previous = item.get("previous_filename")
-            if status in {"renamed", "copied"} and not previous:
-                return "PR_DIFF_INCOMPLETE"
-            if status != "added":
-                old_paths.add(previous or current)
-            if status != "removed":
-                new_paths.add(current)
-        for name in old_paths | new_paths:
-            path = PurePosixPath(name)
-            if path.is_absolute() or ".." in path.parts or "\\" in name or not any(
-                path.is_relative_to(owned) for owned in allowed
-            ):
-                return "PR_PATH_SCOPE_VIOLATION"
+        try:
+            old_paths, new_paths = changed_paths(task["owned_paths"], files, remote["changed_files"])
+        except DeliveryError as error:
+            return error.code
         try:
             for sha, names in ((remote["base_sha"], old_paths), (remote["head_sha"], new_paths)):
                 if names:
@@ -935,6 +917,7 @@ class GitHubFlow:
             return self.store.put(scope, "candidate", facts["candidate_id"], facts, None)
 
         task, pr, attempt = (lookup[key] for key in ("task", "pr", "attempt"))
+        facts["output_matches_head"] = facts["head_sha"] in task.get("verified_git_commits", [])
         evidence = self.store.object_put(scope, canonical(facts))
         saved = self.store.put(scope, "github_pr", task["task_id"], {
             **pr, **{key: val for key, val in facts.items() if key != "raw"}, "evidence_ref": evidence,
@@ -944,7 +927,7 @@ class GitHubFlow:
             task["state"] in {"OUTPUT_READY", "VERIFYING"} and task.get("output_manifest_ref")
             and attempt.get("terminal_confirmed") is True and attempt["state"] == "SUCCEEDED"
             and facts["included_in_phase"] and facts["paths_valid"] and facts["ci"]["status"] == "PASS"
-            and facts["review"]["status"] == "PASS" and prerequisites
+            and facts["review"]["status"] == "PASS" and facts["output_matches_head"] and prerequisites
         ):
             self.store.object_get(scope, task["output_manifest_ref"])
             self.store.put(scope, "task", task["task_id"], {

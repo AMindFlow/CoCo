@@ -76,6 +76,9 @@ async def watch_config(path):
     try:
         ensure_watches()
         observer.start()
+        # Native observers can coalesce changes while their event stream starts.
+        # Request an initial authoritative read; the daemon also keeps polling.
+        changed.set()
         yield changed
     finally:
         running = False

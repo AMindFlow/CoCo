@@ -21,12 +21,10 @@ delivery-mcp = "mcp_facade:main"
 py-modules = ["mcp_facade"]
 
 [tool.setuptools.packages.find]
-include = ["controller*", "cli*", "adapters*"]
+include = ["controller*", "cli*", "adapters*", "skills*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
-[tool.setuptools.data-files]
-"share/coco-delivery/skills" = ["skills/SKILL.md", "skills/common.md"]
-"share/coco-delivery/skills/roles" = ["skills/roles/*.md"]
-"share/coco-delivery/skills/procedures" = ["skills/procedures/*.md"]
+[tool.setuptools.package-data]
+skills = ["*.md", "roles/*.md", "procedures/*.md"]

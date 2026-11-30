@@ -88,6 +88,7 @@ def test_observer_stops_and_does_not_deliver_late_events(tmp_path, monkeypatch):
             await task
         assert not observer.is_alive()
         assert all(not emitter.is_alive() for emitter in emitters)
+        changed.clear()
         source.write_text("after stop")
         await asyncio.sleep(0)
         assert not changed.is_set()

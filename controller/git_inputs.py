@@ -1,16 +1,16 @@
 """Resolve specification inputs from immutable local Git objects."""
 import re
-import subprocess
 
 from .errors import require
 from .specs import validate_specs, build_effective_snapshot
+from .workspaces import _git
 
 
 def read_tree(workspace, commit):
     require(isinstance(commit, str) and re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", commit),
             "INPUT_INVALID", "Use a full immutable Git commit")
     def git(*args):
-        return subprocess.run(["git", "-C", workspace, *args], check=True, capture_output=True).stdout
+        return _git(workspace, *args).stdout
     resolved = git("rev-parse", "--verify", commit + "^{commit}").decode().strip()
     require(resolved == commit, "INPUT_INVALID", "Reference must identify a commit")
     paths = git("ls-tree", "-r", "--name-only", "-z", commit).decode().split("\0")

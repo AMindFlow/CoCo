@@ -21,7 +21,7 @@ def _sync_dir(path):
 def write_json(path, value, *, sync_directory=False):
     temporary = path.with_suffix(".tmp")
     with temporary.open("w") as file:
-        json.dump(value, file)
+        json.dump(value, file, ensure_ascii=False, separators=(",", ":"))
         file.flush()
         os.fsync(file.fileno())
     os.replace(temporary, path)

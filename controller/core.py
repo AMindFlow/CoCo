@@ -79,7 +79,7 @@ class Controller:
         require(caller.role == "operator" or caller.role in ROLES, "PERMISSION_REQUIRED", "Unknown connection role")
         require(caller.role == "operator" or caller.project_id == scope, "PERMISSION_REQUIRED", "Connection is scoped to another project")
         if caller.delegated or caller.role not in {"operator", "leader"}:
-            require(command in {"task.submit_result", "object.put", "object.get", "task.get", "subagent.status", "pr.open"}, "PERMISSION_REQUIRED", "Worker cannot change orchestration state")
+            require(command in {"task.submit_result", "object.put", "object.get", "task.get", "task.context", "subagent.status", "pr.open"}, "PERMISSION_REQUIRED", "Worker cannot change orchestration state")
 
     def require_mutation_authority(self, scope, command):
         if command in self.handlers and command != "project.register" and scope != "authority":
@@ -108,6 +108,21 @@ class Controller:
             require(previous["digest"] == fingerprint, "STATE_CONFLICT", "request_id was used for different input")
             return json.loads(previous["response"])
         workspace_version = None
+        resolved_outputs, output_error, output_version = None, None, None
+        if command == "task.submit_result" and RESULT.is_valid(payload.get("manifest")):
+            manifest = payload["manifest"]
+            if any(item["kind"] == "git_commit" for item in manifest["outputs"]):
+                attempt = self.attempt(scope, payload["attempt_id"])
+                task, project = self.task(scope, attempt["task_id"]), self.project(scope)
+                require((not caller.delegated and caller.role in {"operator", "leader"}) or caller.task_id == task["task_id"], "PERMISSION_REQUIRED", "Output belongs to another task")
+                require(payload.get("expected_revision") == task["task_revision"], "STATE_CONFLICT", "Task input changed")
+                output_version = (project["epoch"], task["task_id"], task["task_revision"], task["brief_digest"])
+                from .outputs import resolve_git_output
+                try:
+                    resolved_outputs = [resolve_git_output(self.store, project, task, item["ref"])
+                                        if item["kind"] == "git_commit" else {"kind": item["kind"], "ref": item["ref"]} for item in manifest["outputs"]]
+                except DeliveryError as exc:
+                    output_error = exc.as_dict()
         if command in {"subagent.begin", "subagent.start"}:
             attempt = self.attempt(scope, payload["attempt_id"])
             task = self.task(scope, attempt["task_id"])
@@ -133,7 +148,13 @@ class Controller:
                 require(project["workspace"] == workspace and project["epoch"] == epoch
                         and self.task(scope, task_id)["revision"] == task_revision,
                         "STATE_CONFLICT", "Workspace binding changed during launch validation")
-            result = self.handlers[command](scope, payload, caller)
+            if output_version:
+                epoch, task_id, revision, brief_digest = output_version
+                task = self.task(scope, task_id)
+                require(self.project(scope)["epoch"] == epoch and task["task_revision"] == revision and task["brief_digest"] == brief_digest,
+                        "STATE_CONFLICT", "Output input binding changed during Git validation")
+            result = (self.task_submit_result(scope, payload, caller, resolved_outputs=resolved_outputs, output_error=output_error)
+                      if command == "task.submit_result" else self.handlers[command](scope, payload, caller))
             seq = self.store.event(scope, command, {"request_id": request, "caller": caller.identity})
             response = {"accepted": True, "result": result, "events_cursor": seq}
             db.execute("INSERT INTO commands VALUES(?,?,?,?)", (caller.identity, request, fingerprint, canonical(response)))
@@ -703,10 +724,10 @@ class Controller:
         self.save(scope, "task", task["task_id"], task)
         return self.save(scope, "chain", chain["chain_id"], chain)
 
-    def task_submit_result(self, scope, p, caller):
+    def task_submit_result(self, scope, p, caller, *, resolved_outputs=None, output_error=None):
         attempt = self.attempt(scope, p["attempt_id"])
         task = self.task(scope, attempt["task_id"])
-        require(caller.role in {"operator", "leader"} or caller.task_id == task["task_id"], "PERMISSION_REQUIRED", "Worker is bound to another task")
+        require((not caller.delegated and caller.role in {"operator", "leader"}) or caller.task_id == task["task_id"], "PERMISSION_REQUIRED", "Worker is bound to another task")
         require(p.get("expected_revision") == task["task_revision"], "STATE_CONFLICT", "Task input changed")
         require(attempt["state"] in {"RUNNING", "WAITING_INPUT"} or (attempt["state"] == "SUSPECT" and caller.identity == "controller-runner" and not attempt.get("cancel_requested")), "STATE_CONFLICT", "Attempt is not accepting output")
         require(attempt["invocation"]["mode"] != "cli" or not p.get("execution_ended") or caller.identity == "controller-runner",
@@ -723,10 +744,13 @@ class Controller:
                  and manifest.get("attempt_id") == attempt["attempt_id"] and manifest.get("task_revision") == task["task_revision"]
                  and manifest.get("task_brief_digest") == task["brief_digest"] and manifest.get("authority_epoch") == self.project(scope)["epoch"]
                  and manifest.get("outcome") == "OUTPUT_READY" and bool(manifest.get("outputs")))
-        outputs = manifest.get("outputs", [])
+        outputs = resolved_outputs if resolved_outputs is not None else manifest.get("outputs", [])
+        valid = valid and output_error is None
         if not isinstance(outputs, list):
             valid = False
             outputs = []
+        elif resolved_outputs is None:
+            outputs = [{"kind": item.get("kind"), "ref": item.get("ref")} if isinstance(item, dict) else item for item in outputs]
         for output in outputs:
             if isinstance(output, dict) and output.get("kind") == "object":
                 try:
@@ -740,9 +764,15 @@ class Controller:
         attempt.update(state=("SUCCEEDED" if valid else "FAILED") if ended else "RUNNING", terminal_confirmed=ended, exit_code=p.get("exit_code"))
         task["state"] = "OUTPUT_READY" if valid else "BLOCKED"
         if valid:
-            task["output_manifest_ref"] = self.store.object_put(scope, canonical({"outputs": manifest["outputs"], "summary": manifest.get("summary", "")}))
+            task["output_manifest_ref"] = self.store.object_put(scope, canonical({"outputs": outputs, "summary": manifest.get("summary", "")}))
+            task["required_object_refs"] = list(dict.fromkeys(ref for item in outputs for ref in [item["ref"], *item.get("required_object_refs", [])]))
+            task["verified_git_commits"] = [item["commit"] for item in outputs if item.get("source_kind") == "git_commit"]
         if not valid:
+            for field in ("output_manifest_ref", "required_object_refs", "verified_git_commits"):
+                task.pop(field, None)
             attempt["failure_class"] = "RESULT_INVALID"
+            if output_error:
+                attempt["result_error"] = output_error
         self.save(scope, "attempt", attempt["attempt_id"], attempt)
         return self.save(scope, "task", task["task_id"], task)
 
@@ -866,7 +896,8 @@ class Controller:
                     refs[task[field]] = "evidence"
             if task.get("verified_output_ref"):
                 output = json.loads(self.store.object_get(scope, task["verified_output_ref"]))
-                task["required_object_refs"] = [item["ref"] for item in output["outputs"] if item["kind"] == "object"]
+                task["required_object_refs"] = list(dict.fromkeys([*task.get("required_object_refs", []),
+                    *[item["ref"] for item in output["outputs"] if item["kind"] == "object"]]))
                 for ref in task["required_object_refs"]:
                     refs[ref] = "document"
         for oracle in self.store.find(scope, "oracle"):
@@ -889,6 +920,15 @@ class Controller:
 
     def query(self, command, p, caller):
         scope = p["scope_id"]
+        if command == "resume.brief":
+            from .context import resume_brief
+            return resume_brief(self.store, self.project(scope))
+        if command == "task.context":
+            task = self.task(scope, p["task_id"])
+            require(not caller.delegated and (not caller.delegated and caller.role in {"operator", "leader"}) or caller.task_id == task["task_id"],
+                    "PERMISSION_REQUIRED", "Worker context belongs to another task")
+            from .context import task_context
+            return task_context(self.store, self.project(scope), task, self.attempt(scope, task["current_attempt_id"]))
         if command == "object.get":
             self.project(scope)
             ref = p["object_ref"]
@@ -900,11 +940,11 @@ class Controller:
         if command == "project.status":
             return {"project": self.project(scope), "tasks": self.store.find(scope, "task"), "attempts": self.store.find(scope, "attempt")}
         if command == "task.get":
-            require(caller.role in {"operator", "leader"} or caller.task_id == p["task_id"], "PERMISSION_REQUIRED", "Task is outside connection scope")
+            require((not caller.delegated and caller.role in {"operator", "leader"}) or caller.task_id == p["task_id"], "PERMISSION_REQUIRED", "Task is outside connection scope")
             return self.task(scope, p["task_id"])
         if command == "subagent.status":
             attempt = self.attempt(scope, p["attempt_id"])
-            require(caller.role in {"operator", "leader"} or caller.task_id == attempt["task_id"], "PERMISSION_REQUIRED", "Attempt is outside connection scope")
+            require((not caller.delegated and caller.role in {"operator", "leader"}) or caller.task_id == attempt["task_id"], "PERMISSION_REQUIRED", "Attempt is outside connection scope")
             return attempt
         if command == "resources.candidates":
             return self.candidates(p["role"], p["config_groups"])
