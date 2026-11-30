@@ -21,6 +21,8 @@ python3 -m venv .venv
 .venv/bin/deliveryctl doctor --payload '{"scope_id":"authority"}'
 ```
 
+`doctor` 返回 `job_id`，用同一作用域调用 `job.status` 查询检查和配置待办。项目作用域可显式设置 `verify_github=true`，使用已配置的角色 App 验证 GitHub 仓库和目标分支访问。分支保护、CI 和独立 Review 仍需各自的远端证据。daemon 启动探针使用轻量的 `daemon.health`。
+
 运行数据默认在 `~/.agent/delivery`，资源只读导入 `~/.agent/resources/orchestrator.json`。`COCO_HOME` 或 `--home` 可改状态目录；启动时 `--resources` 指定资源源。运行状态不进入业务仓库。自动登录启动尚未安装。
 
 `deliveryd --home <目录> --resources <文件>` 前台运行，便于诊断。CLI 的 `daemon start` 后台运行。停止 daemon 不等于取消已委托进程；重新启动会先检查 spool 回执。休眠和关机期间不承诺执行。

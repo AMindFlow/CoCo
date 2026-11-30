@@ -17,6 +17,7 @@ async def delivery_command(command: str, payload: dict) -> dict:
     Read project.status/task.get/events.read before planning a mutation.
     Poll branch.push jobs with job.status. Use branch.push.reconcile with the
     original_request_id to observe an unknown push without repeating it.
+    Poll doctor jobs with job.status to read the configuration checklist.
     """
     if not os.environ.get("COCO_TOKEN"):
         raise DeliveryError("AUTH_REQUIRED", "MCP requires an explicitly scoped COCO_TOKEN")

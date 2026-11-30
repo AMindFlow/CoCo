@@ -164,6 +164,12 @@ class InstallationTokenProvider:
         self._bindings = {}
         self._tokens = {}
 
+    def configuration_summary(self, repository_id=None):
+        """Expose role scope without credential references or signing key paths."""
+        return {role: {"permissions": dict(app["permissions"]),
+                       "repository_bound": repository_id in app["repository_ids"] if repository_id is not None else None}
+                for role, app in self._apps.items()}
+
     def identities(self, repository_id, *, permissions_by_role=None):
         """Return credential references usable as GitHubAdapter identity records."""
         if not _positive_int(repository_id):
