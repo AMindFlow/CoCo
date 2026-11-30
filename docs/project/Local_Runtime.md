@@ -49,6 +49,8 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 | `plan.commit` | plan revision（初始 0）；baseline_ref、tasks；Task 含 task_id/role/kind/goal/owned_paths/dependencies/effective_specs_digest |
 | `run.start/pause/resume/cancel` | control_revision；暂停不改阶段和运行中名额，取消等待实际执行终止 |
 | `workspace.prepare` | task_revision、task_id、branch、base_commit；异步创建独立工作树，返回新的 task_revision，随后再创建执行链 |
+| `change.propose/apply/get` | 提案冻结显式编辑与 DAG 影响范围；`decision.submit` 的 `change_plan` 绑定该摘要及确切任务范围。等待取消时读取提案的新 revision，用新 request_id 接续同一变更。 |
+| `feedback.record/get` | 绑定候选摘要、需求与用户观察。缺陷先创建 Test 分析任务固化回归依据；该任务的输出用来放行修复提案，后续可执行测试仍须走独立 Test PR。 |
 | `resources.observe` | operator authority scope；observation 含 signal/source 及适用 harness 或 option_id |
 | `resources.candidates/diagnose` | role、config_groups；容量和预计可用性分开 |
 | `subagent.plan_chain` | task_revision；候选 option IDs、选择理由及有界预算 |

@@ -22,7 +22,7 @@ def _git(path, *arguments, check=True):
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env["GIT_TERMINAL_PROMPT"] = "0"
     result = subprocess.run(
-        ["git", "-C", str(path), "-c", f"core.hooksPath={os.devnull}", *arguments],
+        ["git", "--no-replace-objects", "-C", str(path), "-c", f"core.hooksPath={os.devnull}", *arguments],
         capture_output=True, env=env, check=False,
     )
     if check and result.returncode:
@@ -140,9 +140,13 @@ def _intent(store, project_id, task_id):
 def _before_dispatch(store, project_id, task, expected_revision):
     require(task["task_revision"] == expected_revision, "STATE_CONFLICT", "Task input revision changed")
     require(task["state"] in {"PLANNED", "READY"}, "STATE_CONFLICT", "Worktree must be prepared before dispatch")
+    require(not task.get("workspace") and not task.get("pending_change_id"), "STATE_CONFLICT",
+            "A bound or suspended task cannot prepare another checkout for the same input")
     require(not any(
-        attempt["task_id"] == task["task_id"] and
-        (attempt["state"] != "CANCELLED" or attempt.get("began_at"))
+        attempt["task_id"] == task["task_id"] and (
+            attempt["state"] not in {"SUCCEEDED", "FAILED", "CANCELLED", "SUPERSEDED"}
+            or (attempt.get("task_revision") == expected_revision and attempt.get("began_at"))
+        )
         for attempt in store.find(project_id, "attempt")
     ), "STATE_CONFLICT", "A task with a started or unresolved attempt cannot be rebound")
 
@@ -180,20 +184,22 @@ def prepare_workspace(store, project_id, task_id, *, expected_revision, branch, 
             "INPUT_INVALID", "Project and task identifiers are required")
     branch = _branch_ref(branch)
     parent = store.root.resolve() / "projects" / digest(project_id) / "worktrees"
-    target = parent / digest(task_id)
+    generation = digest(task_id if expected_revision == 1 else [task_id, expected_revision])
+    target = parent / generation
+    intent_id = task_id if expected_revision == 1 else generation
     require(parent.resolve() == parent, "WORKSPACE_CONFLICT", "Task worktree directory must not traverse a symlink")
     parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     lock_path = target.with_suffix(".lock")
     descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return _prepare_locked(store, project_id, task_id, expected_revision, branch, base_commit, target)
+        return _prepare_locked(store, project_id, task_id, expected_revision, branch, base_commit, target, intent_id)
 
 
-def _prepare_locked(store, project_id, task_id, expected_revision, branch, base_commit, target):
+def _prepare_locked(store, project_id, task_id, expected_revision, branch, base_commit, target, intent_id):
     project = store.get(project_id, "project", project_id)
     original = store.get(project_id, "task", task_id)
-    intent = _intent(store, project_id, task_id)
+    intent = _intent(store, project_id, intent_id)
     request = {
         "project_workspace": project.get("workspace"), "epoch": project["epoch"],
         "workspace": str(target), "worktree_branch": branch, "worktree_base_commit": base_commit,
@@ -226,9 +232,9 @@ def _prepare_locked(store, project_id, task_id, expected_revision, branch, base_
             _before_dispatch(store, project_id, current, expected_revision)
             require(current["revision"] == original["revision"], "STATE_CONFLICT",
                     "Task record changed during worktree preparation")
-            intent = store.put(project_id, _INTENT, task_id, {
+            intent = store.put(project_id, _INTENT, intent_id, {
                 **request, "worktree_common_dir": str(common), "state": "PREPARED",
-                "previous_task_ref": previous_ref,
+                "previous_task_ref": previous_ref, "task_id": task_id,
             }, None)
             store.event(project_id, "workspace.prepare_intent", {"task_id": task_id, "branch": branch, "base_commit": base_commit})
     require(intent["worktree_common_dir"] == str(common), "WORKSPACE_CONFLICT",
@@ -249,7 +255,7 @@ def _prepare_locked(store, project_id, task_id, expected_revision, branch, base_
             "previous_brief_digest": current["brief_digest"], "task_revision": updated["task_revision"], **binding,
         })
         result = store.put(project_id, "task", task_id, updated, current["revision"])
-        store.put(project_id, _INTENT, task_id, {**intent, "state": "BOUND", "result": result}, intent["revision"])
+        store.put(project_id, _INTENT, intent_id, {**intent, "state": "BOUND", "result": result}, intent["revision"])
         store.event(project_id, "workspace.bound", {"task_id": task_id, "task_revision": result["task_revision"],
                                                     "branch": branch, "base_commit": base_commit})
     return result
