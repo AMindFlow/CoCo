@@ -16,6 +16,7 @@ from .errors import DeliveryError, require
 from .planned_handoff import assert_authority
 from .runner import request_cancel, write_json
 from .runner import __file__ as runner_file
+from .schemas import DEFAULT_CLI_WALL_SECONDS, execution_wall_limit
 from .storage import digest
 from .jobs import BRANCH_COMMANDS, Jobs
 from .release_flow import COMMANDS as RELEASE_COMMANDS
@@ -237,10 +238,11 @@ class Daemon:
         require(attempt.get("context_ref"), "CONTEXT_REQUIRED", "Attempt has no frozen context")
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         write_json(folder / "context.json", json.loads(self.core.store.object_get(scope, attempt["context_ref"])))
+        wall_seconds = attempt.get("max_execution_wall_seconds") or execution_wall_limit(task) or DEFAULT_CLI_WALL_SECONDS
         write_json(folder / "plan.json", {"attempt_id": attempt["attempt_id"], "argv": attempt["invocation"]["argv"],
             "context_ref": attempt["context_ref"],
             "context_placeholder": PLACEHOLDER if attempt["context_transport"] == "argv_inline" else None,
-            "cwd": attempt["workspace"], "wall_seconds": task.get("max_execution_wall_seconds", 5400),
+            "cwd": attempt["workspace"], "wall_seconds": wall_seconds,
             "log_limit": project["policy"].get("log_limit_bytes", 1024 * 1024)})
         credential = self.core.execute("credential.issue", {"scope_id": scope, "request_id": "worker-token:" + attempt["attempt_id"],
             "role": task["role"], "identity": "worker:" + attempt["attempt_id"], "task_id": task["task_id"],

@@ -11,7 +11,7 @@ from .errors import DeliveryError, require
 from .jobs import BRANCH_COMMANDS, PHASE_INTEGRATION_COMMANDS
 from .storage import Store, canonical, digest
 from .specs import validate_profile, validate_oracle
-from .schemas import RESULT, validate_task
+from .schemas import DEFAULT_CLI_WALL_SECONDS, RESULT, execution_wall_limit, validate_task
 from . import changes
 from .planned_handoff import assert_authority
 
@@ -543,6 +543,8 @@ class Controller:
 
     def _eligibility(self, scope, task, option, attempt_id, invocation):
         project = self.project(scope)
+        require(invocation["mode"] != "native" or execution_wall_limit(task) is None, "CAPABILITY_UNSUPPORTED",
+                "Use managed CLI execution to enforce an explicit wall-time budget")
         require(project["state"] == "EXECUTING" and project["control_status"] == "RUNNING", "STATE_CONFLICT", "Project is not dispatching")
         require(not task.get("pending_change_id"), "STATE_CONFLICT", "An approved change is waiting for this task")
         self.require_task_baseline(scope, task)
@@ -616,6 +618,8 @@ class Controller:
             "context_consumption": "UNVERIFIED",
             "requested_model": p["requested_model"], "requested_effort": p["requested_effort"],
             "state": state, "epoch": project["epoch"], "created_at": time.time()}
+        if invocation["mode"] == "cli":
+            attempt["max_execution_wall_seconds"] = execution_wall_limit(task) or DEFAULT_CLI_WALL_SECONDS
         attempt["plan_digest"] = digest(attempt)
         result = self.store.put(scope, "attempt", attempt_id, attempt, None)
         task.update(state="ACTIVE", current_attempt_id=attempt_id, current_chain_id=chain["chain_id"])
