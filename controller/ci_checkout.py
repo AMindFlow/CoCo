@@ -11,6 +11,7 @@ from .storage import digest
 
 _CODE = "CI_CHECKOUT_UNVERIFIED"
 _SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _PATH = re.compile(r"\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml")
 
 
@@ -31,12 +32,13 @@ def checkout_binding(policy, *, repository_id, head_sha, base_sha, tested_sha, w
     _need(isinstance(policy, dict) and type(policy.get("workflow_id")) is int and policy["workflow_id"] > 0
           and isinstance(policy.get("workflow_path"), str) and _PATH.fullmatch(policy["workflow_path"])
           and isinstance(policy.get("workflow_blob"), str) and _SHA.fullmatch(policy["workflow_blob"])
-          and isinstance(policy.get("producer_job"), str) and policy["producer_job"].strip(),
-          "Configure the trusted checkout workflow ID, path, approved Git blob ID, and producer job")
+          and isinstance(policy.get("producer_job"), str) and policy["producer_job"].strip()
+          and isinstance(policy.get("untrusted_step"), str) and policy["untrusted_step"].strip(),
+          "Configure the approved checkout workflow, producer job, and first step that executes project code")
     return {"repository_id": repository_id, "head_sha": head_sha, "base_sha": base_sha, "tested_sha": tested_sha,
             "workflow_commits": list(dict.fromkeys(workflow_commits)), "pr_number": pr_number, "group_ref": group_ref,
             "workflow_id": policy["workflow_id"], "workflow_path": policy["workflow_path"], "workflow_blob": policy["workflow_blob"],
-            "producer_job": policy["producer_job"]}
+            "producer_job": policy["producer_job"], "untrusted_step": policy["untrusted_step"]}
 
 
 def _instant(value):
@@ -57,6 +59,23 @@ def _check_id(job, adapter):
           and candidate.isascii() and candidate.isdecimal() and int(candidate) > 0,
           "GitHub job does not identify a check run in this repository")
     return int(candidate)
+
+
+def _artifact_attribution(item, artifact_id, *, run_id, repository, reported, name):
+    from_run = item.get("workflow_run") or {}
+    return (item.get("id") == artifact_id and item.get("name") == name and item.get("expired") is False
+            and _DIGEST.fullmatch(item.get("digest") or "") and from_run.get("id") == run_id
+            and from_run.get("repository_id") == repository == from_run.get("head_repository_id")
+            and from_run.get("head_sha") == reported)
+
+
+def _artifact_receipt(adapter, role, artifact_id, run_id, reported, filename):
+    files = adapter.artifact_files(role, artifact_id, source_commit=reported, workflow_run_id=run_id)
+    _need(files.keys() == {filename}, "Checkout evidence archive must contain its single expected JSON file")
+    try:
+        return json.loads(files[filename])
+    except (ValueError, UnicodeError):
+        raise DeliveryError(_CODE, "Checkout receipt must be readable JSON") from None
 
 
 def observe_checkout(adapter, role, binding, identity, *, run=None):
@@ -92,34 +111,42 @@ def observe_checkout(adapter, role, binding, identity, *, run=None):
           and producer.get("status") == "completed" and producer.get("conclusion") == "success",
           "The checkout evidence producer must complete successfully in this workflow attempt")
     item = adapter.artifact_metadata(role, artifact_id)
-    from_run = item.get("workflow_run") or {}
     created = _instant(item.get("created_at"))
-    _need(item.get("id") == artifact_id and item.get("expired") is False and from_run.get("id") == run_id
-          and from_run.get("repository_id") == repository == from_run.get("head_repository_id")
-          and from_run.get("head_sha") == reported
+    _need(_artifact_attribution(item, artifact_id, run_id=run_id, repository=repository, reported=reported,
+                                name=f"coco-checkout-{attempt}-{producer_check}")
           and _instant(run.get("run_started_at")) <= created <= _instant(run.get("updated_at"))
-          and _instant(producer.get("started_at")) <= created <= _instant(producer.get("completed_at"))
-          and item.get("name") == f"coco-checkout-{attempt}-{producer_check}",
+          and _instant(producer.get("started_at")) <= created <= _instant(producer.get("completed_at")),
           "Checkout artifact must be created by the current workflow attempt producer")
-    files = adapter.artifact_files(role, artifact_id, source_commit=reported, workflow_run_id=run_id)
-    _need(files.keys() == {"coco-checkout.json"}, "Expected one coco-checkout.json evidence file")
-    try:
-        receipt = json.loads(files["coco-checkout.json"])
-    except (ValueError, UnicodeError):
-        raise DeliveryError(_CODE, "Checkout receipt must be readable JSON") from None
-    _need(isinstance(receipt, dict) and type(receipt.get("schema_version")) is int and receipt["schema_version"] == 1
+    receipt = _artifact_receipt(adapter, role, artifact_id, run_id, reported, "coco-checkout.json")
+    _need(isinstance(receipt, dict) and type(receipt.get("schema_version")) is int and receipt["schema_version"] == 2
           and receipt.get("workflow_run_id") == run_id and receipt.get("run_attempt") == attempt
           and receipt.get("producer_check_run_id") == producer_check
           and isinstance(receipt.get("jobs"), dict) and receipt["jobs"],
           "Checkout receipt does not identify the exact completed workflow attempt and producer")
     actual = {str(_check_id(job, adapter)): job for job in jobs if job is not producer and job.get("check_run_url")}
     observed = {}
-    for check_run_id, checkout in receipt["jobs"].items():
+    for check_run_id, entry in receipt["jobs"].items():
         job = actual.get(check_run_id)
         _need(job and job.get("run_id") == run_id and job.get("head_sha") == reported and job.get("status") == "completed"
-              and _instant(job.get("completed_at")) < created
-              and isinstance(checkout, str) and _SHA.fullmatch(checkout), "Checkout receipt contains an unverifiable job")
-        observed[check_run_id] = {"job_id": job["id"], "name": job["name"], "checked_out_sha": checkout}
+              and _instant(job.get("completed_at")) < created and isinstance(entry, dict),
+              "Checkout receipt contains an unverifiable job")
+        checkout, fragment_id = entry.get("checked_out_sha"), entry.get("artifact_id")
+        _need(isinstance(checkout, str) and _SHA.fullmatch(checkout) and type(fragment_id) is int and fragment_id > 0,
+              "Checkout receipt must identify the exact checkout and original artifact ID")
+        boundary = [step for step in job.get("steps", []) if step.get("name") == binding["untrusted_step"]]
+        _need(len(boundary) == 1 and boundary[0].get("conclusion") in {"success", "failure"},
+              "Checkout receipt requires the configured execution boundary in this job")
+        fragment = adapter.artifact_metadata(role, fragment_id)
+        _need(_artifact_attribution(fragment, fragment_id, run_id=run_id, repository=repository, reported=reported,
+                                    name=f"coco-job-checkout-{attempt}-{check_run_id}")
+              and _instant(job.get("started_at")) <= _instant(fragment.get("created_at")) < _instant(boundary[0].get("started_at")),
+              "Checkout fragment must be created before this job executes project code")
+        _need(entry.get("artifact_digest") == fragment["digest"], "Checkout fragment digest differs from the producer receipt")
+        body = _artifact_receipt(adapter, role, fragment_id, run_id, reported, "checkout.json")
+        _need(body == {"check_run_id": int(check_run_id), "checked_out_sha": checkout},
+              "Checkout fragment contents differ from the producer's receipt")
+        observed[check_run_id] = {"job_id": job["id"], "name": job["name"], "checked_out_sha": checkout,
+                                  "artifact_id": fragment_id, "artifact_digest": fragment["digest"]}
     return {"binding": binding, **identity, "reported_sha": reported, "checks": observed,
             "producer_check_run_id": producer_check, "receipt_digest": digest(receipt)}
 
