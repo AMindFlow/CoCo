@@ -1,12 +1,16 @@
 """Independent M1 checks for cancellation, bounded retry, and Leader yield."""
 
+import asyncio
+import json
 import sys
 
 import pytest
 
+from cli.client import request
 from controller.errors import DeliveryError
 
 from test_controller_contract import competing_projects, harness, task
+from test_transport_contract import issue_leader_credential, local_delivery, register_project
 
 
 def test_run_cancel_cancels_unstarted_work_and_waits_for_actual_worker_exit(harness):
@@ -229,3 +233,104 @@ def test_leader_cannot_yield_when_its_queued_task_can_start(competing_projects):
     assert harness.reserve("beta", beta_chain)["state"] == "QUEUED"
     harness.attempt_command("confirm_exit", "alpha", active, exit_code=1, evidence_ref="fixture:actual-exit")
     assert_cannot_yield_with_actionable_task(harness, "beta")
+
+
+def test_delegated_leader_token_has_worker_scope_even_for_another_leader_task(local_delivery):
+    daemon = local_delivery
+    configuration = json.loads(daemon.resources.read_bytes())
+    group = configuration["g"]
+    group["maxConcurrent"] = 2
+    group["pool"]["leader"] = group["pool"]["test"]
+    daemon.resources.write_text(json.dumps(configuration), encoding="utf-8")
+    register_project(daemon, "alpha")
+
+    def write(command, request_name, **payload):
+        return daemon.cli(command, scope_id="alpha", request_id=request_name, **payload)["result"]
+
+    write(
+        "baseline.confirm", "confirm-delegation-fixture", expected_revision=0,
+        baseline={"requirements": ["Separate Worker and operator authority"]},
+        raw_message="Approve the delegated-worker fixture.", actor_id="fixture-user",
+    )
+    project = daemon.cli("project.status", scope_id="alpha")["project"]
+    write(
+        "plan.commit", "plan-delegation-fixture", expected_revision=0, baseline_ref=project["baseline_ref"],
+        tasks=[task(task_id) | {"role": "leader"} for task_id in ("own", "other")],
+    )
+    write("run.start", "start-delegation-fixture", expected_revision=0)
+    daemon.cli(
+        "resources.observe", scope_id="authority", request_id="observe-delegation-fixture",
+        observation={"signal": "HOST_EXPOSED", "source": "fixture", "harness": "fixture"},
+    )
+    candidates = daemon.cli("resources.candidates", scope_id="alpha", role="leader", config_groups=["g"])
+    option = candidates["candidates"][0]["option_id"]
+    attempts = {}
+    for task_id in ("own", "other"):
+        chain = write(
+            "subagent.plan_chain", f"chain-{task_id}", task_id=task_id, expected_revision=1, config_groups=["g"],
+            ordered_option_ids=[option], selection_reason="Use the approved delegated Leader option.",
+        )
+        held = write(
+            "subagent.reserve", f"reserve-{task_id}", task_id=task_id, expected_revision=1, chain_id=chain["chain_id"],
+            requested_model="fixture", requested_effort="high",
+            invocation={"mode": "native", "tool": "spawn", "arguments": {}, "harness_family": "fixture"},
+        )
+        starting = write(
+            "subagent.begin", f"begin-{task_id}", attempt_id=held["attempt_id"], expected_revision=held["revision"],
+            ticket=held["ticket"], plan_digest=held["plan_digest"],
+        )
+        attempts[task_id] = write(
+            "subagent.bind", f"bind-{task_id}", attempt_id=starting["attempt_id"],
+            expected_revision=starting["revision"], handle=f"fixture:{task_id}",
+        )
+
+    delegated = write(
+        "credential.issue", "delegate-own-attempt", role="leader", identity="delegated-leader", task_id="own",
+        attempt_id=attempts["own"]["attempt_id"],
+    )["token"]
+    front_leader = issue_leader_credential(daemon, "alpha")
+    result_ref = write("object.put", "other-output-fixture", content="A valid object in the scoped project.")["object_ref"]
+
+    async def exercise():
+        async def call(token, command, **payload):
+            return await request(command, {"scope_id": "alpha", **payload}, home=daemon.home, token=token)
+
+        own = await call(delegated, "task.get", task_id="own")
+        assert own["task_id"] == "own"
+        own_attempt = await call(delegated, "subagent.status", attempt_id=attempts["own"]["attempt_id"])
+        assert own_attempt["state"] == "RUNNING"
+        other = await call(front_leader, "task.get", task_id="other")
+        other_attempt_id = attempts["other"]["attempt_id"]
+        before = await call(front_leader, "subagent.status", attempt_id=other_attempt_id)
+        assert before["state"] == "RUNNING"
+
+        forbidden = [
+            ("task.get", {"task_id": "other"}),
+            ("task.context", {"task_id": "other"}),
+            ("subagent.status", {"attempt_id": other_attempt_id}),
+            ("task.submit_result", {
+                "request_id": "delegated-cross-task-result",
+                "attempt_id": other_attempt_id,
+                "expected_revision": other["task_revision"],
+                "manifest": {
+                    "schema_version": 1,
+                    "project_id": "alpha",
+                    "task_id": "other",
+                    "task_revision": other["task_revision"],
+                    "task_brief_digest": other["brief_digest"],
+                    "attempt_id": other_attempt_id,
+                    "authority_epoch": project["epoch"],
+                    "outcome": "OUTPUT_READY",
+                    "outputs": [{"kind": "object", "ref": result_ref}],
+                },
+            }),
+        ]
+        for command, payload in forbidden:
+            with pytest.raises(DeliveryError) as denied:
+                await call(delegated, command, **payload)
+            assert denied.value.code == "PERMISSION_REQUIRED"
+
+        assert await call(front_leader, "task.get", task_id="other") == other
+        assert await call(front_leader, "subagent.status", attempt_id=other_attempt_id) == before
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=10))
