@@ -58,7 +58,8 @@ def _requires_pr(task):
 
 def _verified_integration(pr, facts, repository_id, required_checks):
     proof = facts.get("integration") or pr.get("integration")
-    if not proof or facts["actual_merged"] is not True or facts["included_in_phase"] is not True:
+    if (not proof or proof.get("write_mode") != "atomic_base"
+            or facts["actual_merged"] is not True or facts["included_in_phase"] is not True):
         return None
     checks = proof["checks"]
     relation = checks["sha_relationship"]

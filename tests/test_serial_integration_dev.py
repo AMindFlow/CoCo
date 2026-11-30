@@ -205,6 +205,7 @@ class SerialTest(TestCase):
         self.remote.protection["restrictions"]["users"] = []
         result = self.phase()["result"]
         self.assertEqual(result["integration"]["tested_sha"], self.tested)
+        self.assertEqual(result["integration"]["write_mode"], "atomic_base")
         self.assertEqual(result["merge_commit"], self.merge)
         self.assertEqual(self.store.get("p", "task", "dev")["state"], "DONE")
         self.assertEqual(self.remote.writes, [(1, self.head)])
@@ -213,6 +214,12 @@ class SerialTest(TestCase):
             "scope_id": "p", "task_id": "dev", "request_id": "refresh-integrated", "expected_revision": result["revision"],
         }, self.caller)["result"]
         self.assertEqual(refresh["integration"]["merge_commit"], self.merge)
+
+    def test_old_confirmed_outbox_receipt_without_atomic_base_cannot_be_adopted(self):
+        operation = self.phase()["result"]["operation_id"]
+        self.store.db.execute("UPDATE outbox SET data=json_remove(data,'$.write_mode') WHERE id=?", (operation,))
+        self.reject("GITHUB_TARGET_CAS_UNVERIFIED", self.phase)
+        self.assertEqual(self.remote.writes, [(1, self.head)])
 
     def test_same_repository_target_is_locked_across_projects_through_unknown(self):
         self.seed("other")
@@ -287,6 +294,7 @@ class SerialTest(TestCase):
         result = self.flow.execute("promotion.apply", {**base, "request_id": "actual"}, self.operator)["result"]
         self.assertEqual(result["verified_promotion"]["main_commit"], self.merge)
         self.assertEqual(result["verified_promotion"]["source_commit"], self.head)
+        self.assertEqual(result["verified_promotion"]["write_mode"], "atomic_base")
         self.assertEqual(self.store.get("p", "spec_activation", "rc1")["activation_commit"], self.merge)
 
 
