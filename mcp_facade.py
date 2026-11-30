@@ -22,6 +22,8 @@ async def delivery_command(command: str, payload: dict) -> dict:
     reconciliation with original_request_id after an unknown outcome.
     Native merge queue uses merge_queue.start, merge_queue.advance and
     merge_queue.reconcile. Poll job.status to find the durable queue operation.
+    Use verification.prepare and verification.observe for independent Test/Develop PRs.
+    Use verification.reconcile with the verification_id after an unknown ref push.
     Poll doctor jobs with job.status to read the configuration checklist.
     Use metrics.read with an explicit scope_id for recent local request timings.
     """

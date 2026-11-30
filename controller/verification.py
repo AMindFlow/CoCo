@@ -25,6 +25,9 @@ def validate_verification_payload(command, payload):
     fields |= {"test_task_id", "develop_task_id"} if command == "verification.prepare" else {"verification_id"}
     for field in fields:
         _required_text(payload, field)
+    if "verification_id" in fields:
+        value = payload["verification_id"]
+        require(len(value) == 64 and _sha(value), "INPUT_INVALID", "Use the prepared verification record ID")
     if command != "verification.reconcile":
         fields.add("expected_revision")
         require(type(payload.get("expected_revision")) is int and payload["expected_revision"] > 0,
@@ -262,9 +265,18 @@ class VerificationFlow:
                     raise DeliveryError("VERIFICATION_REF_CONFLICT", "Git refused the exact new verification ref",
                                         details={"operation_status": "REJECTED", "operation_id": operation})
                 if outcome != "UPDATED":
-                    raise DeliveryError("OPERATION_UNKNOWN", "Reconcile the prepared verification ref before continuing",
-                                        details={"operation_id": operation, "verification_id": verification_id})
+                    raise self._unknown(scope, record, "Reconcile the prepared verification ref before continuing")
                 return self._confirm(scope, record, caller, request, fingerprint, previous=True, dispatch=True)
+
+    def _unknown(self, scope, record, message, *, cause_code=None):
+        operation = record["operation_id"]
+        with _write_transaction(self.store):
+            self.store.db.execute("UPDATE outbox SET status='UNKNOWN' WHERE scope=? AND id=? AND status='DISPATCHED'",
+                                  (scope, operation))
+        details = {"operation_id": operation, "verification_id": record["verification_id"]}
+        if cause_code:
+            details["cause_code"] = cause_code
+        return DeliveryError("OPERATION_UNKNOWN", message, details=details)
 
     def _confirm(self, scope, record, caller, request, fingerprint, *, previous, dispatch):
         operation = record["operation_id"]
@@ -272,18 +284,15 @@ class VerificationFlow:
             raise DeliveryError("VERIFICATION_REF_CONFLICT", "The exact verification ref was rejected",
                                 details={"operation_status": "REJECTED", "operation_id": operation})
         if record["state"] == "PUSH_UNKNOWN":
-            details = {"operation_id": operation, "verification_id": record["verification_id"]}
             try:
                 head = self.adapter.branch_head(_ROLE, record["branch"])
             except delivery.DeliveryError as exc:
-                raise DeliveryError("OPERATION_UNKNOWN", "Could not read the prepared verification ref",
-                                    details={**details, "cause_code": exc.code}) from None
+                raise self._unknown(scope, record, "Could not read the prepared verification ref", cause_code=exc.code) from None
             if head != record["tested_sha"]:
-                raise DeliveryError("OPERATION_UNKNOWN", "The remote verification ref has not confirmed the pinned combination",
-                                    details=details)
+                raise self._unknown(scope, record, "The remote verification ref has not confirmed the pinned combination")
         with _write_transaction(self.store):
             project = self._project(scope)
-            require(project["epoch"] == record["basis"]["authority_epoch"], "AUTHORITY_LOST", "Verification operation belongs to another authority")
+            require(project["epoch"] == record["basis"].get("authority_epoch"), "AUTHORITY_LOST", "Verification operation belongs to another authority")
             if record["state"] == "PUSH_UNKNOWN":
                 record = self.store.put(scope, "verification_set", record["verification_id"], {**record, "state": "PUSHED",
                     "push_evidence": "git_update_and_remote_head" if dispatch else "reconciled_remote_head"}, record["revision"])
@@ -353,3 +362,18 @@ def verifies_integration(store, scope, project, task, pr, integration):
             and own.get("brief_digest") == task["brief_digest"] and own.get("attempt_id") == task["current_attempt_id"]
             and own.get("pr_number") == pr["number"] and own.get("head_sha") == integration["head_sha"]
             and evidence["ci"]["status"] == "PASS" and evidence["ci"]["tested_sha"] == evidence["tested_sha"])
+
+
+def verification_operation(store, scope, operation_id):
+    """Read the durable dispatch state and the settled prepare receipt, if any."""
+    row = store.db.execute("SELECT status,data FROM outbox WHERE scope=? AND id=? AND kind=?",
+                           (scope, operation_id, _OPERATION)).fetchone()
+    if row is None:
+        return None
+    record = json.loads(row["data"])
+    result = {"status": row["status"], "verification_id": record["verification_id"]}
+    if row["status"] == "CONFIRMED":
+        event = store.db.execute("SELECT MIN(seq) AS cursor FROM events WHERE scope=? AND kind='verification.confirmed'"
+                                 " AND json_extract(data,'$.operation_id')=?", (scope, operation_id)).fetchone()
+        result["response"] = {"accepted": True, "result": record, "events_cursor": event["cursor"]}
+    return result
