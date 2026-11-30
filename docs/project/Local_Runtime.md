@@ -74,7 +74,7 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 | `promotion.open` / `promotion.apply` | 创建晋升 PR 或执行受保护的晋升；candidate_id、当前 Candidate record revision；项目 Leader 或 operator |
 | `verification.prepare` / `verification.observe` / `verification.reconcile` | 项目 Leader 或 operator 异步构造、观察或对账独立 Test/Develop PR 的组合。参见[组合验证](#组合验证)。 |
 | `merge_queue.start` / `merge_queue.advance` / `merge_queue.reconcile` | 原生队列异步作业；start 固定 task_id 或 candidate_id 和当前记录版本，advance 使用队列 operation_id 和当前版本，reconcile 按 operation_id 读取远端事实 |
-| `session.bind/yield`、`events.read/ack` | 显式 session/project；展示与业务消费游标分开 |
+| `session.bind/status/yield`、`events.read/ack` | 绑定当前 Harness、`session_id` 和已认证调用者。带 `session_id` 的读取默认从已消费游标接续，显式 `cursor=0` 可回看 |
 | `checkpoint.create/list`、`recover.plan` | 固定对象与引用；未知旧 authority 保持只读恢复 |
 | `recover.github` | operator 的 authority scope、request_id、expected_absent=true、target_project_id、数字字符串 repository_id、target_branch；可选 pull_requests 编号与 release_tags，各至多 20 项 |
 
@@ -97,6 +97,8 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 Linux 受托 CLI 需要本机 `/proc`、child subreaper 和 pidfd 支持。Runner 在 Harness 退出、取消或超时时终止该次执行的后代，待内核确认没有剩余子进程才释放名额。缺少整树终止回执的活动 attempt 进入 `SUSPECT` 并保留名额。
 
 `budget.max_attempts` 与顶层 `max_attempts` 表达同一任务修订的尝试上限。Controller 取任务上限与已批准回退链上限的较小值，供预留、重试和回退共同使用。
+
+读 Inbox 不改变游标。`events.ack` 默认只确认展示，提交 `consumed=true` 才确认业务消费。`session.yield` 保存 `waiting_on`、`resume_trigger` 和 `next_action`。等待用户时可用 `waiting_on=["user"]`，并记录下一步。当前任务失败仍未消费时，应先处理该事件。
 
 操作摘要、错误和 Inbox 事件包含适用的 `project_id`、`task_id`、`operation_id`。Operator 或项目 Leader 可用 `metrics.read` 在显式作用域读取本次 daemon 运行的近期 IPC 耗时和结果，也可按任务或操作筛选。Runner 在记录输出前按行遮盖已知连接凭据、有名称的敏感值和 URL 鉴权信息，省略超长行并保留日志字节上限。
 

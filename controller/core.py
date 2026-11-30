@@ -1002,13 +1002,19 @@ class Controller:
 
     def session_bind(self, scope, p, caller):
         self.project(scope)
-        key = p["session_id"]
-        return self.store.put(scope, "session", key, {"session_id": key, "harness": p["harness"], "caller": caller.identity,
-            "displayed_cursor": 0, "consumed_cursor": 0, "capabilities": p["capabilities"]}, None)
+        key, harness, capabilities = p.get("session_id"), p.get("harness"), p.get("capabilities")
+        require(isinstance(key, str) and bool(key.strip()) and isinstance(harness, str) and bool(harness.strip())
+                and isinstance(capabilities, dict), "INPUT_INVALID", "Provide a session ID, harness and capability record")
+        return self.store.put(scope, "session", key, {"session_id": key, "harness": harness, "caller": caller.identity,
+            "displayed_cursor": 0, "consumed_cursor": 0, "capabilities": capabilities}, None)
+
+    def _owned_session(self, scope, session_id, caller):
+        session = self.store.get(scope, "session", session_id)
+        require(session["caller"] == caller.identity, "PERMISSION_REQUIRED", "Session belongs to another caller")
+        return session
 
     def events_ack(self, scope, p, caller):
-        session = self.store.get(scope, "session", p["session_id"])
-        require(session["caller"] == caller.identity, "PERMISSION_REQUIRED", "Session belongs to another caller")
+        session = self._owned_session(scope, p["session_id"], caller)
         self.current(session, p)
         cursor = p["cursor"]
         require(type(cursor) is int and cursor >= 0, "INPUT_INVALID", "Nonnegative cursor required")
@@ -1019,18 +1025,46 @@ class Controller:
         return self.save(scope, "session", session["session_id"], session)
 
     def session_yield(self, scope, p, caller):
-        session = self.store.get(scope, "session", p["session_id"])
+        session = self._owned_session(scope, p["session_id"], caller)
         self.current(session, p)
-        require(session["caller"] == caller.identity, "PERMISSION_REQUIRED", "Session belongs to another caller")
-        require(not any(t["state"] in {"READY", "OUTPUT_READY"} for t in self.store.find(scope, "task")), "ACTIONABLE_WORK", "Project has actionable work")
-        require(bool(p.get("resume_trigger")) and bool(p.get("waiting_on")), "DEPENDENCY_UNSATISFIED", "Explicit wait and resume trigger required")
-        pending = [a for a in self.store.find(scope, "attempt") if a["state"] in {"QUEUED", "RESERVED"}]
+        tasks = {task["task_id"]: task for task in self.store.find(scope, "task")}
+        attempts = self.store.find(scope, "attempt")
+        require(not any(t["state"] in {"READY", "OUTPUT_READY"} for t in tasks.values()), "ACTIONABLE_WORK", "Project has actionable work")
+        pending = [a for a in attempts if a["state"] in {"QUEUED", "RESERVED"}]
         for attempt in pending:
-            if attempt["state"] == "RESERVED" or self.candidates(self.task(scope, attempt["task_id"])["role"], [attempt["config_group"]])["capacity_by_group"][attempt["config_group"]]["available_for_admission"] > 0:
+            task, group = tasks[attempt["task_id"]], attempt["config_group"]
+            if attempt["state"] == "RESERVED" or self.candidates(task["role"], [group], project=self.project(scope),
+                                                                 task=task)["capacity_by_group"][group]["available_for_admission"] > 0:
                 raise DeliveryError("ACTIONABLE_WORK", "A pending ticket can still be advanced")
-        live = [a for a in self.store.find(scope, "attempt") if a["state"] in ACTIVE]
-        require(all(a["invocation"]["mode"] == "cli" or session["capabilities"].get("workers_survive_turn") is True for a in live), "CAPABILITY_UNSUPPORTED", "Live native worker survival not established")
-        session.update(waiting_on=p["waiting_on"], resume_trigger=p["resume_trigger"])
+
+        current_failures = {a["attempt_id"] for a in attempts if a["state"] == "FAILED"
+                            and tasks[a["task_id"]]["state"] == "BLOCKED"
+                            and tasks[a["task_id"]].get("current_attempt_id") == a["attempt_id"]}
+        if current_failures:
+            terminal_events = self.store.db.execute(
+                "SELECT json_extract(data,'$.operation_id') FROM events WHERE scope=? AND seq>?"
+                " AND kind IN ('subagent.confirm_exit','subagent.report_start_failure','task.submit_result')",
+                (scope, session["consumed_cursor"]),
+            )
+            require(not any(row[0] in current_failures for row in terminal_events), "ACTIONABLE_WORK",
+                    "Consume the current task failure before yielding")
+
+        waiting_on, trigger, next_action = p.get("waiting_on"), p.get("resume_trigger"), p.get("next_action")
+        require(isinstance(waiting_on, list) and bool(waiting_on) and all(isinstance(key, str) for key in waiting_on)
+                and all(isinstance(value, str) and bool(value.strip()) for value in (trigger, next_action)),
+                "DEPENDENCY_UNSATISFIED", "Record the pending work, resume trigger and next action")
+        live = [a for a in attempts if a["state"] in ACTIVE]
+        pending_ids = {key for key, task in tasks.items() if task["state"] not in {"DONE", "SUPERSEDED"}}
+        pending_ids.update(a["attempt_id"] for a in live + pending)
+        pending_ids.update(job["job_id"] for job in self.store.find(scope, "job") if job["status"] == "RUNNING")
+        require(set(waiting_on) <= pending_ids | {"user"}, "DEPENDENCY_UNSATISFIED", "Wait references must identify pending work or the user")
+
+        capabilities = session["capabilities"]
+        native_can_survive = isinstance(capabilities, dict) and capabilities.get("workers_survive_turn") is True
+        require(all(a["invocation"]["mode"] == "cli" or native_can_survive and a.get("handle")
+                    and a["state"] in {"RUNNING", "WAITING_INPUT", "CANCEL_REQUESTED"} for a in live),
+                "CAPABILITY_UNSUPPORTED", "Live native worker survival not established")
+        session.update(waiting_on=waiting_on, resume_trigger=trigger, next_action=next_action)
         return self.save(scope, "session", session["session_id"], session)
 
     def checkpoint_create(self, scope, p, caller):
@@ -1136,8 +1170,13 @@ class Controller:
         if command == "events.read":
             limit = p.get("limit", 100)
             require(type(limit) is int and 0 < limit <= 500, "INPUT_INVALID", "limit must be 1..500")
+            session = self._owned_session(scope, p["session_id"], caller) if "session_id" in p else None
+            cursor = p.get("cursor", session["consumed_cursor"] if session else 0)
+            require(type(cursor) is int and cursor >= 0, "INPUT_INVALID", "Nonnegative cursor required")
             return [dict(seq=r["seq"], kind=r["kind"], data=json.loads(r["data"])) for r in self.store.db.execute(
-                "SELECT * FROM events WHERE scope=? AND seq>? ORDER BY seq LIMIT ?", (scope, p.get("cursor", 0), limit))]
+                "SELECT * FROM events WHERE scope=? AND seq>? ORDER BY seq LIMIT ?", (scope, cursor, limit))]
+        if command == "session.status":
+            return self._owned_session(scope, p["session_id"], caller)
         if command == "checkpoint.list":
             return self.store.find(scope, "checkpoint")
         if command == "recover.plan":
