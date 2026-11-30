@@ -17,18 +17,23 @@ from controller.storage import Store, inspect_database
 from test_transport_contract import local_delivery, register_project
 
 
-def test_inspector_does_not_create_a_database_and_matching_unversioned_data_is_preserved(tmp_path):
+def test_schema_initializes_only_an_empty_database_and_preserves_an_unversioned_existing_layout(tmp_path):
     assert inspect_database(tmp_path)["status"] == "MISSING"
-    assert not (tmp_path / "state.sqlite").exists()
+    path = tmp_path / "state.sqlite"
+    assert not path.exists()
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 0
+    assert inspect_database(tmp_path)["migration"] == {"from": 0, "to": 1, "action": "INITIALIZE"}
     with closing(Store(tmp_path)) as store:
+        assert inspect_database(tmp_path)["status"] == "CURRENT"
         store.put("alpha", "project", "alpha", {"goal": "preserve this record"}, None)
         store.db.execute("PRAGMA user_version=0")
-    report = inspect_database(tmp_path)
-    assert report["migration"] == {"from": 0, "to": 1, "action": "STAMP_CURRENT_LAYOUT"}
-    assert inspect_database(tmp_path)["schema_version"] == 0
-    with closing(Store(tmp_path)) as store:
-        assert store.get("alpha", "project", "alpha")["goal"] == "preserve this record"
-    assert inspect_database(tmp_path)["status"] == "CURRENT"
+    before = path.read_bytes()
+    assert inspect_database(tmp_path)["status"] == "UNSUPPORTED_LAYOUT"
+    with pytest.raises(DeliveryError) as denied:
+        Store(tmp_path)
+    assert denied.value.code == "DATABASE_SCHEMA_UNSUPPORTED"
+    assert path.read_bytes() == before
 
 
 @pytest.mark.parametrize(("version", "expected"), [(0, "UNSUPPORTED_LAYOUT"), (99, "UNSUPPORTED_VERSION")])
