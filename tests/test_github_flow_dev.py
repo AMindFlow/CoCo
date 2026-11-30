@@ -11,7 +11,7 @@ from controller.github_flow import GitHubFlow
 from controller.storage import Store, canonical
 
 
-B, D, T, M = (character * 40 for character in "bdac")
+B, D, T, M, N = (character * 40 for character in "bdace")
 
 
 @dataclass(frozen=True)
@@ -42,6 +42,7 @@ class GitHubFixture:
         self.modes = {}
         self.verified_review = False
         self.workflow_files = {}
+        self.branch_heads = {"main": B, "phase": T, "feature/dev": D, "feature/test": T}
         self.by_commit = {
             D: [run(D, "develop")],
             T: [run(T, "test", "failure"), run(T, "integration"), run(T, "launch-macos")],
@@ -53,7 +54,7 @@ class GitHubFixture:
 
     def branch_sha(self, role, branch):
         self.observe("branch", role=role, branch=branch)
-        return {"main": B, "phase": T, "feature/dev": D, "feature/test": T}[branch]
+        return self.branch_heads[branch]
 
     def compare_diff(self, role, base_sha, head_sha):
         self.observe("compare", role=role)
@@ -188,9 +189,9 @@ class GitHubFlowTests(unittest.TestCase):
         fields = {"scope_id": "project", "request_id": request or str(self.sequence), **payload}
         return self.flow.execute(command, fields, caller or self.caller)["result"]
 
-    def open_pr(self, task, **options):
+    def open_pr(self, task, *, expected_revision=1, **options):
         return self.command("pr.open", task_id=task, title=f"Change {task}", body="Agreed task",
-                            expected_revision=1, **options)
+                            expected_revision=expected_revision, **options)
 
     def refresh(self, task, *, request=None):
         pr = self.store.get("project", "github_pr", task)
@@ -261,6 +262,39 @@ class GitHubFlowTests(unittest.TestCase):
         self.reject("CI_CHECKS_NOT_PASSED", self.review, "dev")
         self.assertEqual(len([name for name, fields in self.github.calls if name == "pull"]), 1)
 
+    def test_open_pr_uses_the_bound_nondefault_feature_branch(self):
+        task = self.store.get("project", "task", "dev")
+        head = "feature/delivery/repair-42"
+        self.github.branch_heads.pop("feature/dev")
+        self.github.branch_heads[head] = D
+        bound = self.store.put("project", "task", "dev", {
+            **task, "branch": "feature/stale-plan-branch", "worktree_branch": f"refs/heads/{head}",
+        }, task["revision"])
+        pr = self.open_pr("dev", expected_revision=bound["revision"])
+        self.assertEqual(pr["head_ref"], head)
+        self.assertEqual(self.github.pulls[pr["number"]]["head_ref"], head)
+        self.assertEqual(self.refresh("dev")["head_sha"], D)
+
+    def test_merged_new_head_cannot_adopt_old_local_output(self):
+        self.github.verified_review = True
+        self.open_pr("dev")
+        self.assertTrue(self.refresh("dev")["output_matches_head"])
+        self.github.pulls[1]["head_sha"] = N
+        self.github.by_commit[N] = [run(N, "develop")]
+        self.assertFalse(self.refresh("dev")["output_matches_head"])
+        self.review("dev")
+        self.github.pulls[1].update(merged=True, merge_commit_sha=M, state="closed")
+        refreshed = self.refresh("dev")
+        self.assertEqual(refreshed["head_sha"], N)
+        self.assertTrue(refreshed["included_in_phase"])
+        self.assertEqual(refreshed["ci"]["status"], "PASS")
+        self.assertEqual(refreshed["review"]["status"], "PASS")
+        self.assertFalse(refreshed["output_matches_head"])
+        task = self.store.get("project", "task", "dev")
+        self.assertEqual(task["state"], "OUTPUT_READY")
+        self.assertEqual(task["verified_git_commits"], [D])
+        self.assertNotIn("verified_output_ref", task)
+
     def ready_for_candidate(self):
         self.github.verified_review = True
         self.github.by_commit[T][0] = run(T, "test")
@@ -307,6 +341,14 @@ class GitHubFlowTests(unittest.TestCase):
                                           self.caller)["valid"])
         self.reject("INPUT_INVALID", self.command, "candidate.freeze", report_id="report", expected_revision=1,
                     integrated=True, passed=True)
+        current = self.store.get("project", "github_pr", "dev")
+        stale = self.store.put("project", "github_pr", "dev", {
+            **current, "head_sha": N, "output_matches_head": False,
+            "ci": {**current["ci"], "target_sha": N}, "review": {**current["review"], "head_sha": N},
+        }, current["revision"])
+        self.reject("CANDIDATE_PRS_INCOMPLETE", self.command, "candidate.freeze", report_id="report",
+                    expected_revision=1)
+        self.store.put("project", "github_pr", "dev", current, stale["revision"])
         candidate = self.command("candidate.freeze", report_id="report", expected_revision=1, request="candidate")
         self.assertEqual(candidate, self.command("candidate.freeze", report_id="report", expected_revision=1,
                                                  request="candidate"))
