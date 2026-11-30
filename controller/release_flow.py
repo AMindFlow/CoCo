@@ -150,7 +150,8 @@ class ReleaseFlow:
         decision = self._find(scope, "approval", control["acceptance_ref"]) if control else None
         operations = []
         for row in self.store.db.execute(
-            "SELECT id,status,data FROM outbox WHERE scope=? AND kind LIKE 'release.%' ORDER BY rowid", (scope,),
+            "SELECT id,status,data FROM outbox WHERE scope=?"
+            " AND kind IN ('release.tag','release.draft','release.asset','release.publish') ORDER BY rowid", (scope,),
         ):
             operation = json.loads(row["data"])
             if operation.get("candidate_id") == candidate_id:
