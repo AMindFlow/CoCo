@@ -97,7 +97,7 @@ def test_serial_unknown_retains_shared_target_until_read_only_reconciliation(mon
             remote.pulls[1]["merge_commit_sha"] = fixture.head
             invalid = await wait(home, await integrate(home, "wrong-combination"))
             assert invalid["status"] == "FAILED"
-            assert invalid["error"]["code"] == "INTEGRATION_COMBINATION_UNVERIFIED"
+            assert invalid["error"]["code"] == "INTEGRATION_PR_GATE_BLOCKED"
             remote.pulls[1] = nominal
             remote.required["checks"][0]["app_id"] = 28
             untrusted = await wait(home, await integrate(home, "wrong-check-source"))
