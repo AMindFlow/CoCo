@@ -7,7 +7,7 @@ import pytest
 
 from controller.errors import DeliveryError
 from controller.git_inputs import snapshot_git_specs
-from controller.workspaces import prepare_workspace, validate_workspace
+from controller.workspaces import prepare_workspace, registered_checkout_digest, validate_workspace
 from test_controller_contract import ControllerFixture, task
 from test_workspaces_dev import git
 
@@ -88,7 +88,8 @@ def snapshot_job(app):
     commit = git(checkout, "rev-parse", "HEAD")
     snapshot = snapshot_git_specs(str(checkout), project["spec_profile"], {}, commit, [], {})
     app.controller.store.put(PROJECT, "job", "resolved-spec",
-        {"job_id": "resolved-spec", "command": "specs.snapshot", "status": "SUCCEEDED", "result": snapshot}, None)
+        {"job_id": "resolved-spec", "command": "specs.snapshot", "status": "SUCCEEDED", "result": snapshot,
+         "spec_workspace_binding": registered_checkout_digest(project)}, None)
     return snapshot
 
 

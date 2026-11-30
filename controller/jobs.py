@@ -9,6 +9,7 @@ from .observability import correlation, public_error
 from .planned_handoff import assert_authority
 from .release_flow import release_operation_receipt
 from .storage import canonical, digest
+from .workspaces import registered_checkout_digest
 from .verification import verification_operation
 
 
@@ -77,7 +78,7 @@ class Jobs:
                     job["status"] = "UNKNOWN"
                     self.core.store.put(scope, "job", job["job_id"], job, job["revision"])
 
-    def submit(self, command, payload, caller, work):
+    def submit(self, command, payload, caller, work, *, spec_workspace_binding=None):
         scope, request_id = payload["scope_id"], payload["request_id"]
         fingerprint = digest({"command": command, "payload": payload})
         store = self.core.store
@@ -89,7 +90,11 @@ class Jobs:
                 store.db.execute("COMMIT")
                 return json.loads(old["response"])
             if scope != "authority" and command != "handoff.export":
-                assert_authority(self.core.project(scope))
+                project = self.core.project(scope)
+                assert_authority(project)
+                if spec_workspace_binding is not None:
+                    require(spec_workspace_binding == registered_checkout_digest(project), "EVIDENCE_STALE",
+                            "The project checkout changed before snapshot preparation")
             if command == "recover.github":
                 from .recovery import require_unused_namespace
                 require_unused_namespace(store, payload["target_project_id"])
@@ -100,6 +105,8 @@ class Jobs:
                 record["task_id"] = operation.get("task_id")
             fields = correlation(scope, payload, record=record, store=store)
             job = {"job_id": job_id, "command": command, "status": "RUNNING", **fields}
+            if spec_workspace_binding is not None:
+                job["spec_workspace_binding"] = spec_workspace_binding
             if command in _QUEUE_WRITES or command == _VERIFICATION_WRITE:
                 job.update(caller_identity=caller.identity, request_id=request_id)
             if command in {"verification.observe", _VERIFICATION_RECONCILE}:

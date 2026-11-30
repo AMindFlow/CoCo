@@ -15,6 +15,7 @@ from .resources import resource_selection
 from .storage import Store, canonical, digest
 from .specs import ACTIVATION_OBSERVATION, validate_profile, validate_oracle
 from .schemas import DEFAULT_CLI_WALL_SECONDS, RESULT, execution_wall_limit, task_attempt_limit, validate_task
+from .workspaces import registered_checkout_digest
 from . import changes
 from .planned_handoff import assert_authority, authority_identity
 
@@ -281,7 +282,8 @@ class Controller:
             "project_id": scope, "name": p["name"], "repository_id": p["repository_id"],
             "target_branch": p["target_branch"], "workspace": str(workspace), "policy": policy, "spec_profile": profile, "spec_profile_explicit": "spec_profile" in p,
             "state": "DRAFT", "control_status": "RUNNING", "epoch": 1,
-            "baseline_revision": 0, "plan_revision": 0, "control_revision": 0, **permission}, None)
+            "baseline_revision": 0, "plan_revision": 0, "control_revision": 0, "workspace_binding_revision": 0,
+            **permission}, None)
 
     def project_attach(self, scope, p, caller):
         project = self.project(scope)
@@ -290,6 +292,7 @@ class Controller:
         path = Path(p["workspace"]).resolve(strict=True)
         require(path.is_dir(), "INPUT_INVALID", "workspace must be a directory")
         project["workspace"] = str(path)
+        project["workspace_binding_revision"] = project.get("workspace_binding_revision", 0) + 1
         return self.save(scope, "project", scope, project)
 
     def baseline_confirm(self, scope, p, caller):
@@ -330,6 +333,8 @@ class Controller:
             require(official.get("observation_source") == ACTIVATION_OBSERVATION
                     and official["activation_ref"] == project["spec_profile"]["activation_ref"],
                     "EVIDENCE_STALE", "Resolve a specification snapshot with recorded activation branch evidence")
+            require(job.get("spec_workspace_binding") == registered_checkout_digest(project),
+                    "EVIDENCE_STALE", "Resolve a specification snapshot from the currently registered checkout")
             snapshots[snapshot["digest"]] = self.store.object_put(scope, canonical(snapshot))
         return snapshots
 

@@ -246,10 +246,13 @@ class Daemon:
                 from .git_inputs import validate_git_specs, snapshot_git_specs
                 if command == "specs.validate":
                     work = lambda: validate_git_specs(project["workspace"], project["spec_profile"], payload["dimensions"], payload["commit"])
+                    result = self.jobs.submit(command, payload, caller, work)
                 else:
+                    from .workspaces import registered_checkout_digest
                     decisions = {d["decision_id"]: d for d in self.core.store.find(scope, "decision")}
                     work = lambda: snapshot_git_specs(project["workspace"], project["spec_profile"], payload["dimensions"], payload["official_commit"], payload["changes"], decisions)
-                result = self.jobs.submit(command, payload, caller, work)
+                    result = self.jobs.submit(command, payload, caller, work,
+                                              spec_workspace_binding=registered_checkout_digest(project))
             elif command == "subagent.start":
                 result = await self.start(payload, caller)
             else:
