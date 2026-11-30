@@ -6,6 +6,7 @@ import uuid
 from .errors import require
 from .observability import correlation, public_error
 from .planned_handoff import assert_authority
+from .release_flow import release_operation_receipt
 from .storage import canonical, digest
 
 
@@ -25,7 +26,16 @@ class Jobs:
         self.running = set()
         # In-process jobs cannot be presumed finished after an authority restart.
         for scope, job in self.core.store.all("job"):
-            if job["status"] == "RUNNING":
+            if job["command"] == "release.advance" and job["status"] in {"RUNNING", "UNKNOWN"}:
+                store = self.core.store
+                with store.db:
+                    store.db.execute("BEGIN IMMEDIATE")
+                    original_operation_id = job.get("remote_operation_id")
+                    error = job.get("error", {"code": "JOB_INTERRUPTED", "message": "Check the release operation"})
+                    status, value = self._release_write_outcome(scope, job, "UNKNOWN", {"error": error})
+                    if status != job["status"] or original_operation_id != job.get("remote_operation_id"):
+                        self.finish(scope, job, status, value)
+            elif job["status"] == "RUNNING":
                 if job["command"] in _OBSERVATION_COMMANDS | _QUEUE_WRITES:
                     self.core.store.db.execute("BEGIN IMMEDIATE")
                     try:
@@ -141,6 +151,43 @@ class Jobs:
                 status, value = self._queue_write_outcome(scope, original, "UNKNOWN", {"error": original["error"]})
                 self.finish(scope, original, status, value)
 
+    def _release_write_outcome(self, scope, job, status, value):
+        store = self.core.store
+        # The authenticated outer request binds the independently durable release intent.
+        # Join through commands so jobs recorded before this pairing work as well.
+        row = store.db.execute(
+            "SELECT o.data,c.request_id,i.digest,i.response FROM outbox o"
+            " JOIN commands c ON json_extract(c.response,'$.job_id')=o.id"
+            " LEFT JOIN commands i ON i.caller=c.caller AND i.request_id='github-flow:'||c.request_id"
+            " WHERE o.scope=? AND o.id=? AND o.kind='release.advance'",
+            (scope, job["job_id"]),
+        ).fetchone()
+        if row is None:
+            return status, value
+        payload = json.loads(row["data"])
+        payload["request_id"] = "github-flow:" + row["request_id"]
+        if row["digest"] != digest({"command": "release.advance", "payload": payload}):
+            # A release write cannot dispatch before committing this inner request.
+            return ("FAILED" if status == "UNKNOWN" else status), value
+        inner = json.loads(row["response"])
+        result = inner.get("result", {})
+        operation_id = inner.get("release_pending") or result.get("operation_id")
+        if operation_id:
+            job["remote_operation_id"] = operation_id
+            receipt = release_operation_receipt(store, scope, operation_id, payload["candidate_id"])
+            if status == "UNKNOWN" and receipt:
+                return "SUCCEEDED", {"result": receipt}
+        elif status == "UNKNOWN" and inner.get("accepted") is True and result["candidate_id"] == payload["candidate_id"]:
+            return "SUCCEEDED", {"result": inner}
+        return status, value
+
+    def _close_observed_release_writes(self, scope, operation_id):
+        for original in self.core.store.find(scope, "job"):
+            if original["command"] == "release.advance" and original["status"] == "UNKNOWN":
+                status, value = self._release_write_outcome(scope, original, "UNKNOWN", {"error": original.get("error", {})})
+                if status == "SUCCEEDED" and original.get("remote_operation_id") == operation_id:
+                    self.finish(scope, original, status, value)
+
     async def perform(self, scope, job_id, work):
         error = None
         try:
@@ -176,6 +223,10 @@ class Jobs:
                 status, value = self._queue_write_outcome(scope, job, status, value)
             elif job["command"] == _QUEUE_RECONCILE and status == "SUCCEEDED":
                 self._close_observed_queue_writes(scope, job)
+            elif job["command"] == "release.advance":
+                status, value = self._release_write_outcome(scope, job, status, value)
+                if status == "SUCCEEDED" and job.get("remote_operation_id"):
+                    self._close_observed_release_writes(scope, job["remote_operation_id"])
             self.finish(scope, job, status, value)
             store.db.execute("COMMIT")
         except BaseException:
