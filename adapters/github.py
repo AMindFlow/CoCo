@@ -21,6 +21,10 @@ ROLE_PERMISSIONS = {
 GITHUB_API_VERSION = "2026-03-10"
 
 
+def role_app_permissions(role):
+    return {"actions": "read", "checks": "read", **ROLE_PERMISSIONS[role]}
+
+
 def app_manifests(*, names, homepage, redirect_url, organization=None):
     """Generate private role App registration payloads for the authorized owner."""
     action = ("https://github.com/settings/apps/new" if not organization else
@@ -31,11 +35,11 @@ def app_manifests(*, names, homepage, redirect_url, organization=None):
             "manifest": {
                 "name": names[role], "url": homepage, "redirect_url": redirect_url,
                 "hook_attributes": {"active": False}, "public": False,
-                "default_permissions": {"actions": "read", "checks": "read", **permissions},
+                "default_permissions": role_app_permissions(role),
                 "default_events": [],
             },
         }
-        for role, permissions in ROLE_PERMISSIONS.items()
+        for role in ROLE_PERMISSIONS
     }
 
 

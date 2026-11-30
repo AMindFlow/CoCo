@@ -1,0 +1,175 @@
+"""Read the local configuration and optionally verify scoped GitHub access."""
+
+from collections import Counter
+from contextlib import closing
+import platform
+import sqlite3
+
+from adapters.github import GitHubAdapter, ROLE_PERMISSIONS, role_app_permissions
+from adapters.github_auth import InstallationTokenProvider
+
+from .delivery import DeliveryError as GitHubError
+from .resources import READER_VERSIONS, ResourceManager
+from .storage import Store
+
+
+def runtime_info():
+    return {"python": platform.python_version(), "sqlite": sqlite3.sqlite_version, "database_schema": 1,
+            "platform": platform.system(), "permission_mode": "identity", "resource_readers": list(READER_VERSIONS)}
+
+
+def _check(check_id, status, *, actor, reason, action, verify, **evidence):
+    return {"check_id": check_id, "status": status, "actor": actor, "reason": reason,
+            "action": action, "verify": verify, **evidence}
+
+
+def _resource_checks(resources, observed):
+    repair = {"actor": "local_operator", "action": "Repair the private resource configuration.",
+              "verify": "Run resources.inspect_schema and check that the active configuration revision changes."}
+    if resources is None:
+        yield _check("resources.configuration", "MISSING", reason="No resource source was configured.", **repair)
+        return
+    loaded = resources.reload()
+    snapshot = loaded["snapshot"]
+    if diagnostic := loaded["diagnostic"]:
+        yield _check("resources.configuration", "DEGRADED" if snapshot else "BLOCKED", reason=diagnostic["code"],
+                     pointer=diagnostic.get("pointer"), last_valid_revision=loaded["configuration_revision"], **repair)
+    if snapshot is None:
+        return
+    if not diagnostic:
+        yield {"check_id": "resources.configuration", "status": "VERIFIED",
+               "configuration_revision": snapshot["configuration_revision"], "schema": snapshot["source_schema"]}
+
+    pools = [(group, role) for group, settings in snapshot["groups"].items()
+             for role in settings["pool"]]
+    if not pools:
+        yield _check("resources.pools", "MISSING", actor="local_operator", reason="No role pools are configured.",
+                     action="Configure the roles to be dispatched in a resource group.",
+                     verify="Run resources.diagnose for each configured group and role.")
+    for group, role in pools:
+        report = resources.diagnose(role, [group], snapshot_status=loaded)
+        facts = {"config_group": group, "role": role, "candidate_count": len(report["candidates"]),
+                 "exclusion_counts": dict(Counter(entry["basis"] for entry in report["excluded_candidates"]))}
+        if report["candidates"]:
+            yield {"check_id": "resources.pool", "status": "EXPECTED_AVAILABLE", **facts}
+        else:
+            yield _check("resources.pool", "BLOCKED", actor="local_operator", reason="No expected-available candidate.",
+                         action="Check the disabled, missing observation, or recent failure states for this role.",
+                         verify="Run resources.diagnose and confirm the role has a usable candidate.", **facts)
+
+    for harness in sorted({option["entry"]["harness"] for option in snapshot["options"].values() if option["enabled"]}):
+        if harness in observed:
+            record = observed[harness]
+            yield {"check_id": "harness.binding", "status": "OBSERVED", "harness": harness, "family": record["family"],
+                   "version": record["version"], "observed_at": record["observed_at"]}
+        else:
+            yield _check("harness.binding", "UNVERIFIED", actor="harness_operator", reason="No local Harness identity observation.",
+                         action="Inspect the actual host or CLI and record its observed name, family and version.",
+                         verify="Run harness.observe and check doctor for that observed Harness.", harness=harness)
+
+
+def _github_checks(config, project, verify_remote):
+    repo = project["repository_id"] if project else ""
+    repository_id = int(repo) if repo.isascii() and repo.isdecimal() and len(repo) <= 20 else 0
+    repository_id = repository_id or None
+    scope_check = {"actor": "repository_admin", "action": "Bind the project to its numeric GitHub repository ID.",
+                   "verify": "Run doctor with verify_github after the repository and role Apps are configured."}
+    if project and repository_id is None:
+        yield _check("github.repository", "MISSING", reason="Project has no numeric GitHub repository ID.", **scope_check)
+
+    app_setup = {"actor": "repository_admin", "action": "Register and install the distinct role Apps, then configure the private role App file.",
+                 "verify": "Run setup.github_apps for the role manifest and doctor with verify_github on the project."}
+    provider = None
+    if not config.is_file():
+        yield _check("github.apps", "MISSING", reason="Private role App configuration is absent.",
+                     roles=list(ROLE_PERMISSIONS), **app_setup)
+    else:
+        try:
+            provider = InstallationTokenProvider(config)
+        except GitHubError as error:
+            yield _check("github.apps", "BLOCKED", reason=error.code, **app_setup)
+
+    authenticated = None
+    if provider:
+        configured = provider.configuration_summary(repository_id)
+        for role in ROLE_PERMISSIONS:
+            required = role_app_permissions(role)
+            app = configured.get(role)
+            permissions = app["permissions"] if app else {}
+            insufficient = {name: level for name, level in required.items()
+                            if permissions.get(name) not in (level, "write")}
+            if not app or insufficient or app["repository_bound"] is False:
+                reason = ("Role App is absent." if not app else "Role App is outside the repository scope."
+                          if app["repository_bound"] is False else "Role App lacks permissions from its manifest.")
+                yield _check("github.app", "MISSING", reason=reason, role=role, required_permissions=required,
+                             insufficient_permissions=insufficient, **app_setup)
+            elif verify_remote and repository_id is not None:
+                try:
+                    identities = provider.identities(repository_id, permissions_by_role={role: required})
+                    adapter = GitHubAdapter.for_repository_id(repository_id, role=role, identities=identities,
+                                                              token_provider=provider)
+                except GitHubError as error:
+                    yield _check("github.app", "BLOCKED", reason=error.code, role=role, **app_setup)
+                else:
+                    authenticated = authenticated or (adapter, role)
+                    yield {"check_id": "github.app", "status": "VERIFIED", "role": role, "repository_id": repository_id}
+            else:
+                yield _check("github.app", "CONFIGURED", reason="Role configuration was checked locally.", role=role,
+                             authentication="UNVERIFIED", actor="repository_admin",
+                             action="Verify the existing installation and its repository access.",
+                             verify="Run doctor with verify_github on the bound project.")
+
+    if not project:
+        return
+    if authenticated:
+        adapter, role = authenticated
+        try:
+            head = adapter.branch_head(role, project["target_branch"].removeprefix("refs/heads/"))
+        except GitHubError as error:
+            yield _check("github.target_branch", "BLOCKED", reason=error.code, **scope_check)
+        else:
+            if head:
+                yield {"check_id": "github.target_branch", "status": "VERIFIED", "head_sha": head}
+            else:
+                yield _check("github.target_branch", "MISSING", reason="The project target branch was not found.",
+                             actor="repository_admin", action="Provision the intended protected target branch.",
+                             verify="Run doctor with verify_github and confirm the target branch head.")
+    elif repository_id is not None:
+        yield _check("github.target_branch", "UNVERIFIED", reason="There is no authenticated target branch read.",
+                     actor="repository_admin", action="Configure a role App with access to the bound repository.",
+                     verify="Run doctor with verify_github and confirm the target branch head.")
+
+    policy = project["policy"].get("github")
+    policy = policy if isinstance(policy, dict) else {}
+    checks = policy.get("pre_review_checks")
+    checks = checks if isinstance(checks, dict) else {}
+    missing = [key for key in ("review_actor", "review_policy_revision") if not policy.get(key)]
+    missing.extend("pre_review_checks." + role for role in ("test", "develop")
+                   if not isinstance(checks.get(role), list) or not checks[role])
+    if missing:
+        yield _check("github.pr_policy", "MISSING", actor="repository_admin", reason="Required check or Review policy is incomplete.",
+                     action="Set the required check names, trusted review actor, and review policy revision.",
+                     verify="Observe the required checks and a trusted completed Review on a disposable PR head.",
+                     missing=missing)
+    else:
+        yield {"check_id": "github.pr_policy", "status": "CONFIGURED"}
+    yield _check("github.remote_gates", "UNVERIFIED", actor="repository_admin",
+                 reason="A reachable repository or branch establishes access only.",
+                 action="Configure protection, required CI, independent Review and the approved integration strategy.",
+                 verify="Verify branch protection in GitHub and exercise the project gates on the exact test PR head.")
+
+
+def run_doctor(home, scope, resource_source, last_valid, *, verify_github):
+    from .core import Controller
+    resources = None
+    with closing(Store(home)) as store:
+        project = store.get(scope, "project", scope) if scope != "authority" else None
+        observed = {item["harness"]: item for item in store.find("authority", "harness")}
+        if resource_source is not None:
+            resources = ResourceManager(resource_source)
+            if last_valid["snapshot"] is not None:
+                resources.restore(last_valid["snapshot"], last_valid["last_successful_load_at"])
+            Controller.restore_resource_observations(store, resources)
+    checks = [*_resource_checks(resources, observed),
+              *_github_checks(home / "github-apps.json", project, verify_github)]
+    return {"scope_id": scope, "runtime": runtime_info(), "checks": checks}

@@ -66,7 +66,26 @@ class Daemon:
             request = json.loads(line)
             caller = self.caller(request["token"])
             command, payload = request["command"], request["payload"]
-            if command == "workspace.prepare":
+            if command == "doctor":
+                from .doctor import run_doctor
+                require(isinstance(payload, dict) and not payload.keys() - {"scope_id", "request_id", "verify_github"},
+                        "INPUT_INVALID", "Unexpected doctor input")
+                scope = payload.get("scope_id")
+                require(isinstance(scope, str) and bool(scope.strip()), "INPUT_INVALID", "Explicit scope_id is required")
+                self.core.authorize(caller, scope, command)
+                if scope != "authority":
+                    assert_authority(self.core.project(scope))
+                verify = payload.get("verify_github", False)
+                require(type(verify) is bool and (scope != "authority" or not verify), "INPUT_INVALID",
+                        "GitHub verification requires a project scope and a boolean flag")
+                payload = {"request_id": str(uuid.uuid4()), **payload}
+                require(isinstance(payload["request_id"], str) and bool(payload["request_id"].strip()),
+                        "INPUT_INVALID", "request_id is required")
+                resource_source = self.core.resources.source if self.core.resources is not None else None
+                last_valid = self.core.resource_status
+                result = self.jobs.submit(command, payload, caller,
+                    lambda: run_doctor(self.home, scope, resource_source, last_valid, verify_github=verify))
+            elif command == "workspace.prepare":
                 self.core.authorize(caller, payload["scope_id"], command)
                 assert_authority(self.core.project(payload["scope_id"]))
                 from .workspaces import prepare_workspace

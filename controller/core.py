@@ -1039,12 +1039,7 @@ class Controller:
         if command == "recover.plan":
             from .recovery import plan_recovery
             return plan_recovery(self.store, scope)
-        if command == "doctor":
-            import platform
-            import sqlite3
-            return {"python": platform.python_version(), "sqlite": sqlite3.sqlite_version, "database_schema": 1,
-                    "permission_mode": "identity", "platform": platform.system(), "resource_readers": ["legacy-v0", 1],
-                    "github_role_apps": "CONFIG_PRESENT" if (self.store.root / "github-apps.json").is_file() else "NOT_CONFIGURED",
-                    "github_review": "UNVERIFIED",
-                    "boundary": "Single local authority; no cross-device fencing or same-user sandbox"}
+        if command == "daemon.health":
+            from .doctor import runtime_info
+            return runtime_info()
         raise DeliveryError("COMMAND_UNSUPPORTED", f"Unknown command {command}")

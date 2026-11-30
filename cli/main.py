@@ -35,7 +35,7 @@ def main():
         if command == "daemon.start":
             args.home.mkdir(parents=True, exist_ok=True, mode=0o700)
             try:
-                result = asyncio.run(request("doctor", {"scope_id": "authority"}, home=args.home))
+                result = asyncio.run(request("daemon.health", {"scope_id": "authority"}, home=args.home))
             except (FileNotFoundError, ConnectionRefusedError):
                 argv = [sys.executable, "-m", "controller.daemon", "--home", str(args.home)]
                 if args.resources:
@@ -46,7 +46,7 @@ def main():
                     if process.poll() is not None:
                         raise DeliveryError("DAEMON_START_FAILED", "See daemon.log")
                     try:
-                        result = asyncio.run(request("doctor", {"scope_id": "authority"}, home=args.home))
+                        result = asyncio.run(request("daemon.health", {"scope_id": "authority"}, home=args.home))
                         break
                     except (FileNotFoundError, ConnectionRefusedError):
                         time.sleep(0.05)
@@ -55,6 +55,10 @@ def main():
         else:
             raw = Path(args.payload[1:]).read_text() if args.payload.startswith("@") else args.payload
             payload = json.loads(raw)
+            if command == "doctor" and isinstance(payload, dict):
+                payload.setdefault("scope_id", "authority")
+                if args.request_id:
+                    payload.setdefault("request_id", args.request_id)
             if command.startswith("resources."):
                 payload.setdefault("scope_id", "authority")
                 if args.source:

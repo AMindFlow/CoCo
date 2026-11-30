@@ -9,6 +9,7 @@ from .storage import canonical, digest
 
 
 BRANCH_COMMANDS = {"branch.push", "branch.push.reconcile"}
+_OBSERVATION_COMMANDS = {"branch.push.reconcile", "doctor"}
 
 
 class Jobs:
@@ -18,13 +19,12 @@ class Jobs:
         # In-process jobs cannot be presumed finished after an authority restart.
         for scope, job in self.core.store.all("job"):
             if job["status"] == "RUNNING":
-                if job["command"] == "branch.push.reconcile":
-                    # An interrupted observation leaves the original push as the
-                    # only outstanding external write.
+                if job["command"] in _OBSERVATION_COMMANDS:
+                    # An interrupted observation does not add a pending external write.
                     self.core.store.db.execute("BEGIN IMMEDIATE")
                     try:
                         self.finish(scope, job, "FAILED", {"error": {"code": "OBSERVATION_INTERRUPTED",
-                            "message": "Run a new explicit reconciliation request"}})
+                            "message": "Submit a new observation request"}})
                         self.core.store.db.execute("COMMIT")
                     except BaseException:
                         self.core.store.db.execute("ROLLBACK")
@@ -94,7 +94,7 @@ class Jobs:
         store.db.execute("BEGIN IMMEDIATE")
         try:
             job = store.get(scope, "job", job_id)
-            if error is not None and (job["command"] == "branch.push.reconcile"
+            if error is not None and (job["command"] in _OBSERVATION_COMMANDS
                     or job["command"] == "branch.push" and error.get("operation_status") == "REJECTED"):
                 status = "FAILED"
             if job["command"] == "branch.push.reconcile":
