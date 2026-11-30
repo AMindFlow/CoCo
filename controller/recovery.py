@@ -15,6 +15,7 @@ from urllib.parse import urlsplit, urlunsplit
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from .context import RULES_SNAPSHOT_KIND, rules_snapshot_binding, rules_snapshot_metadata
 from .errors import DeliveryError
 from .storage import canonical, digest
 
@@ -36,7 +37,7 @@ _REMOTE_OPERATION_KINDS = {
 _OBJECT_KINDS = frozenset({
     "artifact", "baseline", "candidate_manifest", "code", "context_summary", "contract",
     "document", "evidence", "input_manifest", "oracle", "patch", "release_manifest",
-    "report", "requirements", "spec", "output_manifest", "git_output_receipt",
+    "report", "requirements", "spec", "output_manifest", "git_output_receipt", RULES_SNAPSHOT_KIND,
 })
 _OBJECT_FIELDS = {
     "baseline_ref": "baseline", "completion_review_ref": "evidence",
@@ -46,6 +47,7 @@ _OBJECT_FIELDS = {
     "git_output_receipt_ref": "git_output_receipt",
     "previous_task_ref": "evidence", "evidence_ref": "evidence", "report_ref": "report",
     "authored_report_ref": "report", "release_report_ref": "report",
+    "rules_snapshot_ref": RULES_SNAPSHOT_KIND,
     "candidate_report_ref": "report", "download_evidence_ref": "evidence",
     "verification_evidence_ref": "evidence", "integration_checkout_ref": "evidence",
     "smoke_evidence_ref": "evidence", "smoke_observation_ref": "evidence", "workflow_smoke_ref": "evidence",
@@ -295,13 +297,21 @@ def _record_object_refs(value):
             yield from _record_object_refs(child)
 
 
-def _portable_object(project_ids, data):
+def _portable_object(project_ids, data, kind):
     if _SECRET_TEXT.search(data):
         return False
     try:
         content = json.loads(data)
     except (UnicodeError, ValueError, RecursionError):
-        return True
+        return kind != RULES_SNAPSHOT_KIND
+    if kind == RULES_SNAPSHOT_KIND:
+        try:
+            metadata = rules_snapshot_metadata(content)
+            return (metadata is not None and _portable(metadata, project_ids) == metadata
+                    and not any(_SECRET_TEXT.search(rule["content"].encode())
+                                for rule in content["role_rules"] + content["applicable_instructions"]))
+        except UnicodeError:
+            return False
     # Content-addressed objects cannot be rewritten with their original hash.
     return _portable(content, project_ids) == content
 
@@ -409,7 +419,7 @@ def _export_snapshot(store, project_id):
             cleaned["requires_reconfirmation"] = True
         portable_rows.append({**row, "kind": kind, "data": cleaned})
         for ref, ref_kind in (*_record_object_refs(cleaned), *_delivery_objects(kind, cleaned)):
-            if ref not in refs or ref_kind in {"output_manifest", "git_output_receipt"}:
+            if ref not in refs or ref_kind in {"output_manifest", "git_output_receipt", RULES_SNAPSHOT_KIND}:
                 refs[ref] = ref_kind
     pending = deque(refs)
     while pending:
@@ -420,7 +430,7 @@ def _export_snapshot(store, project_id):
         except DeliveryError as exc:
             missing.append({"ref": ref, "kind": ref_kind, "reason": exc.code})
             continue
-        if not _portable_object(project_ids, raw):
+        if not _portable_object(project_ids, raw, ref_kind):
             missing.append({"ref": ref, "kind": ref_kind, "reason": "NONPORTABLE_OBJECT"})
             continue
         objects[ref] = {"kind": ref_kind, "data": b64encode(raw).decode("ascii")}
@@ -566,7 +576,7 @@ def _validated_content(payload):
             raw = b64decode(item["data"], validate=True)
         except (ValueError, Base64Error):
             _fail("RECOVERY_BUNDLE_CORRUPT", "Handoff object cannot be decoded", ref=ref)
-        if sha256(raw).hexdigest() != ref or not _portable_object(project_ids, raw):
+        if sha256(raw).hexdigest() != ref or not _portable_object(project_ids, raw, item["kind"]):
             _fail("RECOVERY_BUNDLE_CORRUPT", "Handoff object failed verification", ref=ref)
         objects[ref] = raw
     return records, objects, history, project_ids
@@ -691,6 +701,18 @@ def _checkpoint_type(checkpoint):
     return value.lower().replace("-", "_") if isinstance(value, str) else ""
 
 
+def _rules_ready(task, latest, get_object):
+    reference = task.get("rules_snapshot_ref")
+    if not _sha(reference) or latest.get("rules_snapshot_ref", reference) != reference:
+        return False
+    try:
+        snapshot = json.loads(get_object(reference))
+        return (rules_snapshot_metadata(snapshot) is not None
+                and all(snapshot[key] == value for key, value in rules_snapshot_binding(task).items()))
+    except (ValueError, UnicodeError, RecursionError):
+        return False
+
+
 def _task_plan(snapshot, current, available, get_object):
     frontier = _frontier(snapshot.get("task_frontier")) if snapshot else {}
     keep = set()
@@ -722,6 +744,11 @@ def _task_plan(snapshot, current, available, get_object):
         if not _outputs_ready(task, available, get_object):
             reasons[task_id] = "TASK_OUTPUTS_UNAVAILABLE"
             continue
+        if not _rules_ready(task, latest, get_object):
+            reasons[task_id] = "TASK_RULES_UNAVAILABLE"
+            missing.append({"checkpoint_id": snapshot["checkpoint_id"], "task_id": task_id,
+                            "ref": task.get("rules_snapshot_ref"), "reason": "TASK_RULES_UNAVAILABLE"})
+            continue
         awaiting[task_id] = set(task.get("dependencies", []))
     while ready := {task_id for task_id, dependencies in awaiting.items() if dependencies <= keep}:
         keep.update(ready)
@@ -749,9 +776,13 @@ def _checkpoint_missing(checkpoint, checkpoints, available, visiting, cache):
     for ref in baselines:
         if not available(_reference(ref)):
             missing.append({"checkpoint_id": key, "ref": _reference(ref), "reason": "BASELINE_UNAVAILABLE"})
+    task_rules = {task["rules_snapshot_ref"] for task in _frontier(checkpoint.get("task_frontier")).values()
+                  if _sha(task.get("rules_snapshot_ref"))}
     for field in _CHECKPOINT_REFS:
         for item in checkpoint.get(field, []):
             ref = _reference(item)
+            if field == "object_refs" and isinstance(item, dict) and item.get("kind") == RULES_SNAPSHOT_KIND and ref in task_rules:
+                continue  # Missing rules invalidate the specific task and its dependents.
             if not available(ref, local_only=field == "required_private_inputs"):
                 missing.append({"checkpoint_id": key, "ref": ref, "reason": "CHECKPOINT_INPUT_UNAVAILABLE",
                                 "field": field})

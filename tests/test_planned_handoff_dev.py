@@ -14,6 +14,7 @@ from controller.planned_handoff import apply_recovery, assert_authority, authori
 from controller.recovery import _MAGIC, export_project, import_project, plan_recovery
 from controller.resources import ResourceManager
 from controller.storage import Store, canonical, digest
+from test_recovery_dev import with_rules
 
 
 KEY = bytes(range(32))
@@ -69,11 +70,11 @@ class PlannedHandoffTests(unittest.TestCase):
                                                     "epoch": 8}, None)
         review = self.source.object_put(SRC, b"review of real output")
         output = self.source.object_put(SRC, b"actual output")
-        done = {
+        done = with_rules(self.source, SRC, {
             "task_id": "done", "state": "DONE", "role": "test", "dependencies": [], "task_revision": 1,
             "baseline_ref": self.baseline, "brief_digest": "done-brief", "completion_review_ref": review,
             "required_object_refs": [output],
-        }
+        })
         todo = {
             "task_id": "todo", "state": "BLOCKED", "role": "develop", "dependencies": ["done"], "task_revision": 2,
             "baseline_ref": self.baseline, "brief_digest": "todo-brief", "current_attempt_id": "ancient",

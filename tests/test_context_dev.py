@@ -45,6 +45,39 @@ def _reserve_native(harness, revision, *, role="test", request_id=None):
         invocation={"mode": "native", "tool": "spawn", "arguments": {}})["result"]
 
 
+def test_adopted_historical_rules_require_a_frozen_source(harness):
+    _plan(harness, task("work"))
+    reserved = _reserve_native(harness, 1)
+    attempt = harness.attempt_command("bind", "alpha", harness.begin("alpha", reserved), handle="fixture:rules")
+    before = harness.query("task.get", "alpha", task_id="work")
+    project = harness.query("project.status", "alpha")["project"]
+    store = harness.controller.store
+    output = store.object_put("alpha", "Rules were reviewed.")
+    reported = harness.write("task.submit_result", "alpha", attempt_id=attempt["attempt_id"], expected_revision=1,
+        execution_ended=True, exit_code=0, manifest={"schema_version": 1, "project_id": "alpha", "task_id": "work",
+            "attempt_id": attempt["attempt_id"], "task_revision": 1, "task_brief_digest": before["brief_digest"],
+            "authority_epoch": project["epoch"], "outcome": "OUTPUT_READY", "outputs": [{"kind": "object", "ref": output}]})["result"]
+    done = harness.write("task.complete", "alpha", task_id="work", expected_revision=reported["revision"],
+                         review_ref=store.object_put("alpha", "Approved fixture output."))["result"]
+    expected = done.pop("rules_snapshot_ref")
+    # Persist the historical shape, where the frozen context was the only evidence of applied rules.
+    store.put("alpha", "task", "work", done, done["revision"])
+    projected = harness.write("checkpoint.create", "alpha", expected_revision=project["revision"])["result"]
+    assert projected["manifest"]["task_frontier"][0]["rules_snapshot_ref"] == expected
+    assert "rules_snapshot_ref" not in harness.query("task.get", "alpha", task_id="work")
+
+    frozen = json.loads(store.object_get("alpha", attempt["context_ref"]))
+    assert frozen["inputs"].pop("instruction_source_commit") is None
+    ended = harness.query("subagent.status", "alpha", attempt_id=attempt["attempt_id"])
+    ended["context_ref"] = store.object_put("alpha", canonical(frozen))
+    store.put("alpha", "attempt", ended["attempt_id"], ended, ended["revision"])
+    historical = harness.write("checkpoint.create", "alpha", expected_revision=project["revision"])["result"]
+    assert "rules_snapshot_ref" not in historical["manifest"]["task_frontier"][0]
+    plan = harness.query("recover.plan", "alpha")
+    assert plan["selected_checkpoint"] == historical["checkpoint_id"]
+    assert plan["rebuild_reasons"] == {"work": "TASK_RULES_UNAVAILABLE"}
+
+
 def test_native_begin_returns_frozen_role_context_and_only_loads_applicable_markdown(harness, monkeypatch):
     harness.register("alpha")
     repo = Path(harness.controller.project("alpha")["workspace"])

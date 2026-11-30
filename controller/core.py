@@ -7,6 +7,7 @@ from pathlib import Path
 import time
 import uuid
 
+from .context import RULES_SNAPSHOT_KIND, capture_rules_ref, legacy_adopted_rules_ref
 from .errors import DeliveryError, require
 from .jobs import BRANCH_COMMANDS, PHASE_INTEGRATION_COMMANDS
 from .observability import correlation, identifier
@@ -922,10 +923,12 @@ class Controller:
         ended = p.get("execution_ended") is True and caller.role in {"operator", "leader"} and not caller.delegated
         attempt.update(state=("SUCCEEDED" if valid else "FAILED") if ended else "RUNNING", terminal_confirmed=ended, exit_code=p.get("exit_code"))
         task["state"] = "OUTPUT_READY" if valid else "BLOCKED"
+        task.pop("rules_snapshot_ref", None)
         if valid:
             task["output_manifest_ref"] = self.store.object_put(scope, canonical({"outputs": outputs, "summary": manifest.get("summary", "")}))
             task["required_object_refs"] = list(dict.fromkeys(ref for item in outputs for ref in [item["ref"], *item.get("required_object_refs", [])]))
             task["verified_git_commits"] = [item["commit"] for item in outputs if item.get("source_kind") == "git_commit"]
+            task["rules_snapshot_ref"] = capture_rules_ref(self.store, scope, task, attempt)
         if not valid:
             for field in ("output_manifest_ref", "required_object_refs", "verified_git_commits"):
                 task.pop(field, None)
@@ -1083,7 +1086,13 @@ class Controller:
         refs.update({task["baseline_ref"]: "baseline" for task in tasks if task.get("baseline_ref")})
         for snapshot in self.store.find(scope, "spec_snapshot"):
             refs[snapshot["content_ref"]] = "spec"
+        task_rules = set()
         for task in tasks:
+            rules = task.get("rules_snapshot_ref") or legacy_adopted_rules_ref(self.store, scope, task)
+            if rules:
+                task["rules_snapshot_ref"] = rules
+                refs[rules] = RULES_SNAPSHOT_KIND
+                task_rules.add(rules)
             for field in ("completion_review_ref", "verified_output_ref"):
                 if task.get(field):
                     refs[task[field]] = "evidence"
@@ -1098,11 +1107,15 @@ class Controller:
             refs[oracle["review"]["evidence_ref"]] = "evidence"
         for item in p.get("object_refs", []):
             if isinstance(item, dict):
-                refs[item["digest"]] = item["kind"]
+                if item["digest"] not in task_rules:
+                    require(item["kind"] != RULES_SNAPSHOT_KIND, "OBJECT_PROVENANCE_REQUIRED",
+                            "Rules snapshots must come from an adopted task result")
+                    refs[item["digest"]] = item["kind"]
             else:
                 require(item in refs, "OBJECT_PROVENANCE_REQUIRED", "Additional checkpoint objects need an explicit kind")
         for ref in refs:
-            self.store.object_get(scope, ref)
+            if ref not in task_rules:
+                self.store.object_get(scope, ref)
         key = str(uuid.uuid4())
         snapshot = {"checkpoint_id": key, "project_id": scope, "type": "baseline", "verified": True,
                     "baselines": {"baseline_ref": project["baseline_ref"]}, "task_frontier": tasks,

@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 
 from .errors import DeliveryError, require
 from .recovery import (
-    _REMOTE_OPERATION_KINDS, _check_scope, _manifest, _sha, _transaction, plan_recovery,
+    _REMOTE_OPERATION_KINDS, _check_scope, _frontier, _manifest, _sha, _transaction, plan_recovery,
 )
 from .storage import Store, canonical, digest
 from .workspaces import _git_value, _repo
@@ -27,7 +27,7 @@ _RUNTIME_TASK_FIELDS = {
     "wait_reason", "failure_class",
 }
 _RESULT_TASK_FIELDS = {
-    "completion_review_ref", "verified_output_ref", "output_manifest_ref", "required_object_refs", "result_ref",
+    "completion_review_ref", "verified_output_ref", "output_manifest_ref", "required_object_refs", "result_ref", "rules_snapshot_ref",
 }
 
 
@@ -324,17 +324,19 @@ def _observe_target_resources(resource_manager, tasks):
     return {"configuration_revision": snapshot["configuration_revision"], "probe_revisions": observations}
 
 
-def _restore_tasks(store, project_id, tasks, kept, checkpoint_id):
+def _restore_tasks(store, project_id, tasks, kept_rules, checkpoint_id):
     rebuilt = []
     for task in tasks:
         identifier = task["task_id"]
         if task["state"] in {"CANCELLED", "SUPERSEDED"}:
             continue
-        fields = _RUNTIME_TASK_FIELDS if identifier in kept else _RUNTIME_TASK_FIELDS | _RESULT_TASK_FIELDS
+        fields = _RUNTIME_TASK_FIELDS if identifier in kept_rules else _RUNTIME_TASK_FIELDS | _RESULT_TASK_FIELDS
         data = {key: value for key, value in task.items() if key not in fields}
-        if identifier not in kept:
+        if identifier in kept_rules:
+            data["rules_snapshot_ref"] = kept_rules[identifier]
+        else:
             rebuilt.append(identifier)
-            data["state"] = "READY" if all(dep in kept for dep in data["dependencies"]) else "PLANNED"
+            data["state"] = "READY" if all(dep in kept_rules for dep in data["dependencies"]) else "PLANNED"
             data["task_revision"] += 1
             data["brief_digest"] = digest({
                 "previous_brief_digest": task["brief_digest"], "task_revision": data["task_revision"],
@@ -384,6 +386,8 @@ def apply_recovery(store, project_id, *, expected_revision, request_id, checkpoi
     store.object_get(project_id, project["baseline_ref"])
     tasks = store.find(project_id, "task")
     kept = set(plan["keep_tasks"])
+    frontier = _frontier(checkpoint.get("task_frontier"))
+    kept_rules = {task_id: frontier[task_id]["rules_snapshot_ref"] for task_id in kept}
     resources = _observe_target_resources(resource_manager, [task for task in tasks if task["task_id"] not in kept])
     if trusted_source_store is None:
         with closing(_source_from_config(store, receipt["source_authority_id"])) as source:
@@ -399,7 +403,7 @@ def apply_recovery(store, project_id, *, expected_revision, request_id, checkpoi
             return previous
         require(store.get(project_id, "project", project_id) == project and store.find(project_id, "task") == tasks,
                 "STATE_CONFLICT", "Target project changed during handoff validation")
-        rebuilt = _restore_tasks(store, project_id, tasks, kept, checkpoint_id)
+        rebuilt = _restore_tasks(store, project_id, tasks, kept_rules, checkpoint_id)
         restored = store.put(project_id, "project", project_id, {
             **project, "workspace_binding_required": False, "authority_status": "ACTIVE",
             "control_status": "RUNNING" if project["state"] == "EXECUTING" else "PAUSED",
