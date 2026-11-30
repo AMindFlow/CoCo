@@ -15,7 +15,8 @@ from .path_scope import changed_paths
 
 _READ = {"report.validate"}
 _REMOTE_WRITES = {"pr.open", "review.request"}
-_ROUTES = _READ | _REMOTE_WRITES | {"pr.refresh", "artifacts.fetch", "report.submit", "candidate.freeze"}
+LOCAL_COMMIT_COMMANDS = {"pr.refresh", "artifacts.fetch", "report.submit", "candidate.freeze"}
+_ROUTES = _READ | _REMOTE_WRITES | LOCAL_COMMIT_COMMANDS
 _DEFINITE_NO_WRITE = {
     "CI_CHECKS_NOT_PASSED", "CI_SHA_RELATIONSHIP_UNVERIFIED", "CI_CHECKOUT_UNVERIFIED", "GITHUB_PR_HEAD_CHANGED",
     "GITHUB_ROLE_UNCONFIGURED", "GITHUB_APP_AUTH_REJECTED", "GITHUB_TOKEN_UNAVAILABLE",

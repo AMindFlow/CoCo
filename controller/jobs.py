@@ -4,6 +4,7 @@ import json
 import uuid
 
 from .errors import require
+from .github_flow import LOCAL_COMMIT_COMMANDS
 from .observability import correlation, public_error
 from .planned_handoff import assert_authority
 from .release_flow import release_operation_receipt
@@ -47,6 +48,14 @@ class Jobs:
                     before = job.copy()
                     status, value = self._verification_write_outcome(scope, job, "UNKNOWN", {"error": error})
                     if status != before["status"] or job != before:
+                        self.finish(scope, job, status, value)
+            elif job["command"] in LOCAL_COMMIT_COMMANDS and job["status"] in {"RUNNING", "UNKNOWN"}:
+                store = self.core.store
+                with store.db:
+                    store.db.execute("BEGIN IMMEDIATE")
+                    error = job.get("error", {"code": "JOB_INTERRUPTED", "message": "The local commit was interrupted"})
+                    status, value = self._local_github_write_outcome(scope, job, {"error": error})
+                    if status != job["status"]:
                         self.finish(scope, job, status, value)
             elif job["status"] == "RUNNING":
                 if job["command"] in _OBSERVATION_COMMANDS | _QUEUE_WRITES:
@@ -198,30 +207,45 @@ class Jobs:
                 if status != "UNKNOWN":
                     self.finish(scope, original, status, value)
 
-    def _release_write_outcome(self, scope, job, status, value):
-        store = self.core.store
-        # The authenticated outer request binds the independently durable release intent.
-        # Join through commands so jobs recorded before this pairing work as well.
-        row = store.db.execute(
+    def _github_job_command(self, scope, job):
+        # Use the original authenticated caller and exact input even for older job records.
+        row = self.core.store.db.execute(
             "SELECT o.data,c.request_id,i.digest,i.response FROM outbox o"
             " JOIN commands c ON json_extract(c.response,'$.job_id')=o.id"
             " LEFT JOIN commands i ON i.caller=c.caller AND i.request_id='github-flow:'||c.request_id"
-            " WHERE o.scope=? AND o.id=? AND o.kind='release.advance'",
-            (scope, job["job_id"]),
+            " WHERE o.scope=? AND o.id=? AND o.kind=?",
+            (scope, job["job_id"], job["command"]),
         ).fetchone()
         if row is None:
-            return status, value
+            return None
         payload = json.loads(row["data"])
         payload["request_id"] = "github-flow:" + row["request_id"]
-        if row["digest"] != digest({"command": "release.advance", "payload": payload}):
+        matches = row["digest"] == digest({"command": job["command"], "payload": payload})
+        return payload, json.loads(row["response"]) if matches else None
+
+    def _local_github_write_outcome(self, scope, job, value):
+        command = self._github_job_command(scope, job)
+        if command is None:
+            return "UNKNOWN", value
+        _, inner = command
+        if inner and inner.get("accepted") is True and isinstance(inner.get("result"), dict):
+            return "SUCCEEDED", {"result": inner}
+        # GitHubFlow saves the object record and terminal command receipt in the same transaction.
+        return "FAILED", value
+
+    def _release_write_outcome(self, scope, job, status, value):
+        command = self._github_job_command(scope, job)
+        if command is None:
+            return status, value
+        payload, inner = command
+        if inner is None:
             # A release write cannot dispatch before committing this inner request.
             return ("FAILED" if status == "UNKNOWN" else status), value
-        inner = json.loads(row["response"])
         result = inner.get("result", {})
         operation_id = inner.get("release_pending") or result.get("operation_id")
         if operation_id:
             job["remote_operation_id"] = operation_id
-            receipt = release_operation_receipt(store, scope, operation_id, payload["candidate_id"])
+            receipt = release_operation_receipt(self.core.store, scope, operation_id, payload["candidate_id"])
             if status == "UNKNOWN" and receipt:
                 return "SUCCEEDED", {"result": receipt}
         elif status == "UNKNOWN" and inner.get("accepted") is True and result["candidate_id"] == payload["candidate_id"]:
@@ -278,6 +302,10 @@ class Jobs:
                 status, value = self._release_write_outcome(scope, job, status, value)
                 if status == "SUCCEEDED" and job.get("remote_operation_id"):
                     self._close_observed_release_writes(scope, job["remote_operation_id"])
+            elif job["command"] in LOCAL_COMMIT_COMMANDS:
+                if status == "SUCCEEDED":
+                    value = {"error": {"code": "JOB_RECEIPT_MISSING", "message": "The local commit has no matching receipt"}}
+                status, value = self._local_github_write_outcome(scope, job, value)
             self.finish(scope, job, status, value)
             store.db.execute("COMMIT")
         except BaseException:
