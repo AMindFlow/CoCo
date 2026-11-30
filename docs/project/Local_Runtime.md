@@ -51,7 +51,7 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 | 命令 | 预期版本与关键输入 |
 | --- | --- |
 | `project.register` | operator；`expected_absent=true`、稳定 scope_id、repository_id、name、workspace、target_branch |
-| `baseline.confirm` | baseline revision（初始 0）；baseline、raw_message、actor_id；已确认基线暂不支持原地修改 |
+| `baseline.confirm` | baseline revision（初始 0）；`baseline` 为非空 JSON 对象，同时提交 `raw_message` 和 `actor_id`；已确认基线暂不支持原地修改 |
 | `plan.commit` | plan revision（初始 0）；baseline_ref、tasks；Task 含 task_id/role/kind/goal/owned_paths/dependencies/effective_specs_digest |
 | `run.start/pause/resume/cancel` | control_revision；暂停不改阶段和运行中名额，取消等待实际执行终止 |
 | `workspace.prepare` | task_revision、task_id、branch、base_commit；异步创建独立工作树，返回新的 task_revision，随后再创建执行链 |

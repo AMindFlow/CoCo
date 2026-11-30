@@ -323,15 +323,17 @@ class Controller:
         project = self.project(scope)
         require(p.get("expected_revision") == project["baseline_revision"], "STATE_CONFLICT", "Baseline changed")
         require(project["state"] == "DRAFT", "STATE_CONFLICT", "Existing baseline requires a versioned change operation")
-        for key in ("baseline", "raw_message", "actor_id"):
+        baseline = p.get("baseline")
+        require(isinstance(baseline, dict) and bool(baseline), "INPUT_INVALID", "baseline must be a non-empty object")
+        for key in ("raw_message", "actor_id"):
             require(bool(p.get(key)), "INPUT_INVALID", f"{key} required")
-        baseline_ref = self.store.object_put(scope, canonical(p["baseline"]))
+        baseline_ref = self.store.object_put(scope, canonical(baseline))
         message_ref = self.store.object_put(scope, p["raw_message"])
         if project["spec_profile_explicit"]:
             snapshots = self.snapshot_jobs(scope, project, p.get("snapshot_job_ids"))
         else:
             snapshots = {"sha256:" + baseline_ref: baseline_ref}
-            for ref in p["baseline"].get("spec_object_refs", []):
+            for ref in baseline.get("spec_object_refs", []):
                 self.store.object_get(scope, ref)
                 snapshots["sha256:" + ref] = ref
         self.register_baseline(scope, project, baseline_ref, snapshots, {
