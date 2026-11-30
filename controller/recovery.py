@@ -26,9 +26,9 @@ _PORTABLE_KINDS = frozenset({
     "project", "task", "approval", "decision", "oracle", "checkpoint", "candidate",
     "acceptance", "release", "remote_fact", "report", "verification_set", "evidence",
     "baseline", "contract", "historical_attempt", "spec_snapshot", "github_pr", "artifact",
-    "candidate_control", "promotion", "spec_activation", "change", "feedback",
+    "candidate_control", "promotion", "spec_activation", "change", "feedback", "branch_push",
 })
-_REMOTE_KINDS = {"release", "remote_fact", "github_pr", "promotion", "spec_activation"}
+_REMOTE_KINDS = {"release", "remote_fact", "github_pr", "promotion", "spec_activation", "branch_push"}
 _REMOTE_OPERATION_KINDS = {
     "artifact", "artifacts", "asset", "check", "draft", "issue", "merge", "pr", "publish", "pull_request",
     "release", "report", "review", "tag",
@@ -43,6 +43,7 @@ _OBJECT_FIELDS = {
     "oracle_content_ref": "oracle", "content_ref": "document", "result_ref": "evidence",
     "review_ref": "evidence", "verified_output_ref": "output_manifest",
     "output_manifest_ref": "output_manifest",
+    "git_output_receipt_ref": "git_output_receipt",
     "previous_task_ref": "evidence", "evidence_ref": "evidence", "report_ref": "report",
     "candidate_report_ref": "report", "download_evidence_ref": "evidence",
     "smoke_evidence_ref": "evidence", "smoke_observation_ref": "evidence",

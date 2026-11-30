@@ -1,4 +1,5 @@
 """Resolve Worker Git output using the task's bound local repository."""
+import os
 import re
 
 from .errors import DeliveryError, require
@@ -7,19 +8,17 @@ from .storage import canonical
 from .workspaces import _git, _git_value, validate_workspace
 
 
-def resolve_git_output(store, project, task, commit):
-    require(isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit),
-            "RESULT_GIT_INVALID", "Git output requires a full immutable commit")
-    binding = validate_workspace(project, task, allow_advanced=True)
-    require(binding["head"] == commit, "RESULT_GIT_INVALID", "Output must be the bound task HEAD")
-    root, base = binding["workspace"], binding["base_commit"]
+def validate_git_changes(root, base, commit, owned_paths, *, git=_git):
+    """Check every commit and parent against the task's ordinary-file scope."""
     # Every new commit is checked, including changes reverted before the final tree.
-    commits = _git_value(root, "rev-list", base + ".." + commit, "--").splitlines()
+    commits = os.fsdecode(git(root, "rev-list", base + ".." + commit, "--").stdout).splitlines()
+    names = set()
     for current in commits:
-        parents = _git_value(root, "show", "-s", "--format=%P", current, "--").split()
-        for parent in parents:
-            raw = _git(root, "diff", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--no-relative",
-                       "-z", parent, current, "--").stdout.split(b"\0")
+        parents = os.fsdecode(git(root, "show", "-s", "--format=%P", current, "--").stdout).split()
+        for parent in parents or [None]:
+            command = ["diff", parent, current] if parent else ["diff-tree", "--root", "--no-commit-id", "-r", current]
+            raw = git(root, *command, "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff", "--no-textconv",
+                      "--ignore-submodules=none", "--no-relative", "-z", "--").stdout.split(b"\0")
             files = []
             for index in range(0, len(raw) - 1, 2):
                 header, path = raw[index], raw[index + 1]
@@ -32,7 +31,18 @@ def resolve_git_output(store, project, task, commit):
                     raise DeliveryError("RESULT_GIT_INVALID", "Output paths must use UTF-8") from exc
                 require(status in {b"A", b"D", b"M", b"T"}, "PR_DIFF_STATUS_UNSUPPORTED", "Unsupported Git diff status")
                 files.append({"filename": name, "status": {b"A": "added", b"D": "removed", b"M": "modified", b"T": "changed"}[status]})
-            changed_paths(task["owned_paths"], files, len(files))
+            old, new = changed_paths(owned_paths, files, len(files))
+            names.update(old | new)
+    return names
+
+
+def resolve_git_output(store, project, task, commit):
+    require(isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit),
+            "RESULT_GIT_INVALID", "Git output requires a full immutable commit")
+    binding = validate_workspace(project, task, allow_advanced=True)
+    require(binding["head"] == commit, "RESULT_GIT_INVALID", "Output must be the bound task HEAD")
+    root, base = binding["workspace"], binding["base_commit"]
+    validate_git_changes(root, base, commit, task["owned_paths"])
     patch = _git(root, "diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
                  "--no-relative", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", base, commit, "--").stdout
     tree = _git_value(root, "rev-parse", commit + "^{tree}")
