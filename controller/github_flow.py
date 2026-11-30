@@ -1,0 +1,964 @@
+"""Durable engineering gates around trusted GitHub observations and operations."""
+
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import PurePosixPath
+import json
+import re
+
+from . import delivery
+from .errors import DeliveryError, require
+from .storage import canonical, digest
+
+
+_READ = {"report.validate"}
+_REMOTE_WRITES = {"pr.open", "review.request"}
+_ROUTES = _READ | _REMOTE_WRITES | {"pr.refresh", "artifacts.fetch", "report.submit", "candidate.freeze"}
+_DEFINITE_NO_WRITE = {
+    "CI_CHECKS_NOT_PASSED", "CI_SHA_RELATIONSHIP_UNVERIFIED", "GITHUB_PR_HEAD_CHANGED",
+    "GITHUB_ROLE_UNCONFIGURED", "GITHUB_APP_AUTH_REJECTED", "GITHUB_TOKEN_UNAVAILABLE",
+    "GITHUB_READ_UNAVAILABLE", "GITHUB_HTTP_ERROR", "PR_DIFF_INCOMPLETE", "PR_TREE_MODE_UNSUPPORTED",
+    "GITHUB_TREE_INCOMPLETE", "PR_DIFF_STATUS_UNSUPPORTED", "PR_PATH_SCOPE_VIOLATION",
+    "GITHUB_APP_FILE_NOT_PRIVATE", "GITHUB_APP_FILE_UNREADABLE", "GITHUB_APP_KEY_INVALID",
+    "GITHUB_TOKEN_REF_UNKNOWN", "GITHUB_TOKEN_REQUEST_FAILED", "GITHUB_TOKEN_REQUEST_UNAVAILABLE",
+    "GITHUB_TOKEN_RESPONSE_INVALID", "GITHUB_TOKEN_SCOPE_UNCONFIRMED",
+}
+_PLAIN_FIELDS = {
+    "pr.open": {"task_id", "title", "body", "draft", "expected_failure"},
+    "pr.refresh": {"task_id"},
+    "review.request": {"task_id"},
+    "artifacts.fetch": {"artifact_id", "workflow_run_id", "run_attempt", "source_commit"},
+    "report.submit": {"report_id", "report_ref"},
+    "report.validate": {"report_id"},
+    "candidate.freeze": {"report_id"},
+}
+
+
+def _nonempty(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _positive(value):
+    return type(value) is int and value > 0
+
+
+def _required_text(data, key):
+    value = data.get(key)
+    require(_nonempty(value), "INPUT_INVALID", f"{key} is required")
+    return value
+
+
+def _sha(value):
+    return isinstance(value, str) and bool(re.fullmatch("[0-9a-f]{40}|[0-9a-f]{64}", value))
+
+
+def _requires_pr(task):
+    return task["kind"] == "change" or task["role"] == "test" and task["kind"] == "verification"
+
+
+def _error(code, message, **details):
+    return DeliveryError(code, message, details=details)
+
+
+def _gate_error(error):
+    return _error(error.code, str(error), **error.details)
+
+
+def _branch(value):
+    return value.removeprefix("refs/heads/")
+
+
+def _require_branch(value):
+    require(
+        _nonempty(value) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]*", value)
+        and not value.endswith(("/", ".", ".lock")) and not any(part in value for part in ("..", "//", "/.")),
+        "INPUT_INVALID", "Use a repository-local branch without a remote prefix",
+    )
+    return _branch(value)
+
+
+def _repo_matches(configured, repository_id, full_name=None):
+    return str(configured) == str(repository_id) or (
+        isinstance(full_name, str) and configured.casefold() == full_name.casefold()
+    )
+
+
+def _timestamp(value):
+    try:
+        result = datetime.fromisoformat(value)
+        if result.utcoffset() is not None:
+            return result
+    except (TypeError, ValueError):
+        pass
+    raise _error("GITHUB_ARTIFACT_UNVERIFIED", "The workflow and artifact timestamps could not be validated")
+
+
+@contextmanager
+def _write_transaction(store):
+    db = store.db
+    require(not db.in_transaction, "STATE_CONFLICT", "GitHub flow requires its own database transaction")
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        db.execute("COMMIT")
+    except BaseException:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
+
+
+class GitHubFlow:
+    """Use immutable commands plus a durable outbox for GitHub writes."""
+
+    def __init__(self, store, adapter):
+        self.store = store
+        self.adapter = adapter
+
+    def _find_record(self, scope, kind, key):
+        row = self.store.db.execute(
+            "SELECT revision,data FROM records WHERE scope=? AND kind=? AND id=?", (scope, kind, key),
+        ).fetchone()
+        return {**json.loads(row["data"]), "revision": row["revision"]} if row else None
+
+    def _authorize(self, scope, caller, command, payload):
+        require(caller.role == "operator" or caller.project_id == scope,
+                "PERMISSION_REQUIRED", "Authenticated caller belongs to another project")
+        coordinator = caller.role in {"operator", "leader"} and not getattr(caller, "delegated", False)
+        own_pr = (command == "pr.open" and caller.role in {"test", "develop", "integrate"}
+                  and caller.task_id == payload.get("task_id"))
+        require(coordinator or own_pr, "PERMISSION_REQUIRED", "This caller cannot operate the GitHub flow")
+
+    def _context(self, scope, caller, command, payload):
+        project = self.store.get(scope, "project", scope)
+        if command not in _READ:
+            require(project["control_status"] != "RECOVERY_READ_ONLY", "AUTHORITY_LOST",
+                    "Recovery remains read-only until authority is re-established")
+            require(project.get("permission_mode", "identity") == "identity", "CAPABILITY_UNSUPPORTED",
+                    "GitHub flow requires a supported project permission mode")
+        return project
+
+    def _command(self, caller, request_id, fingerprint):
+        row = self.store.db.execute(
+            "SELECT digest,response FROM commands WHERE caller=? AND request_id=?", (caller.identity, request_id),
+        ).fetchone()
+        if row is None:
+            return None
+        require(row["digest"] == fingerprint, "STATE_CONFLICT", "request_id was used for different input")
+        return json.loads(row["response"])
+
+    def _save_response(self, caller, request_id, fingerprint, response, *, already_saved=False):
+        if already_saved:
+            self.store.db.execute(
+                "UPDATE commands SET response=? WHERE caller=? AND request_id=? AND digest=?",
+                (canonical(response), caller.identity, request_id, fingerprint),
+            )
+        else:
+            self.store.db.execute(
+                "INSERT INTO commands VALUES(?,?,?,?)", (caller.identity, request_id, fingerprint, canonical(response)),
+            )
+
+    def _accepted(self, scope, command, result):
+        cursor = self.store.event(scope, command, {
+            "operation_id": result.get("operation_id"), "task_id": result.get("task_id"),
+        })
+        return {"accepted": True, "result": result, "events_cursor": cursor}
+
+    def execute(self, command, payload, caller):
+        require(command in _ROUTES and isinstance(payload, dict), "INPUT_INVALID", "Unsupported GitHub flow command")
+        scope = _required_text(payload, "scope_id")
+        common = {"scope_id"} if command in _READ else {"scope_id", "request_id", "expected_revision"}
+        require(not payload.keys() - common - _PLAIN_FIELDS[command], "INPUT_INVALID",
+                "Request contains fields outside this GitHub command contract")
+        self._authorize(scope, caller, command, payload)
+        if command in _READ:
+            self._context(scope, caller, command, payload)
+            return self._validate_saved_report(scope, _required_text(payload, "report_id"))
+        request_id = _required_text(payload, "request_id")
+        expected = payload.get("expected_revision")
+        require(_positive(expected), "INPUT_INVALID", "expected_revision must identify an existing record")
+        fingerprint = digest({"command": command, "payload": payload})
+
+        with _write_transaction(self.store):
+            previous = self._command(caller, request_id, fingerprint)
+            if previous and "flow_pending" not in previous and "flow_rejected" not in previous:
+                # Replay an already accepted command before any revision precondition.
+                return previous
+            if previous and "flow_rejected" in previous:
+                error = previous["flow_rejected"]
+                raise _error(error["code"], error["message"], **error["details"])
+            project = self._context(scope, caller, command, payload)
+            if command in _REMOTE_WRITES:
+                operation, reconcile_only = self._prepare_write(
+                    scope, command, payload, caller, project, expected, previous,
+                )
+                pending = {"flow_pending": operation["operation_id"]}
+                if previous is None:
+                    self._save_response(caller, request_id, fingerprint, pending)
+            else:
+                lookup = self._prepare_read(scope, command, payload, project, expected)
+                if command == "report.submit":
+                    result = self._submit_report(scope, payload, caller, project)
+                    response = self._accepted(scope, command, result)
+                    self._save_response(caller, request_id, fingerprint, response)
+                    return response
+
+        if command in _REMOTE_WRITES:
+            return self._deliver_write(scope, command, payload, caller, request_id, fingerprint,
+                                       operation, reconcile_only)
+        try:
+            facts = self._observe(scope, command, payload, project, lookup)
+        except delivery.DeliveryError as exc:
+            raise _gate_error(exc) from None
+        with _write_transaction(self.store):
+            previous = self._command(caller, request_id, fingerprint)
+            if previous:
+                return previous
+            current = self._context(scope, caller, command, payload)
+            require(current["revision"] == project["revision"], "STATE_CONFLICT",
+                    "Project changed while GitHub facts were being collected")
+            current_lookup = self._prepare_read(scope, command, payload, current, expected)
+            require(current_lookup == lookup, "STATE_CONFLICT", "A dependency changed during GitHub observation")
+            result = self._save_observation(scope, command, facts, lookup)
+            response = self._accepted(scope, command, result)
+            self._save_response(caller, request_id, fingerprint, response)
+            return response
+
+    def _task_pr(self, scope, task_id):
+        task = self.store.get(scope, "task", task_id)
+        pr = self.store.get(scope, "github_pr", task_id)
+        require(task.get("task_revision") == pr["task_revision"]
+                and task.get("brief_digest") == pr["task_brief_digest"] and task.get("current_attempt_id") == pr["attempt_id"],
+                "EVIDENCE_STALE", "PR belongs to an earlier task version or attempt")
+        return task, pr
+
+    def _policy(self, project):
+        policy = project.get("policy", {}).get("github")
+        require(isinstance(policy, dict), "GITHUB_POLICY_MISSING", "Configure a versioned GitHub project policy")
+        return policy
+
+    def _check_policy(self, project, task_role):
+        policy = self._policy(project)
+        checks = policy.get("pre_review_checks", {}).get(task_role)
+        require(isinstance(checks, list) and bool(checks), "GITHUB_POLICY_MISSING",
+                "There are no configured pre-review checks for this task role")
+        revision = _required_text(policy, "review_policy_revision")
+        return checks, revision
+
+    def _expected_failure(self, scope, task, declaration):
+        if declaration is None:
+            return None
+        require(task["role"] == "test" and isinstance(declaration, dict), "INPUT_INVALID",
+                "Only an independent Test PR can declare expected pre-implementation failure")
+        expected_keys = {"requirement_refs", "failing_case_refs", "waiting_on_task_id", "reason", "check_names"}
+        require(declaration.keys() == expected_keys, "INPUT_INVALID", "Incomplete expected failure declaration")
+        for field in ("requirement_refs", "failing_case_refs", "check_names"):
+            value = declaration[field]
+            require(isinstance(value, list) and bool(value) and all(map(_nonempty, value)),
+                    "INPUT_INVALID", f"Provide {field} for the expected failure")
+        _required_text(declaration, "reason")
+        pending = self.store.get(scope, "task", _required_text(declaration, "waiting_on_task_id"))
+        require(pending["role"] == "develop" and pending["state"] != "DONE", "DEPENDENCY_UNSATISFIED",
+                "Expected failure requires a still-pending Develop task")
+        return declaration
+
+    def _load_operation(self, operation_id):
+        row = self.store.db.execute("SELECT status,data FROM outbox WHERE id=?", (operation_id,)).fetchone()
+        return {**json.loads(row["data"]), "status": row["status"]} if row else None
+
+    def _prepare_write(self, scope, command, payload, caller, project, expected, previous):
+        if previous:
+            operation = self._load_operation(previous["flow_pending"])
+            require(operation is not None and operation["scope"] == scope and operation["command"] == command,
+                    "STATE_CONFLICT", "Stored GitHub operation is missing or mismatched")
+            return operation, True
+        task_id = _required_text(payload, "task_id")
+        if command == "pr.open":
+            task = self.store.get(scope, "task", task_id)
+            require(task["revision"] == expected, "STATE_CONFLICT", "Task revision changed")
+            require(caller.role in {"operator", "leader"} or task["role"] == caller.role,
+                    "PERMISSION_REQUIRED", "PR role must match the authenticated task")
+            attempt_id = _required_text(task, "current_attempt_id")
+            attempt = self.store.get(scope, "attempt", attempt_id)
+            require(attempt.get("task_id") == task_id and attempt.get("task_revision") == task.get("task_revision")
+                    and attempt.get("task_brief_digest") == task.get("brief_digest") and task.get("brief_digest")
+                    and attempt.get("began_at") and task["state"] not in {"DONE", "CANCELLED"},
+                    "DEPENDENCY_UNSATISFIED", "PR creation requires a current executing or completed task attempt")
+            require(task["role"] in {"test", "develop", "integrate", "leader"}, "INPUT_INVALID", "Unknown PR role")
+            head = _require_branch(task.get("branch", f"feature/{task_id}"))
+            require(head.startswith("feature/") and head != _branch(project["target_branch"]),
+                    "PERMISSION_REQUIRED", "Task PR must originate from its feature branch")
+            base = _require_branch(project["target_branch"])
+            existing = self._find_record(scope, "github_pr", task_id)
+            require(existing is None or existing["attempt_id"] == attempt_id and existing["head_ref"] == head
+                    and existing["base_ref"] == base, "STATE_CONFLICT", "Task already owns an independent PR")
+            agent = attempt.get("agent_instance_id") or attempt["attempt_id"]
+            expected_failure = self._expected_failure(scope, task, payload.get("expected_failure"))
+            draft = payload.get("draft", expected_failure is not None)
+            require(type(draft) is bool and (expected_failure is None or draft), "INPUT_INVALID",
+                    "Declare early expected CI failure on a draft PR")
+            intent = {
+                "role": task["role"], "task_id": task_id, "task_revision": task["task_revision"],
+                "task_brief_digest": task["brief_digest"],
+                "attempt_id": attempt_id, "agent_instance_id": agent, "head_ref": head, "base_ref": base,
+                "title": _required_text(payload, "title"), "body": _required_text(payload, "body"), "draft": draft,
+                "expected_failure": expected_failure, "owned_paths": task["owned_paths"],
+            }
+            key = {"task_id": task_id, "attempt_id": attempt_id, "head": head, "base": base}
+        else:
+            task, pr = self._task_pr(scope, task_id)
+            require(pr["revision"] == expected, "STATE_CONFLICT", "PR revision changed")
+            checks, policy_revision = self._check_policy(project, task["role"])
+            ci = pr.get("ci", {})
+            require(ci.get("status") == "PASS" and ci.get("target_sha") == pr.get("head_sha")
+                    and ci.get("checks_policy_digest") == digest(checks) and pr.get("paths_valid") is True
+                    and pr.get("remote_state") == "open", "CI_CHECKS_NOT_PASSED",
+                    "Refresh the current PR and pass its required pre-review checks first")
+            intent = {
+                "role": task["role"], "task_id": task_id, "task_revision": task["task_revision"],
+                "task_brief_digest": task["brief_digest"],
+                "attempt_id": pr["attempt_id"], "number": pr["number"], "head_sha": pr["head_sha"],
+                "tested_sha": ci["tested_sha"], "review_policy_revision": policy_revision,
+                "checks": checks, "attempt": 1,
+            }
+            key = {"number": pr["number"], "head_sha": pr["head_sha"], "policy": policy_revision, "attempt": 1}
+        operation_id = delivery.operation_marker(command.replace(".", "-"), scope=scope, **key)
+        operation = self._load_operation(operation_id)
+        if operation is not None:
+            require(operation["intent"] == intent, "STATE_CONFLICT", "GitHub operation is already bound to other input")
+            if operation["status"] != "REJECTED":
+                return operation, True
+        operation = {
+            "operation_id": operation_id, "scope": scope, "command": command, "intent": intent,
+            "repository_id": project["repository_id"], "authority_epoch": project["epoch"],
+        }
+        kind = "pull_request" if command == "pr.open" else "review"
+        self.store.db.execute(
+            "INSERT INTO outbox VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,data=excluded.data",
+            (operation_id, scope, kind, "PREPARED", canonical(operation)),
+        )
+        return {**operation, "status": "PREPARED"}, False
+
+    def _deliver_write(self, scope, command, payload, caller, request_id, fingerprint, operation, reconcile_only):
+        intent = operation["intent"]
+        operation_id = operation["operation_id"]
+        try:
+            if operation["status"] == "CONFIRMED":
+                remote = operation["remote"]
+            elif command == "pr.open":
+                if not reconcile_only:
+                    self._check_open_diff(intent)
+                remote = self.adapter.create_pull_request(
+                    intent["role"], task_id=intent["task_id"], agent_instance_id=intent["agent_instance_id"],
+                    attempt=intent["attempt_id"], head=intent["head_ref"], base=intent["base_ref"],
+                    title=intent["title"], body=intent["body"], draft=intent["draft"],
+                    reconcile_only=reconcile_only,
+                )
+            else:
+                remote = self.adapter.ensure_review_request(
+                    intent["role"], intent["number"], head_sha=intent["head_sha"],
+                    policy_revision=intent["review_policy_revision"], attempt=intent["attempt"],
+                    required_checks=intent["checks"], tested_sha=intent["tested_sha"],
+                    reconcile_only=reconcile_only,
+                )
+        except (delivery.DeliveryError, OSError) as exc:
+            error = _gate_error(exc) if isinstance(exc, delivery.DeliveryError) else _error(
+                "OPERATION_UNKNOWN", "Remote outcome could not be determined",
+            )
+            known = not reconcile_only and error.code in _DEFINITE_NO_WRITE
+            self._write_outcome(scope, operation_id, caller, request_id, fingerprint, error, rejected=known)
+            if known:
+                raise error from None
+            raise _error("OPERATION_UNKNOWN", "GitHub operation requires read-only reconciliation",
+                         operation_id=operation_id, cause=error.code) from None
+        if remote is None:
+            error = _error("OPERATION_UNKNOWN", "Remote operation has not been located", operation_id=operation_id)
+            self._write_outcome(scope, operation_id, caller, request_id, fingerprint, error)
+            raise error
+        with _write_transaction(self.store):
+            previous = self._command(caller, request_id, fingerprint)
+            if previous and previous.get("accepted") is True:
+                return previous
+            current = self._context(scope, caller, command, payload)
+            require(current["epoch"] == operation["authority_epoch"]
+                    and current["repository_id"] == operation["repository_id"], "AUTHORITY_LOST",
+                    "Authority changed while the GitHub operation was in flight")
+            persisted = self._load_operation(operation_id)
+            if persisted["status"] == "CONFIRMED":
+                result = persisted["result"]
+            else:
+                result = self._adopt_write(scope, command, current, operation_id, intent, remote)
+                self._update_operation(scope, persisted, "CONFIRMED", remote=remote, result=result)
+            response = self._accepted(scope, command, result)
+            self._save_response(caller, request_id, fingerprint, response, already_saved=True)
+            return response
+
+    def _check_open_diff(self, intent):
+        role = intent["role"]
+        base = self.adapter.branch_sha(role, intent["base_ref"])
+        head = self.adapter.branch_sha(role, intent["head_ref"])
+        diff = self.adapter.compare_diff(role, base, head)
+        if not diff["complete"]:
+            raise delivery.DeliveryError("PR_DIFF_INCOMPLETE", "Cannot verify the complete branch diff")
+        violation = self._scope_paths(
+            intent, diff["files"], {**diff, "changed_files": len(diff["files"])},
+        )
+        if violation:
+            raise delivery.DeliveryError(violation, "Task branch contains unsupported or unowned path changes")
+        if (self.adapter.branch_sha(role, intent["head_ref"]) != head
+                or self.adapter.branch_sha(role, intent["base_ref"]) != base):
+            raise delivery.DeliveryError("GITHUB_PR_HEAD_CHANGED", "A branch moved during the PR scope check")
+
+    def _update_operation(self, scope, operation, state, **fields):
+        data = {key: val for key, val in operation.items() if key != "status"}
+        self.store.db.execute("UPDATE outbox SET status=?,data=? WHERE id=? AND scope=?",
+                              (state, canonical({**data, **fields}), operation["operation_id"], scope))
+
+    def _write_outcome(self, scope, operation_id, caller, request_id, fingerprint, error, *, rejected=False):
+        with _write_transaction(self.store):
+            current = self._load_operation(operation_id)
+            if current["status"] == "CONFIRMED":
+                return
+            self._update_operation(scope, current, "REJECTED" if rejected else "UNKNOWN", error=error.as_dict())
+            if rejected:
+                self._save_response(caller, request_id, fingerprint, {"flow_rejected": error.as_dict()},
+                                    already_saved=True)
+
+    def _adopt_write(self, scope, command, project, operation_id, intent, remote):
+        task_id = intent["task_id"]
+        task = self.store.get(scope, "task", task_id)
+        require(task["task_revision"] == intent["task_revision"] and task["brief_digest"] == intent["task_brief_digest"]
+                and task["current_attempt_id"] == intent["attempt_id"],
+                "EVIDENCE_STALE", "GitHub operation belongs to an earlier task version or attempt")
+        require(_positive(remote.get("remote_id")) and _nonempty(remote.get("operation_marker")),
+                "OPERATION_UNKNOWN", "GitHub operation is missing its remote ID or marker")
+        if command == "pr.open":
+            require(_positive(remote.get("number")) and _branch(project["target_branch"]) == intent["base_ref"],
+                    "PR_SCOPE_MISMATCH", "Created PR does not match the project's current target")
+            require(not any(pr["number"] == remote["number"] for pr in self.store.find(scope, "github_pr")),
+                    "PR_INDEPENDENCE_REQUIRED", "The same PR cannot complete multiple independent tasks")
+            record = {key: intent[key] for key in (
+                "role", "task_id", "task_revision", "task_brief_digest", "attempt_id", "head_ref", "base_ref",
+                "expected_failure",
+            )}
+            record.update({
+                "number": remote["number"], "remote_id": remote["remote_id"], "url": remote.get("url"),
+                "operation_id": operation_id, "operation_marker": remote["operation_marker"], "review_requests": [],
+            })
+            saved = self.store.put(scope, "github_pr", task_id, record, None)
+            self.store.put(scope, "task", task_id, {**task, "github_pr_number": remote["number"]}, task["revision"])
+            return saved
+        _, pr = self._task_pr(scope, task_id)
+        request = {
+            "head_sha": intent["head_sha"], "policy_revision": intent["review_policy_revision"],
+            "remote_id": remote["remote_id"], "operation_marker": remote["operation_marker"],
+            "operation_id": operation_id,
+        }
+        saved = {**pr, "review_requests": [*pr["review_requests"], request]}
+        self.store.put(scope, "github_pr", task_id, saved, pr["revision"])
+        return {**request, "task_id": task_id, "pr_revision": pr["revision"] + 1}
+
+    def _prepare_read(self, scope, command, payload, project, expected):
+        if command == "pr.refresh":
+            task, pr = self._task_pr(scope, _required_text(payload, "task_id"))
+            require(pr["revision"] == expected, "STATE_CONFLICT", "PR revision changed")
+            expected_failure = pr.get("expected_failure")
+            waiting = (self.store.get(scope, "task", expected_failure["waiting_on_task_id"])
+                       if expected_failure else None)
+            attempt = self.store.get(scope, "attempt", pr["attempt_id"])
+            return {"task": task, "pr": pr, "waiting": waiting, "attempt": attempt}
+        require(project["revision"] == expected, "STATE_CONFLICT", "Project revision changed")
+        if command == "artifacts.fetch":
+            identity = {key: payload.get(key) for key in ("artifact_id", "workflow_run_id", "run_attempt")}
+            require(all(map(_positive, identity.values())) and _sha(payload.get("source_commit")),
+                    "INPUT_INVALID", "Artifact provenance requires numeric IDs, attempt, and a full source SHA")
+            return {**identity, "source_commit": payload["source_commit"]}
+        if command == "candidate.freeze":
+            report_id = _required_text(payload, "report_id")
+            report = self.store.get(scope, "report", report_id)
+            body = self._report_body(scope, report["report_ref"])
+            binding = self._report_binding(scope, project, body)
+            require(binding == report["binding"], "EVIDENCE_STALE", "Candidate report no longer matches its inputs")
+            tasks = [task for task in self.store.find(scope, "task") if task["kind"] != "release-operation"]
+            require(bool(tasks), "CANDIDATE_PHASE_INCOMPLETE", "The phase has no committed tasks")
+            prs = [self.store.get(scope, "github_pr", task["task_id"]) for task in tasks if _requires_pr(task)]
+            require(all(self._task_current(scope, task) for task in tasks), "CANDIDATE_PHASE_INCOMPLETE",
+                    "Required tasks or their completion evidence are missing")
+            return {"report": report, "body": body, "binding": binding, "tasks": tasks, "prs": prs}
+        return {}
+
+    def _task_current(self, scope, task):
+        if task["state"] != "DONE" or not _sha(task.get("completion_review_ref")) or not _sha(task.get("verified_output_ref")):
+            return False
+        self.store.object_get(scope, task["completion_review_ref"])
+        output = json.loads(self.store.object_get(scope, task["verified_output_ref"]))
+        if not isinstance(output, dict) or not isinstance(output.get("outputs"), list) or not output["outputs"]:
+            return False
+        for item in output["outputs"]:
+            if not isinstance(item, dict) or item.get("kind") != "object" or not _sha(item.get("ref")):
+                return False
+            self.store.object_get(scope, item["ref"])
+        return True
+
+    def _observe(self, scope, command, payload, project, lookup):
+        if command == "pr.refresh":
+            return self._observe_pr(project, lookup)
+        if command == "artifacts.fetch":
+            return self._fetch_artifact(project, lookup)
+        return self._freeze_candidate(scope, project, lookup)
+
+    def _matches_pr(self, project, pr, remote):
+        return (
+            remote["number"] == pr["number"] and remote["head_ref"] == pr["head_ref"]
+            and remote["base_ref"] == pr["base_ref"] == _branch(project["target_branch"])
+            and remote["head_repository_id"] == remote["repository_id"]
+            and _repo_matches(project["repository_id"], remote["repository_id"], remote.get("repository_full_name"))
+        )
+
+    def _scope_paths(self, task, files, remote):
+        allowed = [PurePosixPath(path) for path in task["owned_paths"]]
+        if remote["changed_files"] != len(files):
+            return "PR_DIFF_INCOMPLETE"
+        old_paths, new_paths = set(), set()
+        for item in files:
+            status = item["status"]
+            if status not in {"added", "removed", "modified", "changed", "renamed", "copied"}:
+                return "PR_DIFF_STATUS_UNSUPPORTED"
+            current = item["filename"]
+            previous = item.get("previous_filename")
+            if status in {"renamed", "copied"} and not previous:
+                return "PR_DIFF_INCOMPLETE"
+            if status != "added":
+                old_paths.add(previous or current)
+            if status != "removed":
+                new_paths.add(current)
+        for name in old_paths | new_paths:
+            path = PurePosixPath(name)
+            if path.is_absolute() or ".." in path.parts or "\\" in name or not any(
+                path.is_relative_to(owned) for owned in allowed
+            ):
+                return "PR_PATH_SCOPE_VIOLATION"
+        try:
+            for sha, names in ((remote["base_sha"], old_paths), (remote["head_sha"], new_paths)):
+                if names:
+                    modes = self.adapter.file_modes(task["role"], sha, names)
+                    if modes.keys() != names or any(mode not in {"100644", "100755"} for mode in modes.values()):
+                        return "PR_TREE_MODE_UNSUPPORTED"
+        except delivery.DeliveryError as error:
+            if error.code != "GITHUB_TREE_INCOMPLETE":
+                raise
+            return error.code
+        return None
+
+    def _ci_facts(self, task, pr, remote, checks, policy, waiting):
+        head = remote["head_sha"]
+        tested = head
+        relationship = None
+        if policy.get("pre_review_context") == "test_merge":
+            if not remote["merged"] and remote.get("merge_commit_sha"):
+                tested = remote["merge_commit_sha"]
+                relationship = {
+                    "target_sha": head, "tested_sha": tested, "kind": "test_merge",
+                    "base_sha": remote["base_sha"], "evidence_ref": remote["url"],
+                }
+            elif remote["merged"] and pr.get("ci", {}).get("target_sha") == head:
+                previous = pr["ci"]
+                relationship = previous.get("sha_relationship") or None
+                if relationship is not None:
+                    require(relationship["base_sha"] == remote["base_sha"], "CI_SHA_RELATIONSHIP_UNVERIFIED",
+                            "Merged PR no longer matches its verified test-merge base")
+                    tested = relationship["tested_sha"]
+            if relationship is None:
+                return {"status": "BLOCKED", "code": "CI_SHA_RELATIONSHIP_UNVERIFIED"}, []
+        runs = self.adapter.check_runs(task["role"], tested)
+        try:
+            result = delivery.check_ci(head, checks, runs, tested_sha=tested, sha_relationship=relationship)
+        except delivery.DeliveryError as error:
+            failed = error.details.get("blocked", [])
+            verdict = "FAIL" if any(item.get("conclusion") == "failure" for item in failed) else "BLOCKED"
+            result = {"status": verdict, "target_sha": head, "tested_sha": tested,
+                      "sha_relationship": relationship or {}, "code": error.code, "details": error.details}
+            declaration = pr.get("expected_failure")
+            if (verdict == "FAIL" and declaration and waiting["state"] != "DONE" and not error.details.get("missing")
+                    and {item["name"] for item in failed} <= set(declaration["check_names"])
+                    and all(item.get("conclusion") == "failure" for item in failed)):
+                result.update({
+                    "expectation": "EXPECTED_PENDING_IMPLEMENTATION", "declaration": declaration,
+                    "expectation_source": "task_declared",
+                })
+        return {**result, "checks_policy_digest": digest(checks)}, runs
+
+    def _review_facts(self, task, pr, remote, policy, policy_revision, raw):
+        request = next((item for item in reversed(pr["review_requests"])
+                        if item["head_sha"] == remote["head_sha"] and item["policy_revision"] == policy_revision), None)
+        verifier = getattr(self.adapter, "review_evidence", None)
+        # REST comments and reactions by themselves do not establish Codex review completion.
+        evidence = (
+            verifier(task["role"], pr["number"], request=request, raw_facts=raw)
+            if request is not None and verifier else None
+        )
+        if evidence and evidence.get("request_id") != request["remote_id"]:
+            evidence = None
+        try:
+            result = delivery.check_review(
+                remote["head_sha"], evidence, actor=policy.get("review_actor"), policy_revision=policy_revision,
+            )
+        except delivery.DeliveryError as error:
+            return {"status": "BLOCKED", "code": error.code, "details": error.details}
+        return result
+
+    def _observe_pr(self, project, lookup):
+        task, pr = lookup["task"], lookup["pr"]
+        policy = self._policy(project)
+        checks, policy_revision = self._check_policy(project, task["role"])
+        remote = self.adapter.pull_request(task["role"], pr["number"])
+        require(self._matches_pr(project, pr, remote), "PR_SCOPE_MISMATCH",
+                "Remote pull request does not match the repository and task refs")
+        files = self.adapter.pull_files(task["role"], pr["number"])
+        ci, runs = self._ci_facts(task, pr, remote, checks, policy, lookup["waiting"])
+        raw_review = self.adapter.review_facts(task["role"], pr["number"])
+        require(raw_review["head_sha"] == remote["head_sha"] and raw_review["base_sha"] == remote["base_sha"],
+                "EVIDENCE_STALE", "PR refs changed while reading review facts")
+        review = self._review_facts(task, pr, remote, policy, policy_revision, raw_review)
+        included = (
+            bool(remote["merged"] and remote["merge_commit_sha"])
+            and self.adapter.is_ancestor(task["role"], remote["merge_commit_sha"],
+                                         self.adapter.branch_sha(task["role"], pr["base_ref"]))
+        )
+        current = self.adapter.pull_request(task["role"], pr["number"])
+        require(current == remote, "EVIDENCE_STALE", "PR changed while facts were being observed")
+        mode_refs = remote
+        if remote["merged"] and pr.get("head_sha") == remote["head_sha"] and pr.get("base_sha"):
+            mode_refs = {**remote, "base_sha": pr["base_sha"]}
+        path_violation = self._scope_paths(task, files, mode_refs)
+        return {
+            "head_sha": remote["head_sha"], "base_sha": remote["base_sha"], "remote_state": remote["state"],
+            "actual_merged": remote["merged"], "merge_commit": remote["merge_commit_sha"] if remote["merged"] else None,
+            "included_in_phase": included, "paths_valid": path_violation is None, "path_violation": path_violation,
+            "ci": ci, "review": review, "raw": {"pull_request": remote, "files": files, "ci_runs": runs,
+                                                "review": raw_review},
+        }
+
+    def _fetch_artifact(self, project, identity):
+        policy = self._policy(project)
+        role = policy.get("read_role", "leader")
+        run = self.adapter.workflow_attempt(role, identity["workflow_run_id"], identity["run_attempt"])
+        item = self.adapter.artifact_metadata(role, identity["artifact_id"])
+        from_run = item.get("workflow_run") or {}
+        repository = run.get("repository") or {}
+        require(
+            run.get("id") == identity["workflow_run_id"] and run.get("run_attempt") == identity["run_attempt"]
+            and run.get("head_sha") == identity["source_commit"] and run.get("status") == "completed"
+            and run.get("conclusion") == "success" and _positive(policy.get("release_workflow_id"))
+            and run.get("workflow_id") == policy["release_workflow_id"] and _nonempty(run.get("path"))
+            and _repo_matches(project["repository_id"], repository.get("id"), repository.get("full_name"))
+            and item.get("id") == identity["artifact_id"] and item.get("expired") is False
+            and from_run.get("id") == identity["workflow_run_id"] and from_run.get("head_sha") == identity["source_commit"]
+            and from_run.get("repository_id") == repository.get("id")
+            and from_run.get("head_repository_id") == repository.get("id"),
+            "GITHUB_ARTIFACT_UNVERIFIED", "Artifact is outside the pinned successful workflow attempt",
+        )
+        created = _timestamp(item.get("created_at"))
+        require(_timestamp(run.get("run_started_at")) <= created <= _timestamp(run.get("updated_at")),
+                "GITHUB_ARTIFACT_UNVERIFIED", "Artifact was created outside the selected attempt's execution")
+        if identity["run_attempt"] > 1:
+            previous = self.adapter.workflow_attempt(role, identity["workflow_run_id"], identity["run_attempt"] - 1)
+            require(_timestamp(previous.get("updated_at")) < created, "GITHUB_ARTIFACT_UNVERIFIED",
+                    "Artifact could belong to an earlier workflow attempt")
+        files = self.adapter.artifact_files(role, identity["artifact_id"], source_commit=identity["source_commit"],
+                                            workflow_run_id=identity["workflow_run_id"])
+        require(isinstance(files, dict) and bool(files) and all(
+            delivery._artifact_name(name) and isinstance(data, bytes) for name, data in files.items()
+        ), "GITHUB_ARTIFACT_LAYOUT_INVALID", "Artifact has no verifiable files")
+        return {"identity": identity, "workflow_id": run["workflow_id"], "workflow_path": run["path"],
+                "workflow_url": run.get("html_url"), "repository_id": repository["id"],
+                "artifact_digest": item.get("digest"), "files": files}
+
+    def _report_body(self, scope, ref):
+        require(_sha(ref), "REPORT_INVALID", "Report must reference a stored, immutable document")
+        try:
+            body = json.loads(self.store.object_get(scope, ref))
+        except (ValueError, UnicodeError):
+            raise _error("REPORT_INVALID", "The authored report must be a structured JSON document") from None
+        require(isinstance(body, dict) and type(body.get("schema_version")) is int and body["schema_version"] == 1,
+                "REPORT_INVALID", "A version 1 authored report is required")
+        for field in ("candidate_id", "version", "summary"):
+            value = _required_text(body, field)
+            require(not re.fullmatch(r"<[^>]+>|TBD|TODO|待填写", value.strip(), re.IGNORECASE),
+                    "REPORT_INCOMPLETE", f"{field} is a template placeholder")
+        require(_sha(body.get("source_commit")) and _sha(body.get("main_base_sha")), "REPORT_INCOMPLETE",
+                "Report requires full candidate and main base commits")
+        for field in ("requirements", "verification", "manual_acceptance", "artifact_files"):
+            entries = body.get(field)
+            require(isinstance(entries, list) and bool(entries) and all(isinstance(item, dict) for item in entries),
+                    "REPORT_INCOMPLETE", f"Report is missing authored {field} entries")
+        require(isinstance(body.get("open_items"), list), "REPORT_INCOMPLETE", "Report needs its open-items section")
+        for row in body["requirements"] + body["verification"]:
+            refs = row.get("evidence_refs")
+            require(_nonempty(row.get("requirement_id")) and _nonempty(row.get("observation"))
+                    and isinstance(refs, list) and bool(refs) and all(map(_sha, refs)), "REPORT_INCOMPLETE",
+                    "Requirements and checks need a concrete observation and stored evidence")
+            for evidence in refs:
+                self.store.object_get(scope, evidence)
+        for row in body["manual_acceptance"]:
+            actions = row.get("steps")
+            require(_nonempty(row.get("requirement_id")) and _nonempty(row.get("expected"))
+                    and isinstance(actions, list) and bool(actions) and all(map(_nonempty, actions)),
+                    "REPORT_INCOMPLETE", "Manual acceptance needs concrete steps and an expected result")
+        return body
+
+    def _report_binding(self, scope, project, body):
+        policy = self._policy(project)
+        platforms = policy.get("required_platforms")
+        require(isinstance(platforms, list) and bool(platforms) and all(map(_nonempty, platforms)),
+                "GITHUB_POLICY_MISSING", "Configure the candidate's required installation platforms")
+        workflow = _required_text(project, "baseline_ref")
+        self.store.object_get(scope, workflow)
+        selections = [*body["artifact_files"], body.get("build_input_file")]
+        require(isinstance(selections[-1], dict), "REPORT_INCOMPLETE", "Reserve the downloaded build input manifest")
+        binding = []
+        for item in selections:
+            ident = _required_text(item, "artifact_ref")
+            receipt = self.store.get(scope, "artifact", ident)
+            name = _required_text(item, "file_name")
+            file = receipt["files"].get(name)
+            require(receipt["source_commit"] == body["source_commit"] and file is not None
+                    and receipt["workflow_id"] == policy.get("release_workflow_id"), "REPORT_EVIDENCE_MISMATCH",
+                    "Report file does not belong to the pinned candidate build")
+            self.store.object_get(scope, file["object_ref"])
+            binding.append({
+                "artifact_ref": ident, "artifact_id": receipt["artifact_id"], "file_name": name,
+                "workflow_path": receipt["workflow_path"], "workflow_run_id": receipt["workflow_run_id"],
+                "run_attempt": receipt["run_attempt"], **file,
+            })
+        run_bindings = {(item["workflow_path"], item["workflow_run_id"], item["run_attempt"]) for item in binding}
+        require(len(run_bindings) == 1, "REPORT_EVIDENCE_MISMATCH", "Candidate assets must share one build attempt")
+        files, input_file = binding[:-1], binding[-1]
+        for file, metadata in zip(files, body["artifact_files"]):
+            file["platform"] = _required_text(metadata, "platform")
+        require(
+            len(files) == len({entry["file_name"] for entry in files}) and
+            set(platforms) <= {entry["platform"] for entry in files} and
+            input_file["file_name"] not in {entry["file_name"] for entry in files},
+            "CANDIDATE_ARTIFACTS_INCOMPLETE", "Candidate report must cover every platform and a separate input manifest",
+        )
+        try:
+            build_input = json.loads(self.store.object_get(scope, input_file["object_ref"]))
+        except (ValueError, UnicodeError):
+            raise _error("CANDIDATE_INPUTS_UNBOUND", "Build input artifact must be a structured manifest") from None
+        require(
+            isinstance(build_input, dict) and build_input.get("source_commit") == body["source_commit"]
+            and build_input.get("main_base_sha") == body["main_base_sha"]
+            and build_input.get("workflow_run_id") == input_file["workflow_run_id"]
+            and build_input.get("run_attempt") == input_file["run_attempt"]
+            and build_input.get("inputs"),
+            "CANDIDATE_INPUTS_UNBOUND", "Build input manifest is missing its source, base, run or build inputs",
+        )
+        return {
+            "platforms": platforms, "files": files, "build_input_file": input_file,
+            "build_installation_proofs": build_input.get("installation_artifacts", []),
+            "project_baseline_ref": project["baseline_ref"], "project_plan_revision": project["plan_revision"],
+        }
+
+    def _submit_report(self, scope, payload, caller, project):
+        report_id = _required_text(payload, "report_id")
+        reference = _required_text(payload, "report_ref")
+        body = self._report_body(scope, reference)
+        binding = self._report_binding(scope, project, body)
+        return self.store.put(scope, "report", report_id, {
+            "report_id": report_id, "report_ref": reference, "author": caller.identity,
+            "candidate_id": body["candidate_id"], "source_commit": body["source_commit"],
+            "main_base_sha": body["main_base_sha"], "binding": binding,
+        }, None)
+
+    def _validate_saved_report(self, scope, report_id):
+        project = self.store.get(scope, "project", scope)
+        report = self.store.get(scope, "report", report_id)
+        body = self._report_body(scope, report["report_ref"])
+        require(self._report_binding(scope, project, body) == report["binding"], "EVIDENCE_STALE",
+                "Report no longer covers the current candidate inputs")
+        return {"valid": True, "report_id": report_id, "report_ref": report["report_ref"],
+                "source_commit": report["source_commit"], "candidate_id": report["candidate_id"]}
+
+    def _phase_pairs(self, tasks, prs, policy, current_sha, read_role, review_policy_revision):
+        by_task = {pr["task_id"]: pr for pr in prs}
+        tracked = {}
+        for task in tasks:
+            if not _requires_pr(task):
+                continue
+            pr = by_task[task["task_id"]]
+            checks = policy.get("pre_review_checks", {}).get(task["role"])
+            require(
+                task["task_revision"] == pr["task_revision"] and task["brief_digest"] == pr["task_brief_digest"]
+                and pr.get("actual_merged") is True and pr.get("included_in_phase") is True
+                and pr.get("merge_commit") and pr.get("paths_valid") is True
+                and pr.get("ci", {}).get("status") == "PASS" and pr["ci"].get("target_sha") == pr.get("head_sha")
+                and pr["ci"].get("checks_policy_digest") == digest(checks)
+                and pr.get("review", {}).get("status") == "PASS" and pr["review"].get("head_sha") == pr["head_sha"]
+                and pr["review"].get("policy_revision") == review_policy_revision
+                and pr["review"].get("actor") == policy.get("review_actor") and pr.get("evidence_ref")
+                and self.adapter.is_ancestor(read_role, pr["merge_commit"], current_sha),
+                "CANDIDATE_PRS_INCOMPLETE", "A required task PR has no valid reviewed integration evidence",
+            )
+            tracked[task["task_id"]] = {
+                "role": task["role"], "number": pr["number"], "head_sha": pr["head_sha"], "integrated": True,
+                "merge_commit": pr["merge_commit"], "included_in_source": True,
+            }
+        test = {task_id for task_id, pr in tracked.items() if pr["role"] == "test"}
+        develop = {task_id for task_id, pr in tracked.items() if pr["role"] == "develop"}
+        pairs = policy.get("pr_pairs")
+        if pairs is None and len(test) == len(develop) == 1:
+            pairs = [{"test_task_id": next(iter(test)), "develop_task_id": next(iter(develop))}]
+        require(
+            isinstance(pairs, list) and bool(pairs)
+            and all(isinstance(item, dict) for item in pairs)
+            and {item.get("test_task_id") for item in pairs} == test
+            and {item.get("develop_task_id") for item in pairs} == develop
+            and not policy.get("combined_verification_required"),
+            "CANDIDATE_PRS_INCOMPLETE", "Configure the required independent PR pairs and verified combination policy",
+        )
+        return [{"test": tracked[row["test_task_id"]], "develop": tracked[row["develop_task_id"]]} for row in pairs]
+
+    def _freeze_candidate(self, scope, project, lookup):
+        report, body, binding, tasks, prs = (lookup[key] for key in ("report", "body", "binding", "tasks", "prs"))
+        policy = self._policy(project)
+        role = policy.get("read_role", "leader")
+        source = body["source_commit"]
+        base = body["main_base_sha"]
+        phase_branch = _branch(project["target_branch"])
+        main_branch = _branch(project.get("spec_profile", {}).get("activation_ref", "refs/heads/main"))
+        require(self.adapter.branch_sha(role, phase_branch) == source and self.adapter.branch_sha(role, main_branch) == base
+                and self.adapter.is_ancestor(role, base, source), "CANDIDATE_SOURCE_STALE",
+                "Final source must match the phase and incorporate the current main base")
+        source_tree = self.adapter.commit_tree(role, source)
+        runs = self.adapter.check_runs(role, source)
+        integration = delivery.check_ci(source, policy.get("integration_checks"), runs)
+        revision = _required_text(policy, "review_policy_revision")
+        pairs = self._phase_pairs(tasks, prs, policy, source, role, revision)
+        exact = next((pr for pr in prs if pr.get("head_sha") == source and pr.get("evidence_ref")), None)
+        if exact is None:
+            verifier = getattr(self.adapter, "integration_review_evidence", None)
+            final_evidence = verifier(role, source) if verifier else None
+            final_review = delivery.check_review(source, final_evidence, actor=policy.get("review_actor"),
+                                                policy_revision=revision)
+            final_refs = [str(final_review["review_id"])]
+        else:
+            final_refs = [exact["evidence_ref"]]
+        installs = policy.get("installation_checks", {})
+        installation = {
+            platform: delivery.check_ci(source, [installs[platform]], runs)
+            for platform in binding["platforms"] if platform in installs
+        }
+        require(len(installation) == len(set(binding["platforms"])), "CANDIDATE_ARTIFACTS_INCOMPLETE",
+                "Install and launch checks are required for every target platform")
+        artifacts, raw = [], {}
+        proofs = binding["build_installation_proofs"]
+        require(isinstance(proofs, list) and all(isinstance(item, dict) for item in proofs),
+                "CANDIDATE_ARTIFACTS_INCOMPLETE", "Build installation proofs are malformed")
+        for file in binding["files"]:
+            platform = file["platform"]
+            require(platform in installation, "CANDIDATE_ARTIFACTS_INCOMPLETE",
+                    "Artifact has no verified installation check")
+            check_id = installation[platform]["checks"][0]["id"]
+            proof = {key: file[key] for key in ("artifact_id", "file_name", "platform", "sha256")}
+            require(any(all(item.get(key) == value for key, value in proof.items())
+                        and item.get("check_id") == check_id for item in proofs),
+                    "CANDIDATE_ARTIFACTS_INCOMPLETE",
+                    "Installation check is not bound to this exact downloaded file")
+            artifacts.append({
+                **{key: file[key] for key in ("artifact_id", "file_name", "size_bytes", "sha256", "platform",
+                                             "object_ref")},
+                "installation_evidence_ref": str(check_id),
+            })
+            raw[file["file_name"]] = self.store.object_get(scope, file["object_ref"])
+        build = binding["build_input_file"]
+        manifest = {
+            "schema_version": 1, "candidate_id": body["candidate_id"], "version": body["version"],
+            "project_id": scope, "phase_id": phase_branch, "source_commit": source, "source_tree": source_tree,
+            "main_base_sha": base, "candidate_report_ref": report["report_ref"], "artifacts": artifacts,
+            "baseline_refs": {
+                "requirements": project["baseline_ref"],
+                "specs": project.get("effective_specs_digest") or project["baseline_ref"],
+                "contracts": _required_text(policy, "contract_ref"),
+            },
+            "build": {
+                "head_sha": source, "workflow_run_id": build["workflow_run_id"], "run_attempt": build["run_attempt"],
+                "workflow_revision": f"{source}:{build['workflow_path'].split('@', 1)[0]}",
+                "input_manifest": build["object_ref"],
+            },
+            "evidence_refs": [*final_refs, *(str(check["id"]) for check in integration["checks"]),
+                              *(pr["evidence_ref"] for pr in prs)],
+        }
+        self.store.object_get(scope, manifest["baseline_refs"]["contracts"])
+        needs_sdd = project.get("spec_profile_explicit") is True
+        if needs_sdd:
+            check = policy.get("sdd_check")
+            require(check is not None and project.get("effective_specs_digest"), "CANDIDATE_SDD_UNCONFIRMED",
+                    "Candidate policy requires a verified final specification snapshot check")
+            delivery.check_ci(source, [check], runs)
+            manifest.update(
+                spec_policy_ref=project["spec_profile"]["profile_revision"],
+                effective_specs_snapshot=project["effective_specs_digest"],
+                candidate_specs_ref=f"{source}:docs/specs/official/",
+            )
+        phase = {
+            "phase_id": phase_branch, "source_commit": source, "main_base_sha": base, "base_is_ancestor": True,
+            "report_ref": report["report_ref"], "report_verified": True, "acceptance_refs": [report["report_ref"]],
+            "required_tasks": [task["task_id"] for task in tasks], "completed_tasks": [task["task_id"] for task in tasks],
+            "required_pr_pairs": pairs, "sdd_enabled": needs_sdd, "sdd_verified": needs_sdd,
+        }
+        require(self.adapter.branch_sha(role, phase_branch) == source and self.adapter.branch_sha(role, main_branch) == base,
+                "CANDIDATE_SOURCE_STALE", "Phase or main changed during candidate evaluation")
+        return delivery.freeze_candidate(
+            manifest, phase=phase, integration_ci=integration, required_platforms=binding["platforms"],
+            review={"status": "PASS", "head_sha": source, "evidence_refs": final_refs}, artifact_bytes=raw,
+        )
+
+    def _save_observation(self, scope, command, facts, lookup):
+        if command == "artifacts.fetch":
+            identity = facts["identity"]
+            key = digest(identity)
+            files = {}
+            for name, content in facts["files"].items():
+                ref = self.store.object_put(scope, content)
+                self.store.object_get(scope, ref)
+                files[name] = {"object_ref": ref, "sha256": ref, "size_bytes": len(content)}
+            record = {"artifact_ref": key, **identity,
+                      **{k: facts[k] for k in ("workflow_id", "workflow_path", "workflow_url", "artifact_digest")},
+                      "files": files}
+            previous = self._find_record(scope, "artifact", key)
+            if previous is not None:
+                require({k: v for k, v in previous.items() if k != "revision"} == record,
+                        "EVIDENCE_STALE", "Previously fetched bytes differ for the same GitHub artifact ID")
+                return previous
+            return self.store.put(scope, "artifact", key, record, None)
+        if command == "candidate.freeze":
+            return self.store.put(scope, "candidate", facts["candidate_id"], facts, None)
+
+        task, pr, attempt = (lookup[key] for key in ("task", "pr", "attempt"))
+        evidence = self.store.object_put(scope, canonical(facts))
+        saved = self.store.put(scope, "github_pr", task["task_id"], {
+            **pr, **{key: val for key, val in facts.items() if key != "raw"}, "evidence_ref": evidence,
+        }, pr["revision"])
+        prerequisites = all(self.store.get(scope, "task", key)["state"] == "DONE" for key in task["dependencies"])
+        if (
+            task["state"] in {"OUTPUT_READY", "VERIFYING"} and task.get("output_manifest_ref")
+            and attempt.get("terminal_confirmed") is True and attempt["state"] == "SUCCEEDED"
+            and facts["included_in_phase"] and facts["paths_valid"] and facts["ci"]["status"] == "PASS"
+            and facts["review"]["status"] == "PASS" and prerequisites
+        ):
+            self.store.object_get(scope, task["output_manifest_ref"])
+            self.store.put(scope, "task", task["task_id"], {
+                **task, "state": "DONE", "completion_review_ref": evidence,
+                "verified_output_ref": task["output_manifest_ref"],
+            }, task["revision"])
+            for downstream in self.store.find(scope, "task"):
+                if downstream["state"] == "PLANNED" and all(
+                    self.store.get(scope, "task", key)["state"] == "DONE" for key in downstream["dependencies"]
+                ):
+                    self.store.put(scope, "task", downstream["task_id"], {**downstream, "state": "READY"},
+                                   downstream["revision"])
+        elif task["state"] == "OUTPUT_READY" and facts["ci"].get("expectation") == "EXPECTED_PENDING_IMPLEMENTATION":
+            waiting = facts["ci"]["declaration"]["waiting_on_task_id"]
+            self.store.put(scope, "task", task["task_id"], {**task, "state": "VERIFYING", "waiting_on": waiting},
+                           task["revision"])
+        return saved

@@ -1,0 +1,327 @@
+from dataclasses import dataclass
+from hashlib import sha256
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from controller import delivery
+from controller.errors import DeliveryError
+from controller.github_flow import GitHubFlow
+from controller.storage import Store, canonical
+
+
+B, D, T, M = (character * 40 for character in "bdac")
+
+
+@dataclass(frozen=True)
+class Caller:
+    identity: str
+    role: str
+    project_id: str
+    task_id: str | None = None
+    delegated: bool = False
+
+
+def run(sha, name, conclusion="success"):
+    return {"id": sum(name.encode()), "name": name, "head_sha": sha, "status": "completed",
+            "conclusion": conclusion, "app_id": 4}
+
+
+class GitHubFixture:
+    def __init__(self, store):
+        self.store = store
+        self.calls = []
+        self.pulls = {}
+        self.comments = {}
+        self.unknown = set()
+        self.files = {
+            1: [{"filename": "src/tool.py", "previous_filename": None, "status": "modified"}],
+            2: [{"filename": "tests/test_tool.py", "previous_filename": None, "status": "added"}],
+        }
+        self.modes = {}
+        self.verified_review = False
+        self.workflow_files = {}
+        self.by_commit = {
+            D: [run(D, "develop")],
+            T: [run(T, "test", "failure"), run(T, "integration"), run(T, "launch-macos")],
+        }
+
+    def observe(self, action, **fields):
+        assert not self.store.db.in_transaction, "Remote work inside a database transaction"
+        self.calls.append((action, fields))
+
+    def branch_sha(self, role, branch):
+        self.observe("branch", role=role, branch=branch)
+        return {"main": B, "phase": T, "feature/dev": D, "feature/test": T}[branch]
+
+    def compare_diff(self, role, base_sha, head_sha):
+        self.observe("compare", role=role)
+        files = self.files[1 if head_sha == D else 2]
+        return {"complete": True, "base_sha": base_sha, "head_sha": head_sha, "files": files}
+
+    def pull_files(self, role, pr_number):
+        self.observe("diff", role=role, number=pr_number)
+        return self.files[pr_number]
+
+    def file_modes(self, role, sha, paths):
+        self.observe("modes", role=role, sha=sha, paths=sorted(paths))
+        return {path: self.modes.get((sha, path), "100644") for path in paths}
+
+    def create_pull_request(self, role, *, task_id, agent_instance_id, attempt, head, base, title, body,
+                            draft, reconcile_only):
+        self.observe("pull", role=role, attempt=attempt, head=head, reconcile_only=reconcile_only)
+        number = 1 if task_id == "dev" else 2
+        result = {"remote_id": 100 + number, "number": number, "operation_marker": f"coco:pull:{number}",
+                  "url": f"https://example.com/pull/{number}"}
+        if reconcile_only:
+            return result if number in self.pulls else None
+        assert self.store.db.execute(
+            "SELECT 1 FROM outbox WHERE kind='pull_request' AND status='PREPARED'",
+        ).fetchone()
+        self.pulls[number] = {**result, "state": "open", "draft": draft, "merged": False, "merge_commit_sha": None,
+                              "head_sha": D if number == 1 else T, "head_ref": head, "base_ref": base, "base_sha": B,
+                              "repository_id": 90, "head_repository_id": 90, "repository_full_name": "owner/repo"}
+        if "pull" in self.unknown:
+            self.unknown.remove("pull")
+            raise delivery.DeliveryError("GITHUB_WRITE_UNKNOWN", "Response was lost")
+        return result
+
+    def pull_request(self, role, pr_number):
+        self.observe("pull-read", role=role, number=pr_number)
+        return {**self.pulls[pr_number], "changed_files": len(self.files[pr_number])}
+
+    def check_runs(self, role, sha):
+        self.observe("checks", role=role, sha=sha)
+        return self.by_commit.get(sha, [])
+
+    def review_facts(self, role, pr_number):
+        self.observe("review-facts", role=role, number=pr_number)
+        return {"head_sha": self.pulls[pr_number]["head_sha"], "base_sha": B, "reviews": [],
+                "review_comments": [], "issue_comments": [self.comments[pr_number]] if pr_number in self.comments else []}
+
+    def ensure_review_request(self, role, pr_number, *, head_sha, policy_revision, attempt,
+                              required_checks, tested_sha, reconcile_only):
+        self.observe("review", role=role, number=pr_number, head_sha=head_sha, reconcile_only=reconcile_only)
+        if reconcile_only:
+            return self.comments.get(pr_number)
+        assert self.store.db.execute(
+            "SELECT 1 FROM outbox WHERE kind='review' AND status='PREPARED'",
+        ).fetchone()
+        self.comments[pr_number] = {"remote_id": 500 + pr_number, "operation_marker": f"coco:review:{pr_number}"}
+        if "review" in self.unknown:
+            self.unknown.remove("review")
+            raise delivery.DeliveryError("GITHUB_WRITE_UNKNOWN", "Response was lost")
+        return self.comments[pr_number]
+
+    def review_evidence(self, role, pr_number, *, request, raw_facts):
+        self.observe("review-evidence", number=pr_number)
+        if self.verified_review:
+            return {"request_id": request["remote_id"], "head_sha": self.pulls[pr_number]["head_sha"],
+                    "policy_revision": "rev1", "actor": "trusted-codex[bot]", "completed": True,
+                    "parsed": True, "review_id": 600 + pr_number, "findings": []}
+        return None
+
+    def is_ancestor(self, role, ancestor, descendant):
+        self.observe("ancestry", role=role)
+        return descendant == T and ancestor in {B, M, T}
+
+    def commit_tree(self, role, sha):
+        self.observe("tree", role=role)
+        return "tree-" + sha
+
+    def workflow_attempt(self, role, workflow_run_id, run_attempt):
+        self.observe("workflow", role=role, attempt=run_attempt)
+        return {"id": 50, "run_attempt": run_attempt, "head_sha": T, "status": "completed", "conclusion": "success",
+                "workflow_id": 87, "path": ".github/workflows/release.yml@phase", "repository": {"id": 90},
+                "run_started_at": "2026-11-30T00:00:00Z", "updated_at": "2026-11-30T00:02:00Z"}
+
+    def artifact_metadata(self, role, artifact_id):
+        self.observe("artifact", role=role, artifact_id=artifact_id)
+        return {"id": 99, "expired": False, "created_at": "2026-11-30T00:01:00Z",
+                "workflow_run": {"id": 50, "head_sha": T, "repository_id": 90, "head_repository_id": 90}}
+
+    def artifact_files(self, role, artifact_id, *, source_commit, workflow_run_id):
+        self.observe("download", role=role, artifact_id=artifact_id)
+        return self.workflow_files
+
+
+class GitHubFlowTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.store = Store(Path(temp.name) / "store")
+        self.addCleanup(self.store.close)
+        self.github = GitHubFixture(self.store)
+        self.flow = GitHubFlow(self.store, self.github)
+        self.caller = Caller("leader-user", "leader", "project")
+        self.baseline = self.store.object_put("project", b"confirmed baseline")
+        self.contract = self.store.object_put("project", b"verified contracts")
+        self.store.put("project", "project", "project", {
+            "project_id": "project", "epoch": 1, "repository_id": "90", "target_branch": "phase",
+            "permission_mode": "identity", "control_status": "RUNNING", "baseline_ref": self.baseline,
+            "plan_revision": 1,
+            "policy": {"github": {
+                "pre_review_checks": {"test": ["test"], "develop": ["develop"]}, "review_policy_revision": "rev1",
+                "review_actor": "trusted-codex[bot]", "release_workflow_id": 87, "contract_ref": self.contract,
+                "integration_checks": ["integration"], "installation_checks": {"macos-arm64": "launch-macos"},
+                "required_platforms": ["macos-arm64"],
+            }},
+        }, None)
+        for task_id, role, directory in (("dev", "develop", "src"), ("test", "test", "tests")):
+            output = self.store.object_put("project", f"{task_id} actual proof")
+            result = self.store.object_put("project", canonical({"outputs": [{"kind": "object", "ref": output}]}))
+            self.store.put("project", "task", task_id, {
+                "task_id": task_id, "role": role, "kind": "change" if task_id == "dev" else "verification",
+                "task_revision": 1, "brief_digest": f"brief-{task_id}", "current_attempt_id": f"attempt-{task_id}",
+                "state": "OUTPUT_READY", "output_manifest_ref": result, "owned_paths": [directory], "dependencies": [],
+            }, None)
+            self.store.put("project", "attempt", f"attempt-{task_id}", {
+                "task_id": task_id, "task_revision": 1, "task_brief_digest": f"brief-{task_id}",
+                "attempt_id": f"attempt-{task_id}", "began_at": 1, "state": "SUCCEEDED", "terminal_confirmed": True,
+            }, None)
+        self.sequence = 0
+
+    def command(self, command, *, caller=None, request=None, **payload):
+        self.sequence += 1
+        fields = {"scope_id": "project", "request_id": request or str(self.sequence), **payload}
+        return self.flow.execute(command, fields, caller or self.caller)["result"]
+
+    def open_pr(self, task, **options):
+        return self.command("pr.open", task_id=task, title=f"Change {task}", body="Agreed task",
+                            expected_revision=1, **options)
+
+    def refresh(self, task, *, request=None):
+        pr = self.store.get("project", "github_pr", task)
+        return self.command("pr.refresh", task_id=task, expected_revision=pr["revision"], request=request)
+
+    def review(self, task, *, request=None, revision=None):
+        pr = self.store.get("project", "github_pr", task)
+        return self.command("review.request", task_id=task,
+                            expected_revision=pr["revision"] if revision is None else revision, request=request)
+
+    def reject(self, code, action, *args, **kwargs):
+        with self.assertRaises(DeliveryError) as error:
+            action(*args, **kwargs)
+        self.assertEqual(error.exception.code, code)
+
+    def test_unknown_pr_remote_write_reconciles_before_replay_cas(self):
+        self.github.unknown.add("pull")
+        self.reject("OPERATION_UNKNOWN", self.open_pr, "dev", request="open-dev")
+        status = self.store.db.execute("SELECT status FROM outbox").fetchone()
+        self.assertEqual(status["status"], "UNKNOWN")
+        result = self.open_pr("dev", request="open-dev")
+        self.assertEqual(result["number"], 1)
+        self.assertEqual(self.open_pr("dev", request="open-dev"), result)
+        self.assertEqual([fields["reconcile_only"] for name, fields in self.github.calls if name == "pull"],
+                         [False, True])
+        self.assertEqual(self.store.db.execute("SELECT status FROM outbox").fetchone()["status"], "CONFIRMED")
+        self.reject("STATE_CONFLICT", self.command, "pr.open", request="open-dev", task_id="dev",
+                    title="new title", body="Agreed task", expected_revision=1)
+
+    def test_independent_test_red_remains_failure_and_review_requires_confirmed_completion(self):
+        self.open_pr("dev")
+        declaration = {"requirement_refs": ["AC"], "failing_case_refs": ["test-new-behavior"],
+                       "waiting_on_task_id": "dev", "reason": "Unimplemented", "check_names": ["test"]}
+        self.open_pr("test", expected_failure=declaration)
+        result = self.refresh("test")
+        self.assertEqual(result["ci"]["status"], "FAIL")
+        self.assertEqual(result["ci"]["expectation"], "EXPECTED_PENDING_IMPLEMENTATION")
+        self.assertEqual(self.store.get("project", "task", "test")["state"], "VERIFYING")
+        self.reject("CI_CHECKS_NOT_PASSED", self.review, "test")
+
+        self.refresh("dev")
+        self.github.unknown.add("review")
+        old = self.store.get("project", "github_pr", "dev")["revision"]
+        self.reject("OPERATION_UNKNOWN", self.review, "dev", request="review-dev", revision=old)
+        recovered = self.review("dev", request="review-dev", revision=old)
+        self.assertEqual(self.review("dev", request="review-dev", revision=old), recovered)
+        self.assertEqual([fields["reconcile_only"] for name, fields in self.github.calls if name == "review"],
+                         [False, True])
+        self.assertEqual(self.refresh("dev")["review"]["status"], "BLOCKED")
+        self.github.pulls[1].update(merged=True, merge_commit_sha=M, state="closed")
+        self.assertEqual(self.refresh("dev")["review"]["code"], "REVIEW_UNCONFIRMED")
+        self.assertEqual(self.store.get("project", "task", "dev")["state"], "OUTPUT_READY")
+
+    def test_unowned_rename_deletion_and_git_special_modes_block(self):
+        self.github.files[1] = [{"filename": "src/new.py", "previous_filename": "unowned/old.py", "status": "renamed"}]
+        self.reject("PR_PATH_SCOPE_VIOLATION", self.open_pr, "dev")
+        self.github.files[1] = [{"filename": "unowned/deleted.py", "previous_filename": None, "status": "removed"}]
+        self.reject("PR_PATH_SCOPE_VIOLATION", self.open_pr, "dev")
+        self.github.files[1] = [{"filename": "src/link", "previous_filename": None, "status": "added"}]
+        self.github.modes[(D, "src/link")] = "120000"
+        self.reject("PR_TREE_MODE_UNSUPPORTED", self.open_pr, "dev")
+        self.github.modes[(D, "src/link")] = "100644"
+        self.open_pr("dev")
+        self.github.modes[(D, "src/link")] = "160000"
+        snapshot = self.refresh("dev")
+        self.assertFalse(snapshot["paths_valid"])
+        self.assertEqual(snapshot["path_violation"], "PR_TREE_MODE_UNSUPPORTED")
+        self.reject("CI_CHECKS_NOT_PASSED", self.review, "dev")
+        self.assertEqual(len([name for name, fields in self.github.calls if name == "pull"]), 1)
+
+    def ready_for_candidate(self):
+        self.github.verified_review = True
+        self.github.by_commit[T][0] = run(T, "test")
+        for number, task, merge_sha in ((1, "dev", M), (2, "test", T)):
+            self.open_pr(task)
+            self.refresh(task)
+            self.review(task)
+            self.github.pulls[number].update(merged=True, merge_commit_sha=merge_sha, state="closed")
+            self.refresh(task)
+            self.assertEqual(self.store.get("project", "task", task)["state"], "DONE")
+        self.github.workflow_files = {
+            "app.dmg": b"actual installer",
+            "inputs.json": canonical({"source_commit": T, "main_base_sha": B, "workflow_run_id": 50,
+                                      "run_attempt": 1, "inputs": {"runtime": "fixture"},
+                                      "installation_artifacts": [{
+                                          "artifact_id": 99, "file_name": "app.dmg", "platform": "macos-arm64",
+                                          "sha256": sha256(b"actual installer").hexdigest(),
+                                          "check_id": run(T, "launch-macos")["id"],
+                                      }]}).encode(),
+        }
+        files = self.command("artifacts.fetch", artifact_id=99, workflow_run_id=50, run_attempt=1,
+                             source_commit=T, expected_revision=1)
+        self.assertEqual(self.store.object_get("project", files["files"]["app.dmg"]["sha256"]), b"actual installer")
+        return files
+
+    def test_candidate_freeze_consumes_authored_report_and_persisted_facts(self):
+        receipt = self.ready_for_candidate()
+        item = {"requirement_id": "AC-WORK", "observation": "Tool installed and passed its smoke run.",
+                "evidence_refs": [self.store.get("project", "github_pr", "test")["evidence_ref"]]}
+        report = {
+            "schema_version": 1, "candidate_id": "rc-1", "version": "1.0.0", "summary": "Actual phase work.",
+            "source_commit": T, "main_base_sha": B, "requirements": [item], "verification": [item],
+            "manual_acceptance": [{"requirement_id": "AC-WORK", "steps": ["Open the app"], "expected": "Window opens"}],
+            "open_items": [], "artifact_files": [{"artifact_ref": receipt["artifact_ref"], "file_name": "app.dmg",
+                                                  "platform": "macos-arm64"}],
+            "build_input_file": {"artifact_ref": receipt["artifact_ref"], "file_name": "inputs.json"},
+        }
+        placeholder = self.store.object_put("project", canonical({**report, "summary": "<fill me>"}))
+        self.reject("REPORT_INCOMPLETE", self.command, "report.submit", report_id="placeholder",
+                    report_ref=placeholder, expected_revision=1)
+        authored = self.store.object_put("project", canonical(report))
+        self.command("report.submit", report_id="report", report_ref=authored, expected_revision=1)
+        self.assertTrue(self.flow.execute("report.validate", {"scope_id": "project", "report_id": "report"},
+                                          self.caller)["valid"])
+        self.reject("INPUT_INVALID", self.command, "candidate.freeze", report_id="report", expected_revision=1,
+                    integrated=True, passed=True)
+        candidate = self.command("candidate.freeze", report_id="report", expected_revision=1, request="candidate")
+        self.assertEqual(candidate, self.command("candidate.freeze", report_id="report", expected_revision=1,
+                                                 request="candidate"))
+        self.assertEqual(candidate["source_commit"], T)
+        self.assertEqual(candidate["main_base_sha"], B)
+        self.assertEqual(candidate["artifacts"][0]["sha256"], receipt["files"]["app.dmg"]["sha256"])
+        self.assertEqual(candidate["candidate_report_ref"], authored)
+
+    def test_worker_can_only_open_its_own_role_pr(self):
+        worker = Caller("dev-worker", "develop", "project", "dev", True)
+        self.reject("PERMISSION_REQUIRED", self.open_pr, "test", caller=worker)
+        result = self.open_pr("dev", caller=worker)
+        self.assertEqual(result["role"], "develop")
+        self.reject("PERMISSION_REQUIRED", self.command, "pr.refresh", caller=worker,
+                    task_id="dev", expected_revision=1)
+
+
+if __name__ == "__main__":
+    unittest.main()
