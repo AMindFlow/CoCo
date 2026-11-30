@@ -6,9 +6,37 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import sys
 import time
+
+
+_REDACTED = b"[REDACTED]"
+_URL_CREDENTIALS = re.compile(rb"(?i)(\b(?:https?|ssh)://)[^/@\s]+(@)")
+_NAMED_CREDENTIAL = re.compile(rb"""(?ix)
+    ((?<![\w-])["']?(?:coco[_-]?token|github[_-]?token|gh[_-]?token|access[_-]?token|token
+       |(?:x[_-])?api[_ -]?key|password|passwd|client[_-]?secret|authorization)["']?
+       [ \t]*[:=][ \t]*(?:(?:Bearer|Basic)[ \t]+)?)
+    ("(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s"'},;\]&#]+)
+""")
+
+
+def redact(data, sensitive=()):
+    def named(match):
+        quote = match[2][:1] if match[2].startswith((b'"', b"'")) else b""
+        return match[1] + quote + _REDACTED + quote
+
+    data = _NAMED_CREDENTIAL.sub(named, data)
+    data = _URL_CREDENTIALS.sub(lambda match: match[1] + _REDACTED + match[2], data)
+    for secret in sensitive:
+        if secret:
+            data = data.replace(secret, _REDACTED)
+    return data
+
+
+def redact_text(value, sensitive=()):
+    return redact(str(value).encode("utf-8", errors="replace"), sensitive).decode("utf-8", errors="replace")
 
 
 def _sync_dir(path):
@@ -82,13 +110,28 @@ def request_cancel(folder, *, confirm_not_started=False):
         }, sync_directory=True)
 
 
-async def drain(stream, path, limit):
+async def drain(stream, path, limit, sensitive=()):
     written = 0
+    overlong = False
     with path.open("wb") as log:
-        while chunk := await stream.read(65536):
-            take = chunk[:max(0, limit - written)]
+        while True:
+            eof = False
+            try:
+                line = await stream.readuntil()
+            except asyncio.LimitOverrunError as error:
+                # Do not keep a line fragment that may contain part of a secret.
+                await stream.readexactly(error.consumed)
+                overlong = True
+                continue
+            except asyncio.IncompleteReadError as error:
+                line, eof = error.partial, True
+            if overlong:
+                line, overlong = b"[oversized log line omitted]\n", False
+            take = redact(line, sensitive)[:max(0, limit - written)]
             log.write(take)
             written += len(take)
+            if eof:
+                return
 
 
 async def run(folder):
@@ -104,6 +147,7 @@ async def _run_locked(folder):
         return
     plan = json.loads((folder / "plan.json").read_text())
     argv = plan["argv"]
+    sensitive = (os.environ.get("COCO_TOKEN", "").encode(),)
     if plan.get("context_ref"):
         try:
             raw_context = (folder / "context.json").read_bytes()
@@ -113,7 +157,7 @@ async def _run_locked(folder):
                 argv = [raw_context.decode("utf-8") if arg == marker else arg for arg in argv]
         except (OSError, ValueError) as exc:
             write_json(folder / "exit.json", {"exit_code": 1, "failure_class": "CONTEXT_INPUT_INVALID",
-                "error": str(exc), "terminal_confirmed": True}, sync_directory=True)
+                "error": redact_text(exc, sensitive), "terminal_confirmed": True}, sync_directory=True)
             return
     write_json(folder / "receipt.json", {"attempt_id": plan["attempt_id"], "wrapper_pid": os.getpid(),
                                          "registered_at": time.time()}, sync_directory=True)
@@ -123,7 +167,7 @@ async def _run_locked(folder):
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True)
     except OSError as exc:
         write_json(folder / "exit.json", {"exit_code": 127, "failure_class": "START_NOT_CREATED",
-                                           "error": str(exc), "terminal_confirmed": True}, sync_directory=True)
+                                           "error": redact_text(exc, sensitive), "terminal_confirmed": True}, sync_directory=True)
         return
     write_json(folder / "child.json", {"attempt_id": plan["attempt_id"], "child_pid": process.pid, "started_at": time.time()})
     outcome = {}
@@ -153,8 +197,8 @@ async def _run_locked(folder):
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-    await asyncio.gather(drain(process.stdout, folder / "stdout.log", plan["log_limit"]),
-                         drain(process.stderr, folder / "stderr.log", plan["log_limit"]), process.wait(), supervise())
+    await asyncio.gather(drain(process.stdout, folder / "stdout.log", plan["log_limit"], sensitive),
+                         drain(process.stderr, folder / "stderr.log", plan["log_limit"], sensitive), process.wait(), supervise())
     # Descendants must not outlive an exited parent and keep a second writer alive.
     try:
         os.killpg(process.pid, signal.SIGKILL)
