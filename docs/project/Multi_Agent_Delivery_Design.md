@@ -1499,7 +1499,7 @@ Review Bot 主要报告 P0/P1 不等于检查了全部验收要求；需求覆�
 
 `merge_queue.start` 对通过源 PR 门禁的 head 记录入队检查。`merge_queue.advance` 依次入队、核验当前队列首项及其实际 `merge_group` 工作流、对已验证组合签发必需检查，并读取真实 merge commit。`merge_queue.reconcile` 核对已有 GitHub Check、入队条目或合并事实。GitHub 必须为精确目标启用 `MERGE`、`ALLGREEN`，构建并发和合并数量设为一。管理员约束下的必需 gate 固定由 Integrate App 签发，业务 CI 固定各自的检查来源。早期 head 检查用于入队，组检查只签发给由目标当前 base 与该 PR head 组成的实际 GitHub 组 SHA。Candidate 晋升额外验证冻结 B/C、有效批准以及合并组树与 C 一致。[GitHub Merge Queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue)
 
-项目 `policy.github.merge_queue` 为 `phase` 和 `promotion` 各绑定目标 gate 名、GitHub Actions workflow ID 和源码路径。`workflow_id` 使用 GitHub 实际分配的数字，`workflow_path` 使用工作流在仓库内的路径。举例如下。
+项目 `policy.github.merge_queue` 为 `phase` 和 `promotion` 各绑定 gate 名前缀、GitHub Actions workflow ID 和源码路径。`workflow_id` 使用 GitHub 实际分配的数字，`workflow_path` 使用工作流在仓库内的路径。Controller 在前缀后追加 ` [refs/heads/<target>]`。例如 phase 目标 `phase/current` 应把 `CoCo phase gate [refs/heads/phase/current]` 配为必需检查，main 使用 `CoCo promotion gate [refs/heads/main]`。同一精确目标的 head 检查和组检查使用同名，其他目标使用独立名称。
 
 ```yaml
 merge_queue:
@@ -1513,7 +1513,7 @@ merge_queue:
     workflow_path: .github/workflows/test.yml
 ```
 
-Integrate App 需要现有 Contents、Pull requests、Actions 权限及 Checks 写入权限，并配置实际 bot 登录名。Controller 通过生效 rules 和精确 ref 的分支保护字段读取部署证据。M0 需确认实际授权安装能读取保护字段、入队及发布 Check，并验证远端重组后旧组的绿色结果无法放行新组。[GitHub GraphQL 分支保护](https://docs.github.com/en/graphql/reference/branches)
+Integrate App 需要现有 Contents、Pull requests、Actions 权限及 Checks 写入权限，并配置实际 bot 登录名。Controller 通过生效 rules 和精确 ref 的分支保护字段读取部署证据。入队通过 GitHub 异步 merge API 的 `merge_queue` 动作，绑定 PR head 并记录返回的请求 UUID；是否真实入队以可核验的队列条目为准。M0 需确认实际授权安装能读取保护字段、入队及发布 Check，并验证远端重组后旧组的绿色结果无法放行新组。[GitHub 分支保护](https://docs.github.com/en/graphql/reference/branches) [GitHub PR REST API](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request-asynchronously)
 
 不可用时首版用 Controller 串行集成：持有目标分支集成租约 → 获取最新 target → 为候选 PR 形成集成提交并执行检查 → 再次确认 target 没变 → 按保护规则合并 → 对账真实 merge commit。target 已改变就重新构建验证组合；不能只把老 PR 的绿灯直接合入。
 

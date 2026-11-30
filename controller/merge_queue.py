@@ -6,6 +6,7 @@ import re
 from . import delivery
 from .errors import DeliveryError, require
 from .github_flow import GitHubFlow, _gate_error, _require_branch, _required_text, _sha, _write_transaction
+from .observability import correlation
 from .planned_handoff import assert_authority
 from .release_flow import ReleaseFlow
 from .serial_integration import _lease, _LEASE_KIND
@@ -40,6 +41,16 @@ def validate_queue_payload(command, payload):
     require(payload.keys() == fields, "INPUT_INVALID", "Use the exact native queue command fields")
 
 
+def queue_response(op):
+    fields = {"operation_id", "state", "revision", "mode", "task_id", "candidate_id", "number", "target",
+              "head_sha", "entry_id", "head_gate", "group", "merge_commit", "enqueue_request"}
+    result = {key: op[key] for key in fields if key in op}
+    result["gate_name"] = op["protection"]["gate"]
+    if op.get("pending"):
+        result["pending_step"] = op["pending"]["step"]
+    return {"accepted": True, "result": result, "events_cursor": op["events_cursor"]}
+
+
 def _queue_policy(project, mode):
     github = project.get("policy", {}).get("github", {})
     configured = github.get("merge_queue")
@@ -53,7 +64,12 @@ def _queue_policy(project, mode):
     return settings
 
 
-def _queue_protection(adapter, target, gate):
+def queue_gate_name(prefix, target):
+    return f"{prefix} [refs/heads/{_require_branch(target)}]"
+
+
+def _queue_protection(adapter, target, prefix):
+    gate = queue_gate_name(prefix, target)
     actual = adapter.native_queue_protection(target)
     rules = [rule.get("parameters", {}) for rule in actual["active_rules"] if rule.get("type") == "merge_queue"]
     config = {"merge_method": "MERGE", "grouping_strategy": "ALLGREEN", "max_entries_to_build": 1,
@@ -61,12 +77,14 @@ def _queue_protection(adapter, target, gate):
     branch = actual["protection"]
     checks = actual["required_status_checks"]
     required = {(entry.get("context"), entry.get("app_id")) for entry in checks.get("checks", [])}
-    require(len(rules) == 1 and all(rules[0].get(key) == value for key, value in config.items())
+    if not (len(rules) == 1 and all(rules[0].get(key) == value for key, value in config.items())
             and branch.get("enforce_admins", {}).get("enabled") is True
             and all(branch.get(flag, {}).get("enabled") is False
                     for flag in ("allow_force_pushes", "allow_deletions", "required_linear_history"))
-            and (gate, actual["app_id"]) in required, "GITHUB_QUEUE_PROTECTION_UNVERIFIED",
-            "Require an active single-entry MERGE queue and an admin-enforced gate from the Integrate App")
+            and (gate, actual["app_id"]) in required):
+        raise DeliveryError("GITHUB_QUEUE_PROTECTION_UNVERIFIED",
+                            "Require an active single-entry MERGE queue and its exact required Integrate App gate",
+                            details={"target_ref": f"refs/heads/{target}", "required_check": gate})
     projection = {"gate": gate, "app_id": actual["app_id"], "installation_id": actual["installation_id"],
                   "actor_login": actual["actor_login"], "required_checks": sorted(
                       [[name, app] for name, app in required if isinstance(name, str) and type(app) is int]),
@@ -284,8 +302,9 @@ class MergeQueueFlow:
         operation = op["operation_id"]
         state = merged["state"]
         pending = merged.get("pending")
+        fields = correlation(scope, {}, record=merged, store=self.store)
         merged["events_cursor"] = self.store.event(scope, "merge_queue.transition", {
-            "operation_id": operation, "state": state, "pending_step": pending["step"] if pending else None,
+            **fields, "state": state, "pending_step": pending["step"] if pending else None,
         })
         row = self.store.put(scope, "merge_queue", operation, merged, op["revision"])
         status = ("CONFIRMED" if state == "MERGED" else "REJECTED" if state == "REMOVED"
@@ -316,20 +335,41 @@ class MergeQueueFlow:
             return self._save(scope, current, state="GROUP_VERIFIED", pending=None, head_facts=proof["head_facts"],
                               group={**{key: value for key, value in proof.items() if key != "head_facts"}, "gate_receipt": result})
 
+    def _record_enqueue_request(self, scope, op, receipt):
+        with _write_transaction(self.store):
+            current = self.store.get(scope, "merge_queue", op["operation_id"])
+            if not current.get("pending") or current.get("enqueue_request") == receipt:
+                return current
+            require(current["pending"] == op["pending"], "STATE_CONFLICT", "Native enqueue intent changed")
+            if receipt["status"] == "failed":
+                return self._save(scope, current, state="REMOVED", pending=None, enqueue_request=receipt)
+            return self._save(scope, current, enqueue_request=receipt)
+
     def _apply_pending(self, scope, op, *, reconcile):
         pending = op["pending"]
         step = pending["step"]
         try:
             if step == "enqueue":
-                if reconcile:
-                    entry = self._entry(op)["entry"]
-                    require(entry, _PENDING, "Native enqueue is not observed yet")
-                else:
-                    entry = self.adapter.enqueue_native_pull(op["pull_request_id"], op["head_sha"], pending["marker"])
+                receipt = op.get("enqueue_request")
+                request_uuid = receipt.get("request_uuid") if receipt else None
+                if not reconcile:
+                    receipt = self.adapter.enqueue_native_pull(op["number"], op["head_sha"], pending["marker"])
+                    op = self._record_enqueue_request(scope, op, receipt)
+                elif request_uuid and receipt["status"] == "pending":
+                    observed = self.adapter.native_enqueue_status(op["number"], request_uuid, op["head_sha"])
+                    if observed:
+                        receipt = observed
+                        op = self._record_enqueue_request(scope, op, receipt)
+                if not op.get("pending"):
+                    return op
+                entry = self._entry(op)["entry"]
+                if not entry and not reconcile and receipt["status"] in {"pending", "enqueued"}:
+                    return op
+                require(entry, _PENDING, "Native enqueue is not observed yet")
                 result = self._verify_entry(op, entry)
             else:
                 head = op["head_sha"] if step == "head" else pending["proof"]["tested_sha"]
-                args = {"name": op["policy"]["gate"], "head_sha": head, "operation": pending["marker"]}
+                args = {"name": op["protection"]["gate"], "head_sha": head, "operation": pending["marker"]}
                 result = self.adapter.find_queue_check(**args) if reconcile else self.adapter.post_queue_check(**args)
                 require(result and type(result.get("id")) is int and result["id"] > 0,
                         _PENDING, "The exact native queue check is not observed yet")
@@ -411,19 +451,11 @@ class MergeQueueFlow:
         self._project(scope)
         prior = self.github._command(caller, request, fingerprint)
         if prior:
-            return self._response(self.store.get(scope, "merge_queue", prior["operation_id"]))
+            return queue_response(self.store.get(scope, "merge_queue", prior["operation_id"]))
         try:
             return self._execute(scope, command, payload, caller, request, fingerprint)
         except delivery.DeliveryError as exc:
             raise _gate_error(exc) from None
-
-    def _response(self, op):
-        fields = {"operation_id", "state", "revision", "mode", "task_id", "candidate_id", "number", "target",
-                  "head_sha", "entry_id", "head_gate", "group", "merge_commit"}
-        result = {key: op[key] for key in fields if key in op}
-        if op.get("pending"):
-            result["pending_step"] = op["pending"]["step"]
-        return {"accepted": True, "result": result, "events_cursor": op["events_cursor"]}
 
     def _execute(self, scope, command, payload, caller, request, fingerprint):
         if command == "merge_queue.start":
@@ -445,25 +477,25 @@ class MergeQueueFlow:
                 op = self._register(scope, caller, request, fingerprint, inputs, remote, snapshot, protection)
                 self._remember(caller, request, fingerprint, op["operation_id"])
                 op = self._pending(scope, {**op, "head_facts": head_facts}, "head")
-            return self._response(self._apply_pending(scope, op, reconcile=False))
+            return queue_response(self._apply_pending(scope, op, reconcile=False))
         op = self.store.get(scope, "merge_queue", payload["operation_id"])
         reconcile = command == "merge_queue.reconcile"
         if not reconcile:
             require(op["revision"] == payload["expected_revision"], "STATE_CONFLICT", "Native queue operation changed")
         if op.get("pending"):
             require(reconcile, _PENDING, "Reconcile the existing native queue action before advancing")
-            return self._response(self._apply_pending(scope, op, reconcile=True))
+            return queue_response(self._apply_pending(scope, op, reconcile=True))
         if op["state"] in _TERMINAL or reconcile and op["state"] == "HEAD_VERIFIED":
-            return self._response(op)
+            return queue_response(op)
         inputs = self._inputs(scope, op)
         self._check_inputs(op, inputs)
         if op["state"] == "GROUP_VERIFIED" or reconcile:
             facts = self._observe_end(scope, op)
             if not facts:
-                return self._response(op)
+                return queue_response(op)
             with _write_transaction(self.store):
                 require(self._inputs(scope, op) == inputs, "STATE_CONFLICT", "Queue inputs changed before recording the result")
-                return self._response(self._complete(scope, op, facts, inputs))
+                return queue_response(self._complete(scope, op, facts, inputs))
         require(_queue_protection(self.adapter, op["target"], op["policy"]["gate"]) == op["protection"],
                 "GITHUB_QUEUE_PROTECTION_UNVERIFIED", "Protected native queue configuration changed")
         if op["state"] == "HEAD_VERIFIED":
@@ -480,4 +512,4 @@ class MergeQueueFlow:
                     "STATE_CONFLICT", "Queue inputs changed before its remote action")
             self._remember(caller, request, fingerprint, op["operation_id"])
             op = self._pending(scope, op, step, proof=proof)
-        return self._response(self._apply_pending(scope, op, reconcile=False))
+        return queue_response(self._apply_pending(scope, op, reconcile=False))
