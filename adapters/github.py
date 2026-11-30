@@ -81,7 +81,7 @@ def _safe_download_host(host):
 class GitHubAdapter:
     """Resolve installation tokens by reference through an external credential provider."""
 
-    def __init__(self, owner, repo, *, identities, token_provider, transport=None):
+    def __init__(self, owner, repo, *, identities, token_provider, transport=None, protection_reader=None):
         configured_ids = [item.get("app_id") for item in identities.values() if item.get("app_id")]
         if len(set(configured_ids)) != len(configured_ids):
             raise DeliveryError("GITHUB_ROLE_IDENTITY_SHARED", "Configure a distinct GitHub App per role")
@@ -90,11 +90,13 @@ class GitHubAdapter:
         self._identities = identities
         self._token_provider = token_provider
         self._http = transport or _http
+        self._protection_reader = protection_reader
         self._path = f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
         self._api = "https://api.github.com"
 
     @classmethod
-    def for_repository_id(cls, repository_id, *, role, identities, token_provider, transport=None):
+    def for_repository_id(cls, repository_id, *, role, identities, token_provider, transport=None,
+                          protection_reader=None):
         """Resolve the current canonical repository name with the scoped role App."""
         if type(repository_id) is not int or repository_id <= 0:
             raise DeliveryError("GITHUB_REPOSITORY_UNBOUND", "Expected a numeric GitHub repository ID")
@@ -108,7 +110,8 @@ class GitHubAdapter:
             or not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or name in {".", ".."}
         ):
             raise DeliveryError("GITHUB_REPOSITORY_UNBOUND", "GitHub repository identity could not be verified")
-        return cls(owner, name, identities=identities, token_provider=token_provider, transport=transport)
+        return cls(owner, name, identities=identities, token_provider=token_provider, transport=transport,
+                   protection_reader=protection_reader)
 
     def _identity(self, role):
         identity = self._identities.get(role)
@@ -231,6 +234,26 @@ class GitHubAdapter:
             "repository_id": pull["base"]["repo"]["id"], "repository_full_name": pull["base"]["repo"]["full_name"],
             "url": pull["html_url"], "changed_files": pull["changed_files"],
         }
+
+    def serial_protection(self, target):
+        """Read current classic branch protection using a separate read-only identity."""
+        if self._protection_reader is None:
+            raise DeliveryError("GITHUB_PROTECTION_READER_REQUIRED", "Configure independent branch protection read access")
+        identity = self._identity("integrate")
+        path = self._path + f"/branches/{quote(target, safe='')}/protection"
+        protection = self._protection_reader(path, target, identity)
+        checks = self._protection_reader(path + "/required_status_checks", target, identity)
+        return {"app_id": identity["app_id"], "installation_id": identity["installation_id"],
+                "protection": protection, "required_status_checks": checks}
+
+    def merge_pull_request(self, pr_number, *, head_sha, operation):
+        """Request a protected merge commit with an exact GitHub PR head CAS."""
+        result = self._request("integrate", "PUT", self._path + f"/pulls/{int(pr_number)}/merge",
+                               payload={"sha": head_sha, "merge_method": "merge"}, operation=operation)
+        if not isinstance(result, dict) or result.get("merged") is not True:
+            raise DeliveryError("GITHUB_WRITE_UNKNOWN", "GitHub merge outcome requires reconciliation",
+                                operation_marker=operation)
+        return result.get("sha")
 
     def pull_files(self, role, pr_number):
         return [
@@ -379,16 +402,28 @@ class GitHubAdapter:
         if previous or reconcile_only:
             return previous
         metadata = f"CoCo {role} task {task_id}, agent {agent_instance_id}, attempt {attempt}."
+        return self._post_pull(role, head, base, title, f"{body}\n\n{metadata}", draft, marker)
+
+    def _post_pull(self, role, head, base, title, body, draft, marker):
         pull = self._request(
             role, "POST", self._path + "/pulls",
             payload={"head": head, "base": base, "title": title, "draft": draft,
-                     "body": _with_marker(f"{body}\n\n{metadata}", marker)},
+                     "body": _with_marker(body, marker)},
             allowed=(201,), operation=marker,
         )
         if not self._is_actor(role, pull):
             raise DeliveryError("GITHUB_WRITE_UNKNOWN", "PR actor could not be verified",
                                 operation_marker=marker)
         return {**_result(pull, marker), "number": pull["number"]}
+
+    def open_promotion_pull(self, *, head, base, head_sha, base_sha, candidate_id, marker, reconcile_only=False):
+        existing = self.reconcile_pull_request("integrate", head=head, base=base, marker=marker)
+        if existing or reconcile_only:
+            return existing
+        if self.branch_sha("integrate", base) != base_sha or self.branch_sha("integrate", head) != head_sha:
+            raise DeliveryError("PROMOTION_PREFLIGHT_STALE", "Promotion source or frozen main base moved")
+        return self._post_pull("integrate", head, base, f"Promote Candidate {candidate_id}",
+                               f"CoCo Candidate {candidate_id} at {head_sha}.", False, marker)
 
     def artifact_files(self, role, artifact_id, *, source_commit, workflow_run_id):
         path = f"/actions/artifacts/{int(artifact_id)}"
