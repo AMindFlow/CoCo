@@ -1,13 +1,16 @@
+import asyncio
 from dataclasses import dataclass
 from hashlib import sha256
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 
 from controller import delivery
 from controller.errors import DeliveryError
 from controller.github_flow import GitHubFlow
+from controller.jobs import Jobs
 from controller.storage import Store, canonical, digest
 
 
@@ -387,7 +390,31 @@ class GitHubFlowTests(unittest.TestCase):
         self.reject("REPORT_EVIDENCE_MISMATCH", self.command, "report.submit", report_id="incorrect-mode",
                     report_ref=incorrect, expected_revision=1)
         authored = self.store.object_put("project", canonical(report))
-        submitted = self.command("report.submit", report_id="report", report_ref=authored, expected_revision=1)
+        controller = SimpleNamespace(store=self.store, project=lambda scope: self.store.get(scope, "project", scope))
+
+        def committed_after_interruption(command, **fields):
+            payload = {"scope_id": "project", "request_id": command + "-interrupted", "expected_revision": 1, **fields}
+
+            async def prepare_outer_job():
+                jobs = Jobs(controller)
+                submitted = jobs.submit(command, payload, self.caller, lambda: self.fail("Unexpected worker replay"))
+                future, = jobs.running
+                future.cancel()
+                await asyncio.gather(future, return_exceptions=True)
+                return submitted
+
+            queued = asyncio.run(prepare_outer_job())
+            inner = self.flow.execute(command, {**payload, "request_id": "github-flow:" + payload["request_id"]},
+                                      self.caller)
+            restarted = Jobs(controller)
+            completed = self.store.get("project", "job", queued["job_id"])
+            self.assertEqual(completed["status"], "SUCCEEDED")
+            self.assertEqual(completed["result"], inner)
+            replay = restarted.submit(command, payload, self.caller, lambda: self.fail("Unexpected replay"))
+            self.assertEqual(replay, queued)
+            return inner["result"]
+
+        submitted = committed_after_interruption("report.submit", report_id="report", report_ref=authored)
         validated = self.flow.execute("report.validate", {"scope_id": "project", "report_id": "report"}, self.caller)
         self.assertTrue(validated["valid"])
         self.assertEqual(validated["authored_report_ref"], authored)
@@ -412,10 +439,7 @@ class GitHubFlowTests(unittest.TestCase):
         self.reject("CANDIDATE_PRS_INCOMPLETE", self.command, "candidate.freeze", report_id="report",
                     expected_revision=1, checkout_evidence=selection)
         self.store.put("project", "github_pr", "dev", current, stale["revision"])
-        candidate = self.command("candidate.freeze", report_id="report", expected_revision=1, request="candidate",
-                                 checkout_evidence=selection)
-        self.assertEqual(candidate, self.command("candidate.freeze", report_id="report", expected_revision=1,
-                                                 request="candidate", checkout_evidence=selection))
+        candidate = committed_after_interruption("candidate.freeze", report_id="report", checkout_evidence=selection)
         ref = candidate["integration_checkout_ref"]
         ci = json.loads(self.store.object_get("project", ref))
         self.assertIn(ref, candidate["evidence_refs"])
