@@ -155,6 +155,31 @@ class PlannedHandoffTests(unittest.TestCase):
         self.assertEqual(self.prepare()["authority_status"], "RELINQUISHED")
         self.assertEqual(self.source.get("other", "project", "other")["control_status"], "RUNNING")
 
+    def test_prepare_blocks_running_and_unknown_jobs_only_in_the_source_scope(self):
+        payload = {
+            "scope_id": SRC, "request_id": "paired-job", "expected_revision": 1,
+            "target_authority_id": self.destination_identity, "target_project_id": DST,
+        }
+        command = "handoff.prepare"
+        self.source.put("other", "job", "other-job", {
+            "job_id": "other-job", "command": "workspace.prepare", "status": "RUNNING",
+        }, None)
+        running = self.source.put(SRC, "job", "running-specs", {
+            "job_id": "running-specs", "command": "specs.snapshot", "status": "RUNNING",
+        }, None)
+        self.blocked("HANDOFF_SOURCE_NOT_QUIESCENT", run_handoff, home=self.source.root,
+                     command=command, payload=payload, caller=self.operator)
+        self.source.put(SRC, "job", running["job_id"], {**running, "status": "SUCCEEDED"}, running["revision"])
+        unknown = self.source.put(SRC, "job", "uncertain-workspace", {
+            "job_id": "uncertain-workspace", "command": "workspace.prepare", "status": "UNKNOWN",
+        }, None)
+        self.blocked("HANDOFF_SOURCE_NOT_QUIESCENT", run_handoff, home=self.source.root,
+                     command=command, payload=payload, caller=self.operator)
+        self.source.put(SRC, "job", unknown["job_id"], {**unknown, "status": "SUCCEEDED"}, unknown["revision"])
+        result = run_handoff(self.source.root, command, payload, caller=self.operator)
+        self.assertEqual(result["authority_status"], "RELINQUISHED")
+        self.assertEqual(self.source.get("other", "job", "other-job")["status"], "RUNNING")
+
     def test_target_requires_actual_source_and_rebuilds_only_unverified_work(self):
         receipt = self.prepared_import()
         fenced = self.source.get(SRC, "project", SRC)

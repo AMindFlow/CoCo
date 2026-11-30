@@ -140,7 +140,7 @@ class RecoveryTests(unittest.TestCase):
         output = self.old.object_put(SOURCE, b"verified work product")
         task = lambda key, deps, evidence=review: {
             "task_id": key, "dependencies": deps, "state": "DONE", "task_revision": 1,
-            "completion_review_ref": evidence, "required_object_refs": [output],
+            "completion_review_ref": evidence, "required_object_refs": [output], "baseline_ref": self.baseline,
         }
         lost = "0" * 64
         frontier = [task("design", []), task("independent", []), task("unfinished", [], evidence=lost),
@@ -194,7 +194,7 @@ class RecoveryTests(unittest.TestCase):
             "outputs": [{"kind": "object", "ref": missing}], "self_checks": ["fixture satisfied"],
         }))
         frontier = [
-            {"task_id": key, "state": "DONE", "completion_review_ref": review, **refs}
+            {"task_id": key, "state": "DONE", "completion_review_ref": review, "baseline_ref": self.baseline, **refs}
             for key, refs in (
                 ("complete", {"verified_output_ref": ready_manifest}),
                 ("missing-output", {"verified_output_ref": incomplete_manifest}),
@@ -215,6 +215,37 @@ class RecoveryTests(unittest.TestCase):
             "missing-output": "TASK_OUTPUTS_UNAVAILABLE",
             "review-only": "TASK_OUTPUTS_UNAVAILABLE",
         })
+
+    def test_unchanged_tasks_need_their_own_verified_baseline_bytes(self):
+        old = self.old.object_put(SOURCE, b"earlier approved baseline")
+        missing = "0" * 64
+        review = self.old.object_put(SOURCE, b"completed review")
+        output = self.old.object_put(SOURCE, b"verified artifact")
+        frontier = []
+        for key, baseline, deps in (
+            ("kept-old", old, []), ("missing-old", missing, []),
+            ("dependent", self.baseline, ["missing-old"]), ("kept-new", self.baseline, []),
+        ):
+            task = {
+                "task_id": key, "task_revision": 3, "brief_digest": key, "state": "DONE",
+                "baseline_ref": baseline, "dependencies": deps, "completion_review_ref": review,
+                "required_object_refs": [output],
+            }
+            self.old.put(SOURCE, "task", key, task, None)
+            frontier.append(task)
+        checkpoint(self.old, "frontier", baseline=self.baseline, task_frontier=frontier)
+        result = recovery.plan_recovery(
+            self.old, SOURCE, remote_facts=[{"kind": "commit", "ref": missing, "verified": True}],
+        )
+        self.assertEqual(result["selected_checkpoint"], "frontier")
+        self.assertEqual(result["keep_tasks"], ["kept-new", "kept-old"])
+        self.assertEqual(result["rebuild_reasons"], {
+            "dependent": "TASK_DEPENDENCY_UNAVAILABLE", "missing-old": "TASK_BASELINE_UNAVAILABLE",
+        })
+        self.assertIn({
+            "checkpoint_id": "frontier", "task_id": "missing-old", "ref": missing,
+            "reason": "TASK_BASELINE_UNAVAILABLE",
+        }, result["missing_inputs"])
 
     def test_legacy_checkpoint_portable_closure_preserves_baseline_but_not_workspace(self):
         project = self.old.get(SOURCE, "project", SOURCE)

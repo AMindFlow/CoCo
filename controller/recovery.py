@@ -689,6 +689,7 @@ def _task_plan(snapshot, current, available, get_object):
     keep = set()
     reasons = {}
     awaiting = {}
+    missing = []
     for task_id, task in frontier.items():
         latest = current.get(task_id, {})
         if latest and any(
@@ -698,6 +699,14 @@ def _task_plan(snapshot, current, available, get_object):
             continue
         if task.get("state") != "DONE":
             reasons[task_id] = "TASK_NOT_VERIFIED"
+            continue
+        baseline = task.get("baseline_ref")
+        if not _sha(baseline) or not available(baseline, local_only=True):
+            reasons[task_id] = "TASK_BASELINE_UNAVAILABLE"
+            missing.append({
+                "checkpoint_id": snapshot["checkpoint_id"], "task_id": task_id,
+                "ref": baseline, "reason": "TASK_BASELINE_UNAVAILABLE",
+            })
             continue
         evidence = _evidence_values(task)
         if not evidence or not all(available(ref) for ref in evidence):
@@ -714,7 +723,7 @@ def _task_plan(snapshot, current, available, get_object):
     reasons.update({task_id: "TASK_DEPENDENCY_UNAVAILABLE" for task_id in awaiting})
     for task_id in (current.keys() | frontier.keys()) - keep:
         reasons.setdefault(task_id, "OUTSIDE_SELECTED_CHECKPOINT")
-    return sorted(keep), {task_id: reasons[task_id] for task_id in sorted(reasons)}
+    return sorted(keep), {task_id: reasons[task_id] for task_id in sorted(reasons)}, missing
 
 
 def _checkpoint_missing(checkpoint, checkpoints, available, visiting, cache):
@@ -808,7 +817,10 @@ def plan_recovery(store, project_id, *, remote_facts=(), remote_checkpoints=()):
                 missing.extend(issues)
             elif selected is None:
                 selected = checkpoint
-        keep, rebuild = _task_plan(selected, current, available, lambda ref: store.object_get(project_id, ref))
+        keep, rebuild, missing_task_inputs = _task_plan(
+            selected, current, available, lambda ref: store.object_get(project_id, ref),
+        )
+        missing.extend(missing_task_inputs)
         quarantine = {
             row["id"] for row in rows if row["kind"] == "attempt" and row["data"].get("state") in _OPEN_ATTEMPTS
         }

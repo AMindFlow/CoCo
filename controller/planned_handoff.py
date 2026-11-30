@@ -175,9 +175,15 @@ def prepare_handoff(store, project_id, *, expected_revision, request_id, target_
         attempts = {row["attempt_id"]: row for row in store.find(project_id, "attempt")}
         active = sorted(attempt_id for attempt_id, row in attempts.items() if not _closed_attempt(row))
         operations = _unresolved_operations(store, project_id, attempts)
-        if active or operations or plan["quarantined_attempts"] or plan["remote_operations_to_reconcile"]:
+        # Planned handoff runs directly in a worker thread and does not create an outer job.
+        jobs = [
+            {"job_id": job["job_id"], "command": job["command"], "status": job["status"]}
+            for job in store.find(project_id, "job")
+            if job["status"] in {"RUNNING", "UNKNOWN"}
+        ]
+        if active or operations or jobs or plan["quarantined_attempts"] or plan["remote_operations_to_reconcile"]:
             raise DeliveryError("HANDOFF_SOURCE_NOT_QUIESCENT", "Resolve old execution and in-flight operations first",
-                                details={"attempt_ids": active, "operations": operations})
+                                details={"attempt_ids": active, "operations": operations, "jobs": jobs})
         require(bool(checkpoint), "RECOVERY_INCOMPLETE", "Record a dependency-closed checkpoint before handoff")
         receipt = {
             "prepare_id": str(uuid4()), "source_authority_id": local_id, "source_project_id": project_id,
