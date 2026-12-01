@@ -20,7 +20,7 @@ ROLE_PERMISSIONS = {
     "develop": {"contents": "write", "pull_requests": "write"},
     "integrate": {"contents": "write", "workflows": "write", "pull_requests": "write", "actions": "write", "checks": "write"},
 }
-GITHUB_API_VERSION = "2026-03-10"
+GITHUB_API_VERSION = "2022-11-28"
 _QUEUE_ENTRY_FIELDS = """id position state enqueuedAt enqueuer { login }
   baseCommit { oid } headCommit { oid } pullRequest { id number headRefOid baseRefName }"""
 _QUEUE_QUERY = """query Queue($owner: String!, $repo: String!, $number: Int!) {

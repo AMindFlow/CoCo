@@ -112,6 +112,10 @@ Linux 受托 CLI 需要本机 `/proc`、child subreaper 和 pidfd 支持。Runne
 
 `pr.open/refresh`、`review.request`、`artifacts.fetch`、`report.submit` 和 `candidate.freeze` 返回异步作业。`report.validate` 和 `release.status` 直接读取本地记录。`candidate.freeze` 需要 `report_id`、当前项目记录版本及 `checkout_evidence`（`workflow_run_id`、`run_attempt`、`artifact_id`）。`policy.github.integration_checkout` 固定工作流 ID、路径、blob、汇总作业和首个受审步骤。通过的证明绑定实际 phase push 或 dispatch、最终 C 和构建时 main B。PR 与工程门禁以远端事实为准，缺少可信 Review 完成信号会阻塞。`policy.github` 声明当前项目检查集合、Review 身份、平台和发布工作流。外部写入结果不确定时先对账。
 
+GitHub REST 固定使用 `2022-11-28` 版本，PR 门禁通过该版本的 `merge_commit_sha` 核对测试合并和实际合并提交。GitHub 公布的支持期限为 2028 年 3 月 10 日。升级前需迁移这两类提交的远端证据读取。[GitHub API 版本](https://docs.github.com/en/rest/about-the-rest-api/api-versions)
+
+接入新仓库时，在 GitHub 的 Actions 页面确认已启用，并用真实 `pull_request` 工作流运行验证事件触发。REST `actions/permissions` 描述配置许可，`workflow_dispatch` 只验证手动执行。
+
 `report.submit` 和 `release.finalize` 返回含实际权限模式及 GitHub 写入边界的 `report_ref`，可用 `object.get` 读取正式报告。作者原文仍通过 `authored_report_ref` 追溯。新 Candidate 冻结正式报告引用。旧候选已冻结的报告保留原字节。
 
 CLI 的 `branch.push` 与 MCP 的 `delivery_command` 调用同一异步作业。用 `job.status` 查询；Worker 只能对自己的任务发起推送，并查询自己提交的分支作业。推送结果为 `UNKNOWN` 时，用 `branch.push.reconcile` 查询原请求。对账只读取远端引用，可确认结果同时更新原作业。远端仍无法确认时，原作业保留 `UNKNOWN`，后续观察使用新的对账请求 ID。
