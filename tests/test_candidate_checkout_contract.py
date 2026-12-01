@@ -14,19 +14,26 @@ from test_controller_contract import ControllerFixture, task as controller_task
 
 
 class PhaseActions(checkout_fixtures.Actions):
-    def __init__(self, check_run):
+    def __init__(self, check_run, *, selection=checkout_fixtures.EVIDENCE):
         super().__init__()
         self.check_run = check_run
+        self.run_id = selection["workflow_run_id"]
+        self.attempt = selection["run_attempt"]
+        self.aggregate = selection["artifact_id"]
+        self.fragment = self.aggregate + 104
+        self.job_offset = self.run_id - checkout_fixtures.EVIDENCE["workflow_run_id"]
+        self.producer = 102 + self.job_offset
         policy = github_fixtures.CHECKOUT_POLICY
         self.workflow = policy
         self.ref = "phase"
         self.event = "push"
         self.workflow_versions = {commit: policy["workflow_blob"] for commit in (github_fixtures.B, github_fixtures.T)}
-        self.report["jobs"] = {str(check_run["id"]): checkout_fixtures.entry(github_fixtures.D, 170)}
+        self.report.update(workflow_run_id=self.run_id, run_attempt=self.attempt, producer_check_run_id=self.producer,
+                           jobs={str(check_run["id"]): checkout_fixtures.entry(github_fixtures.D, self.fragment)})
 
     def workflow_attempt(self, role, workflow_run_id, run_attempt):
         run = super().workflow_attempt(role, workflow_run_id, run_attempt)
-        return {**run, "workflow_id": self.workflow["workflow_id"], "path": self.workflow["workflow_path"],
+        return {**run, "id": self.run_id, "run_attempt": self.attempt, "workflow_id": self.workflow["workflow_id"], "path": self.workflow["workflow_path"],
                 "repository": {"id": 90}, "head_repository": {"id": 90}, "head_sha": github_fixtures.T,
                 "head_branch": self.ref, "event": self.event}
 
@@ -35,21 +42,27 @@ class PhaseActions(checkout_fixtures.Actions):
         check = self.check_run
         source.update(head_sha=github_fixtures.T, name=check["name"],
                       check_run_url=f"https://api.github.com/repos/{self.owner}/{self.repo}/check-runs/{check['id']}")
-        producer["head_sha"] = github_fixtures.T
+        producer.update(head_sha=github_fixtures.T,
+                        check_run_url=f"https://api.github.com/repos/{self.owner}/{self.repo}/check-runs/{self.producer}")
+        for item in (source, producer):
+            item.update(id=item["id"] + self.job_offset, run_id=self.run_id)
         return [source, producer]
 
     def artifact_metadata(self, role, artifact_id):
-        item = super().artifact_metadata(role, artifact_id)
-        item["workflow_run"].update(repository_id=90, head_repository_id=90, head_sha=github_fixtures.T)
-        if artifact_id == 170:
-            item["name"] = f"coco-job-checkout-2-{self.check_run['id']}"
+        assert artifact_id in (self.aggregate, self.fragment)
+        aggregate = artifact_id == self.aggregate
+        item = super().artifact_metadata(role, 66 if aggregate else 170)
+        item["id"] = artifact_id
+        item["workflow_run"].update(id=self.run_id, repository_id=90, head_repository_id=90, head_sha=github_fixtures.T)
+        item["name"] = (f"coco-checkout-{self.attempt}-{self.producer}" if aggregate
+                        else f"coco-job-checkout-{self.attempt}-{self.check_run['id']}")
         return item
 
     def artifact_files(self, role, artifact_id, *, source_commit, workflow_run_id):
-        assert (source_commit, workflow_run_id) == (github_fixtures.T, 55)
-        if artifact_id == 66:
+        assert (source_commit, workflow_run_id) == (github_fixtures.T, self.run_id)
+        if artifact_id == self.aggregate:
             return {"coco-checkout.json": json.dumps(self.report).encode()}
-        assert artifact_id == 170
+        assert artifact_id == self.fragment
         check_id = self.check_run["id"]
         return {"checkout.json": json.dumps({"check_run_id": check_id,
                 "checked_out_sha": self.report["jobs"][str(check_id)]["checked_out_sha"]}).encode()}
