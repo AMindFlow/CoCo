@@ -1476,17 +1476,17 @@ GitHub 归属给 CheckRun 的 SHA 和任务实际检出的提交分别保留。�
 
 检查集合必须分层：`pre_review_checks` 仅包含触发审阅前的自动检查；`review_gate` 依赖审阅结果；`integration_checks` 覆盖实际合并组合；`promotion_checks` 验证获批 Candidate 晋升。分支 required checks 可以包含后几类，但不能要求 review_gate 先通过才能请求 Review。若 MQ 要求 review_gate，由 Controller 基于合并组成员 PR 当前有效 Review 证据，在对应 merge_group SHA 上生成聚合门禁，不等待 Codex 自动审临时分支。
 
-严格模式在该 PR 完整的 pre_review_checks 通过后审阅。尚未实现功能导致 Test PR 的预期失败只是一项归因，不转换为 PASS，不触发通过门禁，也不豁免 required checks。Develop PR 使用预先定义的自身检查集；不能临时删除检查来制造“实现先合”的机会。后续可选 Fast CI 通过后 Full CI 与 Review 并行，但这是显式策略变更，不是首版默认。
+Leader 在当前 PR 完整的 `pre_review_checks` 通过后才通过 Controller 发出 Review 请求。尚未实现功能导致 Test PR 的预期失败只是一项归因，不转换为 PASS，不触发通过门禁，也不豁免 required checks。Develop PR 使用预先定义的自身检查集；不能临时删除检查来制造“实现先合”的机会。后续可选 Fast CI 通过后 Full CI 与 Review 并行，但这是显式策略变更，不是首版默认。
 
-Review 请求逻辑标识为 `(repository_id, pr_number, pr_head_sha, review_policy_revision, review_attempt)`。评论可带隐藏操作标识供对账；是否可可靠关联实际 Review commit_id/source actor/完成状态由适配器验证。请求已发送、服务已接收、审阅已完成、结论可解析是四个不同事实。
+Review 请求逻辑标识为 `(repository_id, pr_number, pr_head_sha, review_policy_revision, review_attempt)`。评论可带隐藏操作标识供对账。请求已发送、服务已接收、审阅已完成、结论可解析是四个不同事实。合入前复核当前 PR 的必需 CI 证据及其实际检出与 `H` 或测试组合的关系，独立确认本次针对 `H` 的 CI 后请求已发出。适配器验证可信服务的完成证据绑定同一仓库、PR、完整 `H` 和适用的审阅规则，且全部发现可解析。采纳有效 CI 和 Review 证据不要求审阅与 CI 的执行先后，也不要求完成证据回链到请求评论。最终源码 C 和合并组 G 的独立门禁仍按各自目标验证。
 
-官方支持评论 `@codex review` 并配置自动 Review；严格先 CI 时应关闭会提前触发的自动规则。实际角色 App 评论能否触发、无发现时的可观测完成信号，都在 M0 用真实部署身份探测。不能把“评论成功”“有一个 reaction”或“暂时没发现”当完成。[E1]
+官方支持评论 `@codex review` 并配置自动 Review。正式使用的自动触发设置见 F.8.3。实际角色 App 评论能否触发、无发现时的可观测完成信号，都在 M0 用真实部署身份探测。不能把“评论成功”“有一个 reaction”或“暂时没发现”当完成。[E1]
 
 结果处理：
 
 | 情况 | 处理 |
 |---|---|
-| 当前版本已完成且无有效阻断项 | gate PASS |
+| 当前必需 CI 通过、CI 后请求已发出、同版本审阅已完成且无有效阻断项 | gate PASS |
 | 有有效 P0/P1 | BLOCK，按 Test/Integrate/Develop 归因 |
 | 任意等级违反当前需求/契约/验收约束 | BLOCK |
 | 非阻断发现 | 后续任务、责任角色、理由，不仅留一个会被关闭的 PR 评论 |
@@ -1794,7 +1794,7 @@ Skill 入口只承担项目绑定、角色识别、能力检查和文档导航�
 | 本地 daemon 运行 | 安装服务定义、启动、健康检查、卸载 | 系统提示要求时完成授权；随登录启动由用户选择，也可按需启动 | 使用本地状态/后台服务时必需；自动启动可选 |
 | CI/分支保护/MQ | 生成并提交工作流，已有 admin 凭据时配置并验证保护规则 | 确认保护策略；无管理权限时由仓库管理员执行或授权 | 必需；原生 MQ 可替换 |
 | 原生 MQ 套餐 | 查询仓库归属和能力，选择受控串行合并后备实现 | 若要使用不可用的原生 MQ，是否升级套餐由用户决定 | 可选，无需为 MVP 强制升级 |
-| Codex GitHub Review | 生成仓库审阅规则、验证连接和触发路径；授权下可辅助设置 | 连接账户和仓库，确认 Review 额度；选择关闭抢跑的自动触发，保留 CI 后请求 | 采用 Codex Review 时必需 |
+| Codex GitHub Review | 生成仓库审阅规则、验证连接和触发路径 | 连接账户和仓库，确认 Review 额度，正式使用前关闭自动 Review，保留 CI 后请求 | 采用 Codex Review 时必需 |
 | `@codex review` 触发身份 | 使用计划采用的 App 身份做完整探针，核验请求、完成证据及 SHA | 若服务拒绝 App 身份，用户决定是否授权受限用户身份，或接受明确替代审阅方式 | 必须验证，不默认可用 |
 | Actions 运行额度/自托管 Runner | 安装配置、标注资源需求、健康检测 | 费用与机器访问授权；机器离线不能由 Agent 解决 | 按平台必需 |
 | 发布签名、平台证书 | 生成签名流程、凭据引用与检查 | 购买/创建所需开发者账户、提供签名身份或完成设备确认 | 产品需要签名时必需 |
@@ -1820,7 +1820,7 @@ App 注册与 App 安装是两步。安装时选择账户/组织、仓库范围�
 
 #### F.8.3 Codex Review 配置与待验证项
 
-官方支持连接仓库后通过 PR 评论 `@codex review` 请求审阅，也支持仓库和个人偏好的自动审阅配置。要严格先 CI 后 Review，应保证不存在另一个会提前触发的自动规则，再由 Controller 在 CI 通过后发送请求。[O1]
+官方支持连接仓库后通过 PR 评论 `@codex review` 请求审阅。正式使用前由用户在 [Codex Review 设置](https://chatgpt.com/settings/code-review)关闭适用的仓库 `Review code → Automatic review` 和个人 `Personal preferences → Automatic review`。两处都可能提前触发，实际开关状态由用户确认。[O1]
 
 官方页面并未承诺任意第三方 GitHub App bot 评论都能触发 Codex。必须使用实际部署身份验证，不能用“API 成功发表了评论”代替“Review 已开始并完成”。没有可靠完成证据时进入 `BLOCKED(reason=review_unconfirmed)`，不将超时当作通过。
 
