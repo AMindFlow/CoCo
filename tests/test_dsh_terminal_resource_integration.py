@@ -111,7 +111,51 @@ def dsh_provider():
 
 
 @pytest.fixture
-def dsh_delivery(tmp_path, dsh_provider):
+def dsh_bwrap_trace(tmp_path, monkeypatch):
+    if os.environ.get("COCO_DSH_BWRAP_ACCEPTANCE") != "1":
+        pytest.skip("Set COCO_DSH_BWRAP_ACCEPTANCE=1 only after a functional Linux bwrap probe")
+    real_bwrap = shutil.which("bwrap")
+    assert real_bwrap, "The pinned DSH acceptance requires the real Linux bubblewrap executable"
+    wrapper_dir = tmp_path / "bwrap-wrapper"
+    wrapper_dir.mkdir()
+    trace = tmp_path / "bwrap-argv.jsonl"
+    wrapper = wrapper_dir / "bwrap"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        "python3 -c 'import json,os,sys; open(os.environ[\"COCO_DSH_BWRAP_TRACE\"],\"a\").write(json.dumps(sys.argv[1:])+\"\\n\")' \"$@\"\n"
+        "exec \"$COCO_DSH_REAL_BWRAP\" \"$@\"\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("COCO_DSH_REAL_BWRAP", real_bwrap)
+    monkeypatch.setenv("COCO_DSH_BWRAP_TRACE", str(trace))
+    monkeypatch.setenv("PATH", f"{wrapper_dir}{os.pathsep}{os.environ['PATH']}")
+    return trace
+
+
+@pytest.fixture
+def dsh_cli_trace(tmp_path, monkeypatch, dsh_bwrap_trace):
+    real_dsh = shutil.which("dsh")
+    assert real_dsh, "The pinned DSH headless CLI must be installed in the isolated Linux environment"
+    wrapper_dir = tmp_path / "dsh-wrapper"
+    wrapper_dir.mkdir()
+    trace = tmp_path / "dsh-argv.jsonl"
+    wrapper = wrapper_dir / "dsh"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        "python3 -c 'import json,os,sys; open(os.environ[\"COCO_DSH_CLI_TRACE\"],\"a\").write(json.dumps(sys.argv[1:])+\"\\n\")' \"$@\"\n"
+        "exec \"$COCO_DSH_REAL_CLI\" \"$@\"\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("COCO_DSH_REAL_CLI", real_dsh)
+    monkeypatch.setenv("COCO_DSH_CLI_TRACE", str(trace))
+    monkeypatch.setenv("PATH", f"{wrapper_dir}{os.pathsep}{os.environ['PATH']}")
+    return trace
+
+
+@pytest.fixture
+def dsh_delivery(tmp_path, dsh_provider, dsh_cli_trace):
     dsh = shutil.which("dsh")
     assert dsh, "Install the pinned official @deepseek-ai/dsh@0.2.2-rc.5 package on Linux before this contract suite"
     version = subprocess.run([dsh, "--version"], capture_output=True, text=True, timeout=10, check=True)
@@ -130,8 +174,17 @@ def dsh_delivery(tmp_path, dsh_provider):
         {"model": "deepseek-chat", "effort": "high", "harness": "dsh"},
         {"model": "deepseek-reasoner", "effort": "high", "harness": "dsh"},
     ]}}}), encoding="utf-8")
+    workspace = tmp_path / "task-workspace"
+    workspace.mkdir()
+    subprocess.run(["git", "init", "--quiet", str(workspace)], check=True)
+    subprocess.run(["git", "-C", str(workspace), "config", "user.name", "CoCo fixture"], check=True)
+    subprocess.run(["git", "-C", str(workspace), "config", "user.email", "coco-fixture@example.invalid"], check=True)
+    (workspace / "tracked.txt").write_text("baseline\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(workspace), "add", "tracked.txt"], check=True)
+    subprocess.run(["git", "-C", str(workspace), "commit", "--quiet", "-m", "fixture workspace"], check=True)
     with TemporaryDirectory(prefix="coco-dsh-terminal-") as directory:
-        daemon = LocalDelivery(Path(directory), tmp_path, resources)
+        daemon = LocalDelivery(Path(directory), workspace, resources)
+        daemon.log = tmp_path / "daemon.log"
         created_env = False
         try:
             with env_path.open("x", encoding="utf-8") as config:
@@ -166,8 +219,8 @@ def wait_for_attempt(daemon, attempt_id, states):
         time.sleep(0.025)
 
 
-def run_dsh_attempt(daemon, dsh, chain_id, model, request_id):
-    task = "COCO_FIXTURE_RUN_FALLBACK" if request_id == "fallback" else "COCO_FIXTURE_RUN_FIRST"
+def run_dsh_attempt(daemon, dsh, chain_id, model, request_id, *, fallback=False, before_start=None):
+    task = "COCO_FIXTURE_RUN_FALLBACK" if fallback or request_id == "fallback" else "COCO_FIXTURE_RUN_FIRST"
     reserved = daemon.cli_process("subagent.reserve", {
         "scope_id": "alpha", "request_id": f"reserve-{request_id}", "task_id": "work",
         "expected_revision": 1, "chain_id": chain_id, "requested_model": model, "requested_effort": "high",
@@ -177,8 +230,63 @@ def run_dsh_attempt(daemon, dsh, chain_id, model, request_id):
     })
     assert reserved.returncode == 0, f"{reserved.stderr}\n{daemon.log.read_text()}"
     held = json.loads(reserved.stdout)["result"]
+    if before_start is not None:
+        before_start(held)
     daemon.cli("subagent.start", scope_id="alpha", request_id=f"start-{request_id}", **start_arguments(held))
     return wait_for_attempt(daemon, held["attempt_id"], {"FAILED", "SUCCEEDED", "SUSPECT"})
+
+
+def dsh_exchange_path(trace, task_marker):
+    invocations = [json.loads(line) for line in trace.read_text().splitlines()]
+    matching = [argv for argv in invocations if task_marker in argv]
+    assert matching, f"The actual DSH CLI wrapper did not observe task {task_marker}"
+    argv = matching[-1]
+    assert "--profile" in argv and "headless" in argv
+    assert "--json" in argv and "--add-dir" in argv
+    index = argv.index("--add-dir")
+    assert index > argv.index("--json")
+    exchange = Path(argv[index + 1])
+    assert exchange.name.startswith("dsh-exchange-")
+    return exchange
+
+
+def assert_dsh_exchange_bind(trace, *, exchange, workspace, start_index):
+    invocations = [json.loads(line) for line in trace.read_text().splitlines()[start_index:]]
+    bound = []
+    for argv in invocations:
+        if "--tmpfs" not in argv or "/tmp" not in argv:
+            continue
+        writable = [Path(argv[index + 1]) for index, value in enumerate(argv[:-2])
+                    if value == "--bind" and argv[index + 1] == argv[index + 2]]
+        if exchange in writable:
+            bound.append((argv, writable))
+    assert bound, "bwrap was probed but no workspace-write bwrap invocation bound the DSH exchange leaf"
+    assert all(set(writable) == {workspace, exchange} for _, writable in bound), bound
+    return exchange
+
+
+def prepare_dsh_fallback(daemon, dsh, statuses, request_id):
+    candidates = daemon.cli("resources.candidates", scope_id="alpha", role="test", config_groups=["g"])
+    chain = daemon.cli("subagent.plan_chain", scope_id="alpha", request_id=f"approved-{request_id}",
+                       task_id="work", expected_revision=1, config_groups=["g"],
+                       ordered_option_ids=[item["option_id"] for item in candidates["candidates"]],
+                       selection_reason="Use the approved DSH fallback order.")["result"]
+    statuses.append(401)
+    failed = run_dsh_attempt(daemon, dsh, chain["chain_id"], "deepseek-chat", f"first-{request_id}")
+    assert failed["state"] == "FAILED"
+    assert failed["failure_class"] == "RESOURCE_AUTH"
+    assert failed["terminal_confirmed"] is True
+    events = [json.loads(line) for line in
+              (daemon.home / "spool" / failed["attempt_id"] / "stdout.log").read_text().splitlines()]
+    session = next(event["sessionId"] for event in events if event["type"] == "session")
+    final = [event for event in events if event["type"] == "final"][-1]
+    assert final["sessionId"] == session
+    assert final["reason"]["error"]["code"] == "AUTH"
+    next_option = daemon.cli("subagent.next_fallback", scope_id="alpha", request_id=f"advance-{request_id}",
+                             attempt_id=failed["attempt_id"], expected_revision=failed["revision"])["result"]
+    assert next_option["chain_id"] == chain["chain_id"]
+    assert next_option["options"][next_option["cursor"]]["entry"]["model"] == "deepseek-reasoner"
+    return chain, failed
 
 
 def fixture_dsh(daemon, workspace, *, wall_seconds=None):
@@ -231,7 +339,10 @@ def start_fixture_dsh(project, chain_id, path, request_id):
 ])
 @pytest.mark.skipif(os.environ.get("COCO_DSH_CLI_ACCEPTANCE") != "1",
                     reason="Set COCO_DSH_CLI_ACCEPTANCE=1 in an isolated Linux test environment")
-def test_real_dsh_terminal_failure_uses_the_approved_fallback(dsh_delivery, status, code, failure_class):
+@pytest.mark.skipif(os.environ.get("COCO_DSH_BWRAP_ACCEPTANCE") != "1",
+                    reason="Set COCO_DSH_BWRAP_ACCEPTANCE=1 only after a functional Linux bwrap probe")
+def test_real_dsh_terminal_failure_uses_the_approved_fallback(dsh_delivery, dsh_bwrap_trace, dsh_cli_trace,
+                                                               status, code, failure_class):
     daemon, dsh, calls, provider_statuses, tool_commands, tool_results = dsh_delivery
     candidates = daemon.cli("resources.candidates", scope_id="alpha", role="test", config_groups=["g"])
     assert [item["entry"]["model"] for item in candidates["candidates"]] == [
@@ -266,17 +377,36 @@ def test_real_dsh_terminal_failure_uses_the_approved_fallback(dsh_delivery, stat
     assert next_option["chain_id"] == chain["chain_id"]
     assert next_option["options"][next_option["cursor"]]["entry"]["model"] == "deepseek-reasoner"
 
+    sibling_marker = daemon.home / "spool" / failed["attempt_id"] / "private-sibling-marker"
+    sibling_marker.write_text("not available to the sandbox", encoding="utf-8")
+    previous_exchange = dsh_exchange_path(dsh_cli_trace, "COCO_FIXTURE_RUN_FIRST")
+    assert not previous_exchange.exists()
+    previous_exchange.mkdir(parents=True)
+    (previous_exchange / "old-attempt-marker").write_text("not available to the next attempt", encoding="utf-8")
     output_ref = daemon.cli("object.put", scope_id="alpha", request_id="fallback-output",
                             content="DSH fallback output")["result"]["object_ref"]
     manifest_script = (
         "import json,os,pathlib; "
-        "m=json.loads(pathlib.Path(os.environ['COCO_CONTEXT_PATH']).read_text()); "
+        "c=pathlib.Path(os.environ['COCO_CONTEXT_PATH']); r=pathlib.Path(os.environ['COCO_RESULT_PATH']); "
+        "assert c.is_file(); assert c.parent == r.parent; "
+        "assert c.parent.name.startswith('dsh-exchange-'); assert not r.exists(); "
+        f"blocked=pathlib.Path({str(sibling_marker)!r}); "
+        f"previous=pathlib.Path({str(previous_exchange)!r}); "
+        "assert not blocked.exists(); assert not previous.exists(); "
+        "m=json.loads(c.read_text()); "
         "m.update({'schema_version':1,'outcome':'OUTPUT_READY','outputs':[{'kind':'object','ref':"
         + repr(output_ref) + "}]}); "
-        "pathlib.Path(os.environ['COCO_RESULT_PATH']).write_text(json.dumps(m))"
+        "r.write_text(json.dumps(m))"
     )
     tool_commands.append("python3 -c " + shlex.quote(manifest_script))
-    successful = run_dsh_attempt(daemon, dsh, chain["chain_id"], "deepseek-reasoner", "fallback")
+    fallback_trace_start = len(dsh_bwrap_trace.read_text().splitlines()) if dsh_bwrap_trace.exists() else 0
+    try:
+        successful = run_dsh_attempt(daemon, dsh, chain["chain_id"], "deepseek-reasoner", "fallback", fallback=True)
+        assert (previous_exchange / "old-attempt-marker").read_text(encoding="utf-8") == \
+            "not available to the next attempt"
+    finally:
+        if previous_exchange.exists():
+            shutil.rmtree(previous_exchange)
     success_spool = daemon.home / "spool" / successful["attempt_id"]
     if successful["state"] != "SUCCEEDED":
         result_path = success_spool / "result.json"
@@ -305,6 +435,75 @@ def test_real_dsh_terminal_failure_uses_the_approved_fallback(dsh_delivery, stat
     assert len(calls) > len(first_calls)
     assert all(call == {"path": "/anthropic/v1/messages", "authorized": True,
                         "fallback": True, "status": 200} for call in calls[len(first_calls):])
+    successful_exchange = dsh_exchange_path(dsh_cli_trace, "COCO_FIXTURE_RUN_FALLBACK")
+    assert successful_exchange != previous_exchange
+    assert_dsh_exchange_bind(dsh_bwrap_trace, exchange=successful_exchange,
+                            workspace=daemon.workspace, start_index=fallback_trace_start)
+    assert not successful_exchange.exists()
+    result = json.loads((success_spool / "result.json").read_text())
+    canonical_context = json.loads((success_spool / "context.json").read_text())
+    for key in ("project_id", "task_id", "attempt_id", "task_revision", "task_brief_digest", "authority_epoch"):
+        assert result[key] == canonical_context[key]
+    status_after = subprocess.run(["git", "-C", str(daemon.workspace), "status", "--porcelain"],
+                                  capture_output=True, text=True, check=True)
+    assert status_after.stdout == ""
+
+
+@pytest.mark.parametrize("result_shape", ["symlink", "hardlink", "fifo", "preexisting-canonical"])
+@pytest.mark.skipif(os.environ.get("COCO_DSH_CLI_ACCEPTANCE") != "1",
+                    reason="Set COCO_DSH_CLI_ACCEPTANCE=1 in an isolated Linux test environment")
+@pytest.mark.skipif(os.environ.get("COCO_DSH_BWRAP_ACCEPTANCE") != "1",
+                    reason="Set COCO_DSH_BWRAP_ACCEPTANCE=1 only after a functional Linux bwrap probe")
+def test_dsh_exchange_rejects_unsafe_or_overwriting_results(dsh_delivery, dsh_bwrap_trace,
+                                                             dsh_cli_trace, result_shape):
+    daemon, dsh, calls, statuses, tool_commands, tool_results = dsh_delivery
+    chain, _ = prepare_dsh_fallback(daemon, dsh, statuses, result_shape)
+    output_ref = daemon.cli("object.put", scope_id="alpha", request_id=f"output-{result_shape}",
+                            content="DSH fallback output")["result"]["object_ref"]
+    script = (
+        "import json,os,pathlib\n"
+        "c=pathlib.Path(os.environ['COCO_CONTEXT_PATH'])\n"
+        "r=pathlib.Path(os.environ['COCO_RESULT_PATH'])\n"
+        "m=json.loads(c.read_text())\n"
+        "m.update({'schema_version':1,'outcome':'OUTPUT_READY','outputs':[{'kind':'object','ref':"
+        + repr(output_ref) + "}]})\n"
+        f"shape={result_shape!r}\n"
+        "if shape == 'symlink':\n"
+        "    r.symlink_to(c)\n"
+        "elif shape == 'hardlink':\n"
+        "    source=c.parent/'hardlink-source'\n"
+        "    source.write_text(json.dumps(m))\n"
+        "    os.link(source,r)\n"
+        "elif shape == 'fifo':\n"
+        "    os.mkfifo(r)\n"
+        "else:\n"
+        "    r.write_text(json.dumps(m))\n"
+    )
+    tool_commands.append("python3 -c " + shlex.quote(script))
+    canonical = None
+
+    def before_start(held):
+        nonlocal canonical
+        canonical = daemon.home / "spool" / held["attempt_id"] / "result.json"
+        canonical.parent.mkdir(parents=True, exist_ok=True)
+        if result_shape == "preexisting-canonical":
+            canonical.write_bytes(b"preserve existing canonical result\n")
+
+    fallback_trace_start = len(dsh_bwrap_trace.read_text().splitlines()) if dsh_bwrap_trace.exists() else 0
+    attempted = run_dsh_attempt(daemon, dsh, chain["chain_id"], "deepseek-reasoner",
+                                f"result-{result_shape}", fallback=True, before_start=before_start)
+    assert attempted["state"] == "FAILED"
+    assert attempted["failure_class"] == "RESULT_INVALID"
+    assert attempted["terminal_confirmed"] is True
+    exchange = dsh_exchange_path(dsh_cli_trace, "COCO_FIXTURE_RUN_FALLBACK")
+    assert_dsh_exchange_bind(dsh_bwrap_trace, exchange=exchange, workspace=daemon.workspace,
+                            start_index=fallback_trace_start)
+    assert not exchange.exists()
+    assert canonical is not None
+    if result_shape == "preexisting-canonical":
+        assert canonical.read_bytes() == b"preserve existing canonical result\n"
+    else:
+        assert not canonical.exists()
 
 
 @pytest.mark.parametrize(("ending", "failure_class"), [
