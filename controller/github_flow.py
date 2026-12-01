@@ -623,14 +623,46 @@ class GitHubFlow:
                 "CANDIDATE_REVIEW_COMPARISON_CHANGED", "Pull request changed during timeline observation")
         return {**remote, "protection": protection, "comparison_events": []}
 
+    def _candidate_integration_binding(self, project, *, base, source, branch):
+        policy = self._policy(project)
+        return checkout_binding(policy.get("integration_checkout"), repository_id=int(project["repository_id"]),
+                                head_sha=source, base_sha=base, tested_sha=source, workflow_commits=[base, source],
+                                phase_ref=branch)
+
     def _candidate_integration_ci(self, project, *, base, source, branch, selection, role):
         policy = self._policy(project)
-        binding = checkout_binding(policy.get("integration_checkout"), repository_id=int(project["repository_id"]),
-                                   head_sha=source, base_sha=base, tested_sha=source, workflow_commits=[base, source],
-                                   phase_ref=branch)
+        binding = self._candidate_integration_binding(project, base=base, source=source, branch=branch)
         proof = self.adapter.checkout_evidence(role, binding, selection)
         runs = self.adapter.check_runs(role, source)
         return evaluate_checkout(policy.get("integration_checks"), runs, proof, binding), runs
+
+    def require_candidate_integration_evidence(self, scope, project, identity, reference):
+        """Read the original CI evidence and compare its immutable binding to this candidate."""
+        code = "CANDIDATE_REVIEW_UNCONFIRMED"
+        message = "Require recorded integration CI for the exact main to candidate comparison"
+        require(_sha(reference) and len(reference) == 64, code, message)
+        try:
+            proof = json.loads(self.store.object_get(scope, reference))
+        except (ValueError, OSError) as error:
+            raise _error(code, message) from error
+        source = identity["head_sha"]
+        binding = self._candidate_integration_binding(project, base=identity["base_sha"], source=source,
+                                                      branch=identity["head_ref"])
+        require(isinstance(proof, dict) and proof.get("status") == "PASS"
+                and proof.get("target_sha") == proof.get("tested_sha") == proof.get("reported_sha") == source,
+                code, message)
+        checkout, observed = proof.get("checkout_evidence"), proof.get("checks")
+        required = self._policy(project).get("integration_checks")
+        require(isinstance(checkout, dict) and checkout.get("binding") == binding
+                and checkout.get("reported_sha") == source and isinstance(checkout.get("checks"), dict)
+                and all(_positive(checkout.get(key)) for key in ("workflow_run_id", "run_attempt", "artifact_id"))
+                and isinstance(observed, list) and required and len(observed) == len(required), code, message)
+        for setting, check in zip(required, observed):
+            name, app = (setting, None) if isinstance(setting, str) else (setting["name"], setting.get("app_id"))
+            job = checkout["checks"].get(str(check.get("id"))) if isinstance(check, dict) else None
+            require(isinstance(job, dict) and _positive(check.get("id")) and check.get("name") == job.get("name") == name
+                    and (app is None or check.get("app_id") == app) and job.get("checked_out_sha") == source,
+                    code, message)
 
     def _deliver_write(self, scope, command, payload, caller, request_id, fingerprint, operation, reconcile_only):
         intent = operation["intent"]
@@ -739,7 +771,8 @@ class GitHubFlow:
                 selection=intent["checkout_selection"], role=role,
             )
             post = self.review_trigger.authenticate(intent["review_trigger"])
-            binding = {"comparison": comparison, "integration_ref": digest(integration)}
+            binding = {"comparison": comparison,
+                       "integration_ref": self.store.object_put(scope, canonical(integration))}
         with _write_transaction(self.store):
             project = self._context(scope, caller, command, payload)
             saved = self._load_operation(marker)
@@ -1463,9 +1496,10 @@ class GitHubFlow:
         integration_ref = digest(integration)
         revision = _required_text(policy, "review_policy_revision")
         pairs = self._phase_pairs(scope, project, tasks, prs, policy, source, role, revision)
-        review = self._final_candidate_review(project, body, lookup["candidate_review"], integration_ref,
-                                              base_tree, source_tree)
+        review = self._final_candidate_review(scope, project, body, lookup["candidate_review"], base_tree, source_tree)
         final_ref = digest(review)
+        request_ci_ref = review.get("request", {}).get("integration_ref", integration_ref)
+        ci_refs = dict.fromkeys((integration_ref, request_ci_ref))
         installs = policy.get("installation_checks", {})
         installation = {
             platform: delivery.check_ci(source, [installs[platform]], runs)
@@ -1510,7 +1544,7 @@ class GitHubFlow:
                 "workflow_revision": f"{source}:{build['workflow_path'].split('@', 1)[0]}",
                 "input_manifest": build["object_ref"],
             },
-            "evidence_refs": [integration_ref, final_ref, *(str(check["id"]) for check in integration["checks"]),
+            "evidence_refs": [*ci_refs, final_ref, *(str(check["id"]) for check in integration["checks"]),
                               *(pr["evidence_ref"] for pr in prs),
                               *(ref for pair in pairs for item in pair.values() if (ref := item.get("verification_evidence_ref")))],
         }
@@ -1540,7 +1574,7 @@ class GitHubFlow:
         )
         return candidate, integration, review
 
-    def _final_candidate_review(self, project, body, record, integration_ref, base_tree, source_tree):
+    def _final_candidate_review(self, scope, project, body, record, base_tree, source_tree):
         base, source = body["main_base_sha"], body["source_commit"]
         trees = {"base_sha": base, "head_sha": source, "base_tree": base_tree, "head_tree": source_tree}
         if base_tree == source_tree:
@@ -1549,14 +1583,21 @@ class GitHubFlow:
         require(record is not None and all(record[key] == value for key, value in identity.items()),
                 "CANDIDATE_REVIEW_UNCONFIRMED", "The exact main to candidate comparison has no dedicated Review")
         role, number = record["role"], record["number"]
-        request = next((item for item in reversed(record["review_requests"])
-                        if item["integration_ref"] == integration_ref), None)
-        require(request is not None, "CANDIDATE_REVIEW_UNCONFIRMED", "Request Review after the selected integration CI")
-        actor = request["trigger_actor"]
-        trigger = {"actor": actor}
-        receipt = self.adapter.reconcile_review_request(role, number, request["operation_marker"], trigger=trigger)
-        require(receipt and receipt["remote_id"] == request["remote_id"] and receipt["trigger_actor"] == actor,
-                "CANDIDATE_REVIEW_UNCONFIRMED", "The approved CI-after Review request is unconfirmed")
+        for request in reversed(record["review_requests"]):
+            if request["head_sha"] != source or request["policy_revision"] != identity["review_policy_revision"]:
+                continue
+            try:
+                self.require_candidate_integration_evidence(scope, project, identity, request["integration_ref"])
+            except DeliveryError as error:
+                if error.code != "CANDIDATE_REVIEW_UNCONFIRMED":
+                    raise
+                continue
+            actor = request["trigger_actor"]
+            receipt = self.adapter.reconcile_review_request(role, number, request["operation_marker"], trigger={"actor": actor})
+            if receipt and receipt["remote_id"] == request["remote_id"] and receipt["trigger_actor"] == actor:
+                break
+        else:
+            raise _error("CANDIDATE_REVIEW_UNCONFIRMED", "Confirm a Review request sent after applicable integration CI")
         raw = self.adapter.review_facts(role, number)
         require(raw.get("repository_id") == record["repository_id"] and raw.get("pr_number") == number
                 and raw.get("head_sha") == source and raw.get("base_sha") == base,
