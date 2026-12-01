@@ -8,6 +8,7 @@ from pathlib import Path
 from .errors import require
 from .git_inputs import MarkdownTree
 from .specs import resolve_instruction_refs
+from .stages import run_id
 from .storage import canonical
 from .workspaces import _COMMIT, _git, _git_value, _repo
 
@@ -99,7 +100,7 @@ def task_context(store, project, task, attempt):
     dependencies = context_dependencies(store, project["project_id"], task["dependencies"])
     brief = {key: task[key] for key in _BRIEF_FIELDS if key in task}
     brief.setdefault("target_branch", project["target_branch"])
-    context = {"schema_version": 1, "project_id": project["project_id"], "task_id": task["task_id"],
+    context = {"schema_version": 1, "project_id": project["project_id"], "run_id": run_id(project), "task_id": task["task_id"],
         "task_revision": task["task_revision"], "task_brief_digest": task["brief_digest"],
         "attempt_id": attempt["attempt_id"], "authority_epoch": project["epoch"], "goal": task["goal"],
         "role": role, "workspace": attempt["workspace"], "owned_paths": task["owned_paths"],
@@ -110,8 +111,6 @@ def task_context(store, project, task, attempt):
                             "fields": ["schema_version", "project_id", "task_id", "attempt_id", "task_revision",
                                        "task_brief_digest", "authority_epoch", "outcome", "outputs"],
                             "outcome": "OUTPUT_READY", "objects_command": "object.get"}}
-    if "run_id" in task:
-        context["run_id"] = task["run_id"]
     require(len(canonical(context).encode("utf-8")) <= budget, "CONTEXT_BUDGET_EXCEEDED",
             "Required task inputs exceed the configured context budget; narrow the task or explicitly revise its budget")
     return context
