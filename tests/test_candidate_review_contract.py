@@ -641,3 +641,68 @@ def test_empty_candidate_difference_needs_no_review_but_still_needs_final_ci(mon
                 assert [item["file_name"] for item in frozen["artifacts"]] == ["app.dmg"]
 
         asyncio.run(exercise())
+
+
+def test_candidate_freeze_can_use_a_later_successful_run_for_the_same_reviewed_source(monkeypatch, reviewed_sources):
+    from test_candidate_checkout_contract import PhaseActions
+
+    with candidate_case(monkeypatch, reviewed_sources) as (case, report, client):
+        wire, adapter, first = configure_review_client(monkeypatch, case, client, exact_checkout=True)
+        rerun = {"workflow_run_id": 155, "run_attempt": 1, "artifact_id": 166}
+        check_runs = case.github.by_commit[fixtures.T]
+        first_check = next(check for check in check_runs if check["name"] == "integration")
+        next_check = {**first_check, "id": first_check["id"] + 100}
+        second = PhaseActions(next_check, selection=rerun)
+        second.ref = wire.phase
+        second.report["jobs"][str(next_check["id"])]["checked_out_sha"] = fixtures.T
+        actions = {SELECTION["workflow_run_id"]: first}
+
+        def checkout(role, binding, identity):
+            return observe_checkout(actions[identity["workflow_run_id"]], role, binding, identity)
+
+        monkeypatch.setattr(adapter, "checkout_evidence", checkout)
+
+        async def read_fact(ref):
+            return json.loads((await cli(client, "object.get", object_ref=ref))["content"])
+
+        async def exercise():
+            async with asyncio.timeout(16), listen(client.home):
+                current = await revision(client)
+                await submit_report(client, report, current)
+                opened = await succeeded(client, "candidate.review.open", **open_args(current))
+                sent = await succeeded(client, "candidate.review.request", **request_args(opened["revision"]))
+                original_ref = sent["integration_ref"]
+                (posted,) = wire.comments
+                assert len(wire.comment_posts) == 1
+
+                # A later successful workflow on the same commit becomes the latest required check.
+                actions[rerun["workflow_run_id"]] = second
+                check_runs[check_runs.index(first_check)] = next_check
+                arguments = freeze_args(current) | {"checkout_evidence": rerun}
+                checked_out = second.report["jobs"][str(next_check["id"])]
+                checked_out["checked_out_sha"] = fixtures.D
+                wrong_c = await denied(client, "candidate.freeze",
+                                       **(arguments | {"request_id": "rerun-checked-out-another-commit"}))
+                assert wrong_c["code"] == "CI_CHECKOUT_UNVERIFIED"
+                checked_out["checked_out_sha"] = fixtures.T
+                wire.fixture.branch_heads["main"] = fixtures.D
+                wrong_b = await denied(client, "candidate.freeze", **(arguments | {"request_id": "rerun-main-moved"}))
+                assert wrong_b["code"] == "CANDIDATE_SOURCE_STALE"
+                wire.fixture.branch_heads["main"] = fixtures.B
+                frozen = await succeeded(client, "candidate.freeze", **arguments)
+                assert (frozen["main_base_sha"], frozen["source_commit"]) == (fixtures.B, fixtures.T)
+                review = await read_fact(frozen["candidate_review_ref"])
+                assert review["request"]["remote_id"] == posted["id"]
+                requested_ref = review["request"]["integration_ref"]
+                final_ref = frozen["integration_checkout_ref"]
+                assert requested_ref == original_ref and requested_ref != final_ref
+                assert {requested_ref, final_ref} <= set(frozen["evidence_refs"])
+                for ref, selection in ((requested_ref, SELECTION), (final_ref, rerun)):
+                    evidence = await read_fact(ref)
+                    assert evidence["status"] == "PASS" and evidence["tested_sha"] == fixtures.T
+                    checkout_proof = evidence["checkout_evidence"]
+                    assert checkout_proof["binding"]["base_sha"] == fixtures.B
+                    assert {key: checkout_proof[key] for key in selection} == selection
+                assert len(wire.comment_posts) == 1
+
+        asyncio.run(exercise())
