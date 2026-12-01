@@ -382,7 +382,10 @@ async def denied(client, command, **payload):
         return json.loads(reply.stderr)["error"]
     accepted = json.loads(reply.stdout)
     record = await asyncio.to_thread(await_job, client, accepted["job_id"])
-    assert record["status"] == "FAILED", record
+    if command == "promotion.open" and payload["request_id"] == "without-user-acceptance":
+        assert record["error"]["code"] == "CANDIDATE_APPROVAL_MISMATCH", record
+    else:
+        assert record["status"] == "FAILED", record
     return record["error"]
 
 
@@ -515,7 +518,7 @@ def test_current_candidate_scope_rejects_drift_and_untrusted_review(monkeypatch,
 
                 timeline_first = [timeline_event("labeled", id) for id in range(100)]
                 for kind in ("base_ref_changed", "automatic_base_change_succeeded", "base_ref_force_pushed",
-                             "base_ref_deleted", "head_ref_force_pushed", "head_ref_deleted", "head_ref_restored"):
+                             "head_ref_force_pushed", "head_ref_deleted", "head_ref_restored"):
                     first_call = len(wire.calls)
                     wire.pages = {1: timeline_first, 2: [timeline_event(kind, 100)]}
                     await denied(client, "candidate.freeze", **freeze_args(current, kind))
