@@ -60,7 +60,7 @@ def dsh_provider():
                         text = " ".join(item.get("text", "") for item in block.get("content", [])
                                         if isinstance(item, dict) and item.get("type") == "text")
                         tool_results.append({"is_error": block.get("is_error", False),
-                                             "text": text.replace(DSH_KEY, "<fixture-key>")[:240]})
+                                             "text": text.replace(DSH_KEY, "<fixture-key>")[:1200]})
             fallback = "COCO_FIXTURE_RUN_FALLBACK" in body
             status = 200 if fallback else (statuses[0] if statuses else 401)
             calls.append({"path": self.path,
