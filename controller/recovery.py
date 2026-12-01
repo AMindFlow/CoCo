@@ -56,7 +56,7 @@ _OBJECT_FIELDS = {
     "rules_snapshot_ref": RULES_SNAPSHOT_KIND,
     "candidate_report_ref": "report", "download_evidence_ref": "evidence",
     "verification_evidence_ref": "evidence", "integration_checkout_ref": "evidence",
-    "candidate_review_ref": "evidence",
+    "candidate_review_ref": "evidence", "integration_ref": "evidence",
     "smoke_evidence_ref": "evidence", "smoke_observation_ref": "evidence", "workflow_smoke_ref": "evidence",
     "stage_protection_ref": "evidence", "exit_evidence_ref": "evidence",
 }

@@ -408,16 +408,21 @@ class ReleaseFlow:
             "binding", "comparison", "request", "provider_evidence",
         ))
         require(all(isinstance(item, dict) for item in (binding, comparison, request, provider)), code, message)
-        expected = GitHubFlow(self.store, self.adapter)._candidate_review_identity(project, candidate["candidate_id"], base, head)
+        github = GitHubFlow(self.store, self.adapter)
+        expected = github._candidate_review_identity(project, candidate["candidate_id"], base, head)
         number, remote_id = binding.get("number"), binding.get("remote_id")
         require(all(binding.get(key) == value for key, value in expected.items())
                 and _positive(number) and _positive(remote_id) and _nonempty(binding.get("open_marker"))
                 and comparison.get("number") == number and comparison.get("remote_id") == remote_id
                 and comparison.get("comparison_events") == [] and provider.get("pr_number") == number
                 and provider.get("repository_id") == expected["repository_id"]
-                and _positive(request.get("remote_id")) and request["remote_id"] == proof.get("request_id")
-                and _sha(request.get("integration_ref")) and request["integration_ref"] == candidate.get("integration_checkout_ref"),
+                and _positive(request.get("remote_id")) and request["remote_id"] == proof.get("request_id"),
                 code, message)
+        original_ci, final_ci = request.get("integration_ref"), candidate.get("integration_checkout_ref")
+        require(_sha(original_ci) and _sha(final_ci)
+                and original_ci in candidate["evidence_refs"] and final_ci in candidate["evidence_refs"], code, message)
+        for reference in dict.fromkeys((original_ci, final_ci)):
+            github.require_candidate_integration_evidence(scope, project, expected, reference)
         if pull is not None:
             require(pull.get("candidate_review_ref") == ref and pull.get("number") == number
                     and pull.get("repository_id") == expected["repository_id"]
