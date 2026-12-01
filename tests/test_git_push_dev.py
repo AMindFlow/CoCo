@@ -23,6 +23,7 @@ def git(path, *args, check=True):
 
 class _Provider:
     token = "coco-synthetic-secret-A6uc"
+    git_https_proxy = None
 
     def __init__(self):
         self.requests = []

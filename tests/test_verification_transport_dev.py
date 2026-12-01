@@ -10,7 +10,6 @@ from unittest.mock import patch
 
 from controller import git_push, github_runtime
 from controller.daemon import Daemon
-from controller.verification import VerificationFlow
 from test_branch_transport_dev import mcp_call
 from test_transport_contract import LocalDelivery
 import test_verification_dev as fixture
@@ -52,6 +51,8 @@ def test_verification_ref_restarts_and_reconciles_through_public_jobs(tmp_path, 
     credentials_requested = []
 
     class AppProvider:
+        git_https_proxy = None
+
         def __init__(self, config):
             assert config == home / "github-apps.json"
 
@@ -73,16 +74,16 @@ print(message, file=sys.stderr)
 raise SystemExit(128)
 """
 
-    def push(*args):
+    def push(*args, **kwargs):
         entered.set()
         assert release.wait(5)
         repo.push(*args)
         with patch.object(git_push, "_git_command", return_value=[sys.executable, "-c", process]):
-            return git_push._push_git(*args)
+            return git_push._push_git(*args, **kwargs)
 
     monkeypatch.setattr(github_runtime, "InstallationTokenProvider", AppProvider)
     monkeypatch.setattr(github_runtime.GitHubAdapter, "for_repository_id", lambda *args, **kwargs: repo)
-    monkeypatch.setattr(github_runtime, "VerificationFlow", lambda store, adapter: VerificationFlow(store, adapter, push_git=push))
+    monkeypatch.setattr(github_runtime, "_push_git", push)
     client = LocalDelivery(home, tmp_path, None)
 
     async def exercise():

@@ -1,4 +1,5 @@
 """Connect persisted project jobs to repository-scoped GitHub App identities."""
+from functools import partial
 from os.path import lexists
 
 from adapters.github import GitHubAdapter
@@ -7,6 +8,7 @@ from adapters.github_review_trigger import ReviewUserTrigger
 
 from . import delivery
 from .errors import DeliveryError, require
+from .git_push import _push_git
 from .github_flow import GitHubFlow, PR_RECONCILE
 from .merge_queue import MergeQueueFlow, COMMANDS as QUEUE_COMMANDS, validate_queue_payload
 from .permissions import require_supported_permission
@@ -63,6 +65,9 @@ def run_github(home, command, payload, caller):
             return MergeQueueFlow(store, adapter).execute(command, inner, caller)
         if command in SERIAL_COMMANDS:
             return SerialIntegration(store, adapter).execute(command, inner, caller)
+        if command in {"verification.prepare", VERIFICATION_RETRY}:
+            push = partial(_push_git, proxy_url=provider.git_https_proxy)
+            return VerificationFlow(store, adapter, push_git=push).execute(command, inner, caller)
         if command in VERIFICATION_COMMANDS:
             return VerificationFlow(store, adapter).execute(command, inner, caller)
         trigger_path = store.root / "github-review-trigger.json"
