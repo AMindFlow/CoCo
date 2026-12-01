@@ -128,7 +128,7 @@ class MergeQueueFlow:
         require_supported_permission(project)
         return project
 
-    def _inputs(self, scope, selection):
+    def _inputs(self, scope, selection, *, for_write=False):
         project = self._project(scope)
         if "task_id" in selection:
             ident = selection["task_id"]
@@ -153,6 +153,8 @@ class MergeQueueFlow:
         args, approval = self.release._authorizations(scope, context)
         candidate = context["candidate"]
         pull = self.release._find(scope, "promotion_pull", ident)
+        if for_write:
+            self.release.require_frozen_candidate_review(scope, context, pull=pull)
         policy = self.release._promotion_policy(project)
         require(pull is not None and pull["base"] == policy["main_ref"] and pull["head_sha"] == candidate["source_commit"]
                 and pull["base_sha"] == candidate["main_base_sha"], "PROMOTION_PREFLIGHT_REQUIRED",
@@ -486,7 +488,7 @@ class MergeQueueFlow:
 
     def _execute(self, scope, command, payload, caller, request, fingerprint):
         if command == "merge_queue.start":
-            inputs = self._inputs(scope, payload)
+            inputs = self._inputs(scope, payload, for_write=True)
             require(inputs["revision"] == payload["expected_revision"], "STATE_CONFLICT", "Task PR or Candidate revision changed")
             protection = _queue_protection(self.adapter, inputs["target"], inputs["policy"]["gate"])
             remote = self._remote(inputs)
@@ -499,7 +501,8 @@ class MergeQueueFlow:
                     and snapshot["pull_request_id"] and not snapshot["entry"], "GITHUB_QUEUE_PR_CHANGED",
                     "Require a live native merge queue and an unchanged pull request outside the queue")
             with _write_transaction(self.store):
-                require(self._inputs(scope, payload) == inputs and not self.github._command(caller, request, fingerprint),
+                require(self._inputs(scope, payload, for_write=True) == inputs
+                        and not self.github._command(caller, request, fingerprint),
                         "STATE_CONFLICT", "Queue inputs changed while collecting evidence")
                 op = self._register(scope, caller, request, fingerprint, inputs, remote, snapshot, protection)
                 self._remember(caller, request, fingerprint, op["operation_id"])
@@ -514,7 +517,7 @@ class MergeQueueFlow:
             return queue_response(self._apply_pending(scope, op, reconcile=True))
         if op["state"] in _TERMINAL or reconcile and op["state"] == "HEAD_VERIFIED":
             return queue_response(op)
-        inputs = self._inputs(scope, op)
+        inputs = self._inputs(scope, op, for_write=not reconcile and op["state"] != "GROUP_VERIFIED")
         self._check_inputs(op, inputs)
         if op["state"] == "GROUP_VERIFIED" or reconcile:
             facts = self._observe_end(scope, op)
@@ -535,7 +538,7 @@ class MergeQueueFlow:
         else:
             step, proof = "group", self._group(scope, op, inputs, payload)
         with _write_transaction(self.store):
-            require(self._inputs(scope, op) == inputs and not self.github._command(caller, request, fingerprint),
+            require(self._inputs(scope, op, for_write=True) == inputs and not self.github._command(caller, request, fingerprint),
                     "STATE_CONFLICT", "Queue inputs changed before its remote action")
             self._remember(caller, request, fingerprint, op["operation_id"])
             op = self._pending(scope, op, step, proof=proof)

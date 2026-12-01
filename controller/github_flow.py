@@ -56,7 +56,8 @@ _PLAIN_FIELDS = {
     **{command: {"candidate_id", "original_request_id"} for command in CANDIDATE_REVIEW_RECONCILE},
 }
 _COMPARISON_EVENTS = {"base_ref_changed", "automatic_base_change_succeeded", "base_ref_force_pushed",
-                      "head_ref_force_pushed", "head_ref_deleted", "head_ref_restored"}
+                      "base_ref_deleted", "base_ref_restored", "head_ref_force_pushed", "head_ref_deleted",
+                      "head_ref_restored"}
 
 
 def _nonempty(value):

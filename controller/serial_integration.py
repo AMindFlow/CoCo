@@ -138,9 +138,14 @@ class SerialIntegration:
         release = ReleaseFlow(self.store, self.adapter)
         context = release._context(scope, ident)
         require(context["candidate_revision"] == expected, "STATE_CONFLICT", "Candidate revision changed")
+        pull = release._find(scope, "promotion_pull", ident)
+        reviewed = release.require_frozen_candidate_review(scope, context, pull=pull)
         prepared = context["promotion"]
         require(prepared and prepared["state"] == "PREPARED" and prepared.get("serial_pr_number"),
                 "PROMOTION_PREFLIGHT_REQUIRED", "Persist preflight for the protected promotion PR before merging")
+        require(not reviewed or pull is not None and prepared["serial_pr_number"] == reviewed["number"]
+                and prepared["serial_head_ref"] == reviewed["head_ref"] and prepared["main_ref"] == reviewed["base_ref"],
+                "CANDIDATE_REVIEW_UNCONFIRMED", "Promotion preflight must bind the reviewed pull request")
         candidate = context["candidate"]
         arguments, approval = release._authorizations(scope, context)
         policy = release._promotion_policy(project)
