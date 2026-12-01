@@ -83,7 +83,7 @@ NFR 验证使用空载及 20 项目/100 任务，记录 submit/status/inbox p95�
 
 普通 PR 固定受审目标提交 `B` 与完整 head `H`。报告的 `base_sha` 表示该次三点 diff 的实际起点 `merge-base(B,H)`。用可信 PR 比较事实核对受审范围，并区分目标提交与 diff 起点。当前 base tip 或后来取得的 CI 版本无法补证历史审阅范围。Candidate 专用 PR 已证明 `B` 是 `C` 的祖先，其 diff 起点为 `B`。
 
-[已采样的服务摘要](../../../../tests/fixtures/codex-review-summary.json)记录完成状态、完整 head 和发现标志，缺少原生 Review ID 与比较基点。原生 Review 和行内发现按 Review ID、原始提交及仓库和 PR 绑定。摘要与原生对象的同轮关联、机器块实际载体、作者和 App 字段、受审比较基点及同 head 多轮表现仍需真实探针。只有同 head、同作者或接近的时间时保持未确认。
+[已采样的服务摘要](../../../../tests/fixtures/codex-review-summary.json)记录完成状态、完整 head 和发现标志，缺少原生 Review ID 与比较基点。若真实探针确认可信、已提交的原生 Review 正文含完整机器块并声明完成，该 Review 可提供完成证据，无需摘要回链。行内发现按平台仓库、PR、Review ID 和原始提交关联。核对摘要及其他相关 Review 以识别冲突、遗漏和无法区分的同 head 多轮。身份、版本及受审比较仍需可信证据，实际载体和可验证字段待真实探针确认。
 
 Leader 将发现交责任执行者，不自行读代码调查。无争议项直接返工。责任人正式反馈一次，非责任执行者独立复核一次，随后由 Leader 依证据裁定，无法裁定才交人工。同一代码上的同一问题即使重审也沿用争议次数。处置仍绑定具体不可变报告和 finding。普通修复复用原分支和 PR，按新提交重新取得 CI 与 Review，独立性沿用项目政策。
 
