@@ -120,15 +120,16 @@ def dsh_bwrap_trace(tmp_path, monkeypatch):
     wrapper_dir.mkdir()
     trace = tmp_path / "bwrap-argv.jsonl"
     wrapper = wrapper_dir / "bwrap"
+    python = shutil.which("python3")
+    assert python, "Python is required to record the sandbox invocation"
+    logger = "import json,sys; open(sys.argv[1], 'a', encoding='utf-8').write(json.dumps(sys.argv[2:])+'\\n')"
     wrapper.write_text(
         "#!/bin/sh\n"
-        "python3 -c 'import json,os,sys; open(os.environ[\"COCO_DSH_BWRAP_TRACE\"],\"a\").write(json.dumps(sys.argv[1:])+\"\\n\")' \"$@\"\n"
-        "exec \"$COCO_DSH_REAL_BWRAP\" \"$@\"\n",
+        f"{shlex.quote(python)} -c {shlex.quote(logger)} {shlex.quote(str(trace))} \"$@\"\n"
+        f"exec {shlex.quote(real_bwrap)} \"$@\"\n",
         encoding="utf-8",
     )
     wrapper.chmod(0o755)
-    monkeypatch.setenv("COCO_DSH_REAL_BWRAP", real_bwrap)
-    monkeypatch.setenv("COCO_DSH_BWRAP_TRACE", str(trace))
     monkeypatch.setenv("PATH", f"{wrapper_dir}{os.pathsep}{os.environ['PATH']}")
     return trace
 
@@ -141,15 +142,16 @@ def dsh_cli_trace(tmp_path, monkeypatch, dsh_bwrap_trace):
     wrapper_dir.mkdir()
     trace = tmp_path / "dsh-argv.jsonl"
     wrapper = wrapper_dir / "dsh"
+    python = shutil.which("python3")
+    assert python, "Python is required to record the DSH CLI invocation"
+    logger = "import json,sys; open(sys.argv[1], 'a', encoding='utf-8').write(json.dumps(sys.argv[2:])+'\\n')"
     wrapper.write_text(
         "#!/bin/sh\n"
-        "python3 -c 'import json,os,sys; open(os.environ[\"COCO_DSH_CLI_TRACE\"],\"a\").write(json.dumps(sys.argv[1:])+\"\\n\")' \"$@\"\n"
-        "exec \"$COCO_DSH_REAL_CLI\" \"$@\"\n",
+        f"{shlex.quote(python)} -c {shlex.quote(logger)} {shlex.quote(str(trace))} \"$@\"\n"
+        f"exec {shlex.quote(real_dsh)} \"$@\"\n",
         encoding="utf-8",
     )
     wrapper.chmod(0o755)
-    monkeypatch.setenv("COCO_DSH_REAL_CLI", real_dsh)
-    monkeypatch.setenv("COCO_DSH_CLI_TRACE", str(trace))
     monkeypatch.setenv("PATH", f"{wrapper_dir}{os.pathsep}{os.environ['PATH']}")
     return trace
 
