@@ -670,24 +670,35 @@ def _validated_content(payload):
     return records, objects, history, project_ids
 
 
+@contextmanager
+def _import_validation():
+    """Mark only rejections from checks performed before the import writes."""
+    try:
+        yield
+    except DeliveryError as error:
+        raise DeliveryError(error.code, str(error), details={**error.details, "operation_status": "REJECTED"}) from None
+
+
 def import_project(store, source, project_id, *, key):
     """Restore a validated snapshot to an absent project namespace in read-only mode."""
-    _check_scope(project_id)
-    payload, snapshot_digest, bundle_digest, signature = _unseal(source, _cipher(key))
-    records, objects, history, project_ids = _validated_content(payload)
-    source_project = payload["source_project_id"]
-    prepare = payload.get("prepared_handoff")
-    proof = {}
-    if prepare is not None:
-        from .planned_handoff import validate_import_receipt, verify_portable_source
-        validate_import_receipt(prepare, source_project, project_id)
-        if "proof_version" in prepare:
-            verify_portable_source(store, prepare, snapshot_digest, signature)
-            proof["prepared_handoff_signature"] = signature
-    if signature is not None and not proof:
-        _fail("RECOVERY_BUNDLE_INVALID", "A portable signature requires a portable handoff receipt")
+    with _import_validation():
+        _check_scope(project_id)
+        payload, snapshot_digest, bundle_digest, signature = _unseal(source, _cipher(key))
+        records, objects, history, project_ids = _validated_content(payload)
+        source_project = payload["source_project_id"]
+        prepare = payload.get("prepared_handoff")
+        proof = {}
+        if prepare is not None:
+            from .planned_handoff import validate_import_receipt, verify_portable_source
+            validate_import_receipt(prepare, source_project, project_id)
+            if "proof_version" in prepare:
+                verify_portable_source(store, prepare, snapshot_digest, signature)
+                proof["prepared_handoff_signature"] = signature
+        if signature is not None and not proof:
+            _fail("RECOVERY_BUNDLE_INVALID", "A portable signature requires a portable handoff receipt")
     with _transaction(store.db, write=True):
-        require_unused_namespace(store, project_id)
+        with _import_validation():
+            require_unused_namespace(store, project_id)
         if any(row["kind"] in {"project_policy", "project_profile", "candidate_policy_stale", stages.STAGE,
                                stages.ARCHIVE, stages.RECEIPT} for row in records):
             store.enable_versioned_project_state()

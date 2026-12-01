@@ -445,7 +445,7 @@ class Jobs:
                 _record_git_push_diagnostic(job, error)
                 job["remote_operation_id"] = error["operation_id"]
             if error is not None and (job["command"] in _OBSERVATION_COMMANDS
-                    or (job["command"] in _REMOTE_WRITE_IDENTITIES.keys() - {"pr.open"} | {_WORKSPACE_PREPARE})
+                    or (job["command"] in _REMOTE_WRITE_IDENTITIES.keys() - {"pr.open"} | {_WORKSPACE_PREPARE, "handoff.import"})
                     and error.get("operation_status") == "REJECTED"):
                 status = "FAILED"
             if job["command"] in PROBE_COMMANDS and status == "SUCCEEDED":
