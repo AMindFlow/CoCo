@@ -1519,7 +1519,7 @@ merge_queue:
     workflow_blob: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 ```
 
-Integrate App 需要现有 Contents、Pull requests、Actions 权限及 Checks 写入权限，并配置实际 bot 登录名。Controller 通过生效 rules 和精确 ref 的分支保护字段读取部署证据。入队通过 GitHub 异步 merge API 的 `merge_queue` 动作，绑定 PR head 并记录返回的请求 UUID；是否真实入队以可核验的队列条目为准。M0 需确认实际授权安装能读取保护字段、入队及发布 Check，并验证远端重组后旧组的绿色结果无法放行新组。[GitHub 分支保护](https://docs.github.com/en/graphql/reference/branches) [GitHub PR REST API](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request-asynchronously)
+Integrate App 的单仓队列令牌需要 Contents、Pull requests、Checks 和 Merge queues 写权限，以及 Actions 读权限，并配置实际 bot 登录名。Controller 通过生效 rules 和精确 ref 的分支保护字段读取部署证据。入队通过 GitHub 异步 merge API 的 `merge_queue` 动作，绑定 PR head 并记录返回的请求 UUID；是否真实入队以可核验的队列条目为准。M0 需确认实际授权安装能读取保护字段、入队及发布 Check，并验证远端重组后旧组的绿色结果无法放行新组。[GitHub 分支保护](https://docs.github.com/en/graphql/reference/branches) [GitHub PR REST API](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request-asynchronously) [安装令牌权限](https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app)
 
 不可用时首版用 Controller 串行集成：持有目标分支集成租约 → 获取最新 target → 为候选 PR 形成集成提交并执行检查 → 再次确认 target 没变 → 按保护规则合并 → 对账真实 merge commit。target 已改变就重新构建验证组合；不能只把老 PR 的绿灯直接合入。
 
@@ -1770,7 +1770,7 @@ Skill 入口只承担项目绑定、角色识别、能力检查和文档导航�
 | Leader | Contents（文档写入时 write）、Issues write、Pull requests write、Actions read；Projects 按目标项目单独配置 | 需求/计划/报告、任务管理、经门禁的协调动作 |
 | Test | Contents write、Pull requests write、Actions read | 测试与验收文档、相关任务 PR |
 | Develop | Contents write、Pull requests write、Actions read | 业务实现、自测、受影响模块文档 |
-| Integrate | Contents write、Workflows write、Pull requests write、Actions write（需要 dispatch/retry 时）、Checks write（签发原生队列门禁） | 架构/契约/流水线、集成和已授权发布 |
+| Integrate | Contents write、Workflows write、Pull requests write、Actions write（需要 dispatch/retry 时）、Checks write（签发原生队列门禁）、Merge queues write（原生队列入队） | 架构/契约/流水线、集成和已授权发布 |
 | Controller 服务身份（增强模式可选） | Checks/Commit statuses write，其他仅按实际代理动作授予 | 可信门禁、受控写入；凭据不给 Worker |
 
 运行期角色 App 默认不请求仓库 Administration。仓库保护配置由一次性安装/引导阶段在已有管理员授权下完成。Installation token 当前有效期一小时，可进一步限制仓库和权限子集；程序负责续期，不能硬编码 token 字符长度。[G6]

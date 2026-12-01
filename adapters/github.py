@@ -18,7 +18,8 @@ ROLE_PERMISSIONS = {
     "leader": {"contents": "write", "issues": "write", "pull_requests": "write"},
     "test": {"contents": "write", "pull_requests": "write"},
     "develop": {"contents": "write", "pull_requests": "write"},
-    "integrate": {"contents": "write", "workflows": "write", "pull_requests": "write", "actions": "write", "checks": "write"},
+    "integrate": {"contents": "write", "workflows": "write", "pull_requests": "write", "actions": "write",
+                  "checks": "write", "merge_queues": "write"},
 }
 GITHUB_API_VERSION = "2022-11-28"
 _QUEUE_ENTRY_FIELDS = """id position state enqueuedAt enqueuer { login }

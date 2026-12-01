@@ -39,7 +39,8 @@ def run_github(home, command, payload, caller):
             if command == "release.smoke.observe":
                 permissions = {"integrate": {"contents": "read", "actions": "read"}}
             elif command in QUEUE_COMMANDS:
-                permissions = {"integrate": {"contents": "write", "pull_requests": "write", "actions": "read", "checks": "write"}}
+                permissions = {"integrate": {"contents": "write", "pull_requests": "write", "actions": "read",
+                                            "checks": "write", "merge_queues": "write"}}
             elif command in VERIFICATION_COMMANDS:
                 grants = {"contents": "read", "pull_requests": "read"}
                 if command in {"verification.prepare", VERIFICATION_RETRY}:
