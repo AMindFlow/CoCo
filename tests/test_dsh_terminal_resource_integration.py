@@ -2,6 +2,7 @@
 
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
 from pathlib import Path
 import shutil
 import shlex
@@ -102,21 +103,19 @@ def dsh_provider():
 
 
 @pytest.fixture
-def dsh_delivery(tmp_path, monkeypatch, dsh_provider):
+def dsh_delivery(tmp_path, dsh_provider):
     dsh = shutil.which("dsh")
     assert dsh, "Install the pinned official @deepseek-ai/dsh@0.2.2-rc.5 package on Linux before this contract suite"
     version = subprocess.run([dsh, "--version"], capture_output=True, text=True, timeout=10, check=True)
     assert version.stdout.strip() == DSH_VERSION
 
     origin, calls, statuses, tool_commands = dsh_provider
-    dsh_home = tmp_path / "dsh-home"
-    dsh_home.mkdir()
-    monkeypatch.setenv("HOME", str(dsh_home))
-    monkeypatch.setenv("DSH_HOME", str(dsh_home / ".dsh"))
-    harness_home = dsh_home / ".dsh"
-    harness_home.mkdir()
-    (harness_home / ".env").write_text(
-        f"DEEPSEEK_BASE_URL={origin}\nDEEPSEEK_API_KEY={DSH_KEY}\n", encoding="utf-8",
+    dsh_home = Path.home() / ".dsh"
+    dsh_home.mkdir(exist_ok=True)
+    assert not (dsh_home / ".credentials.yaml").exists(), "The isolated DSH home already has managed credentials"
+    env_path = dsh_home / ".env"
+    (tmp_path / ".env").write_text(
+        f"DEEPSEEK_API_KEY={DSH_KEY}\n", encoding="utf-8",
     )
     resources = tmp_path / "orchestrator.json"
     resources.write_text(json.dumps({"g": {"maxConcurrent": 1, "pool": {"test": [
@@ -125,7 +124,11 @@ def dsh_delivery(tmp_path, monkeypatch, dsh_provider):
     ]}}}), encoding="utf-8")
     with TemporaryDirectory(prefix="coco-dsh-terminal-") as directory:
         daemon = LocalDelivery(Path(directory), tmp_path, resources)
+        created_env = False
         try:
+            with env_path.open("x", encoding="utf-8") as config:
+                config.write(f"DEEPSEEK_BASE_URL={origin}\n")
+            created_env = True
             daemon.start()
             daemon.cli("harness.observe", scope_id="authority", request_id="observe-dsh-version", harness="dsh",
                        family="dsh", version=DSH_VERSION, source="verified official Linux DSH package")
@@ -141,6 +144,8 @@ def dsh_delivery(tmp_path, monkeypatch, dsh_provider):
             yield daemon, dsh, calls, statuses, tool_commands
         finally:
             daemon.close()
+            if created_env:
+                env_path.unlink()
 
 
 def wait_for_attempt(daemon, attempt_id, states):
@@ -216,6 +221,8 @@ def start_fixture_dsh(project, chain_id, path, request_id):
     (401, "AUTH", "RESOURCE_AUTH"),
     (429, "RATE_LIMIT", "RESOURCE_TRANSIENT"),
 ])
+@pytest.mark.skipif(os.environ.get("COCO_DSH_CLI_ACCEPTANCE") != "1",
+                    reason="Set COCO_DSH_CLI_ACCEPTANCE=1 in an isolated Linux test environment")
 def test_real_dsh_terminal_failure_uses_the_approved_fallback(dsh_delivery, status, code, failure_class):
     daemon, dsh, calls, provider_statuses, tool_commands = dsh_delivery
     candidates = daemon.cli("resources.candidates", scope_id="alpha", role="test", config_groups=["g"])

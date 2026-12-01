@@ -51,17 +51,19 @@ jobs:
         if: runner.os == 'Linux'
         with:
           node-version: '24.9.0'
-      - name: Install pinned DSH CLI for Linux runner contracts
-        if: runner.os == 'Linux'
-        run: npm install --global --ignore-scripts @deepseek-ai/dsh@0.2.2-rc.5
       # GitHub exposes artifact and job step times at one-second granularity.
       # Keep the recorded upload strictly earlier than the first project-controlled step.
       - name: Separate checkout upload from project execution
         run: sleep 2
       - name: Install workflow dependencies
-        run: python -m pip install -r requirements.lock
+        run: |
+          python -m pip install -r requirements.lock
+          if [ "${RUNNER_OS}" = Linux ]; then npm install --global --ignore-scripts @deepseek-ai/dsh@0.2.2-rc.5; fi
       - run: python -m pip install --no-deps -e .
-      - run: python -m pytest -q
+      - name: Run tests
+        env:
+          COCO_DSH_CLI_ACCEPTANCE: ${{ runner.os == 'Linux' && '1' || '0' }}
+        run: python -m pytest -q
       - run: python -m pip wheel --no-deps --wheel-dir dist .
 
   checkout-evidence:
