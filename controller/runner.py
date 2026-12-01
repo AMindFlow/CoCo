@@ -16,6 +16,9 @@ import time
 _REDACTED = b"[REDACTED]"
 PROOF_NOT_STARTED = "not_started"
 PROOF_LINUX_TREE_ENDED = "linux_subreaper"
+DSH_HEADLESS_VERSION = "0.2.2-rc.5"
+DSH_HEADLESS_PROTOCOL = "dsh_headless_" + DSH_HEADLESS_VERSION
+DSH_RESOURCE_FAILURES = {"AUTH": "RESOURCE_AUTH", "RATE_LIMIT": "RESOURCE_TRANSIENT"}
 _LINUX_WAIT_ALL = 0x40000000  # Linux __WALL includes clone children.
 _URL_CREDENTIALS = re.compile(rb"(?i)(\b(?:https?|ssh)://)[^/@\s]+(@)")
 _NAMED_CREDENTIAL = re.compile(rb"""(?ix)
@@ -114,7 +117,51 @@ def request_cancel(folder, *, confirm_not_started=False):
         }, sync_directory=True)
 
 
-async def drain(stream, path, limit, sensitive=()):
+def observes_dsh_headless(harness, argv):
+    return (harness is not None and harness["family"] == "dsh" and harness["version"] == DSH_HEADLESS_VERSION
+            and Path(argv[0]).name == "dsh" and argv[1:4] == ["--profile", "headless", "--json"])
+
+
+class DshTerminal:
+    """Read the terminal enum from a complete, single-session DSH stdout stream."""
+
+    def __init__(self):
+        self.session_id = None
+        self.final = False
+        self.valid = True
+        self.failure = None
+
+    def observe(self, line):
+        if not self.valid:
+            return
+        try:
+            event = json.loads(line) if line.endswith(b"\n") else None
+        except (ValueError, RecursionError):
+            event = None
+        if self.final or not isinstance(event, dict):
+            self.valid = False
+            return
+        kind, session = event.get("type"), event.get("sessionId")
+        if self.session_id is None:
+            if kind == "session" and isinstance(session, str) and session.strip():
+                self.session_id = session
+            else:
+                self.valid = False
+            return
+        if kind == "final":
+            self.final = True
+            reason = event.get("reason")
+            if session == self.session_id and isinstance(reason, dict) and reason.get("kind") == "error":
+                error = reason.get("error")
+                code = error.get("code") if isinstance(error, dict) else None
+                if isinstance(code, str):
+                    self.failure = DSH_RESOURCE_FAILURES.get(code)
+        elif (kind not in ("status", "text", "thinking", "tool_call", "tool_result")
+              or "sessionId" in event and session != self.session_id):
+            self.valid = False
+
+
+async def drain(stream, path, limit, sensitive=(), *, terminal=None):
     written = 0
     overlong = False
     with path.open("wb") as log:
@@ -131,6 +178,8 @@ async def drain(stream, path, limit, sensitive=()):
                 line, eof = error.partial, True
             if overlong:
                 line, overlong = b"[oversized log line omitted]\n", False
+            if terminal is not None and line:
+                terminal.observe(line)
             take = redact(line, sensitive)[:max(0, limit - written)]
             log.write(take)
             written += len(take)
@@ -244,8 +293,10 @@ async def _supervise_linux(process, folder, wall_seconds):
 
 
 async def _run_linux_process(process, folder, plan, sensitive):
-    logs = [asyncio.create_task(drain(stream, folder / name, plan["log_limit"], sensitive))
-            for stream, name in ((process.stdout, "stdout.log"), (process.stderr, "stderr.log"))]
+    terminal = DshTerminal() if plan.get("terminal_protocol") == DSH_HEADLESS_PROTOCOL else None
+    stdout = asyncio.create_task(drain(process.stdout, folder / "stdout.log", plan["log_limit"], sensitive,
+                                       terminal=terminal))
+    logs = [stdout, asyncio.create_task(drain(process.stderr, folder / "stderr.log", plan["log_limit"], sensitive))]
     outcome = {"attempt_id": plan["attempt_id"]}
     failure, kill_after = await _supervise_linux(process, folder, plan["wall_seconds"])
     if failure:
@@ -259,12 +310,15 @@ async def _run_linux_process(process, folder, plan, sensitive):
         outcome["error"] = redact_text(error, sensitive)
     if ended:
         outcome["terminal_proof"] = PROOF_LINUX_TREE_ENDED
-    _, pending = await asyncio.wait(logs, timeout=2 if ended else 0)
+    done, pending = await asyncio.wait(logs, timeout=2 if ended else 0)
     for task in pending:
         task.cancel()
     for result in await asyncio.gather(*logs, return_exceptions=True):
         if isinstance(result, Exception):
             raise result
+    if (ended and not failure and process.returncode > 0 and stdout in done and terminal is not None
+            and terminal.valid and terminal.failure and not (folder / "cancel").exists()):
+        outcome["failure_class"] = terminal.failure
     write_json(folder / "exit.json", {"exit_code": process.returncode, "terminal_confirmed": ended,
                                      "finished_at": time.time(), **outcome}, sync_directory=True)
 

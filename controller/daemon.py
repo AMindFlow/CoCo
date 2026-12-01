@@ -18,7 +18,8 @@ from .errors import DeliveryError, require
 from .observability import correlation, identifier, operation_log, public_error, request_secrets
 from .permissions import require_supported_permission
 from .planned_handoff import assert_authority
-from .runner import PROOF_LINUX_TREE_ENDED, PROOF_NOT_STARTED, request_cancel, write_json
+from .runner import (DSH_HEADLESS_PROTOCOL, DSH_RESOURCE_FAILURES, PROOF_LINUX_TREE_ENDED, PROOF_NOT_STARTED,
+                     observes_dsh_headless, request_cancel, write_json)
 from .runner import __file__ as runner_file
 from .schemas import DEFAULT_CLI_WALL_SECONDS, execution_wall_limit
 from . import stages
@@ -393,11 +394,16 @@ class Daemon:
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         write_json(folder / "context.json", json.loads(self.core.store.object_get(scope, attempt["context_ref"])))
         wall_seconds = attempt.get("max_execution_wall_seconds") or execution_wall_limit(task) or DEFAULT_CLI_WALL_SECONDS
-        write_json(folder / "plan.json", {"attempt_id": attempt["attempt_id"], "argv": attempt["invocation"]["argv"],
+        argv = attempt["invocation"]["argv"]
+        plan = {"attempt_id": attempt["attempt_id"], "argv": argv,
             "context_ref": attempt["context_ref"],
             "context_placeholder": PLACEHOLDER if attempt["context_transport"] == "argv_inline" else None,
             "cwd": attempt["workspace"], "wall_seconds": wall_seconds,
-            "log_limit": project["policy"].get("log_limit_bytes", 1024 * 1024)})
+            "log_limit": project["policy"].get("log_limit_bytes", 1024 * 1024)}
+        if (attempt.get("terminal_protocol") == DSH_HEADLESS_PROTOCOL
+                and observes_dsh_headless(self.core.harness_observation(attempt["option"]), argv)):
+            plan["terminal_protocol"] = DSH_HEADLESS_PROTOCOL
+        write_json(folder / "plan.json", plan)
         stage = {"run_id": attempt["run_id"]} if "run_id" in attempt else {}
         credential = self.core.execute("credential.issue", {"scope_id": scope, **stage, "request_id": "worker-token:" + attempt["attempt_id"],
             "role": task["role"], "identity": "worker:" + attempt["attempt_id"], "task_id": task["task_id"],
@@ -491,7 +497,15 @@ class Daemon:
         if not confirmed:
             self.quarantine(scope, attempt, "Process tree termination remains unconfirmed")
             return
-        if exit_info["exit_code"] == 0 and not exit_info.get("failure_class") and attempt["state"] != "CANCEL_REQUESTED" and not attempt.get("cancel_requested"):
+        cancelled = attempt["state"] == "CANCEL_REQUESTED" or attempt.get("cancel_requested")
+        failure = exit_info.get("failure_class", "EXECUTION_FAILED")
+        if failure in DSH_RESOURCE_FAILURES.values():
+            if cancelled:
+                failure = "CANCELLED"
+            elif not (sys.platform == "linux" and attempt.get("terminal_protocol") == DSH_HEADLESS_PROTOCOL
+                      and exit_info.get("terminal_proof") == PROOF_LINUX_TREE_ENDED and exit_info["exit_code"] > 0):
+                failure = "EXECUTION_FAILED"
+        if exit_info["exit_code"] == 0 and not exit_info.get("failure_class") and not cancelled:
             manifest = {}
             if (folder / "result.json").exists():
                 try:
@@ -505,7 +519,7 @@ class Daemon:
         else:
             self.core.execute("subagent.confirm_exit", {"scope_id": scope, **stage, "request_id": "exit-" + attempt["attempt_id"],
                 "attempt_id": attempt["attempt_id"], "expected_revision": attempt["revision"], "exit_code": exit_info["exit_code"],
-                "evidence_ref": str(folder / "exit.json"), "failure_class": exit_info.get("failure_class", "EXECUTION_FAILED")}, caller)
+                "evidence_ref": str(folder / "exit.json"), "failure_class": failure}, caller)
 
     async def serve(self):
         socket = self.home / "delivery.sock"
