@@ -22,7 +22,7 @@ ROLE_PERMISSIONS = {
                   "checks": "write", "merge_queues": "write"},
 }
 GITHUB_API_VERSION = "2022-11-28"
-_QUEUE_ENTRY_FIELDS = """id position state enqueuedAt enqueuer { login }
+_QUEUE_ENTRY_FIELDS = """id position state enqueuedAt enqueuer { __typename ... on Bot { id databaseId } }
   baseCommit { oid } headCommit { oid } pullRequest { id number headRefOid baseRefName }
   jump mergeQueue { id repository { fullDatabaseId } }"""
 _QUEUE_QUERY = """query Queue($owner: String!, $repo: String!, $number: Int!) {
@@ -303,6 +303,22 @@ class GitHubAdapter:
         else:
             raise DeliveryError("GITHUB_QUEUE_PROTECTION_UNVERIFIED", "GitHub did not expose the target's effective required checks")
         return {**facts, "actor_login": identity["actor_login"], "active_rules": rules}
+
+    def native_queue_actor_matches(self, protection, actor):
+        if not isinstance(actor, dict) or actor.get("__typename") != "Bot":
+            return False
+        identity = self._identity("integrate")
+        if any(identity.get(key) != protection[key] for key in ("app_id", "installation_id", "actor_login")):
+            return False
+        login = protection["actor_login"]
+        user = self._request("integrate", "GET", f"/users/{quote(login, safe='')}", allowed=(200, 404))
+        if not (isinstance(user, dict) and user.get("type") == "Bot" and user.get("login") == login
+                and isinstance(user.get("node_id"), str) and user["node_id"].strip()
+                and actor.get("id") == user["node_id"]):
+            return False
+        rest_id, graphql_id = user.get("id"), actor.get("databaseId")
+        return (rest_id is None or graphql_id is None
+                or (type(rest_id) is int and type(graphql_id) is int and rest_id == graphql_id > 0))
 
     def _queue_graphql(self, query, variables, *, operation=None):
         response = self._request("integrate", "POST", "/graphql",

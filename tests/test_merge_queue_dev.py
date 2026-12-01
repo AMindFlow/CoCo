@@ -13,6 +13,7 @@ from test_serial_integration_dev import check, run
 
 WORKFLOW = ".github/workflows/native-queue.yml"
 APP = "integrate[bot]"
+BOT = {"__typename": "Bot", "id": "BOT_integrate", "databaseId": 1234}
 REQUEST_UUID = "6095c370-7400-414a-b3dd-056b89d7193b"
 
 
@@ -37,6 +38,10 @@ class NativeRemote(serial_fixture.Remote):
     def native_queue_protection(self, target):
         return {**self.serial_protection(target), "active_rules": deepcopy(self.native_rules), "actor_login": APP}
 
+    def native_queue_actor_matches(self, protection, actor):
+        self.outside()
+        return protection["actor_login"] == APP and actor == BOT
+
     def native_queue_entry(self, number):
         pr = self.pull_request("integrate", number)
         entry = self.entries.get(number)
@@ -48,7 +53,7 @@ class NativeRemote(serial_fixture.Remote):
 
     def make_entry(self, number, head_sha):
         pr = self.pulls[number]
-        return {"id": f"entry{number}", "enqueuer": {"login": APP}, "enqueuedAt": "2026-11-30T08:00:00Z",
+        return {"id": f"entry{number}", "enqueuer": dict(BOT), "enqueuedAt": "2026-11-30T08:00:00Z",
                 "baseCommit": {"oid": self.group_base}, "headCommit": {"oid": self.group_sha},
                 "jump": False, "mergeQueue": {"id": "queue/" + pr["base_ref"], "repository": {"fullDatabaseId": "34"}},
                 "pullRequest": {"id": f"pr{number}", "number": number,
@@ -154,7 +159,7 @@ class MergeQueueTests(TestCase):
         operation = self.advance(operation, "enqueue")
         self.assertEqual(operation["state"], "QUEUED")
         entry = self.remote.entries[1]
-        self.assertEqual(entry["enqueuer"]["login"], APP)
+        self.assertEqual(entry["enqueuer"], BOT)
         self.assertEqual(entry["pullRequest"], {"id": "pr1", "number": 1,
                                                  "headRefOid": self.fixture.head, "baseRefName": "phase/current"})
         self.assertEqual(entry["headCommit"]["oid"], self.fixture.tested)
@@ -190,7 +195,7 @@ class MergeQueueTests(TestCase):
         operation = self.start()
         make_entry = self.remote.make_entry
         self.remote.make_entry = lambda number, head: {
-            **make_entry(number, head), "enqueuer": {"login": "untrusted[bot]"},
+            **make_entry(number, head), "enqueuer": {**BOT, "id": "BOT_untrusted"},
         }
         unknown = self.denied("OPERATION_UNKNOWN", self.advance, operation, "wrong-actor")
         self.assertEqual(unknown.details["cause_code"], "GITHUB_QUEUE_ENTRY_UNCONFIRMED")
@@ -200,7 +205,7 @@ class MergeQueueTests(TestCase):
         self.assertEqual(saved["pending"]["transport"], "graphql")
 
         entry = self.remote.entries[1]
-        entry["enqueuer"]["login"] = APP
+        entry["enqueuer"] = dict(BOT)
         entry["pullRequest"]["headRefOid"] = "f" * 40
         self.remote.make_entry = make_entry
         unknown = self.denied("OPERATION_UNKNOWN", self.reconcile, saved)
@@ -335,7 +340,7 @@ class MergeQueueTests(TestCase):
         calls = []
         mutation_id = "stable-intent"
         entry = {"id": "entry", "position": 1, "state": "QUEUED", "enqueuedAt": "2026-12-01T00:00:00Z",
-                 "enqueuer": {"login": APP}, "baseCommit": {"oid": "b" * 40}, "headCommit": {"oid": "c" * 40},
+                 "enqueuer": BOT, "baseCommit": {"oid": "b" * 40}, "headCommit": {"oid": "c" * 40},
                  "pullRequest": {"id": "PR_node", "number": 5, "headRefOid": head, "baseRefName": "main"},
                  "jump": False, "mergeQueue": {"id": "queue-main", "repository": {"fullDatabaseId": "9876543210"}}}
 
@@ -354,6 +359,7 @@ class MergeQueueTests(TestCase):
                          {"status": "enqueued", "request_uuid": REQUEST_UUID})
         self.assertEqual(calls[0][:2], ("POST", "https://api.github.com/graphql"))
         self.assertIn("enqueuePullRequest(input:", calls[0][2]["query"])
+        self.assertIn("enqueuer { __typename ... on Bot { id databaseId } }", calls[0][2]["query"])
         self.assertEqual(calls[0][2]["variables"], {"input": {"pullRequestId": "PR_node", "expectedHeadOid": head,
                                                              "clientMutationId": "stable-intent", "jump": False}})
         self.assertEqual(calls[1:], [("GET", f"https://api.github.com/repos/owner/repo/pulls/5/merge-async/{REQUEST_UUID}", None)])

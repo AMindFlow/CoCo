@@ -170,7 +170,7 @@ CLI 的 `branch.push` 与 MCP 的 `delivery_command` 调用同一异步作业。
 
 原生队列命令返回本地 `job_id`。通过 `job.status` 读取队列操作状态和版本。队列使用的 Integrate App 单仓令牌需要 Contents、Pull requests、Checks 和 Merge queues 写权限，以及 Actions 读权限。验证合并组时，`merge_queue.advance` 还需要 `workflow_run_id`、`run_attempt` 和 `artifact_id`。不确定的写入附带持久的 `remote_operation_id`；用 `merge_queue.reconcile` 提交该值及新的 `request_id`。只有内层待确认步骤已经对账才关闭相关未知作业，队列等待期间仍保留实际远端状态。
 
-新入队使用 GraphQL 按固定 PR 和完整 head 提交一次，匹配的实际队列条目才确认成功。历史 REST 入队若已有请求 UUID，继续只读查询该回执。结果未知时重放原命令只返回原作业，使用 `merge_queue.reconcile` 观察。
+新入队使用 GraphQL 按固定 PR 和完整 head 提交一次，匹配的实际队列条目才确认成功。Controller 只读查询原保护记录中登记的 Integrate App 登录名，并用 Bot 节点 ID 核对 GraphQL 入队者。历史 REST 入队若已有请求 UUID，继续只读查询该回执。结果未知时重放原命令只返回原作业，使用 `merge_queue.reconcile` 观察。
 
 ### 组合验证
 
