@@ -28,7 +28,7 @@ from .merge_queue import COMMANDS as QUEUE_COMMANDS, validate_queue_payload
 from .release_flow import COMMANDS as RELEASE_COMMANDS
 from .resource_probes import AUTO_PROBE, CONFIG_CHECK_SECONDS, PROBE, ProbeAdapter, due_probe, read_bindings, validate_request as validate_probe
 from .serial_integration import COMMANDS as SERIAL_COMMANDS
-from .verification import COMMANDS as VERIFICATION_COMMANDS, validate_verification_payload
+from .verification import COMMANDS as VERIFICATION_COMMANDS, RETRY as VERIFICATION_RETRY, validate_verification_payload
 
 MAX_FRAME = 2 * 1024 * 1024
 
@@ -214,6 +214,11 @@ class Daemon:
                 scope = payload["scope_id"]
                 self.core.authorize(caller, scope, command)
                 require(scope != "authority", "PERMISSION_REQUIRED", "Combined verification requires a project scope")
+                if command == VERIFICATION_RETRY:
+                    require(caller.role == "operator" and not caller.delegated,
+                            "PERMISSION_REQUIRED", "An operator must apply the approved verification retry")
+                    require(isinstance(payload.get("run_id"), str) and payload["run_id"],
+                            "INPUT_INVALID", "Provide the current run ID for verification retry")
                 self.require_github_authority(scope)
                 result = self.jobs.submit(command, payload, caller, lambda: run_github(self.home, command, business, caller))
             elif command in {"pr.open", "pr.open.reconcile", "pr.refresh", "review.request", "review.request.reconcile",

@@ -13,7 +13,7 @@ from .resource_probes import AUTO_PROBE, PROBE_COMMANDS, ProbeSample, adopt_prob
 from .stages import CREATE as CREATE_STAGE, INITIAL_RUN_ID, RECEIPT as STAGE_RECEIPT, require_caller_run, require_current_run, run_id, worker_credential
 from .storage import canonical, digest
 from .workspaces import registered_checkout_digest, workspace_intent, workspace_receipt
-from .verification import verification_operation
+from .verification import RETRY as VERIFICATION_RETRY, verification_operation
 
 
 BRANCH_COMMANDS = {"branch.push", "branch.push.reconcile"}
@@ -24,7 +24,7 @@ _REMOTE_WRITE_IDENTITIES = {"branch.push": "task_id", "pr.integrate": "task_id",
 _RECONCILIATIONS = {command + ".reconcile": command for command in _REMOTE_WRITE_IDENTITIES}
 _QUEUE_WRITES = {"merge_queue.start", "merge_queue.advance"}
 _QUEUE_RECONCILE = "merge_queue.reconcile"
-_VERIFICATION_WRITE = "verification.prepare"
+_VERIFICATION_WRITES = {"verification.prepare", VERIFICATION_RETRY}
 _VERIFICATION_RECONCILE = "verification.reconcile"
 _WORKSPACE_PREPARE = "workspace.prepare"
 _LEGACY_PREDISPATCH = {_WORKSPACE_PREPARE, "pr.open", "review.request"}
@@ -80,7 +80,7 @@ class Jobs:
                     status, value = self._release_write_outcome(scope, job, "UNKNOWN", {"error": error})
                     if status != job["status"] or original_operation_id != job.get("remote_operation_id"):
                         self.finish(scope, job, status, value)
-            elif job["command"] == _VERIFICATION_WRITE and job["status"] in {"RUNNING", "UNKNOWN"}:
+            elif job["command"] in _VERIFICATION_WRITES and job["status"] in {"RUNNING", "UNKNOWN"}:
                 store = self.core.store
                 with store.db:
                     store.db.execute("BEGIN IMMEDIATE")
@@ -166,7 +166,7 @@ class Jobs:
                 job["run_id"] = selected_run
             if spec_workspace_binding is not None:
                 job["spec_workspace_binding"] = spec_workspace_binding
-            if command in _QUEUE_WRITES or command == _VERIFICATION_WRITE:
+            if command in _QUEUE_WRITES | _VERIFICATION_WRITES:
                 job.update(caller_identity=caller.identity, request_id=request_id)
             if command in {"verification.observe", _VERIFICATION_RECONCILE}:
                 operation = store.get(scope, "verification_set", payload["verification_id"])
@@ -280,38 +280,14 @@ class Jobs:
 
     def _close_observed_verifications(self, scope, operation_id):
         for original in self.core.store.find(scope, "job"):
-            if (original["command"] == _VERIFICATION_WRITE and original["status"] == "UNKNOWN"
+            if (original["command"] in _VERIFICATION_WRITES and original["status"] == "UNKNOWN"
                     and original.get("remote_operation_id") == operation_id):
                 status, value = self._verification_write_outcome(scope, original, "UNKNOWN", {"error": original["error"]})
                 if status != "UNKNOWN":
                     self.finish(scope, original, status, value)
 
-    def _original_job_input(self, scope, job):
-        # Use the original authenticated caller and exact input even for older job records.
-        rows = self.core.store.db.execute(
-            "SELECT o.data,c.caller,c.request_id,c.digest FROM outbox o"
-            " JOIN commands c ON json_extract(c.response,'$.job_id')=o.id"
-            " WHERE o.scope=? AND o.id=? AND o.kind=?",
-            (scope, job["job_id"], job["command"]),
-        ).fetchall()
-        if len(rows) != 1:
-            return None
-        row = rows[0]
-        payload = json.loads(row["data"])
-        selected_run = payload.get("run_id")
-        if selected_run is None:
-            selected_run = INITIAL_RUN_ID
-        if (payload.get("scope_id") != scope or payload.get("request_id") != row["request_id"]
-                or job.get("caller_identity", row["caller"]) != row["caller"]
-                or job.get("request_id", row["request_id"]) != row["request_id"]
-                or job.get("task_id") is not None and job["task_id"] != payload.get("task_id")
-                or job.get("run_id", INITIAL_RUN_ID) != selected_run
-                or row["digest"] != digest({"command": job["command"], "payload": payload})):
-            return None
-        return row["caller"], payload
-
     def _github_job_command(self, scope, job):
-        original = self._original_job_input(scope, job)
+        original = self.core.store.original_job_input(scope, job)
         if original is None:
             return None
         caller, payload = original
@@ -333,7 +309,7 @@ class Jobs:
         if command == _WORKSPACE_PREPARE:
             if failure != ("WORKSPACE_BRANCH_CONFLICT", "Task branch already exists"):
                 return False
-            original = self._original_job_input(scope, job)
+            original = self.core.store.original_job_input(scope, job)
             if original is None:
                 return False
             _, payload = original
@@ -496,8 +472,10 @@ class Jobs:
                 status, value = self._queue_write_outcome(scope, job, status, value)
             elif job["command"] == _QUEUE_RECONCILE and status == "SUCCEEDED":
                 self._close_observed_queue_writes(scope, job)
-            elif job["command"] == _VERIFICATION_WRITE:
+            elif job["command"] in _VERIFICATION_WRITES:
                 status, value = self._verification_write_outcome(scope, job, status, value)
+                if job["command"] == VERIFICATION_RETRY and status == "SUCCEEDED":
+                    self._close_observed_verifications(scope, job["remote_operation_id"])
             elif job["command"] == _VERIFICATION_RECONCILE and status == "SUCCEEDED":
                 self._close_observed_verifications(scope, job["remote_operation_id"])
             elif job["command"] == "release.advance":

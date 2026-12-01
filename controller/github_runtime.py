@@ -13,7 +13,7 @@ from .permissions import require_supported_permission
 from .release_flow import ReleaseFlow, COMMANDS as RELEASE_COMMANDS
 from .serial_integration import SerialIntegration, COMMANDS as SERIAL_COMMANDS
 from .storage import Store
-from .verification import VerificationFlow, COMMANDS as VERIFICATION_COMMANDS, validate_verification_payload
+from .verification import VerificationFlow, COMMANDS as VERIFICATION_COMMANDS, RETRY as VERIFICATION_RETRY, validate_verification_payload
 
 
 def run_github(home, command, payload, caller):
@@ -42,7 +42,7 @@ def run_github(home, command, payload, caller):
                 permissions = {"integrate": {"contents": "write", "pull_requests": "read", "actions": "read", "checks": "write"}}
             elif command in VERIFICATION_COMMANDS:
                 grants = {"contents": "read", "pull_requests": "read"}
-                if command == "verification.prepare":
+                if command in {"verification.prepare", VERIFICATION_RETRY}:
                     grants["contents"] = "write"
                 elif command == "verification.observe":
                     grants.update(actions="read", checks="read")

@@ -12,12 +12,17 @@ from .github_flow import GitHubFlow, _gate_error, _require_branch, _required_tex
 from .observability import correlation
 from .permissions import require_supported_permission
 from .planned_handoff import assert_authority
+from .stages import INITIAL_RUN_ID, run_id
 from .storage import canonical, digest
 
 
-COMMANDS = {"verification.prepare", "verification.observe", "verification.reconcile"}
+RETRY = "verification.retry"
+RETRY_DECISION = "verification_retry"
+COMMANDS = {"verification.prepare", "verification.observe", "verification.reconcile", RETRY}
 _ROLE = "integrate"
 _OPERATION = "pull_request.verification_set"
+_SYNC_PUSH_SOURCE = "54591d52415e01119080994e0c9da399682f4b9c"
+_PREPARE_PUSH_UNKNOWN = "Reconcile the prepared verification ref before continuing"
 
 
 def validate_verification_payload(command, payload):
@@ -33,6 +38,9 @@ def validate_verification_payload(command, payload):
         fields.add("expected_revision")
         require(type(payload.get("expected_revision")) is int and payload["expected_revision"] > 0,
                 "INPUT_INVALID", "An existing revision is required")
+    if command == RETRY:
+        fields.add("decision_ref")
+        _required_text(payload, "decision_ref")
     if command == "verification.observe":
         evidence = {"workflow_run_id", "run_attempt", "artifact_id"}
         try:
@@ -41,6 +49,81 @@ def validate_verification_payload(command, payload):
             raise _gate_error(exc) from None
         fields |= evidence
     require(payload.keys() == fields, "INPUT_INVALID", "Use the exact verification command fields")
+
+
+def retry_exit_evidence(store, scope, reference):
+    require(isinstance(reference, str), "INPUT_INVALID", "A scoped push completion evidence object is required")
+    try:
+        evidence = json.loads(store.object_get(scope, reference))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise DeliveryError("INPUT_INVALID", "Use a structured push completion evidence object") from None
+    require(isinstance(evidence, dict) and evidence.keys() == {"original_job_id", "completed_event_seq", "source_commit"}
+            and type(evidence["completed_event_seq"]) is int and evidence["completed_event_seq"] > 0
+            and isinstance(evidence["original_job_id"], str) and bool(evidence["original_job_id"]),
+            "INPUT_INVALID", "Reference the original job, completed event and historical source commit")
+    require(evidence["source_commit"] == _SYNC_PUSH_SOURCE, "EVIDENCE_STALE",
+            "The evidence does not identify the supported historical synchronous push")
+    return evidence
+
+
+def retry_decision_binding(store, scope, project, verification_id, expected_revision, reference, evidence):
+    require(isinstance(verification_id, str) and len(verification_id) == 64 and _sha(verification_id)
+            and type(expected_revision) is int and expected_revision > 0,
+            "INPUT_INVALID", "Provide a verification record ID and its current revision")
+    record = store.get(scope, "verification_set", verification_id)
+    require(record["revision"] == expected_revision, "STATE_CONFLICT", "Verification record revision changed")
+    require(record["state"] == "PUSH_UNKNOWN" and "retry" not in record,
+            "STATE_CONFLICT", "Verification must have an unsettled original push and no consumed retry")
+    basis = record["basis"]
+    operation_id = record["operation_id"]
+    require(basis["project_id"] == scope and basis["authority_epoch"] == project["epoch"]
+            and str(basis["repository_id"]) == project["repository_id"], "AUTHORITY_LOST",
+            "The original push belongs to another project authority")
+    require(verification_id == digest(basis) == record["verification_id"] and _sha(record["tested_sha"])
+            and record["branch"] == "verification/" + verification_id and operation_id == delivery.operation_marker(
+                "verification-ref", scope=scope, basis=verification_id, sha=record["tested_sha"]),
+            "EVIDENCE_STALE", "The original verification target does not match its durable basis")
+    intent = store.db.execute("SELECT status,data FROM outbox WHERE scope=? AND id=? AND kind=?",
+                              (scope, operation_id, _OPERATION)).fetchone()
+    require(intent is not None and intent["status"] == "UNKNOWN", "EVIDENCE_STALE",
+            "The original verification dispatch is not an unsettled write")
+    saved = json.loads(intent["data"])
+    require(all(saved.get(key) == record[key] for key in ("verification_id", "operation_id", "basis", "branch",
+                                                        "tested_sha", "tree", "stages")),
+            "EVIDENCE_STALE", "The verification record and original dispatch disagree")
+
+    job = store.get(scope, "job", evidence["original_job_id"])
+    completed = store.db.execute("SELECT data FROM events WHERE scope=? AND seq=? AND kind='job.completed'",
+                                 (scope, evidence["completed_event_seq"])).fetchone()
+    event = json.loads(completed["data"]) if completed else {}
+    error = job.get("error") or {}
+    require(job["command"] == "verification.prepare" and job["status"] == "UNKNOWN"
+            and job.get("remote_operation_id") == operation_id and job.get("verification_id") == verification_id
+            and job.get("run_id", INITIAL_RUN_ID) == run_id(project)
+            and error.get("code") == "OPERATION_UNKNOWN" and error.get("message") == _PREPARE_PUSH_UNKNOWN
+            and event.get("job_id") == job["job_id"] and event.get("status") == "UNKNOWN",
+            "EVIDENCE_STALE", "The original synchronous push completion was not verified")
+    source = store.original_job_input(scope, job)
+    require(source is not None, "EVIDENCE_STALE", "The original verification request ledger does not match")
+    caller, payload = source
+    require(all(payload.get(f"{role}_task_id") == basis[role]["task_id"] for role in ("test", "develop")),
+            "EVIDENCE_STALE", "The original verification request targets a different pair")
+    payload.pop("run_id", None)
+    payload["request_id"] = "github-flow:" + payload["request_id"]
+    fingerprint = digest(["verification.prepare", payload])
+    inner = store.db.execute("SELECT digest,response FROM commands WHERE caller=? AND request_id=?",
+                             (caller, payload["request_id"])).fetchone()
+    require(inner is not None and inner["digest"] == fingerprint
+            and json.loads(inner["response"]) == {"operation_id": operation_id, "verification_id": verification_id},
+            "EVIDENCE_STALE", "The original request does not identify this verification dispatch")
+    return {
+        "scope_id": scope, "run_id": run_id(project), "authority_epoch": project["epoch"],
+        "repository_id": basis["repository_id"], "verification_id": verification_id,
+        "verification_revision": expected_revision, "operation_id": operation_id,
+        "ref": f"refs/heads/{record['branch']}", "tested_sha": record["tested_sha"],
+        "basis_digest": digest(basis), "exit_evidence_ref": reference,
+        "origin": {"caller": caller, "request_id": payload["request_id"], "digest": fingerprint},
+    }
 
 
 def _policy(project):
@@ -204,6 +287,9 @@ class VerificationFlow:
         require(caller.role in {"operator", "leader"} and not caller.delegated
                 and (caller.role == "operator" or caller.project_id == scope), "PERMISSION_REQUIRED",
                 "An authenticated project coordinator must run verification")
+        if command == RETRY:
+            require(caller.role == "operator", "PERMISSION_REQUIRED",
+                    "An operator must apply the approved verification retry")
         self._project(scope)
         fingerprint = digest([command, payload])
         request = payload["request_id"]
@@ -215,6 +301,8 @@ class VerificationFlow:
                 return self._prepare(scope, payload, caller, request, fingerprint, previous)
             verification_id = payload["verification_id"]
             with _task_lock(self.store, scope, "verification_" + verification_id):
+                if command == RETRY:
+                    return self._retry(scope, payload, caller, request, fingerprint, previous)
                 return self._observe(scope, command, payload, caller, request, fingerprint)
         except delivery.DeliveryError as exc:
             raise _gate_error(exc) from None
@@ -259,7 +347,7 @@ class VerificationFlow:
                 try:
                     outcome = self.push_git(bare, url, token, pin)
                 except _GitPushUnconfirmed as exc:
-                    raise self._unknown(scope, record, "Reconcile the prepared verification ref before continuing",
+                    raise self._unknown(scope, record, _PREPARE_PUSH_UNKNOWN,
                                         diagnostic=exc.diagnostic) from None
                 if outcome == "REJECTED":
                     with _write_transaction(self.store):
@@ -269,8 +357,79 @@ class VerificationFlow:
                     raise DeliveryError("VERIFICATION_REF_CONFLICT", "Git refused the exact new verification ref",
                                         details={"operation_status": "REJECTED", "operation_id": operation})
                 if outcome != "UPDATED":
-                    raise self._unknown(scope, record, "Reconcile the prepared verification ref before continuing")
+                    raise self._unknown(scope, record, _PREPARE_PUSH_UNKNOWN)
                 return self._confirm(scope, record, caller, request, fingerprint, previous=True, dispatch=True)
+
+    def _retry(self, scope, payload, caller, request, fingerprint, previous):
+        verification_id = payload["verification_id"]
+        record = self.store.get(scope, "verification_set", verification_id)
+        if previous:
+            return self._confirm(scope, record, caller, request, fingerprint, previous=True, dispatch=False)
+
+        project = self._project(scope)
+        decision = self.store.get(scope, "decision", payload["decision_ref"])
+        require(decision["kind"] == RETRY_DECISION and decision["recorded_by"] == caller.identity
+                and decision["authentication_source"] == "operator_cli", "PERMISSION_REQUIRED",
+                "Use an approved verification retry recorded by this operator")
+        binding = decision[RETRY_DECISION]
+        evidence_ref = binding["exit_evidence_ref"]
+        evidence = retry_exit_evidence(self.store, scope, evidence_ref)
+        current_binding = retry_decision_binding(self.store, scope, project, verification_id,
+                                                payload["expected_revision"], evidence_ref, evidence)
+        require(binding == current_binding, "EVIDENCE_STALE", "The retry decision binds another verification input")
+
+        head = self.adapter.branch_head(_ROLE, record["branch"])
+        if head == record["tested_sha"]:
+            return self._confirm(scope, record, caller, request, fingerprint, previous=False, dispatch=False,
+                                 observed_head=head, origin=binding["origin"])
+        require(head is None, "VERIFICATION_REF_CONFLICT", "The verification ref is occupied by another commit")
+
+        basis = record["basis"]
+        task_ids = basis["test"]["task_id"], basis["develop"]["task_id"]
+        inputs, policy, current_basis = self._current(scope, project, *task_ids)
+        require(current_basis == basis, "EVIDENCE_STALE", "The original verification basis is no longer current")
+        path = project.get("workspace")
+        require(path and Path(path).is_dir(), "WORKSPACE_REQUIRED",
+                "Fetch the exact source commits into the authorized local workspace")
+        with TemporaryDirectory(prefix="coco-verify-", dir=self.store.root) as directory:
+            bare, result = _compose(Path(path), Path(directory).resolve(), basis)
+            require(all(result[key] == record[key] for key in ("tested_sha", "tree", "stages")), "EVIDENCE_STALE",
+                    "The rebuilt verification commit does not match the original")
+            self._checkout_binding(record, policy)
+            token = self.adapter.lease_token(_ROLE)
+            require(self._remote_basis(scope, project, inputs) == basis, "EVIDENCE_STALE",
+                    "Source inputs changed before verification retry")
+            with _write_transaction(self.store):
+                current = self._project(scope)
+                require(current == project and self._inputs(scope, current, *task_ids) == (inputs, policy),
+                        "EVIDENCE_STALE", "Verification inputs or authority changed before retry")
+                require(retry_decision_binding(self.store, scope, current, verification_id, record["revision"],
+                                               evidence_ref, evidence) == binding,
+                        "EVIDENCE_STALE", "The original push changed before verification retry")
+                retry = {"decision_ref": payload["decision_ref"], "origin": binding["origin"],
+                         "request": {"caller": caller.identity, "request_id": request, "digest": fingerprint}}
+                record = self.store.put(scope, "verification_set", verification_id, {**record, "retry": retry},
+                                        record["revision"])
+                operation = record["operation_id"]
+                self.store.db.execute(
+                    "UPDATE outbox SET status='DISPATCHED',data=json_set(data,'$.retry',json(?))"
+                    " WHERE id=? AND scope=? AND kind=?",
+                    (canonical(retry), operation, scope, _OPERATION),
+                )
+                self.github._save_response(caller, request, fingerprint,
+                                           {"verification_id": verification_id, "operation_id": operation})
+                self.store.event(scope, "verification.retry_dispatched",
+                                 {"verification_id": verification_id, "operation_id": operation,
+                                  "decision_ref": payload["decision_ref"]})
+            pin = {"ref": binding["ref"], "head_sha": record["tested_sha"], "previous_sha": None}
+            url = f"https://github.com/{self.adapter.owner}/{self.adapter.repo}.git"
+            try:
+                outcome = self.push_git(bare, url, token, pin)
+            except _GitPushUnconfirmed as exc:
+                raise self._unknown(scope, record, "Reconcile the retried verification ref before continuing",
+                                    diagnostic=exc.diagnostic) from None
+            return self._confirm(scope, record, caller, request, fingerprint, previous=True,
+                                 dispatch=outcome == "UPDATED")
 
     def _unknown(self, scope, record, message, *, cause_code=None, diagnostic=None):
         operation = record["operation_id"]
@@ -283,14 +442,14 @@ class VerificationFlow:
             details["cause_code"] = cause_code
         return DeliveryError("OPERATION_UNKNOWN", message, details=details)
 
-    def _confirm(self, scope, record, caller, request, fingerprint, *, previous, dispatch):
+    def _confirm(self, scope, record, caller, request, fingerprint, *, previous, dispatch, observed_head=None, origin=None):
         operation = record["operation_id"]
         if record["state"] == "REF_REJECTED":
             raise DeliveryError("VERIFICATION_REF_CONFLICT", "The exact verification ref was rejected",
                                 details={"operation_status": "REJECTED", "operation_id": operation})
         if record["state"] == "PUSH_UNKNOWN":
             try:
-                head = self.adapter.branch_head(_ROLE, record["branch"])
+                head = observed_head if observed_head is not None else self.adapter.branch_head(_ROLE, record["branch"])
             except delivery.DeliveryError as exc:
                 raise self._unknown(scope, record, "Could not read the prepared verification ref", cause_code=exc.code) from None
             if head != record["tested_sha"]:
@@ -305,12 +464,17 @@ class VerificationFlow:
                 outbox = {**record, "git_push_diagnostic": diagnostic} if diagnostic is not None else record
                 self.store.db.execute("UPDATE outbox SET status='CONFIRMED',data=? WHERE id=?",
                                       (canonical(outbox), operation))
-            if previous:
-                response = {"accepted": True, "result": record, "events_cursor": self.store.event(scope, "verification.confirmed",
-                            correlation(scope, {}, record=record, operation_id=record["operation_id"]))}
-                self.github._save_response(caller, request, fingerprint, response, already_saved=True)
-                return response
-            return self._result(scope, "verification.confirmed", caller, request, fingerprint, record)
+            response = {"accepted": True, "result": record, "events_cursor": self.store.event(scope, "verification.confirmed",
+                        correlation(scope, {}, record=record, operation_id=operation))}
+            self.github._save_response(caller, request, fingerprint, response, already_saved=previous)
+            retry = record.get("retry")
+            linked_commands = (retry["origin"], retry["request"]) if retry else (origin,)
+            for linked in linked_commands:
+                if linked is not None:
+                    self.store.db.execute("UPDATE commands SET response=? WHERE caller=? AND request_id=? AND digest=?"
+                                          " AND json_extract(response,'$.operation_id')=?",
+                                          (canonical(response), linked["caller"], linked["request_id"], linked["digest"], operation))
+            return response
 
     def _observe(self, scope, command, payload, caller, request, fingerprint):
         record = self.store.get(scope, "verification_set", payload["verification_id"])
