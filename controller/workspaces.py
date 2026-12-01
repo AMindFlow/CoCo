@@ -145,6 +145,28 @@ def _intent(store, project_id, task_id):
     return {**json.loads(row["data"]), "revision": row["revision"]} if row else None
 
 
+def _intent_id(task_id, input_revision):
+    return task_id if input_revision == 1 else digest([task_id, input_revision])
+
+
+def workspace_receipt(store, scope, payload, selected_run):
+    """Return only the committed binding for this exact worktree input."""
+    from .stages import INITIAL_RUN_ID
+
+    task_id, revision = payload.get("task_id"), payload.get("expected_revision")
+    if not isinstance(task_id, str) or type(revision) is not int or revision < 1:
+        return None
+    intent = _intent(store, scope, _intent_id(task_id, revision))
+    if (intent is None or intent["state"] != "BOUND" or intent["task_id"] != task_id
+            or intent["expected_task_revision"] != revision or intent.get("run_id", INITIAL_RUN_ID) != selected_run
+            or intent["worktree_base_commit"] != payload.get("base_commit")):
+        return None
+    branch = intent["worktree_branch"]
+    if payload.get("branch") in (branch, branch.removeprefix("refs/heads/")):
+        return intent["result"]
+    return None
+
+
 def _before_dispatch(store, project_id, task, expected_revision):
     require(task["task_revision"] == expected_revision, "STATE_CONFLICT", "Task input revision changed")
     require(task["state"] in {"PLANNED", "READY"}, "STATE_CONFLICT", "Worktree must be prepared before dispatch")
@@ -202,9 +224,9 @@ def prepare_workspace(store, project_id, task_id, *, expected_revision, branch, 
     parent = store.root.resolve() / "projects" / digest(project_id) / "worktrees"
     if "previous_run_id" in project:
         parent /= digest(selected_run)
-    generation = digest(task_id if expected_revision == 1 else [task_id, expected_revision])
+    intent_id = _intent_id(task_id, expected_revision)
+    generation = digest(task_id) if expected_revision == 1 else intent_id
     target = parent / generation
-    intent_id = task_id if expected_revision == 1 else generation
     require(parent.resolve() == parent, "WORKSPACE_CONFLICT", "Task worktree directory must not traverse a symlink")
     parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     lock_path = target.with_suffix(".lock")
