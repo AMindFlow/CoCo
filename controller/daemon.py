@@ -230,6 +230,9 @@ class Daemon:
                 if command in {"pr.open.reconcile", "review.request", "review.request.reconcile", SYNC, READY, READY_RECONCILE}:
                     from .github_flow import validate_pr_action
                     validate_pr_action(command, business)
+                if command in {SYNC, READY, READY_RECONCILE}:
+                    require(isinstance(payload.get("run_id"), str) and bool(payload["run_id"]),
+                            "INPUT_INVALID", "Provide the current run ID for the Test PR command")
                 if command == "release.smoke.observe":
                     from .release_flow import validate_release_payload
                     validate_release_payload(command, business)
