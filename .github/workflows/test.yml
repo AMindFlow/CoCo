@@ -19,6 +19,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          # Recovery contracts replay historical runtimes without network calls in tests.
+          fetch-depth: 0
           persist-credentials: false
       - name: Record actual checkout
         shell: bash
