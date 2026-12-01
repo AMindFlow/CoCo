@@ -8,7 +8,7 @@ from .github_flow import LOCAL_COMMIT_COMMANDS
 from .observability import correlation, identifier, public_error
 from .planned_handoff import assert_authority
 from .release_flow import LOCAL_RELEASE_COMMIT_COMMANDS, release_operation_receipt
-from .stages import CREATE as CREATE_STAGE, RECEIPT as STAGE_RECEIPT, require_caller_run, require_current_run, run_id
+from .stages import CREATE as CREATE_STAGE, RECEIPT as STAGE_RECEIPT, require_caller_run, require_current_run, run_id, worker_credential
 from .storage import canonical, digest
 from .workspaces import registered_checkout_digest
 from .verification import verification_operation
@@ -102,6 +102,10 @@ class Jobs:
         store = self.core.store
         store.db.execute("BEGIN IMMEDIATE")
         try:
+            if scope != "authority" and worker_credential(caller):
+                project = self.core.project(scope)
+                require_caller_run(project, caller)
+                require_current_run(project, payload.get("run_id"))
             old = store.db.execute("SELECT digest,response FROM commands WHERE caller=? AND request_id=?", (caller.identity, request_id)).fetchone()
             if old:
                 require(old["digest"] == fingerprint, "STATE_CONFLICT", "Request ID reused with different job input")

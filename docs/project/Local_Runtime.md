@@ -57,6 +57,8 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 | `baseline.confirm` | baseline revision（初始 0）；`baseline` 为非空 JSON 对象，同时提交 `raw_message` 和 `actor_id`；已确认基线暂不支持原地修改 |
 | `plan.commit` | plan revision（初始 0）；baseline_ref、tasks；Task 含 task_id/role/kind/goal/owned_paths/dependencies/effective_specs_digest |
 | `run.start/pause/resume/cancel` | control_revision；暂停不改阶段和运行中名额，取消等待实际执行终止 |
+| `stage.create` | 异步作业；当前 `run_id`、项目记录 `expected_revision`、新 `phase_id`、`target_branch`、完整 `base_commit` 和 `decision_ref` |
+| `stage.list` / `stage.get` | 项目 Leader 或 operator；`stage.get` 指定 `run_id`，可同传 `record_kind`、`record_id` 读取单条记录 |
 | `workspace.prepare` | task_revision、task_id、branch、base_commit；异步创建独立工作树，返回新的 task_revision，随后再创建执行链 |
 | `change.propose/apply/get` | 提案冻结显式编辑与 DAG 影响范围；`decision.submit` 的 `change_plan` 绑定该摘要及确切任务范围。等待取消时读取提案的新 revision，用新 request_id 接续同一变更。 |
 | `feedback.record/get` | 绑定候选摘要、需求与用户观察。缺陷先创建 Test 分析任务固化回归依据；该任务的输出用来放行修复提案，后续可执行测试仍须走独立 Test PR。 |
@@ -84,6 +86,10 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 | `recover.github` | operator 的 authority scope、request_id、expected_absent=true、target_project_id、数字字符串 repository_id、target_branch；可选 pull_requests 编号与 release_tags，各至多 20 项 |
 
 普通写响应含 `accepted/result/events_cursor`；异步作业返回 `job_id`，以 `job.status` 查询。`resources.migrate_plan` 只读，`resources.migrate` 要求 operator、源摘要和显式请求，先保存意图，再备份/CAS/原子替换。未知结果先对账，不重放写入。
+
+新阶段由 `decision.submit` 的 `stage_create` 决定记录批准原文、主体和相同阶段参数，使用 `decision_id` 作为 `stage.create` 的 `decision_ref`。上一 run 已发布或取消且执行和写入都已收束后，Controller 只读核对目标 `phase/<version>` 的准确完整 SHA 和适用保护，再另起 `DRAFT`。新阶段仍需确认需求基线，独立工作树的基准提交须包含已批准的 Git 基线。传统分支保护读回仅证明保护事实。
+
+旧数据的首个 run 标识为 `initial`。首次切换后，项目写请求显式传入当前 `run_id`，可从 `project.status` 或 `stage.list` 取得。原项目级 Leader 可继续协调，Worker 凭据只适用于签发时的 run。历史 `stage.get` 提供记录目录，可按原 ID 读取结果和发布事实。阶段切换作业回执继续通过 `job.status` 查阅。
 
 `specs.validate/snapshot` 从本地 Git 的完整 commit 读取原始文档，使用项目 profile 和维度登记表。新快照要求 `official_commit` 等于本机已配置激活分支的精确 ref 头，并记录该来源。重新绑定工作区后，采用新基线前需在当前 checkout 重新生成未批准的快照。已有批准的历史快照沿用保存的证据。长期作业不会在数据库事务内运行 Git。
 
@@ -150,6 +156,8 @@ MCP 经 `delivery_command` 提交相同命令和参数。单独的 Test、Develo
 `handoff.keygen` 在 authority scope 创建私有 AES key_file。`handoff.export` 使用项目 revision、destination 和 key_file；`handoff.import` 使用 authority scope、source、target_project_id、expected_absent 和 key_file。密钥独立传递。导入后的新命名空间保持只读，`recover.plan` 选择输入闭合的检查点。已配对的源端通过 `handoff.prepare` 交出写权，目标端使用 `recover.apply` 验证可信源状态后接管。已在两个本机状态目录验证，两个物理设备间的交接待实测。
 
 检查点通过 `rules_snapshot_ref` 保留已采用结果对应的冻结规则，包括公共及角色规则原文、适用的 `AGENTS.md` 路径和内容，以及已记录的 Git 提交。规则快照随私有包传递，原执行工作区留在源端。缺少可验证规则的历史任务及其依赖者进入重做计划。目标端接管时，保留的任务继续引用原规则快照。
+
+私有包保留已关闭的阶段记录和可迁移证据，恢复前沿只选当前阶段的检查点。切换或导入版本化阶段状态后，旧版 daemon 会拒绝打开该数据库。
 
 没有私有包时，`recover.github` 返回异步作业。它使用目标仓库的 Leader App 只读权限，记录指定分支、PR 和 Release 的已观察事实。新命名空间保持 `RECOVERY_READ_ONLY`；用 `recover.plan` 读取缺失的可信需求、Oracle、验收和 authority 证据。Release 资产摘要来自 GitHub 元数据，下载后的文件字节仍需核验。
 

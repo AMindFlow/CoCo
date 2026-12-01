@@ -6,6 +6,7 @@ import stat
 from .errors import require
 from .planned_handoff import apply_recovery, authority_identity, prepare_handoff
 from .recovery import export_project, import_project
+from .stages import require_current_run
 from .storage import Store
 
 
@@ -13,7 +14,7 @@ def run_handoff(home, command, payload, *, caller=None, resource_manager=None):
     if command in {"handoff.authority", "handoff.prepare", "recover.apply"}:
         require(caller is not None and caller.role == "operator" and not getattr(caller, "delegated", False),
                 "PERMISSION_REQUIRED", "Planned handoff requires an authenticated operator")
-        common = {"scope_id", "request_id", "expected_revision"}
+        common = {"scope_id", "request_id", "expected_revision", "run_id"}
         fields = {
             "handoff.authority": {"scope_id", "request_id"},
             "handoff.prepare": common | {"target_authority_id", "target_project_id"},
@@ -27,7 +28,7 @@ def run_handoff(home, command, payload, *, caller=None, resource_manager=None):
                 require(payload["scope_id"] == "authority", "PERMISSION_REQUIRED", "Pairing uses authority scope")
                 return authority_identity(store)
             request = {field: payload[field] for field in ("expected_revision",)}
-            request.update(request_id="handoff-flow:" + payload["request_id"], caller=caller)
+            request.update(request_id="handoff-flow:" + payload["request_id"], caller=caller, selected_run=payload.get("run_id"))
             if command == "handoff.prepare":
                 return prepare_handoff(
                     store, payload["scope_id"], target_authority_id=payload["target_authority_id"],
@@ -58,6 +59,7 @@ def run_handoff(home, command, payload, *, caller=None, resource_manager=None):
     try:
         if command == "handoff.export":
             project = store.get(payload["scope_id"], "project", payload["scope_id"])
+            require_current_run(project, payload.get("run_id"))
             require(project["revision"] == payload["expected_revision"], "STATE_CONFLICT", "Project changed before export")
             return export_project(store, payload["scope_id"], payload["destination"], key=key,
                                   prepare_id=payload.get("prepare_id"))
