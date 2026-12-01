@@ -8,7 +8,7 @@ from .github_flow import LOCAL_COMMIT_COMMANDS
 from .observability import correlation, identifier, public_error
 from .planned_handoff import assert_authority
 from .release_flow import release_operation_receipt
-from .stages import CREATE as CREATE_STAGE, RECEIPT as STAGE_RECEIPT, require_current_run, run_id
+from .stages import CREATE as CREATE_STAGE, RECEIPT as STAGE_RECEIPT, require_caller_run, require_current_run, run_id
 from .storage import canonical, digest
 from .workspaces import registered_checkout_digest
 from .verification import verification_operation
@@ -112,6 +112,7 @@ class Jobs:
                 if command != "handoff.export":
                     assert_authority(project)
                 require_current_run(project, payload.get("run_id"))
+                require_caller_run(project, caller)
                 selected_run = run_id(project)
                 if spec_workspace_binding is not None:
                     require(spec_workspace_binding == registered_checkout_digest(project), "EVIDENCE_STALE",

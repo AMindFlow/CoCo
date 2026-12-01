@@ -18,7 +18,7 @@ from .storage import Store, canonical, digest
 from .specs import ACTIVATION_OBSERVATION, validate_profile, validate_oracle
 from .schemas import DEFAULT_CLI_WALL_SECONDS, RESULT, execution_wall_limit, task_attempt_limit, validate_task
 from .workspaces import registered_checkout_digest
-from . import changes, project_policy
+from . import changes, project_policy, stages
 from .planned_handoff import assert_authority, authority_identity
 
 ACTIVE = {"RESERVED", "STARTING", "RUNNING", "WAITING_INPUT", "CANCEL_REQUESTED", "SUSPECT", "LOST"}
@@ -34,6 +34,7 @@ class Caller:
     project_id: str | None = None
     task_id: str | None = None
     delegated: bool = False
+    run_id: str | None = None
 
 
 class Controller:
@@ -93,11 +94,13 @@ class Controller:
         require(caller.role == "operator" or caller.role in ROLES, "PERMISSION_REQUIRED", "Unknown connection role")
         require(caller.role == "operator" or caller.project_id == scope, "PERMISSION_REQUIRED", "Connection is scoped to another project")
         if caller.role == "integrate" and not caller.delegated and command in PHASE_INTEGRATION_COMMANDS:
+            stages.require_caller_run(self.project(scope), caller)
             return
         if caller.delegated or caller.role not in {"operator", "leader"}:
             require(command in {"task.submit_result", "object.put", "object.get", "task.get", "task.context",
                                 "subagent.status", "subagent.waiting", "pr.open", "job.status"} | BRANCH_COMMANDS,
                     "PERMISSION_REQUIRED", "Worker cannot change orchestration state")
+            stages.require_caller_run(self.project(scope), caller)
 
     def require_mutation_authority(self, scope, command):
         if command in self.handlers and command != "project.register" and scope != "authority":
@@ -111,9 +114,15 @@ class Controller:
         self.require_mutation_authority(scope, command)
         if command == "credential.issue":
             require_supported_permission(self.project(scope))
-        if self.resources is not None and (command.startswith(("resources.", "subagent.")) or command == "session.yield"):
-            self.refresh_resources()
+        refresh = self.resources is not None and (command.startswith(("resources.", "subagent.")) or command == "session.yield")
         if command not in self.handlers:
+            if refresh:
+                self.refresh_resources()
+            if caller.delegated or caller.role not in {"operator", "leader"}:
+                from .recovery import _transaction
+                with _transaction(self.store.db):
+                    stages.require_caller_run(self.project(scope), caller)
+                    return self.query(command, payload, caller)
             return self.query(command, payload, caller)
         request = payload.get("request_id")
         require(isinstance(request, str) and bool(request), "INPUT_INVALID", "request_id is required")
@@ -123,6 +132,13 @@ class Controller:
         if previous:
             require(previous["digest"] == fingerprint, "STATE_CONFLICT", "request_id was used for different input")
             return json.loads(previous["response"])
+        selected_run = None
+        if scope != "authority" and command != "project.register":
+            project = self.project(scope)
+            stages.require_current_run(project, payload.get("run_id"))
+            selected_run = stages.run_id(project)
+        if refresh:
+            self.refresh_resources()
         host_event = None
         if command == "subagent.waiting":
             reference = payload.get("request_ref")
@@ -143,7 +159,8 @@ class Controller:
         prepared_context = None
         prepared_policy = None
         if command == "project.policy.apply" or command == "decision.submit" and payload.get("kind") == "project_policy":
-            prepared_policy = project_policy.prepare(self.store, scope, command, payload)
+            prepared_policy = project_policy.prepare(self.store, scope, command,
+                {key: value for key, value in payload.items() if key != "run_id"})
         if command == "subagent.reserve":
             from .context import PLACEHOLDER, task_context
             task, project = self.task(scope, payload["task_id"]), self.project(scope)
@@ -202,6 +219,10 @@ class Controller:
                 require(previous["digest"] == fingerprint, "STATE_CONFLICT", "request_id was used for different input")
                 db.execute("COMMIT")
                 return json.loads(previous["response"])
+            if selected_run is not None:
+                project = self.project(scope)
+                stages.require_current_run(project, selected_run)
+                stages.require_caller_run(project, caller)
             if workspace_version:
                 workspace, epoch, task_id, task_revision = workspace_version
                 project = self.project(scope)
@@ -224,6 +245,8 @@ class Controller:
             else:
                 result = self.handlers[command](scope, payload, caller)
             fields = correlation(scope, payload, record=result, store=self.store)
+            if selected_run is not None and selected_run != stages.INITIAL_RUN_ID:
+                fields["run_id"] = selected_run
             if command in {"subagent.waiting", "subagent.resume"}:
                 fields.update(attempt_id=result["attempt_id"], request_ref=result["wait_request_ref"], reason=result["wait_reason"])
                 if command == "subagent.resume":
@@ -255,15 +278,18 @@ class Controller:
 
     def decision_submit(self, scope, p, caller, *, prepared=None):
         project = self.project(scope)
-        if prepared is None:
+        kind = p.get("kind")
+        if prepared is None and kind != "stage_create":
             require(p.get("expected_revision") == project["baseline_revision"], "STATE_CONFLICT", "Decision baseline changed")
-        require(p.get("kind") in {"spec_change", "change_plan", "project_policy"}, "INPUT_INVALID", "Expected a scoped change decision")
+        require(kind in {"spec_change", "change_plan", "project_policy", "stage_create"}, "INPUT_INVALID", "Expected a scoped change decision")
         require(isinstance(p.get("raw_message"), str) and p["raw_message"].strip()
                 and isinstance(p.get("actor_id"), str) and p["actor_id"].strip(),
                 "INPUT_INVALID", "Actual user expression and actor are required")
-        if p["kind"] == "project_policy":
+        if kind == "stage_create":
+            binding = {"stage": stages.approval_binding(project, p)}
+        elif kind == "project_policy":
             binding = project_policy.decision_binding(self.store, scope, prepared)
-        elif p["kind"] == "change_plan":
+        elif kind == "change_plan":
             binding = changes.approval_binding(self, scope, p)
         else:
             from .specs import change_set_digest
@@ -271,7 +297,7 @@ class Controller:
             require(change["profile_revision"] == project["spec_profile"]["profile_revision"], "EVIDENCE_STALE", "Decision profile changed")
             binding = {"change_set_digest": change_set_digest(change), "scope": p["scope"]}
         key = p["decision_id"]
-        return self.store.put(scope, "decision", key, {"decision_id": key, "kind": p["kind"], **binding,
+        return self.store.put(scope, "decision", key, {"decision_id": key, "kind": kind, **binding,
             "source_ref": self.store.object_put(scope, p["raw_message"]), "recorded_by": caller.identity,
             "actor_id": p["actor_id"], "authentication_source": "operator_cli" if caller.role == "operator" else "leader_attested"}, None)
 
@@ -289,7 +315,7 @@ class Controller:
 
     def credential_issue(self, scope, p, caller):
         require(caller.role == "operator", "PERMISSION_REQUIRED", "Only operator can bind connection capabilities")
-        self.project(scope)
+        project = self.project(scope)
         require(p.get("role") in ROLES and bool(p.get("identity")) and p["identity"] != "controller-runner", "INPUT_INVALID", "Explicit role and identity required")
         if p["role"] != "leader" or p.get("attempt_id"):
             task = self.task(scope, p["task_id"])
@@ -300,7 +326,8 @@ class Controller:
         token = secrets.token_urlsafe(32)
         self.store.put("authority", "credential", digest(token), {"identity": p["identity"], "role": p["role"],
             "project_id": scope, "task_id": p.get("task_id"), "attempt_id": p.get("attempt_id"),
-            "epoch": self.project(scope)["epoch"], "delegated": bool(p.get("attempt_id")), "token_digest": digest(token)}, None)
+            "epoch": project["epoch"], "run_id": stages.run_id(project),
+            "delegated": bool(p.get("attempt_id")), "token_digest": digest(token)}, None)
         return {"token": token, "project_id": scope, "role": p["role"], "permission_mode": "identity"}
 
     def project_register(self, scope, p, caller):
@@ -471,6 +498,8 @@ class Controller:
                   "effective_specs_digest": task.get("effective_specs_digest", project["effective_specs_digest"]),
                   "spec_workflow_profile": {"revision": project["spec_profile"]["profile_revision"]},
                   "state": state or ("READY" if set(task["dependencies"]) <= set(completed) else "PLANNED")}
+        if "previous_run_id" in project:
+            frozen["run_id"] = stages.run_id(project)
         snapshot_bytes = self.require_task_baseline(scope, frozen)
         if previous is not None:
             if state != "SUPERSEDED" and (previous.get("policy_revalidation") or previous.get("instruction_source_commit")):
@@ -701,6 +730,8 @@ class Controller:
             "context_consumption": "UNVERIFIED",
             "requested_model": p["requested_model"], "requested_effort": p["requested_effort"],
             "state": state, "epoch": project["epoch"], "created_at": time.time()}
+        if "run_id" in task:
+            attempt["run_id"] = task["run_id"]
         if invocation["mode"] == "cli":
             attempt["max_execution_wall_seconds"] = execution_wall_limit(task) or DEFAULT_CLI_WALL_SECONDS
         attempt["plan_digest"] = digest(attempt)
@@ -1106,6 +1137,8 @@ class Controller:
         self.current(project, p)
         require(bool(project.get("baseline_ref")), "RECOVERY_INCOMPLETE", "Confirmed baseline required")
         refs = {project["baseline_ref"]: "baseline"}
+        if project.get("stage_protection_ref"):
+            refs[project["stage_protection_ref"]] = "evidence"
         tasks = self.store.find(scope, "task")
         refs.update({task["baseline_ref"]: "baseline" for task in tasks if task.get("baseline_ref")})
         for snapshot in self.store.find(scope, "spec_snapshot"):
@@ -1145,11 +1178,15 @@ class Controller:
                     "baselines": {"baseline_ref": project["baseline_ref"]}, "task_frontier": tasks,
                     "object_refs": [{"kind": kind, "digest": ref} for ref, kind in sorted(refs.items())],
                     "created_at": time.time(), "durability": "LOCAL_ONLY"}
+        if "previous_run_id" in project:
+            snapshot["run_id"] = stages.run_id(project)
         return self.store.put(scope, "checkpoint", key, {"checkpoint_id": key, "manifest": snapshot,
             "portable_manifest_digest": digest(snapshot)}, None)
 
     def query(self, command, p, caller):
         scope = p["scope_id"]
+        if command in {"stage.get", "stage.list"}:
+            return stages.query(self.store, scope, command, p, caller)
         if command == "resume.brief":
             from .context import resume_brief
             return resume_brief(self.store, self.project(scope))
@@ -1172,10 +1209,12 @@ class Controller:
             kind = command.split(".")[0]
             return self.store.get(scope, kind, p[kind + "_id"])
         if command == "project.status":
-            project = self.project(scope)
-            return {"project": project | permission_view(project) | project_policy.versions(self.store, project),
-                    "tasks": self.store.find(scope, "task"),
-                    "attempts": self.store.find(scope, "attempt")}
+            from .recovery import _transaction
+            with _transaction(self.store.db):
+                project = self.project(scope)
+                return {"project": project | permission_view(project) | project_policy.versions(self.store, project)
+                                   | {"run_id": stages.run_id(project)},
+                        "tasks": self.store.find(scope, "task"), "attempts": self.store.find(scope, "attempt")}
         if command == "project.policy.get":
             require(p.keys() == {"scope_id", "policy_revision"}, "INPUT_INVALID", "Provide scope and policy revision")
             return project_policy.get_policy(self.store, scope, p["policy_revision"])

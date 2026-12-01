@@ -48,6 +48,12 @@ def require_current_run(project, selected):
         require(selected == run_id(project), "EVIDENCE_STALE", "Request belongs to a different stage run")
 
 
+def require_caller_run(project, caller):
+    if caller.delegated or caller.role not in {"operator", "leader"}:
+        require((caller.run_id or INITIAL_RUN_ID) == run_id(project),
+                "PERMISSION_REQUIRED", "Credential belongs to an old stage run")
+
+
 def _coordinator(caller):
     require(not caller.delegated and caller.role in {"operator", "leader"},
             "PERMISSION_REQUIRED", "Stage history and changes require a project coordinator")
