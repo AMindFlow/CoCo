@@ -1,13 +1,19 @@
 """Use the captured Codex issue-comment format at the public PR gate."""
 
+from base64 import b64encode
 from contextlib import closing
 from copy import deepcopy
+from hashlib import sha256
+from io import BytesIO
 import json
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
 
+from controller.specs import validate_profile
 from controller.storage import Store
+from test_github_flow_dev import CHECKOUT_POLICY, run
 from test_handoff_contract import handoff_job
 from test_review_trigger_contract import (
     D, ISSUE, PR, REPOSITORY, REPOSITORY_ID, SCOPE, comment_authors, pr_revision,
@@ -33,18 +39,22 @@ def result_daemon(review_daemon):
         github["review_actor"] = summary["user"]["login"]
         github["review_evidence"] = {"format": "codex-review-state:v1", "user_id": summary["user"]["id"],
                                      "app_id": summary["performed_via_github_app"]["id"]}
+        project["control_revision"] = 0
+        project["spec_profile"] = validate_profile({"profile_id": "dimension-sdd-v1"})
         store.put(SCOPE, "project", SCOPE, project, project["revision"])
+        idle = store.get(SCOPE, "attempt", "attempt-test")
+        store.put(SCOPE, "attempt", "attempt-test", {**idle, "state": "SUCCEEDED", "terminal_confirmed": True}, idle["revision"])
     start(daemon)
     return daemon, summary
 
 
-def refresh(daemon, label):
+def refresh(daemon, label, **payload):
     return handoff_job(daemon, "pr.refresh", scope_id=SCOPE, request_id=label, task_id="dev",
-                       expected_revision=pr_revision(daemon))
+                       expected_revision=pr_revision(daemon), **payload)
 
 
-def pr_view(daemon, label):
-    job = refresh(daemon, label)
+def pr_view(daemon, label, **payload):
+    job = refresh(daemon, label, **payload)
     assert job["status"] == "SUCCEEDED", job
     return job["result"]["result"]
 
@@ -96,6 +106,12 @@ def test_untrusted_unsupported_or_conflicting_results_cannot_reuse_a_previous_pa
     wrong_app = deepcopy(summary)
     wrong_app["performed_via_github_app"]["id"] += 1
     body = summary["body"]
+    cited = {**summary, "id": summary["id"] + 2, "body": "A conversation quoted this state:\n" + body}
+    old = {**summary, "id": summary["id"] + 3, "body": body.replace(D, "a" * 40),
+           "updated_at": "2026-12-01T01:16:00Z"}
+    replace_summary(daemon, old, cited, summary)
+    live = pr_view(daemon, "current-summary-with-quote-and-older-head")["review"]
+    assert (live["status"], live["review_id"]) == ("PASS", summary["id"])
     contradictory = {**summary, "id": summary["id"] + 1,
                      "body": body.replace('"has_unresolved_findings":false', '"has_unresolved_findings":true')}
     for reason, evidence in (
@@ -105,8 +121,9 @@ def test_untrusted_unsupported_or_conflicting_results_cannot_reuse_a_previous_pa
         ("wrong-pr", [{**summary, "issue_url": ISSUE.rsplit("/", 1)[0] + "/2"}]),
         ("old-head", [{**summary, "body": body.replace(D, "a" * 40)}]),
         ("short-head", [{**summary, "body": body.replace(D, D[:12])}]),
+        ("bare-marker-without-summary-header", [{**summary, "body": body.splitlines()[1]}]),
         ("unknown-format", [{**summary, "body": body.replace("codex-review-state:v1", "codex-review-state:v7")}]),
-        ("quoted-marker", [{**summary, "body": "A conversation quoted this state:\n" + body}]),
+        ("quoted-marker", [cited]),
         ("pending-status", [{**summary, "body": body.replace('"completed"', '"pending"')}]),
         ("absent-flag", [{**summary, "body": body.replace('"has_any_findings":false,', "")}]),
         ("unparsed-findings", [{**summary, "body": body.replace('"has_any_findings":false', '"has_any_findings":true')}]),
@@ -117,6 +134,14 @@ def test_untrusted_unsupported_or_conflicting_results_cannot_reuse_a_previous_pa
         assert current["ci"]["status"] == "PASS" and current["review"]["status"] == "BLOCKED", (reason, current["review"])
 
     replace_summary(daemon, summary)
+    for phase in ("APPROVED", "DISMISSED", "UNRECOGNIZED"):
+        submitted = {"id": 100501, "user": summary["user"], "performed_via_github_app": summary["performed_via_github_app"],
+                     "commit_id": D, "state": phase, "body": "Requires human verification. Finding details were omitted.",
+                     "submitted_at": "2026-12-01T01:10:29Z"}
+        write_json(daemon.workspace / "remote.json", {"reviews": [submitted]})
+        unresolved = pr_view(daemon, f"unparsed-authentic-{phase}")
+        assert unresolved["ci"]["status"] == "PASS" and unresolved["review"]["status"] == "BLOCKED", unresolved["review"]
+
     write_json(daemon.workspace / "remote.json", {"ci": "failure"})
     failed_ci = pr_view(daemon, "same-review-but-ci-failed")
     assert failed_ci["ci"]["status"] == "FAIL" and failed_ci["review"]["status"] == "BLOCKED"
@@ -128,4 +153,98 @@ def test_untrusted_unsupported_or_conflicting_results_cannot_reuse_a_previous_pa
     write_json(daemon.workspace / "remote.json", {"base_ref": "phase/unapproved-retarget"})
     retargeted = refresh(daemon, "changed-review-scope")
     assert (retargeted["status"], retargeted["error"]["code"]) == ("FAILED", "PR_SCOPE_MISMATCH")
+    assert comment_authors(daemon) == ["app"]
+
+
+def test_a_new_policy_and_request_cannot_relabel_adopted_review_evidence(result_daemon):
+    daemon, summary = result_daemon
+    original = review(daemon, "policy-one-request")["result"]["result"]
+    replace_summary(daemon, summary)
+    adopted = pr_view(daemon, "policy-one-adoption")
+    reviewed = adopted["review"]
+    assert (reviewed["status"], reviewed["policy_revision"], reviewed["request_id"]) == ("PASS", "rev1", original["remote_id"])
+
+    project = daemon.cli("project.status", scope_id=SCOPE)["project"]
+    daemon.cli("run.pause", scope_id=SCOPE, request_id="pause-for-policy", expected_revision=project["control_revision"])
+    project = daemon.cli("project.status", scope_id=SCOPE)["project"]
+    changes = {"policy": {**project["policy"], "github": {**project["policy"]["github"], "review_policy_revision": "rev2"}}}
+    approval = daemon.cli("decision.submit", scope_id=SCOPE, request_id="approve-review-rule-change",
+                          expected_revision=project["revision"], decision_id="review-rule-v2", kind="project_policy",
+                          actor_id="fixture-user", raw_message="Approve a change to the review requirements.",
+                          task_ids=[], changes=changes)
+    assert approval["accepted"] is True
+    applied = daemon.cli("project.policy.apply", scope_id=SCOPE, request_id="adopt-review-rule-change",
+                         expected_revision=project["revision"], decision_ref="review-rule-v2")
+    assert applied["accepted"] is True
+    assert daemon.cli("project.status", scope_id=SCOPE)["project"]["policy"]["github"]["review_policy_revision"] == "rev2"
+
+    requested = review(daemon, "policy-two-request")
+    assert requested["status"] == "SUCCEEDED", requested
+    fresh = requested["result"]["result"]
+    assert fresh["policy_revision"] == "rev2" and fresh["remote_id"] != original["remote_id"]
+    same_provider_fact = pr_view(daemon, "old-provider-fact-under-new-rules")
+    assert same_provider_fact["ci"]["status"] == "PASS" and same_provider_fact["review"]["status"] == "BLOCKED"
+    historical = daemon.cli("object.get", scope_id=SCOPE, object_ref=adopted["evidence_ref"])
+    assert json.loads(historical["content"])["review"] == reviewed
+    assert comment_authors(daemon) == ["app", "app"]
+
+
+def checkout_routes():
+    """Raw Actions archives for the re-run on H after the move to a different base."""
+    check, collector, run_id = run(D, "develop")["id"], 802, 809
+    routes = {}
+
+    def archive(identifier, name, filename, record, created):
+        buffer = BytesIO()
+        with ZipFile(buffer, "w") as output:
+            output.writestr(filename, json.dumps(record))
+        raw = buffer.getvalue()
+        archive_digest = "sha256:" + sha256(raw).hexdigest()
+        route = f"/actions/artifacts/{identifier}"
+        routes[route] = {"id": identifier, "name": name, "created_at": created, "expired": False,
+                         "digest": archive_digest, "workflow_run": {"id": run_id, "head_sha": D,
+                         "repository_id": REPOSITORY_ID, "head_repository_id": REPOSITORY_ID}}
+        routes[route + "/zip"] = b64encode(raw).decode()
+        return archive_digest
+
+    child = archive(910, f"coco-job-checkout-1-{check}", "checkout.json", {"check_run_id": check, "checked_out_sha": D},
+                    "2026-12-01T08:00:10Z")
+    archive(911, f"coco-checkout-1-{collector}", "coco-checkout.json", {"schema_version": 2, "workflow_run_id": run_id,
+            "run_attempt": 1, "producer_check_run_id": collector, "jobs": {str(check): {"checked_out_sha": D,
+            "artifact_id": 910, "artifact_digest": child}}}, "2026-12-01T08:01:00Z")
+    job_url = f"https://api.github.com/repos/{REPOSITORY}/check-runs"
+    job = {"run_id": run_id, "head_sha": D, "status": "completed", "conclusion": "success"}
+    endpoint = f"/actions/runs/{run_id}/attempts/1"
+    workflow = CHECKOUT_POLICY["workflow_path"]
+    routes[endpoint] = {"id": run_id, "run_attempt": 1, "status": "completed", "head_sha": D, "event": "pull_request",
+                        "workflow_id": CHECKOUT_POLICY["workflow_id"], "path": workflow + f"@refs/pull/{PR}/merge",
+                        "pull_requests": [{"number": PR}], "repository": {"id": REPOSITORY_ID},
+                        "head_repository": {"id": REPOSITORY_ID}, "run_started_at": "2026-12-01T08:00:00Z",
+                        "updated_at": "2026-12-01T08:02:00Z"}
+    routes[endpoint + "/jobs"] = {"jobs": [
+        {**job, "id": 810, "name": "develop", "started_at": "2026-12-01T08:00:02Z", "completed_at": "2026-12-01T08:00:40Z",
+         "check_run_url": f"{job_url}/{check}", "steps": [{"name": CHECKOUT_POLICY["untrusted_step"],
+         "started_at": "2026-12-01T08:00:20Z", "conclusion": "success"}]},
+        {**job, "id": 811, "name": CHECKOUT_POLICY["producer_job"], "started_at": "2026-12-01T08:00:51Z",
+         "completed_at": "2026-12-01T08:01:10Z", "check_run_url": f"{job_url}/{collector}"},
+    ]}
+    routes[f"/contents/{workflow}"] = {"type": "file", "path": workflow, "sha": CHECKOUT_POLICY["workflow_blob"]}
+    return routes, {"workflow_run_id": run_id, "run_attempt": 1, "artifact_id": 911}
+
+
+def test_returning_to_an_old_head_remembers_prior_review_comparison_scope(result_daemon):
+    daemon, summary = result_daemon
+    assert review(daemon, "request-for-original-head")["status"] == "SUCCEEDED"
+    replace_summary(daemon, summary)
+    assert pr_view(daemon, "original-review-adopted")["review"]["status"] == "PASS"
+
+    write_json(daemon.workspace / "remote.json", {"head": "a" * 40})
+    moved = pr_view(daemon, "head-temporarily-moved")
+    assert moved["head_sha"] == "a" * 40 and moved["review"]["status"] == "BLOCKED"
+
+    routes, evidence = checkout_routes()
+    write_json(daemon.workspace / "remote.json", {"base": "c" * 40, "routes": routes})
+    returned = pr_view(daemon, "old-head-with-new-comparison-base", checkout_evidence=evidence)
+    assert returned["head_sha"] == D and returned["base_sha"] == "c" * 40
+    assert returned["ci"]["status"] == "PASS" and returned["review"]["status"] == "BLOCKED", returned["review"]
     assert comment_authors(daemon) == ["app"]

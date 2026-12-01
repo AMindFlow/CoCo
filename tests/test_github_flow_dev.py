@@ -287,6 +287,18 @@ class GitHubFlowTests(unittest.TestCase):
         self.reject("CI_CHECKS_NOT_PASSED", self.review, "dev")
         self.assertEqual(len([name for name, fields in self.github.calls if name == "pull"]), 1)
 
+    def test_normalized_review_keeps_its_own_request_and_policy_binding(self):
+        self.open_pr("dev")
+        self.refresh("dev")
+        self.review("dev")
+        self.github.verified_review = True
+        normalize = self.github.review_evidence
+        self.assertEqual(self.refresh("dev")["review"]["status"], "PASS")
+        for mismatch in ({"request_id": 9999}, {"policy_revision": "earlier-policy"}):
+            with self.subTest(mismatch=mismatch):
+                self.github.review_evidence = lambda *args, **kwargs: {**normalize(*args, **kwargs), **mismatch}
+                self.assertEqual(self.refresh("dev")["review"]["status"], "BLOCKED")
+
     def test_open_pr_uses_the_bound_nondefault_feature_branch(self):
         task = self.store.get("project", "task", "dev")
         head = "feature/delivery/repair-42"
