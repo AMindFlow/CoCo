@@ -33,8 +33,9 @@ def run(sha, name, conclusion="success"):
 
 
 class GitHubFixture:
-    def __init__(self, store):
+    def __init__(self, store, phase="phase"):
         self.store = store
+        self.phase = phase
         self.calls = []
         self.pulls = {}
         self.comments = {}
@@ -47,7 +48,7 @@ class GitHubFixture:
         self.verified_review = False
         self.workflow_files = {}
         self.phase_checkout = None
-        self.branch_heads = {"main": B, "phase": T, "feature/dev": D, "feature/test": T}
+        self.branch_heads = {"main": B, phase: T, "feature/dev": D, "feature/test": T}
         self.by_commit = {
             D: [run(D, "develop")],
             T: [run(T, "test", "failure"), run(T, "integration"), run(T, "launch-macos")],
@@ -154,12 +155,12 @@ class GitHubFixture:
 
     def commit_tree(self, role, sha):
         self.observe("tree", role=role)
-        return "tree-" + sha
+        return digest(["fixture-commit-tree", sha])[:40]
 
     def workflow_attempt(self, role, workflow_run_id, run_attempt):
         self.observe("workflow", role=role, attempt=run_attempt)
         return {"id": 50, "run_attempt": run_attempt, "head_sha": T, "status": "completed", "conclusion": "success",
-                "workflow_id": 87, "path": ".github/workflows/release.yml@phase", "repository": {"id": 90},
+                "workflow_id": 87, "path": f".github/workflows/release.yml@{self.phase}", "repository": {"id": 90},
                 "run_started_at": "2026-11-30T00:00:00Z", "updated_at": "2026-11-30T00:02:00Z"}
 
     def artifact_metadata(self, role, artifact_id):
@@ -173,18 +174,20 @@ class GitHubFixture:
 
 
 class GitHubFlowTests(unittest.TestCase):
+    phase = "phase"
+
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.store = Store(Path(temp.name) / "store")
         self.addCleanup(self.store.close)
-        self.github = GitHubFixture(self.store)
+        self.github = GitHubFixture(self.store, phase=self.phase)
         self.flow = GitHubFlow(self.store, self.github)
         self.caller = Caller("leader-user", "leader", "project")
         self.baseline = self.store.object_put("project", b"confirmed baseline")
         self.contract = self.store.object_put("project", b"verified contracts")
         self.store.put("project", "project", "project", {
-            "project_id": "project", "epoch": 1, "repository_id": "90", "target_branch": "phase",
+            "project_id": "project", "epoch": 1, "repository_id": "90", "target_branch": self.phase,
             "permission_mode": "identity", "control_status": "RUNNING", "baseline_ref": self.baseline,
             "plan_revision": 1,
             "policy": {"github": {
@@ -347,7 +350,12 @@ class GitHubFlowTests(unittest.TestCase):
         self.assertNotIn("integration", refreshed)
         self.assertEqual(self.store.get("project", "task", "dev")["state"], "OUTPUT_READY")
 
-    def ready_for_candidate(self):
+    def ready_for_candidate(self, *, phase=None):
+        if phase is not None:
+            project = self.store.get("project", "project", "project")
+            self.store.put("project", "project", "project", {**project, "target_branch": phase}, project["revision"])
+            self.github.branch_heads[phase] = self.github.branch_heads.pop(self.phase)
+            self.github.phase = self.phase = phase
         self.github.verified_review = True
         self.github.by_commit[T][0] = run(T, "test")
         for number, task, merge_sha in ((1, "dev", M), (2, "test", T)):
@@ -382,12 +390,13 @@ class GitHubFlowTests(unittest.TestCase):
                                       }]}).encode(),
         }
         files = self.command("artifacts.fetch", artifact_id=99, workflow_run_id=50, run_attempt=1,
-                             source_commit=T, expected_revision=1)
+                             source_commit=T, expected_revision=self.store.get("project", "project", "project")["revision"])
         self.assertEqual(self.store.object_get("project", files["files"]["app.dmg"]["sha256"]), b"actual installer")
         return files
 
     def test_candidate_freeze_consumes_authored_report_and_persisted_facts(self):
-        receipt = self.ready_for_candidate()
+        receipt = self.ready_for_candidate(phase="phase/review")
+        project_revision = self.store.get("project", "project", "project")["revision"]
         item = {"requirement_id": "AC-WORK", "observation": "Tool installed and passed its smoke run.",
                 "evidence_refs": [self.store.get("project", "github_pr", "test")["evidence_ref"]]}
         report = {
@@ -400,15 +409,15 @@ class GitHubFlowTests(unittest.TestCase):
         }
         placeholder = self.store.object_put("project", canonical({**report, "summary": "<fill me>"}))
         self.reject("REPORT_INCOMPLETE", self.command, "report.submit", report_id="placeholder",
-                    report_ref=placeholder, expected_revision=1)
+                    report_ref=placeholder, expected_revision=project_revision)
         incorrect = self.store.object_put("project", canonical({**report, "permission_mode": "brokered"}))
         self.reject("REPORT_EVIDENCE_MISMATCH", self.command, "report.submit", report_id="incorrect-mode",
-                    report_ref=incorrect, expected_revision=1)
+                    report_ref=incorrect, expected_revision=project_revision)
         authored = self.store.object_put("project", canonical(report))
         controller = SimpleNamespace(store=self.store, project=lambda scope: self.store.get(scope, "project", scope))
 
         def committed_after_interruption(command, **fields):
-            payload = {"scope_id": "project", "request_id": command + "-interrupted", "expected_revision": 1, **fields}
+            payload = {"scope_id": "project", "request_id": command + "-interrupted", "expected_revision": project_revision, **fields}
 
             async def prepare_outer_job():
                 jobs = Jobs(controller)
@@ -438,12 +447,12 @@ class GitHubFlowTests(unittest.TestCase):
         self.assertEqual(effective["permission_mode"], "identity")
         self.assertIn("repository-scoped", effective["permission_boundary"])
         self.assertEqual(json.loads(self.store.object_get("project", authored)), report)
-        self.reject("INPUT_INVALID", self.command, "candidate.freeze", report_id="report", expected_revision=1,
+        self.reject("INPUT_INVALID", self.command, "candidate.freeze", report_id="report", expected_revision=project_revision,
                     integrated=True, passed=True)
         selection = {"workflow_run_id": 61, "run_attempt": 2, "artifact_id": 70}
-        self.reject("CI_CHECKOUT_UNVERIFIED", self.command, "candidate.freeze", report_id="report", expected_revision=1)
+        self.reject("CI_CHECKOUT_UNVERIFIED", self.command, "candidate.freeze", report_id="report", expected_revision=project_revision)
         self.github.phase_checkout = B
-        self.reject("CI_CHECKOUT_UNVERIFIED", self.command, "candidate.freeze", report_id="report", expected_revision=1,
+        self.reject("CI_CHECKOUT_UNVERIFIED", self.command, "candidate.freeze", report_id="report", expected_revision=project_revision,
                     checkout_evidence=selection)
         self.assertEqual(self.store.find("project", "candidate"), [])
         self.github.phase_checkout = T
@@ -452,15 +461,19 @@ class GitHubFlowTests(unittest.TestCase):
             **current, "integration": {**current["integration"], "write_mode": "head_only"},
         }, current["revision"])
         self.reject("CANDIDATE_PRS_INCOMPLETE", self.command, "candidate.freeze", report_id="report",
-                    expected_revision=1, checkout_evidence=selection)
+                    expected_revision=project_revision, checkout_evidence=selection)
         self.store.put("project", "github_pr", "dev", current, stale["revision"])
-        candidate = committed_after_interruption("candidate.freeze", report_id="report", checkout_evidence=selection)
+        from test_candidate_review_contract import prepare_review_fixture
+        prepare_review_fixture(self, "rc-1", selection)
+        project_revision = self.store.get("project", "project", "project")["revision"]
+        candidate = committed_after_interruption("candidate.freeze", report_id="report",
+                                                checkout_evidence=selection, expected_revision=project_revision)
         ref = candidate["integration_checkout_ref"]
         ci = json.loads(self.store.object_get("project", ref))
         self.assertIn(ref, candidate["evidence_refs"])
         self.assertEqual((ci["target_sha"], ci["tested_sha"], ci["reported_sha"]), (T, T, T))
         proof = ci["checkout_evidence"]
-        self.assertEqual(proof["binding"]["phase_ref"], "phase")
+        self.assertEqual(proof["binding"]["phase_ref"], self.phase)
         self.assertEqual({name: proof[name] for name in selection}, selection)
         self.assertEqual(candidate["source_commit"], T)
         self.assertEqual(candidate["main_base_sha"], B)

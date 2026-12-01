@@ -7,6 +7,7 @@ from controller import delivery
 from controller.errors import DeliveryError
 from controller.merge_queue import MergeQueueFlow, queue_gate_name
 from controller.release_flow import ReleaseFlow
+from test_release_flow_dev import bind_open_promotion_fixture, with_frozen_candidate_review
 import test_serial_integration_dev as serial_fixture
 from test_serial_integration_dev import check, run
 
@@ -283,6 +284,8 @@ class MergeQueueTests(TestCase):
                      "source_commit": self.fixture.head, "main_base_sha": self.fixture.base, "source_tree": self.fixture.tree,
                      "baseline_refs": {"specs": "v1"}, "effective_specs_snapshot": "v1",
                      "artifacts": [{"file_name": "app.dmg", "object_ref": asset, "sha256": asset, "size_bytes": 18}]}
+        candidate = with_frozen_candidate_review(self.store, candidate, pr_number=2,
+                                                 base_tree=run(self.fixture.repo, "rev-parse", self.fixture.base + "^{tree}"))
         frozen = delivery._digest(candidate)
         self.store.put(scope, "candidate", name, {**candidate, "candidate_digest": frozen}, None)
         release = ReleaseFlow(self.store, self.remote)
@@ -292,7 +295,9 @@ class MergeQueueTests(TestCase):
             "raw_message": "Approve the exact installer and its publication."}, self.caller)
         self.remote.branches["phase/current"] = self.fixture.head
         revision = self.store.get(scope, "candidate", name)["revision"]
-        release.execute("promotion.open", {**common, "expected_revision": revision, "request_id": "open"}, self.caller)
+        self.remote.open_promotion_pull(head="phase/current", base="main", head_sha=self.fixture.head,
+                                        base_sha=self.fixture.base, candidate_id=name, marker="fixture", reconcile_only=False)
+        bind_open_promotion_fixture(self.store, candidate, pr_number=2)
         self.remote.checks[self.fixture.head].append(check("promotion", self.fixture.head))
         op = self.flow.execute("merge_queue.start", {**common, "expected_revision": revision, "request_id": "prepare"}, self.caller)["result"]
         op = self.advance(op, "enqueue")

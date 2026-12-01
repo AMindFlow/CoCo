@@ -473,7 +473,7 @@ def test_policy_preserves_candidate_bytes_but_only_matching_gates_remain_writabl
     try:
         policy = {**release.project["policy"], **INITIAL_POLICY}
         invoke(daemon, scope, "project.register", "register-candidate-project", expected_absent=True,
-               name="Candidate policy fixture", repository_id="42", target_branch="main",
+               name="Candidate policy fixture", repository_id="42", target_branch=release.phase,
                workspace=str(daemon.workspace), policy=policy)
         invoke(daemon, scope, "baseline.confirm", "candidate-baseline", expected_revision=0,
                baseline={"requirements": ["Require the pinned candidate checks."]},
@@ -481,8 +481,9 @@ def test_policy_preserves_candidate_bytes_but_only_matching_gates_remain_writabl
         daemon.close()
         # Preserve the existing release fixture's valid frozen Candidate and content-addressed artifact inputs.
         with closing(Store(daemon.home)) as store:
-            for asset in release.candidate["artifacts"]:
-                reference = asset["object_ref"]
+            references = [*(asset["object_ref"] for asset in release.candidate["artifacts"]),
+                          *release.candidate["evidence_refs"]]
+            for reference in references:
                 assert store.object_put(scope, release.store.object_get(scope, reference)) == reference
             store.put(scope, "candidate", release.candidate["candidate_id"], release.candidate, None)
             frozen_manifest = canonical({key: value for key, value in release.candidate.items() if key != "candidate_digest"})

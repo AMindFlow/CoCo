@@ -351,6 +351,7 @@ def test_released_assets_and_prior_approval_remain_readable_only_as_old_stage_hi
     git(repo, "push", str(remote), "phase/first", TARGET)
 
     released = release_fixtures.ReleaseFlowTests()
+    released.phase = "phase/first"
     released.setUp()
     try:
         policy = {"github": {**released.project["policy"]["github"], **STAGE_POLICY["github"]}}
@@ -362,8 +363,9 @@ def test_released_assets_and_prior_approval_remain_readable_only_as_old_stage_hi
         daemon.close()
         with closing(Store(daemon.home)) as store:
             # Begin from the existing validated Candidate fixture, then drive the real release gates.
-            for asset in released.candidate["artifacts"]:
-                reference = asset["object_ref"]
+            references = [*(asset["object_ref"] for asset in released.candidate["artifacts"]),
+                          *released.candidate["evidence_refs"]]
+            for reference in references:
                 assert store.object_put(scope, released.store.object_get(scope, reference)) == reference
             candidate_id = released.candidate["candidate_id"]
             store.put(scope, "candidate", candidate_id, released.candidate, None)

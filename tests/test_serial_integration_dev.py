@@ -21,6 +21,7 @@ from controller.github_flow import GitHubFlow
 from controller.release_flow import ReleaseFlow
 from controller.serial_integration import SerialIntegration
 from controller.storage import Store, canonical, digest
+from test_release_flow_dev import bind_open_promotion_fixture, with_frozen_candidate_review
 
 
 CHECKOUT_POLICY = {"workflow_id": 15, "workflow_path": ".github/workflows/review.yml", "workflow_blob": "d" * 40, "producer_job": "checkout-evidence", "untrusted_step": "Install dependencies"}
@@ -277,6 +278,9 @@ class SerialTest(TestCase):
                     "source_commit": self.head, "source_tree": self.tree, "main_base_sha": self.base,
                     "baseline_refs": {"specs": "spec"}, "effective_specs_snapshot": "spec",
                     "artifacts": [{"file_name": "app.dmg", "sha256": asset, "object_ref": asset, "size_bytes": 19}]}
+        manifest = with_frozen_candidate_review(self.store, manifest,
+                                                base_tree=run(self.repo, "rev-parse", self.base + "^{tree}"),
+                                                pr_number=2)
         fingerprint = delivery._digest(manifest)
         self.store.put("p", "candidate", "rc1", {**manifest, "candidate_digest": fingerprint}, None)
         release = ReleaseFlow(self.store, self.remote)
@@ -286,7 +290,9 @@ class SerialTest(TestCase):
         command("candidate.accept", expected_candidate_digest=fingerprint, artifact_digests={"app.dmg": asset},
                 spec_revision="spec", raw_message="I approve the inspected installer and its release", hold=False)
         base["expected_revision"] = self.store.get("p", "candidate", "rc1")["revision"]
-        command("promotion.open")
+        self.remote.open_promotion_pull(head="phase/current", base="main", head_sha=self.head,
+                                        base_sha=self.base, candidate_id="rc1", marker="fixture", reconcile_only=False)
+        bind_open_promotion_fixture(self.store, manifest, pr_number=2)
         command("promotion.prepare")
         self.reject("PROMOTION_PREFLIGHT_REQUIRED", command, "promotion.reconcile")
         with patch.object(self.remote, "merge_pull_request_at_base", None):

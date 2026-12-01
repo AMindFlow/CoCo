@@ -26,7 +26,7 @@ async def ready_release(monkeypatch, workspace):
         home = store.root
         project = store.get("project", "project", "project")
         baseline = store.object_put("project", '{"requirements":["Release recovery fixture"]}')
-        store.put("project", "project", "project", {**project, "workspace": str(workspace), "target_branch": "main",
+        store.put("project", "project", "project", {**project, "workspace": str(workspace), "target_branch": "phase/current",
             "control_revision": 0, "plan_revision": 0, "baseline_ref": baseline, "baseline_revision": 1},
             project["revision"])
 
