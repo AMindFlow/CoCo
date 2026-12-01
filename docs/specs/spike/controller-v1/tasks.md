@@ -15,7 +15,9 @@
 
 Codex 的 VerificationSet 已取得实际观察 `PASS`。Controller 经暂停、配置采用和恢复流程启用获准的用户触发，在当前提交的 CI 通过后由 `secretpot` [发表 Review 请求](https://github.com/AMindFlow/CoCo-demo-codex/pull/1#issuecomment-7299625419)，观察到服务由运行中进入完成，并自动采纳[同一完整提交的无发现摘要](https://github.com/AMindFlow/CoCo-demo-codex/pull/1#issuecomment-7297161630)。Develop 的 CI 与 Review 均为 `PASS`；Test 保留原 `FAIL / EXPECTED_PENDING_IMPLEMENTATION`。更新原 Test 任务到最新 phase 并继续使用原 PR 的执行路径尚待补齐，历史记录和升级前快照保留。
 
-DSH 验收运行时已升级至 `4096635`，显式本机 Git HTTPS 代理已通过角色 App 的只读连通验证，相关集成回归 38 项及 2 个子用例通过。宿主 Leader 已用获准单仓用户凭据在 CI 后[发表请求](https://github.com/AMindFlow/CoCo-demo-dsh/pull/1#issuecomment-7300223580)，服务返回[同一完整提交的无发现摘要](https://github.com/AMindFlow/CoCo-demo-dsh/pull/1#issuecomment-7300229299)；项目尚未采用相应策略，不能宣称 Controller Review 通过。首次获批续接已执行，Git 退出失败，原 ref 仍未确认，保留 `UNKNOWN` 和已消费决定。用户已另行批准经代理再一次仅创建续接，追加尝试记录正在实现；尚未执行这次新写入。原运行环境、配置、数据库快照和账本保留。
+DSH 验收运行时 `757cfbb` 已完成获批的后继续接，固定验证提交 `f33067c` 的[组合 CI](https://github.com/AMindFlow/CoCo-demo-dsh/actions/runs/46590206510)由 Controller 核验为 `PASS`，原操作及历次作业均已对账，批准和尝试历史保留。项目通过暂停、策略采用和恢复流程启用受限用户触发，Controller 在当前 CI 通过后[发表请求](https://github.com/AMindFlow/CoCo-demo-dsh/pull/1#issuecomment-7303009120)，自动采纳[同一完整提交的无发现摘要](https://github.com/AMindFlow/CoCo-demo-dsh/pull/1#issuecomment-7300229299)。Develop 的 CI 与 Review 均为 `PASS`。
+
+DSH Develop PR #1 已按用户的精确批准通过原生 Merge Queue 合入 `phase/delivery`。实际提交 `38853a00f062ff972eeb32b15fead0ea43c248e4` 的两个父提交对应获批基线与 Develop head，[合并组 CI](https://github.com/AMindFlow/CoCo-demo-dsh/actions/runs/46592606428)及 Integrate App 门禁通过，Controller 已对账为 `MERGED`。Test PR 的后继更新与独立验证仍在进行；Test 合并、main 晋升和发布另行确认。
 
 三仓单仓用户凭据已补齐；受限用户触发沿用已批准的兼容方案。独立保护读取 App 已核验，Integrate 的 Checks 与 Merge queues 写权限及逐仓缩小的令牌已核验。Codex Develop PR #1 已按批准通过原生队列合入 `phase/delivery`，实际提交为 `005e6fface542463dc669beaa0db3eb044d56337`。该提交的[合并组 CI](https://github.com/AMindFlow/CoCo-demo-codex/actions/runs/46582540894)和 Integrate App 门禁通过，Controller 已对账为 `MERGED`；独立只读核验确认 PR、父提交、tree、检查来源和 phase 指向一致，main 仍为原基线。稳定 Bot 身份映射及队列合同集成验证 19 项通过。Test PR、main 晋升和发布不在该批准范围。
 
