@@ -90,6 +90,8 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 
 升级后启动 daemon 时，会用原请求摘要和派发意图核对旧作业。只有能证明工作树、PR 打开或 Review 请求在派发前已被拒时，才将原作业记为 `FAILED`，保留原错误和事件。沿用原 `job_id` 查询，无法证明的作业继续等待对账。
 
+`promotion.prepare` 和 `promotion.reconcile` 只读取远端并提交本地记录。重启后，按原请求核对本地事务回执，已提交的结果恢复为 `SUCCEEDED`，能确认事务未提交的作业恢复为 `FAILED`。远端晋升写入仍按原操作对账。
+
 `workspace.prepare` 回执未知时，用新的 `request_id` 提交原工作树输入以对账。已核验并绑定的工作树回执会结清同一项目、运行、任务输入版本、分支和基准提交的旧作业。
 
 新阶段由 `decision.submit` 的 `stage_create` 决定记录批准原文、主体和相同阶段参数，使用 `decision_id` 作为 `stage.create` 的 `decision_ref`。上一 run 已发布或取消且执行和写入都已收束后，Controller 只读核对目标 `phase/<version>` 的准确完整 SHA 和适用保护，再另起 `DRAFT`。新阶段仍需确认需求基线，独立工作树的基准提交须包含已批准的 Git 基线。传统分支保护读回仅证明保护事实。

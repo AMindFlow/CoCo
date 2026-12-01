@@ -18,7 +18,7 @@ COMMANDS = frozenset({
     "promotion.reconcile", "release.request", "release.advance", "release.smoke.observe", "release.finalize", "release.status",
 })
 _DECISIONS = {"candidate.accept", "candidate.reject", "release.approve"}
-LOCAL_RELEASE_COMMIT_COMMANDS = _DECISIONS | {"release.request", "release.finalize"}
+LOCAL_RELEASE_COMMIT_COMMANDS = _DECISIONS | {"promotion.prepare", "promotion.reconcile", "release.request", "release.finalize"}
 _DECISION_FIELDS = {"expected_candidate_digest", "artifact_digests", "spec_revision", "raw_message", "actor_id"}
 _FIELDS = {
     "candidate.accept": _DECISION_FIELDS | {"hold"},
