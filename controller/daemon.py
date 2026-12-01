@@ -61,20 +61,20 @@ class Daemon:
         if token in bindings:
             caller = Caller(**bindings[token])
             if caller.role != "operator" and (caller.role != "leader" or caller.delegated):
-                require(stages.run_id(self.core.project(caller.project_id)) == stages.INITIAL_RUN_ID,
-                        "PERMISSION_REQUIRED", "Credential belongs to an old stage run")
+                stages.require_caller_run(self.core.project(caller.project_id), caller)
             return caller
         matches = [entry for entry in self.core.store.find("authority", "credential") if entry["token_digest"] == digest(token)]
         require(len(matches) == 1, "AUTH_REQUIRED", "Unknown connection credential")
         entry = matches[0]
         project = self.core.project(entry["project_id"])
         require(project["epoch"] == entry["epoch"], "AUTHORITY_LOST", "Credential belongs to an old authority")
+        caller = Caller(entry["identity"], entry["role"], entry["project_id"], entry["task_id"],
+                        entry.get("delegated", False), entry.get("run_id"))
+        stages.require_caller_run(project, caller)
         if entry.get("delegated") or entry["role"] != "leader":
-            require(entry.get("run_id", stages.INITIAL_RUN_ID) == stages.run_id(project),
-                    "PERMISSION_REQUIRED", "Credential belongs to an old stage run")
             require(self.core.task(entry["project_id"], entry["task_id"]).get("current_attempt_id") == entry["attempt_id"],
                     "PERMISSION_REQUIRED", "Credential belongs to an old attempt")
-        return Caller(entry["identity"], entry["role"], entry["project_id"], entry["task_id"], entry.get("delegated", False))
+        return caller
 
     async def handle(self, reader, writer):
         began = time.monotonic()
