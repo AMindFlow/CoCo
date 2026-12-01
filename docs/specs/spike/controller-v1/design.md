@@ -36,13 +36,15 @@ NFR 验证使用空载及 20 项目/100 任务，记录 submit/status/inbox p95�
 
 ## 策略修订与阶段切换
 
-用户已批准下列操作边界，对应 [Spec 的 AC-008、AC-009](spec.md#范围和验收)。以下验证场景由独立 Tester 细化为可执行 Oracle，待 Leader 复核后实施。需求与术语沿用 [v1.0 需求](../../../project/Multi_Agent_Delivery_Requirements.md) 和 [系统设计](../../../project/Multi_Agent_Delivery_Design.md)。
+用户已批准下列操作边界，对应 [Spec 的 AC-008、AC-009](spec.md#范围和验收)。独立 Tester 已制定验证合同，Leader 已复核。需求与术语沿用 [v1.0 需求](../../../project/Multi_Agent_Delivery_Requirements.md) 和 [系统设计](../../../project/Multi_Agent_Delivery_Design.md)。
 
 ### 同项目修订策略与 Profile
 
 **已批准边界。** 对同一 `project_id`，将实际批准原文、主体、预期当前 revision、精确的新策略或 Profile 内容及适用范围绑定到变更。只在该项目已暂停且活动执行及未决外部写入均已确认收束的边界应用。保留旧 Profile、有效规格、Task Brief、Oracle、Candidate 和证据的原绑定。已确认事实及无关任务结果仍可用。对受影响任务重算依赖、资源候选和准入条件。当前操作按有效输入和策略重新校验所引用的票据、Oracle、Candidate 和通过证据。缺少可核验的旧规则时按现有恢复合同重做。其他项目继续运行。兼容格式、内容 revision、规范化语义和策略 revision 分开记录。
 
 **AC-008 验证场景。** 结合 AC-001/002/003 的基础检查，用两个临时项目和可重建的 Git 规格输入。一个项目保留受影响任务、依赖任务、无关已完成任务，以及旧尝试和批准。分别改变规则作用域、Oracle 独立性与项目资源约束，观察每个变更实际阻断对应旧证据或候选。核对受影响项重评、无关结果仍可采纳、第二项目继续执行、旧检查点仍能定位旧输入。仅换等价资源包装格式时，核对 option 身份和可用结果保留。批准范围不符、旧 revision 或旧执行未收束时拒绝应用。事务前后重启并重放同一请求，核对当前指针与历史一致且只采用一次。
+
+公开命令与版本字段见[项目配置修订](../../../project/Local_Runtime.md#项目配置修订)。
 
 **回退。** 应用失败保留原有效 revision。已应用后重新采用旧内容须经过同一批准和校验流程，生成新修订并重新判断受影响项。
 
