@@ -253,7 +253,7 @@ else:
 
 
 @contextmanager
-def detached_attempt(daemon, folder, *, wall_seconds=None):
+def detached_attempt(daemon, folder, *, wall_seconds=None, allow_retry=False):
     folder.mkdir()
     worker = folder / "worker.py"
     worker.write_text(DETACHED_WORKER, encoding="utf-8")
@@ -262,7 +262,15 @@ def detached_attempt(daemon, folder, *, wall_seconds=None):
     token = "coco-stop-fixture-" + uuid.uuid4().hex
     invocation = {"mode": "cli", "argv": [sys.executable, str(worker), "parent", token, str(folder), output],
                   "cwd": str(daemon.workspace), "harness_family": "fixture"}
-    held = project.write("subagent.reserve", **project.reservation(project.chain(), invocation))
+    if allow_retry:
+        candidates = project.read("resources.candidates", role="test", config_groups=["g"])
+        chain_id = project.write("subagent.plan_chain", task_id="work", expected_revision=1, config_groups=["g"],
+                                 ordered_option_ids=[candidates["candidates"][0]["option_id"]],
+                                 selection_reason="Allow one explicit retry after a confirmed stop.",
+                                 max_total_attempts=2, max_attempts_per_candidate=2)["chain_id"]
+    else:
+        chain_id = project.chain()
+    held = project.write("subagent.reserve", **project.reservation(chain_id, invocation))
     attempt_id = held["attempt_id"]
     start = project.payload(**start_arguments(held))
     daemon.cli("subagent.start", **start)
@@ -285,7 +293,7 @@ def detached_attempt(daemon, folder, *, wall_seconds=None):
         assert not (folder / "term-observed").exists(), "Natural parent exit must not signal the detached writer"
         assert available_capacity(project) == 0
         yield SimpleNamespace(project=project, attempt_id=attempt_id, start=start, started=parent["started"],
-                              pid=leaf["pid"], identity=leaf_start, token=token, folder=folder)
+                              pid=leaf["pid"], identity=leaf_start, token=token, folder=folder, invocation=invocation)
     finally:
         (folder / "release-parent").touch()
         (folder / "release-leaf").touch()
@@ -470,6 +478,109 @@ def test_detached_writer_keeps_attempt_and_capacity_unconfirmed(local_delivery, 
         assert finished["state"] == "SUCCEEDED" and finished["terminal_confirmed"] is True, finished
         assert available_capacity(attempt.project) == 1
         assert not (attempt.folder / "term-observed").exists()
+
+
+@pytest.mark.parametrize(("ending", "state", "failure"), [
+    ("cancel", "CANCELLED", None),
+    ("timeout", "FAILED", "EXECUTION_TIMEOUT"),
+    ("already-empty", "LOST", None),
+])
+def test_missing_wrapper_exit_does_not_prevent_confirming_detached_stop(local_delivery, tmp_path, ending, state, failure):
+    daemon = local_delivery
+    wall_seconds = 8 if ending != "cancel" else None
+    with detached_attempt(daemon, tmp_path / "detached", wall_seconds=wall_seconds,
+                          allow_retry=ending == "already-empty") as attempt:
+        daemon.close()
+        spool = daemon.home / "spool" / attempt.attempt_id
+        launch_target = json.loads((spool / "macos-launch.json").read_text())["target"]
+
+        def launch_status():
+            return subprocess.run(["/bin/launchctl", "print", launch_target], capture_output=True, text=True, check=False)
+
+        # The wrapper has stopped, but its launchd job and the leaf's scope still exist.
+        exit_path = spool / "exit.json"
+        raw = json.loads(wait_for_file(exit_path))
+        assert raw.get("terminal_confirmed") is not True, raw
+        scope = json.loads((spool / "macos-scope.json").read_text(encoding="utf-8"))
+        deadline = time.monotonic() + 3
+        while True:
+            job = launch_status()
+            assert job.returncode == 0, job.stderr
+            if "state = not running" in job.stdout:
+                break
+            assert time.monotonic() < deadline, job.stdout
+            time.sleep(0.025)
+        # Withhold only this test's original receipt. In particular leave the worker's output present.
+        assert json.loads((spool / "result.json").read_text())["outcome"] == "OUTPUT_READY"
+        exit_path.rename(tmp_path / "withheld-wrapper-exit.json")
+        assert owned_process_matches(attempt.pid, attempt.token, attempt.identity)
+
+        if ending == "cancel":
+            prior_writes = (attempt.folder / "writes").stat().st_size
+            restart_packaged_daemon(daemon)
+            before = attempt.project.read("subagent.status", attempt_id=attempt.attempt_id)
+            assert before["state"] == "SUSPECT" and before.get("terminal_confirmed") is not True
+            assert available_capacity(attempt.project) == 0
+            assert (attempt.folder / "writes").stat().st_size > prior_writes
+            assert not (attempt.folder / "term-observed").exists()
+            cancel_detached(attempt)
+        else:
+            budget_deadline = attempt.started + wall_seconds
+            if ending == "already-empty":
+                (attempt.folder / "release-leaf").touch()
+                while owned_process_matches(attempt.pid, attempt.token, attempt.identity):
+                    assert time.monotonic() < budget_deadline, "The test leaf must exit before its deadline"
+                    time.sleep(0.025)
+                assert time.monotonic() < budget_deadline, "The test leaf must exit before its deadline"
+            time.sleep(max(0, budget_deadline + 0.2 - time.monotonic()))
+            if ending == "timeout":
+                assert owned_process_matches(attempt.pid, attempt.token, attempt.identity)
+            restart_packaged_daemon(daemon)
+
+        if ending != "already-empty":
+            wait_for_file(attempt.folder / "term-observed", timeout=10)
+            assert "writing after TERM" in (attempt.folder / "writes").read_text(encoding="utf-8")
+        observed = attempt.project.wait_for_attempt(attempt.attempt_id, {"CANCELLED", "FAILED", "SUCCEEDED", "LOST"})
+        assert observed["state"] == state and observed["terminal_confirmed"] is True, observed
+        if failure is not None:
+            assert observed["failure_class"] == failure, observed
+        else:
+            assert observed.get("failure_class") != "EXECUTION_TIMEOUT", observed
+        assert observed.get("exit_code") is None and observed.get("result_ref") is None, observed
+        assert not exit_path.exists(), "No raw Runner receipt was obtained"
+        proof_path = spool / "macos-exit-proof.json"
+        assert observed["exit_evidence"] == str(proof_path)
+        proof = json.loads(proof_path.read_text(encoding="utf-8"))
+        assert proof["attempt_id"] == attempt.attempt_id and proof["macos_scope"] == scope, proof
+        assert proof["terminal_confirmed"] is True and proof["terminal_proof"] == "darwin_coalition_empty", proof
+        assert 0 < proof["tasks_started"] == proof["tasks_exited"], proof
+        assert proof.get("exit_code") is None and proof.get("signal") is None, proof
+        assert not owned_process_matches(attempt.pid, attempt.token, attempt.identity)
+        assert (attempt.folder / "term-observed").exists() == (ending != "already-empty")
+        assert launch_status().returncode != 0, "The fixture's launchd job was not cleaned up"
+        assert available_capacity(attempt.project) == 1
+
+        daemon.close()
+        restart_packaged_daemon(daemon)
+        assert daemon.cli("subagent.start", **attempt.start)["result"]["attempt_id"] == attempt.attempt_id
+        recovered = attempt.project.read("subagent.status", attempt_id=attempt.attempt_id)
+        assert recovered["state"] == state and recovered["terminal_confirmed"] is True, recovered
+        assert json.loads(proof_path.read_text(encoding="utf-8")) == proof
+        assert available_capacity(attempt.project) == 1
+        if ending == "already-empty":
+            task_state = attempt.project.read("task.get", task_id="work")
+            assert task_state["state"] == "BLOCKED", task_state
+            reservation = attempt.project.reservation(recovered["chain_id"], attempt.invocation,
+                                                      revision=task_state["task_revision"])
+            attempt.project.reject("subagent.reserve", "STATE_CONFLICT", **reservation)
+            attempt.project.reject("subagent.next_fallback", "OPERATION_UNKNOWN", attempt_id=attempt.attempt_id,
+                                   expected_revision=recovered["revision"])
+            retried = attempt.project.write("task.retry", task_id="work", expected_revision=task_state["revision"],
+                                            reason="Re-run after the prior attempt stopped without a verified result.")
+            assert retried["state"] == "READY", retried
+            replacement = attempt.project.write("subagent.reserve", **reservation)
+            assert replacement["state"] == "RESERVED" and replacement["attempt_id"] != attempt.attempt_id, replacement
+        assert (attempt.folder / "worker-starts").read_text(encoding="utf-8").splitlines() == ["started"]
 
 
 def test_normal_host_process_exit_releases_capacity_only_after_pid_is_gone(local_delivery, tmp_path):
