@@ -91,14 +91,14 @@ def _local_git(root, *args, check=True, input_bytes=None, commit_time=None):
     return result
 
 
-def _push_git(root, url, token, pin):
+def _push_git(root, url, token, pin, *, proxy_url=None):
     ref = pin["ref"]
     expected = pin["previous_sha"] or ""
     environment = _git_environment()
     environment["GIT_ALLOW_PROTOCOL"] = "https"
     environment[_AUTH_ENV] = "Authorization: Basic " + b64encode(("x-access-token:" + token).encode()).decode("ascii")
     command = [*_git_command(root), "-c", "protocol.https.allow=always", "-c", "http.followRedirects=false",
-               "-c", "http.sslVerify=true", "-c", "http.proxy=", "-c", "credential.helper=",
+               "-c", "http.sslVerify=true", "-c", f"http.proxy={proxy_url or ''}", "-c", "credential.helper=",
                "-c", "http.emptyAuth=true", f"--config-env=http.{url}.extraHeader={_AUTH_ENV}",
                "push", "--porcelain", "--no-verify", "--no-tags", "--recurse-submodules=no",
                f"--force-with-lease={ref}:{expected}", "--", url, f"{pin['head_sha']}:{ref}"]
@@ -327,7 +327,7 @@ class GitBranchPush:
                 self.store.db.execute("UPDATE outbox SET status='DISPATCHED' WHERE id=?", (operation,))
             dispatched = True
             url = f"https://github.com/{adapter.owner}/{adapter.repo}.git"
-            outcome = self.push_git(scratch, url, token, pin)
+            outcome = self.push_git(scratch, url, token, pin, proxy_url=self.provider.git_https_proxy)
             if outcome == "REJECTED":
                 dispatched = False
                 raise DeliveryError("BRANCH_REMOTE_CONFLICT", "Git rejected the exact branch update")

@@ -2,6 +2,7 @@
 
 from datetime import datetime
 from hashlib import sha256
+from ipaddress import ip_address
 import json
 import os
 from pathlib import Path
@@ -69,6 +70,21 @@ def _unique_fields(pairs):
     return result
 
 
+def _git_https_proxy(value):
+    match = re.fullmatch(r"http://(\[[0-9a-fA-F:]+\]|[0-9.]+):([0-9]{1,5})", value) if isinstance(value, str) else None
+    if match:
+        host, port = match.groups()
+        try:
+            address = ip_address(host.strip("[]"))
+        except ValueError:
+            pass
+        else:
+            if address.is_loopback and 1 <= int(port) <= 65535:
+                host = f"[{address}]" if address.version == 6 else str(address)
+                return f"http://{host}:{int(port)}"
+    raise DeliveryError("GITHUB_APP_CONFIG_INVALID", "git_https_proxy must be an HTTP URL with a loopback IP and port")
+
+
 def _configuration(config_path):
     raw = _private_bytes(config_path, label="configuration")
     try:
@@ -76,12 +92,13 @@ def _configuration(config_path):
     except (UnicodeError, ValueError, RecursionError):
         raise DeliveryError("GITHUB_APP_CONFIG_INVALID", "GitHub App configuration must contain valid JSON") from None
     if (
-        not isinstance(config, dict) or set(config) != {"schema_version", "apps"}
-        or type(config["schema_version"]) is not int or config["schema_version"] != 1
-        or not isinstance(config["apps"], dict) or not config["apps"]
+        not isinstance(config, dict) or config.keys() - {"schema_version", "apps", "git_https_proxy"}
+        or type(config.get("schema_version")) is not int or config["schema_version"] != 1
+        or not isinstance(config.get("apps"), dict) or not config["apps"]
         or config["apps"].keys() - ROLE_PERMISSIONS.keys()
     ):
         raise DeliveryError("GITHUB_APP_CONFIG_INVALID", "Provide a version 1 GitHub App role configuration")
+    proxy = _git_https_proxy(config["git_https_proxy"]) if "git_https_proxy" in config else None
     apps = {}
     used_app_ids = set()
     for role, entry in config["apps"].items():
@@ -101,7 +118,7 @@ def _configuration(config_path):
             raise DeliveryError("GITHUB_ROLE_IDENTITY_SHARED", "Configure a distinct GitHub App per role")
         used_app_ids.add(entry["app_id"])
         apps[role] = {**entry, "private_key_path": config_path.parent / Path(entry["private_key_path"]).expanduser()}
-    return apps
+    return apps, proxy
 
 
 def _jwt(app, role, clock):
@@ -162,7 +179,7 @@ class InstallationTokenProvider:
     """Bind role identities to one repository; refresh each scoped token in memory."""
 
     def __init__(self, config_path, *, transport=None, clock=None):
-        self._apps = _configuration(Path(config_path).expanduser())
+        self._apps, self.git_https_proxy = _configuration(Path(config_path).expanduser())
         self._transport = transport or _http
         self._clock = clock or time
         self._lock = RLock()
