@@ -11,6 +11,8 @@
 
 并行写入使用独立 Worktree。资源模块、规格模块和核心分别拥有文件；独立 Tester 不改生产代码。所有模拟与真实外部验证分开记录。
 
-两仓已独立核验保护，均由 Develop/Test 角色 App 推送独立分支并创建 PR #1/#2。Leader 的 Checks 读权限和 Integrate 的 Workflows 写权限已生效，Integrate 的 Checks 写权限仍待生效。
+[Codex 演示仓](https://github.com/AMindFlow/CoCo-demo-codex/pulls)和 [DSH 演示仓](https://github.com/AMindFlow/CoCo-demo-dsh/pulls)已独立核验保护，均由 Develop/Test 角色 App 推送独立分支并创建 PR。Leader 的 Checks 读权限和 Integrate 的 Workflows 写权限已生效。Integrate 安装仍缺 Checks 写权限，待用户调整。
 
-两端验收运行时固定为 `54591d5`。Codex 的 VerificationSet 已推送，手动触发的组合 CI 已通过。冻结运行时仍因归档下载 HTTP 415 无法采纳证据，主线已在 `b44f9a7` 修正该下载路径。DSH 的 VerificationSet 推送结果仍为 `UNKNOWN`，待只读对账。两仓仍缺满足门禁的 PR 事件 CI 和已完成的 Review 证据。真实合并与发布待分别授权和验证。
+两端验收运行时固定为 `54591d5`。Codex 的 VerificationSet 已推送，手动触发的组合 CI 已通过。冻结运行时仍因归档下载 HTTP 415 无法采纳证据，开发分支的 `b44f9a7` 已修正下载路径。[CoCo PR #1](https://github.com/AMindFlow/CoCo/pull/1)
+
+DSH 的 VerificationSet 已做只读对账，尚未确认远端 ref，原推送结果仍为 `UNKNOWN`。两仓仍缺满足门禁的 PR 事件 CI 和已完成的 Review 证据。真实合并与发布待分别授权和验证。
