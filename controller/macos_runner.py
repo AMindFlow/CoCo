@@ -189,8 +189,9 @@ def _launchctl(*args, stderr=subprocess.DEVNULL):
         raise OSError("macOS launchd operation is unconfirmed") from error
 
 
-def prepare(folder, argv, write_json):
-    intent = {**_identity(folder), "launcher_coalition_id": _resource_coalition(os.getpid())}
+def prepare(folder, argv, write_json, *, controller_binding):
+    intent = {**_identity(folder), "controller_binding": controller_binding,
+              "launcher_coalition_id": _resource_coalition(os.getpid())}
     write_json(folder / INTENT, intent, sync_directory=True)
     os.mkfifo(folder / PIPE, 0o600)
     # LaunchOnlyOnce removes the coalition as soon as the last member exits.
@@ -261,22 +262,40 @@ def read_environment(folder):
     raise OSError("macOS Runner did not receive its launch environment")
 
 
-def confirm_exit(folder, exit_info, write_json, *, cancelled=False):
-    intent_path, scope_path = folder / INTENT, folder / SCOPE
-    if not intent_path.exists() or not scope_path.exists():
+def recovery_intent(folder, expected_binding):
+    intent = json.loads((folder / INTENT).read_text())
+    identity = _identity(folder)
+    if (not isinstance(intent, dict) or not isinstance(intent.get("boot_session"), str) or not intent["boot_session"]
+            or any(intent.get(key) != value for key, value in identity.items() if key != "boot_session")):
         return None
-    intent = json.loads(intent_path.read_text())
+    same_boot = intent["boot_session"] == identity["boot_session"]
+    if "controller_binding" in intent:
+        if (expected_binding is None
+                or json.dumps(intent["controller_binding"], sort_keys=True) != json.dumps(expected_binding, sort_keys=True)):
+            return None
+    elif not same_boot:
+        return None
+    scope_path = folder / SCOPE
+    if not scope_path.exists():
+        return same_boot, intent, None
     scope = json.loads(scope_path.read_text())
-    if not isinstance(intent, dict) or not isinstance(scope, dict):
+    if not isinstance(scope, dict):
         return None
     coalition = scope.get("resource_coalition_id")
     launcher_coalition = intent.get("launcher_coalition_id")
     wrapper_pid = scope.get("wrapper_pid")
-    if (any(intent.get(key) != value for key, value in _identity(folder).items())
-            or any(scope.get(key) != value for key, value in intent.items())
+    if (scope.keys() != intent.keys() | {"resource_coalition_id", "wrapper_pid"}
+            or json.dumps({key: scope[key] for key in intent}, sort_keys=True) != json.dumps(intent, sort_keys=True)
             or type(coalition) is not int or not 0 < coalition < 2**64
             or type(launcher_coalition) is not int or not 0 < launcher_coalition < 2**64 or coalition == launcher_coalition
             or type(wrapper_pid) is not int or not 0 < wrapper_pid < 2**31):
+        return None
+    return same_boot, intent, scope
+
+
+def confirm_exit(folder, exit_info, write_json, *, intent_context, cancelled=False):
+    same_boot, intent, scope = intent_context
+    if scope is None:
         return None
 
     evidence_path = folder / "exit.json"
@@ -288,7 +307,7 @@ def confirm_exit(folder, exit_info, write_json, *, cancelled=False):
         else:
             exit_info = {"attempt_id": folder.name, "macos_scope": scope, "terminal_confirmed": False}
     if (not isinstance(exit_info, dict) or exit_info.get("attempt_id") != folder.name
-            or exit_info.get("macos_scope") != scope):
+            or json.dumps(exit_info.get("macos_scope"), sort_keys=True) != json.dumps(scope, sort_keys=True)):
         return None
 
     if exit_info.get("terminal_proof") == PROOF:
@@ -296,9 +315,13 @@ def confirm_exit(folder, exit_info, write_json, *, cancelled=False):
         if (exit_info.get("terminal_confirmed") is not True or type(started) is not int or type(exited) is not int
                 or started <= 0 or started != exited):
             return None
+        if not same_boot:
+            # The old launchd domain is gone. Only the durable zero proof crosses boots.
+            return exit_info
     else:
-        if exit_info.get("terminal_confirmed") is not False:
+        if not same_boot or exit_info.get("terminal_confirmed") is not False:
             return None
+        coalition, wrapper_pid = scope["resource_coalition_id"], scope["wrapper_pid"]
         try:
             if _resource_coalition(wrapper_pid) == coalition:
                 return WRAPPER_ACTIVE
