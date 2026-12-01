@@ -74,8 +74,11 @@ class GitHubFixture:
         self.observe("modes", role=role, sha=sha, paths=sorted(paths))
         return {path: self.modes.get((sha, path), "100644") for path in paths}
 
+    def pull_request_actor(self, role):
+        return {"app_id": 42, "actor_login": role}
+
     def create_pull_request(self, role, *, task_id, agent_instance_id, attempt, head, base, title, body,
-                            draft, reconcile_only):
+                            draft, reconcile_only, binding):
         self.observe("pull", role=role, attempt=attempt, head=head, reconcile_only=reconcile_only)
         number = 1 if task_id == "dev" else 2
         result = {"remote_id": 100 + number, "number": number, "operation_marker": f"coco:pull:{number}",

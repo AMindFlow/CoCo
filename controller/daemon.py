@@ -214,12 +214,12 @@ class Daemon:
                 require(scope != "authority", "PERMISSION_REQUIRED", "Combined verification requires a project scope")
                 self.require_github_authority(scope)
                 result = self.jobs.submit(command, payload, caller, lambda: run_github(self.home, command, business, caller))
-            elif command in {"pr.open", "pr.refresh", "review.request", "review.request.reconcile",
+            elif command in {"pr.open", "pr.open.reconcile", "pr.refresh", "review.request", "review.request.reconcile",
                              "artifacts.fetch", "report.submit", "report.validate", "candidate.freeze"} | RELEASE_COMMANDS:
                 from .github_runtime import run_github
-                if command in {"review.request", "review.request.reconcile"}:
-                    from .github_flow import validate_review_request
-                    validate_review_request(command, business)
+                if command in {"pr.open.reconcile", "review.request", "review.request.reconcile"}:
+                    from .github_flow import validate_pr_action
+                    validate_pr_action(command, business)
                 if command == "release.smoke.observe":
                     from .release_flow import validate_release_payload
                     validate_release_payload(command, business)
