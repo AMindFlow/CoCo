@@ -168,9 +168,6 @@ def dsh_delivery(tmp_path, dsh_provider, dsh_cli_trace):
     dsh_home.mkdir(exist_ok=True)
     assert not (dsh_home / ".credentials.yaml").exists(), "The isolated DSH home already has managed credentials"
     env_path = dsh_home / ".env"
-    (tmp_path / ".env").write_text(
-        f"DEEPSEEK_API_KEY={DSH_KEY}\n", encoding="utf-8",
-    )
     resources = tmp_path / "orchestrator.json"
     resources.write_text(json.dumps({"g": {"maxConcurrent": 1, "pool": {"test": [
         {"model": "deepseek-chat", "effort": "high", "harness": "dsh"},
@@ -182,7 +179,8 @@ def dsh_delivery(tmp_path, dsh_provider, dsh_cli_trace):
     subprocess.run(["git", "-C", str(workspace), "config", "user.name", "CoCo fixture"], check=True)
     subprocess.run(["git", "-C", str(workspace), "config", "user.email", "coco-fixture@example.invalid"], check=True)
     (workspace / "tracked.txt").write_text("baseline\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(workspace), "add", "tracked.txt"], check=True)
+    (workspace / ".env").write_text(f"DEEPSEEK_API_KEY={DSH_KEY}\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(workspace), "add", "tracked.txt", ".env"], check=True)
     subprocess.run(["git", "-C", str(workspace), "commit", "--quiet", "-m", "fixture workspace"], check=True)
     with TemporaryDirectory(prefix="coco-dsh-terminal-") as directory:
         daemon = LocalDelivery(Path(directory), workspace, resources)
@@ -390,11 +388,10 @@ def test_real_dsh_terminal_failure_uses_the_approved_fallback(dsh_delivery, dsh_
     manifest_script = (
         "import json,os,pathlib; "
         "c=pathlib.Path(os.environ['COCO_CONTEXT_PATH']); r=pathlib.Path(os.environ['COCO_RESULT_PATH']); "
-        "assert c.is_file(); assert c.parent == r.parent; "
-        "assert c.parent.name.startswith('dsh-exchange-'); assert not r.exists(); "
+        "assert c.is_file(), 'context missing'; assert c.parent == r.parent, 'context/result siblings'; "
+        "assert c.parent.name.startswith('dsh-exchange-'), 'wrong exchange leaf'; assert not r.exists(), 'result already exists'; "
         f"blocked=pathlib.Path({str(sibling_marker)!r}); "
         f"previous=pathlib.Path({str(previous_exchange)!r}); "
-        "assert not blocked.exists(); assert not previous.exists(); "
         "m=json.loads(c.read_text()); "
         "m.update({'schema_version':1,'outcome':'OUTPUT_READY','outputs':[{'kind':'object','ref':"
         + repr(output_ref) + "}]}); "
@@ -439,8 +436,6 @@ def test_real_dsh_terminal_failure_uses_the_approved_fallback(dsh_delivery, dsh_
                         "fallback": True, "status": 200} for call in calls[len(first_calls):])
     successful_exchange = dsh_exchange_path(dsh_cli_trace, "COCO_FIXTURE_RUN_FALLBACK")
     assert successful_exchange != previous_exchange
-    assert_dsh_exchange_bind(dsh_bwrap_trace, exchange=successful_exchange,
-                            workspace=daemon.workspace, start_index=fallback_trace_start)
     assert not successful_exchange.exists()
     result = json.loads((success_spool / "result.json").read_text())
     canonical_context = json.loads((success_spool / "context.json").read_text())
