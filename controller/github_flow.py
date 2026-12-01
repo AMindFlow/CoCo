@@ -725,7 +725,8 @@ class GitHubFlow:
             body = self._bound_report_body(scope, project, report)
             binding = self._report_binding(scope, project, body)
             require(binding == report["binding"], "EVIDENCE_STALE", "Candidate report no longer matches its inputs")
-            tasks = [task for task in self.store.find(scope, "task") if task["kind"] != "release-operation"]
+            tasks = [task for task in self.store.find(scope, "task")
+                     if task["kind"] != "release-operation" and task["state"] != "SUPERSEDED"]
             require(bool(tasks), "CANDIDATE_PHASE_INCOMPLETE", "The phase has no committed tasks")
             prs = [self.store.get(scope, "github_pr", task["task_id"]) for task in tasks if _requires_pr(task)]
             require(all(self._task_current(scope, task) for task in tasks), "CANDIDATE_PHASE_INCOMPLETE",
