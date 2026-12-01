@@ -9,6 +9,7 @@ import uuid
 
 from .context import RULES_SNAPSHOT_KIND, capture_rules_ref, legacy_adopted_rules_ref
 from .errors import DeliveryError, require
+from .github_flow import _branch
 from .jobs import BRANCH_COMMANDS, PHASE_INTEGRATION_COMMANDS
 from .observability import correlation, identifier
 from .permissions import permission_view, require_supported_permission
@@ -417,6 +418,9 @@ class Controller:
             require(task.get("project_id", project["project_id"]) == project["project_id"],
                     "PERMISSION_REQUIRED", "Task belongs to another project")
             key = task["task_id"]
+            branch = task.get("target_branch", project["target_branch"])
+            require(isinstance(branch, str) and _branch(branch) == _branch(project["target_branch"]),
+                    "INPUT_INVALID", f"Task {key} target_branch must match the project target_branch")
             require(key not in by_id, "INPUT_INVALID", "Duplicate task ID")
             by_id[key] = task
             owned[key] = [(path, (workspace / path).resolve()) for path in task["owned_paths"]]

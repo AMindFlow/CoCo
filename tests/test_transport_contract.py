@@ -15,6 +15,8 @@ import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from test_controller_contract import task
+
 
 class LocalDelivery:
     def __init__(self, home, workspace, resources):
@@ -159,6 +161,50 @@ def test_cli_rejects_string_baseline_without_persisting_confirmation(local_deliv
     assert confirmed["accepted"] is True
     assert confirmed["result"]["state"] == "BASELINED"
     assert confirmed["result"]["baseline_revision"] == 1
+
+
+@pytest.mark.parametrize("submission", ["plan", "edit", "addition"])
+def test_cli_rejects_task_target_outside_the_project_phase(local_delivery, submission):
+    daemon = local_delivery
+    scope = {"scope_id": "alpha"}
+    register_project(daemon, "alpha")
+    baseline = daemon.cli("baseline.confirm", **scope, request_id="baseline", expected_revision=0,
+                          baseline={"requirements": ["REQ-1"]}, raw_message="Approve the baseline.",
+                          actor_id="fixture-user")["result"]
+    initial = {"expected_revision": 0, "baseline_ref": baseline["baseline_ref"]}
+    primary = task("primary") | {"role": "develop", "kind": "change"}
+    other = task("other", dependencies=["primary"])
+    wrong_branch = "phase/other"
+    if submission == "plan":
+        command = "plan.commit"
+        payload = {**initial, "tasks": [primary, other | {"target_branch": wrong_branch}]}
+    else:
+        daemon.cli("plan.commit", **scope, request_id="plan", **initial, tasks=[primary])
+        command = "change.propose"
+        payload = {"change_id": "retarget", "expected_plan_revision": 1, "expected_baseline_revision": 1,
+                   "raw_message": "Approve the task update.", "actor_id": "fixture-user"}
+        if submission == "edit":
+            payload["edits"] = [{"task_id": "primary", "expected_task_revision": 1,
+                                  "patch": {"target_branch": wrong_branch}}]
+        else:
+            payload["new_tasks"] = [other | {"target_branch": wrong_branch}]
+
+    before = daemon.cli("project.status", **scope)
+    rejected = daemon.cli_process(command, {**scope, "request_id": "submit", **payload})
+    assert rejected.returncode != 0
+    error = json.loads(rejected.stderr)["error"]
+    assert error["code"] == "INPUT_INVALID" and "target_branch" in error["message"]
+    assert daemon.cli("project.status", **scope) == before
+    if submission == "plan":
+        approved = daemon.cli(command, **scope, request_id="submit", **initial,
+                              tasks=[primary, other | {"target_branch": "refs/heads/main"}])["result"]
+        assert approved["plan_revision"] == 1
+        assert "target_branch" not in daemon.cli("task.get", **scope, task_id="primary")
+        assert daemon.cli("task.get", **scope, task_id="other")["target_branch"] == "refs/heads/main"
+    else:
+        missing = daemon.cli_process("change.get", {**scope, "change_id": payload["change_id"]})
+        assert json.loads(missing.stderr)["error"]["code"] == "NOT_FOUND"
+        assert missing.returncode != 0
 
 
 def test_mcp_tool_calls_require_a_credential_and_honor_its_project_scope(local_delivery):
