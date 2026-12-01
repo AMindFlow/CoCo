@@ -18,7 +18,7 @@ from .errors import DeliveryError, require
 from .github_flow import CANDIDATE_REVIEW_COMMANDS, validate_candidate_review_action
 from .observability import correlation, identifier, operation_log, public_error, request_secrets
 from .permissions import require_supported_permission
-from .planned_handoff import assert_authority
+from .planned_handoff import assert_authority, authority_home_binding
 from .pr_sync import READY, READY_RECONCILE, SYNC
 from .runner import (DSH_HEADLESS_PROTOCOL, DSH_RESOURCE_FAILURES, PROOF_LINUX_TREE_ENDED, PROOF_NOT_STARTED,
                      observes_dsh_headless, request_cancel, write_json)
@@ -394,6 +394,16 @@ class Daemon:
             await self.launch_attempt(attempt)
         return response
 
+    def _macos_launch_binding(self, project, attempt, *, register=False):
+        require(attempt["project_id"] == project["project_id"]
+                and stages.run_id(attempt) == stages.run_id(project) and attempt["epoch"] == project["epoch"],
+                "EVIDENCE_STALE", "macOS launch scope belongs to another project authority or run")
+        authority = authority_home_binding(self.core.store, register=register)
+        if authority is None:
+            return None
+        return {"version": 1, **authority, "project_id": project["project_id"],
+                "run_id": stages.run_id(project), "authority_epoch": project["epoch"]}
+
     async def launch_attempt(self, attempt):
         from .context import PLACEHOLDER
         scope = attempt["project_id"]
@@ -403,6 +413,8 @@ class Daemon:
         project = self.core.project(scope)
         assert_authority(project)
         stages.require_current_run(project, attempt.get("run_id", stages.INITIAL_RUN_ID))
+        if sys.platform == "darwin":
+            binding = self._macos_launch_binding(project, attempt, register=True)
         task = self.core.task(scope, attempt["task_id"])
         require(attempt.get("context_ref"), "CONTEXT_REQUIRED", "Attempt has no frozen context")
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -428,7 +440,7 @@ class Daemon:
         if sys.platform == "darwin":
             self.macos_launches.add(attempt["attempt_id"])
             try:
-                intent = macos_runner.prepare(folder, [*argv, "--launchd"], write_json)
+                intent = macos_runner.prepare(folder, [*argv, "--launchd"], write_json, controller_binding=binding)
                 await asyncio.to_thread(macos_runner.launch, folder, intent, env)
             except OSError:
                 latest = self.core.attempt(scope, attempt["attempt_id"])
@@ -499,8 +511,17 @@ class Daemon:
             return
         caller = Caller("controller-runner", "operator")
         stage = {"run_id": attempt["run_id"]} if "run_id" in attempt else {}
-        if (attempt["state"] == "STARTING" or (attempt["state"] == "SUSPECT" and not attempt.get("handle")
-                                                     and (folder / macos_runner.INTENT).exists())) and (folder / "child.json").exists():
+        launch_context = None
+        if sys.platform == "darwin" and (folder / macos_runner.INTENT).exists():
+            binding = self._macos_launch_binding(self.core.project(scope), attempt)
+            launch_context = macos_runner.recovery_intent(folder, binding)
+            if launch_context is None:
+                self.quarantine(scope, attempt, "macOS launch identity remains unconfirmed")
+                return
+        can_bind = launch_context is None or (launch_context[0] and launch_context[2] is not None)
+        awaiting_bind = attempt["state"] == "STARTING" or (
+            attempt["state"] == "SUSPECT" and not attempt.get("handle") and launch_context is not None)
+        if can_bind and awaiting_bind and (folder / "child.json").exists():
             attempt = self.core.execute("subagent.bind", {"scope_id": scope, **stage, "request_id": "bind-" + attempt["attempt_id"],
                 "attempt_id": attempt["attempt_id"], "expected_revision": attempt["revision"], "handle": {"spool": attempt["attempt_id"]}}, caller)["result"]
         exit_path = folder / "exit.json"
@@ -532,9 +553,9 @@ class Daemon:
             confirmed = (confirmed and exit_info.get("attempt_id") == attempt["attempt_id"]
                          and (no_process or proof in {PROOF_LINUX_TREE_ENDED, PROOF_NOT_STARTED}))
         elif sys.platform == "darwin":
-            if missing_receipt or (folder / macos_runner.INTENT).exists():
+            if launch_context is not None:
                 exit_info = await asyncio.to_thread(macos_runner.confirm_exit, folder, exit_info, write_json,
-                                                     cancelled=attempt.get("cancel_requested") is True)
+                                                     intent_context=launch_context, cancelled=attempt.get("cancel_requested") is True)
                 if exit_info is macos_runner.WRAPPER_ACTIVE:
                     return
                 attempt = self.core.attempt(scope, attempt["attempt_id"])

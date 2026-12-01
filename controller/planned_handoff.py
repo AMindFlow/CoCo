@@ -157,6 +157,16 @@ def authority_identity(store, *, register=True, signing_identity=False):
     return result
 
 
+def authority_home_binding(store, *, register=False):
+    """Return the verified local identity without reading signing credentials."""
+    if register:
+        authority_identity(store)
+    if _record(store, "authority", "local_identity", "current") is None:
+        return None
+    identity = _authority_record(store)
+    return {key: identity[key] for key in ("authority_id", "home_identity")}
+
+
 def _request(store, caller, request_id, fingerprint):
     require(isinstance(request_id, str) and bool(request_id), "INPUT_INVALID", "request_id is required")
     row = store.db.execute("SELECT digest,response FROM commands WHERE caller=? AND request_id=?",
