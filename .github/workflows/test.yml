@@ -51,6 +51,15 @@ jobs:
         if: runner.os == 'Linux'
         with:
           node-version: '24.9.0'
+      - name: Prepare Linux DSH sandbox
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          bwrap --ro-bind / / --dev /dev --unshare-pid --proc /proc --die-with-parent -- true
       # GitHub exposes artifact and job step times at one-second granularity.
       # Keep the recorded upload strictly earlier than the first project-controlled step.
       - name: Separate checkout upload from project execution
@@ -63,6 +72,7 @@ jobs:
       - name: Run tests
         env:
           COCO_DSH_CLI_ACCEPTANCE: ${{ runner.os == 'Linux' && '1' || '0' }}
+          COCO_DSH_BWRAP_ACCEPTANCE: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: python -m pytest -q
       - run: python -m pip wheel --no-deps --wheel-dir dist .
 
