@@ -51,15 +51,6 @@ jobs:
         if: runner.os == 'Linux'
         with:
           node-version: '24.9.0'
-      - name: Prepare Linux DSH sandbox
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap
-          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
-          bwrap --ro-bind / / --dev /dev --unshare-pid --proc /proc --die-with-parent -- true
       # GitHub exposes artifact and job step times at one-second granularity.
       # Keep the recorded upload strictly earlier than the first project-controlled step.
       - name: Separate checkout upload from project execution
@@ -67,7 +58,15 @@ jobs:
       - name: Install workflow dependencies
         run: |
           python -m pip install -r requirements.lock
-          if [ "${RUNNER_OS}" = Linux ]; then npm install --global --ignore-scripts @deepseek-ai/dsh@0.2.2-rc.5; fi
+          if [ "${RUNNER_OS}" = Linux ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends bubblewrap
+            if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+              sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            fi
+            bwrap --ro-bind / / --dev /dev --unshare-pid --proc /proc --die-with-parent -- true
+            npm install --global --ignore-scripts @deepseek-ai/dsh@0.2.2-rc.5
+          fi
       - run: python -m pip install --no-deps -e .
       - name: Run tests
         env:
