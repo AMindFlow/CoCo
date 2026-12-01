@@ -6,14 +6,15 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
-from threading import Event
+from threading import Event, Thread
 
 import pytest
 
-from controller import github_runtime
+from controller import github_runtime, git_push
 from controller.daemon import Daemon
 from controller.errors import DeliveryError
 from test_transport_contract import LocalDelivery
@@ -181,12 +182,14 @@ class LocalGitRepository:
         assert role == "integrate"
         return "fixture-installation-token"
 
-    def push(self, bare, url, token, pin):
+    def push(self, bare, url, token, pin, *, proxy_url=None):
         assert token == "fixture-installation-token"
         self.pushes.append(dict(pin))
         if self.entered:
             self.entered.set()
             assert self.release and self.release.wait(10)
+        if proxy_url is not None:
+            return git_push._push_git(bare, url, token, pin, proxy_url=proxy_url)
         ref = pin["ref"]
         git(bare, "push", f"--force-with-lease={ref}:", str(self.remote), f"{pin['head_sha']}:{ref}")
         if self.lost_reply:
@@ -195,15 +198,18 @@ class LocalGitRepository:
 
 
 @asynccontextmanager
-async def running(home, repo, monkeypatch):
+async def running(home, repo, monkeypatch, *, proxy_url=None):
     home = Path(home)
     daemon = Daemon(home)
     monkeypatch.setattr(github_runtime, "InstallationTokenProvider", lambda path: type("Provider", (), {
+        "git_https_proxy": proxy_url,
         "identities": staticmethod(lambda repository_id, *, permissions_by_role=None: {"integrate": {"token_ref": "fixture"}})
     })())
     monkeypatch.setattr(github_runtime.GitHubAdapter, "for_repository_id", lambda *a, **k: repo)
+    monkeypatch.setattr(github_runtime, "_push_git", repo.push)
     from controller.verification import VerificationFlow
-    monkeypatch.setattr(github_runtime, "VerificationFlow", lambda store, adapter: VerificationFlow(store, adapter, push_git=repo.push))
+    monkeypatch.setattr(github_runtime, "VerificationFlow", lambda store, adapter, *, push_git=None:
+                        VerificationFlow(store, adapter, push_git=push_git or repo.push))
     try:
         async with await asyncio.start_unix_server(daemon.handle, path=home / "delivery.sock"):
             yield LocalDelivery(home, Path(home).parent, None), daemon
@@ -400,3 +406,63 @@ def test_lost_receipt_restart_and_concurrent_replay_never_double_push(legacy_cas
             assert confirmed["result"]["result"]["tested_sha"] == seed["tested_sha"]
             assert len(repo.pushes) == 1
     asyncio.run(exercise())
+
+
+def test_proxy_refusal_keeps_retry_approval_consumed_and_does_not_retry_push(legacy_case, monkeypatch):
+    seed = legacy_case
+    repo = LocalGitRepository(seed)
+    requests = []
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(5)
+        proxy_url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+
+        def refuse_connect():
+            connection, _ = listener.accept()
+            with connection:
+                connection.settimeout(5)
+                data = bytearray()
+                while b"\r\n\r\n" not in data:
+                    chunk = connection.recv(4096)
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                requests.append(bytes(data))
+                connection.sendall(b"HTTP/1.1 502 Proxy refused CONNECT\r\nContent-Length: 0\r\n\r\n")
+
+        server = Thread(target=refuse_connect, daemon=True)
+        server.start()
+
+        async def exercise():
+            async with running(seed["home"], repo, monkeypatch, proxy_url=proxy_url) as (client, daemon):
+                await approve_retry(client, seed)
+                payload = {"scope_id": SCOPE, "run_id": "initial", "request_id": "retry-proxy-refused",
+                           "verification_id": seed["verification_id"], "expected_revision": seed["record_revision"],
+                           "decision_ref": "approve-verification-retry"}
+                receipt = await asyncio.to_thread(client.cli, "verification.retry", **payload)
+                unknown = await wait_job(client, receipt, {"UNKNOWN"})
+                assert unknown["error"]["code"] == "OPERATION_UNKNOWN"
+                persisted = daemon.core.store.get(SCOPE, "verification_set", seed["verification_id"])
+                assert persisted["retry"]["decision_ref"] == "approve-verification-retry"
+                assert len(repo.pushes) == 1
+                assert repo.branch_head("integrate", seed["ref"].removeprefix("refs/heads/")) is None
+
+                retry_again = await asyncio.to_thread(client.cli_process, "verification.retry",
+                    {**payload, "request_id": "retry-proxy-refused-again"})
+                assert retry_again.returncode == 0
+                rejected = await wait_job(client, json.loads(retry_again.stdout), {"FAILED", "UNKNOWN"})
+                assert rejected["status"] == "FAILED", rejected
+                assert rejected["error"]["code"] == "STATE_CONFLICT"
+                assert len(repo.pushes) == 1
+                assert (await asyncio.to_thread(client.cli, "job.status", scope_id=SCOPE,
+                    job_id=receipt["job_id"]))["status"] == "UNKNOWN"
+
+        asyncio.run(exercise())
+        server.join(timeout=5)
+
+    assert len(requests) == 1
+    assert requests[0].lower().startswith(b"connect github.com:443 http/")
+    assert b"authorization:" not in requests[0].lower()
+    assert b"fixture-installation-token" not in requests[0]

@@ -2,13 +2,16 @@ import base64
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import Thread
 from unittest import TestCase
 from unittest.mock import patch
 
 from adapters.github import GitHubAdapter
 from controller.core import Caller
+from controller.delivery import DeliveryError as RuntimeDeliveryError
 from controller.errors import DeliveryError
 from controller.git_push import GitBranchPush
 from controller.outputs import resolve_git_output
@@ -91,6 +94,7 @@ class BranchPushTest(TestCase):
         self.real_run = subprocess.run
         self.before_push = lambda: None
         self.ambiguous = False
+        self.fail_via_proxy = False
         interception = patch("controller.git_push.subprocess.run", side_effect=self.intercept)
         interception.start()
         self.addCleanup(interception.stop)
@@ -133,7 +137,9 @@ class BranchPushTest(TestCase):
         self.assertEqual(env["GIT_ALLOW_PROTOCOL"], "https")
         for forbidden in ("HOME", "GIT_TRACE", "GIT_TRACE_CURL", "GIT_CONFIG_COUNT", "HTTPS_PROXY", "GITHUB_TOKEN"):
             self.assertNotIn(forbidden, env)
-        for required in ("http.followRedirects=false", "http.proxy=", "credential.helper=", "--no-tags", "--no-verify"):
+        for required in ("protocol.https.allow=always", "http.followRedirects=false", "http.sslVerify=true",
+                         f"http.proxy={self.provider.git_https_proxy or ''}",
+                         "credential.helper=", "--no-tags", "--no-verify"):
             self.assertIn(required, argv)
         self.assertNotIn(str(self.worktree), argv)
         self.assertTrue(Path(argv[3]).is_relative_to(self.store.root.resolve()))
@@ -142,6 +148,8 @@ class BranchPushTest(TestCase):
         self.assertFalse(self.store.db.in_transaction)
         self.assertEqual(self.store.db.execute("SELECT status FROM outbox ORDER BY rowid DESC").fetchone()[0], "DISPATCHED")
         self.before_push()
+        if self.fail_via_proxy:
+            return self.real_run(argv, *args, **kwargs)
         lease = next(option for option in argv if option.startswith("--force-with-lease="))
         result = self.real_run(["git", "-C", argv[3], "push", "--porcelain", "--no-tags", lease, "--",
                                 str(self.remote_path), argv[-1]], *args,
@@ -183,6 +191,26 @@ class BranchPushTest(TestCase):
         self.assertEqual(blocked.exception.code, "BRANCH_REMOTE_CONFLICT")
         self.assertEqual(self.calls, [])
         self.assertEqual(self.store.find("p", "branch_push"), [])
+
+    def test_invalid_proxy_config_blocks_branch_push_before_app_identity_or_remote_git(self):
+        config_path = self.store.root / "github-apps.json"
+        config_path.write_text(json.dumps({
+            "schema_version": 1,
+            "git_https_proxy": "http://proxy.example:3128",
+            "apps": {"develop": {
+                "app_id": 8, "installation_id": 72, "private_key_path": "unused.pem",
+                "repository_ids": [42], "permissions": {"contents": "write"},
+            }},
+        }), encoding="utf-8")
+        config_path.chmod(0o600)
+        self.flow.provider = None
+
+        with patch("adapters.github_auth._http", side_effect=AssertionError("invalid config must precede token requests")):
+            with self.assertRaises(RuntimeDeliveryError) as rejected:
+                self.flow.execute(self.payload(), self.caller)
+
+        self.assertEqual(rejected.exception.code, "GITHUB_APP_CONFIG_INVALID")
+        self.assertEqual(self.calls, [])
 
     def test_confirmed_remote_fact_and_its_git_objects_are_portable(self):
         result = self.flow.execute(self.payload(), self.caller)["result"]
@@ -235,6 +263,44 @@ class BranchPushTest(TestCase):
         self.assertEqual(result["result"]["operation_id"], unknown.exception.details["operation_id"])
         self.assertEqual(self.flow.execute(original, worker)["result"]["operation_id"], result["result"]["operation_id"])
         self.assertEqual(len(self.calls), 1)
+
+    def test_refused_loopback_connect_stays_unknown_without_repeating_business_push(self):
+        requests = []
+        with socket.socket() as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            listener.settimeout(5)
+            self.provider.git_https_proxy = f"http://127.0.0.1:{listener.getsockname()[1]}"
+
+            def refuse_connect():
+                connection, _ = listener.accept()
+                with connection:
+                    connection.settimeout(5)
+                    data = bytearray()
+                    while b"\r\n\r\n" not in data:
+                        chunk = connection.recv(4096)
+                        if not chunk:
+                            break
+                        data.extend(chunk)
+                    requests.append(bytes(data))
+                    connection.sendall(b"HTTP/1.1 502 Proxy refused CONNECT\r\nContent-Length: 0\r\n\r\n")
+
+            server = Thread(target=refuse_connect, daemon=True)
+            server.start()
+            self.fail_via_proxy = True
+            with self.assertRaises(DeliveryError) as unknown:
+                self.flow.execute(self.payload(), self.caller)
+            server.join(timeout=5)
+
+        self.assertEqual(unknown.exception.code, "OPERATION_UNKNOWN")
+        self.assertEqual(self.store.db.execute("SELECT status FROM outbox").fetchone()[0], "UNKNOWN")
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(len(requests), 1)
+        self.assertTrue(requests[0].lower().startswith(b"connect github.com:443 http/"))
+        self.assertNotIn(b"authorization:", requests[0].lower())
+        self.assertNotIn(self.provider.token.encode(), requests[0])
+        self.assertIsNone(self.remote.branch_head("develop", self.short))
 
     def test_wrong_caller_changed_head_unowned_commit_and_fence_stop_before_git(self):
         with self.assertRaises(DeliveryError) as wrong_role:
