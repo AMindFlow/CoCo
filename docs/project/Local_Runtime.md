@@ -168,6 +168,8 @@ Worker 可用 `job.status` 查询自己为当前任务提交的 `pr.open` 作业
 
 在 `policy.github.review_evidence` 中固定 `format="codex-review-state:v1"`、Codex 服务的数字 `user_id` 和 `app_id`，并用 `review_actor` 固定服务登录名。`pr.refresh` 分别核验当前 CI 通过、已确认的 CI 后请求，以及同仓库、PR、完整 head 的可信完成摘要。首版只采纳可验证的无发现格式。未知格式、矛盾结果或不能完整解析的发现保留为 `BLOCKED`。每个 head 保留比较基准，以及每份可核验摘要首次观察时的本地 `review_policy_revision` 和证据引用。比较范围或审阅规则改变后，旧摘要缺少适用证据时保持阻塞。可按当前规则判断独立的新摘要。同一评论 ID 和机器状态仅更新时间变化，不能证明新一轮审阅。结果范围为 Codex 服务审阅的 PR diff。最终 C 和合并组 G 各自使用对应门禁。
 
+显式配置 `policy.github.review_prompt_sha256` 可启用固定提示词探针。该值须等于[随包提示词](../../adapters/codex-review-v1.prompt.md)的 SHA256，增、改、删均使用新的 `review_policy_revision`。现有 Review 命令的输入字段维持不变。必需 CI 通过后，原授权单仓用户发送包含固定提示词和原操作标记的评论。请求回执记录 `prompt_sha256`、`schema_sha256` 与 `body_sha256`。未知写入沿用原请求标识和原始正文只读核验。`pr.refresh` 的 `evidence_ref` 保留服务原文供复核。结构化同轮来源尚待真实探针时，任务与非空变更 Candidate 保持 `REVIEW_UNCONFIRMED`。
+
 GitHub REST 固定使用 `2022-11-28` 版本，PR 门禁通过该版本的 `merge_commit_sha` 核对测试合并和实际合并提交。GitHub 公布的支持期限为 2028 年 3 月 10 日。升级前需迁移这两类提交的远端证据读取。[GitHub API 版本](https://docs.github.com/en/rest/about-the-rest-api/api-versions)
 
 接入新仓库时，在 GitHub 的 Actions 页面确认已启用，并用真实 `pull_request` 工作流运行验证事件触发。REST `actions/permissions` 描述配置许可，`workflow_dispatch` 只验证手动执行。

@@ -1,6 +1,7 @@
 """Read the observed Codex Code Review completion format."""
 
 from importlib.resources import files
+from hashlib import sha256
 import json
 import re
 
@@ -16,9 +17,12 @@ _SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _CODE_REVIEW = {"commit_sha", "has_any_findings", "has_unresolved_findings", "status"}
 _REPORT_MARKS = ("COCO_REVIEW_V1_BEGIN", "COCO_REVIEW_V1_END")
 _REPORT_MARKERS = re.compile(rf"^({'|'.join(_REPORT_MARKS)})\r?$", re.MULTILINE)
-_REPORT_SCHEMA = Draft202012Validator(json.loads(
-    files(__package__).joinpath("codex-review-v1.schema.json").read_text(encoding="utf-8")
-))
+_SCHEMA_BYTES = files(__package__).joinpath("codex-review-v1.schema.json").read_bytes()
+_PROMPT_BYTES = files(__package__).joinpath("codex-review-v1.prompt.md").read_bytes()
+REPORT_PROMPT_SHA256 = sha256(_PROMPT_BYTES).hexdigest()
+REPORT_SCHEMA_SHA256 = sha256(_SCHEMA_BYTES).hexdigest()
+REPORT_PROMPT = _PROMPT_BYTES.decode("utf-8")
+_REPORT_SCHEMA = Draft202012Validator(json.loads(_SCHEMA_BYTES))
 
 
 def valid_review_trust(trust):

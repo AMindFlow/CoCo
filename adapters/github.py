@@ -93,6 +93,27 @@ def _with_marker(body, marker):
     return f"{body.strip()}\n\n{_comment(marker)}"
 
 
+def _structured_review_comment(marker, prompt_sha256):
+    from .codex_review import REPORT_PROMPT, REPORT_PROMPT_SHA256, REPORT_SCHEMA_SHA256
+
+    if prompt_sha256 != REPORT_PROMPT_SHA256:
+        raise DeliveryError("GITHUB_REVIEW_TRIGGER_UNAVAILABLE", "The Review prompt digest does not match the bundled prompt")
+    body = _with_marker("@codex review\n\n" + REPORT_PROMPT, marker)
+    return {"body": body, "body_sha256": sha256(body.encode("utf-8")).hexdigest(),
+            "prompt_sha256": REPORT_PROMPT_SHA256, "schema_sha256": REPORT_SCHEMA_SHA256}
+
+
+def _review_request_body(marker, trigger):
+    if trigger is None or "comment" not in trigger:
+        return _with_marker("@codex review", marker)
+    comment = trigger["comment"]
+    body = comment["body"]
+    if (marker != trigger["marker"] or not body.endswith(_comment(marker))
+            or sha256(body.encode("utf-8")).hexdigest() != comment["body_sha256"]):
+        raise DeliveryError("GITHUB_REVIEW_TRIGGER_UNAVAILABLE", "The original Review comment binding is inconsistent")
+    return body
+
+
 def _result(remote, marker):
     return {
         "remote_id": remote["id"], "operation_marker": marker,
@@ -534,7 +555,7 @@ class GitHubAdapter:
             return (item.get("body") or "").endswith(_comment(marker)) and self._is_actor(role, item)
         user = item.get("user") or {}
         actor = trigger["actor"]
-        return (item.get("body") == _with_marker("@codex review", marker)
+        return (item.get("body") == _review_request_body(marker, trigger)
                 and item.get("issue_url") == self._api + self._path + f"/issues/{number}"
                 and item.get("performed_via_github_app") is None
                 and isinstance(user, dict) and user.get("type") == "User" and type(user.get("id")) is int
@@ -557,6 +578,8 @@ class GitHubAdapter:
         result = _result(comment, marker)
         if trigger is not None:
             result["trigger_actor"] = {"kind": "github_user", "id": comment["user"]["id"], "login": comment["user"]["login"]}
+            if snapshot := trigger.get("comment"):
+                result.update({key: snapshot[key] for key in ("body_sha256", "prompt_sha256", "schema_sha256")})
         return result
 
     def ensure_review_request(self, role, pr_number, *, head_sha, policy_revision, attempt,
@@ -573,8 +596,10 @@ class GitHubAdapter:
                                      or trigger["marker"] != marker):
             raise DeliveryError("GITHUB_REVIEW_TRIGGER_UNAVAILABLE", "The persisted Review trigger does not match its repository")
         previous = self.reconcile_review_request(role, number, marker, trigger=trigger)
-        if previous and not reconcile_only and checkout_proof and checkout_proof["binding"].get("phase_ref"):
-            raise DeliveryError("GITHUB_OPERATION_CONFLICT", "Candidate Review comment predates this dispatch")
+        if previous and not reconcile_only and (
+            trigger and "comment" in trigger or checkout_proof and checkout_proof["binding"].get("phase_ref")
+        ):
+            raise DeliveryError("GITHUB_OPERATION_CONFLICT", "Review comment predates this dispatch")
         if previous or reconcile_only:
             return previous
         pull = self._pr(role, number)
@@ -610,7 +635,7 @@ class GitHubAdapter:
                                        or (current["head"]["ref"] != phase_ref if phase_ref
                                            else current.get("merge_commit_sha") != binding["workflow_commits"][-1]))):
             raise DeliveryError("GITHUB_PR_HEAD_CHANGED", "PR SHA relationship changed before the review request")
-        body = _with_marker("@codex review", marker)
+        body = _review_request_body(marker, trigger)
         if trigger is not None:
             if user_post is None:
                 raise DeliveryError("GITHUB_REVIEW_TRIGGER_UNAVAILABLE", "No verified Review trigger credential")

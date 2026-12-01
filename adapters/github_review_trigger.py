@@ -68,8 +68,10 @@ class ReviewUserTrigger:
             raise DeliveryError("GITHUB_REVIEW_TRIGGER_AUTH_REJECTED", "GitHub did not authenticate the approved Review trigger user")
 
         def post(pr_number, marker):
+            if "comment" in binding and pr_number != binding["pr_number"]:
+                raise DeliveryError("GITHUB_REVIEW_TRIGGER_UNAVAILABLE", "The original Review request targets another pull request")
             url = f"https://api.github.com/repos/{binding['repository']}/issues/{int(pr_number)}/comments"
-            body = github._with_marker("@codex review", marker)
+            body = github._review_request_body(marker, binding)
             try:
                 posted, _, response = self._http("POST", url, headers | {"Content-Type": "application/json"},
                                                 json.dumps({"body": body}).encode())
