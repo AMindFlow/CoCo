@@ -104,7 +104,7 @@ NFR 验证使用空载及 20 项目/100 任务，记录 submit/status/inbox p95�
 草案仅适用于 `coco-add-dsh-github-phase` 的当前 `initial` run 和仓库 `1478573377`。现行门禁继续生效。[C.4.1](../../../project/Multi_Agent_Delivery_Design.md#c41-outbox-和对账)允许重试已证明未发生或具有服务端幂等语义的操作。404 只说明当前读不到 ref，无法证明原推送从未创建过它。创建时使用空期望的 Git lease 可以防止覆盖现有 ref。若原 ref 曾创建后被删除，再次创建可能触发同一提交的 CI。此提案须由用户明确接受这项风险。
 
 - 固定验证集 `218f8b8a484224631032141faeea6c7ae9c0b70d3eadb851faafa21584c9e911`，沿用原操作 `coco:verification-ref:33fe81a0a9fa45808fd25ddf79be1db2281a8fd76f3e39194fba512e16cc77e1`、原 ref `refs/heads/verification/218f8b8a484224631032141faeea6c7ae9c0b70d3eadb851faafa21584c9e911` 和提交 `f33067c96c6ea0f45ea7b1166c4cc02664310a5a`。
-- 先用现有 `verification.reconcile` 对账。精确匹配则结清，出现其他 SHA 则保持冲突。只有确认该仓库的精确 ref 返回 404，且有绑定原操作的可信证据证明原 Git 推送进程已结束，才有资格申请续接。作业显示 `UNKNOWN` 或原进程当前不可见均不足以证明终止。
+- 先用现有 `verification.reconcile` 对账。精确匹配则结清，出现其他 SHA 则保持冲突。只有确认该仓库的精确 ref 返回 404，且既有证据能确认原本地推送调用已结束，才有资格申请续接。本例以原作业 `4035787f-aac8-4eda-bb41-a3b68999fe0f` 的 `job.completed`（事件 115）、其特定错误 `Reconcile the prepared verification ref before continuing` 和原运行版本 `54591d5` 核对。该错误只在同步 Git 调用结束后记录。超时由该版本使用的 Python 在终止并回收直接子进程后返回。现场进程观察可作为佐证。原有账本已能提供这项证据，服务端是否曾写入仍需对账。
 - 拟在 `decision.submit` 以 `kind=verification_retry` 保存一次性人工决定，记录实际批准原文、批准者和操作员身份，绑定当前项目、run、authority epoch、仓库、验证集记录版本、原操作、ref、完整提交、原组合基线摘要及进程终止证据。批准原文须明确允许一次创建和可能重复触发同一提交的 CI。拟议 `verification.retry` 由项目 operator 提交 `scope_id`、当前 `run_id`、新 `request_id`、`verification_id`、`expected_revision` 和 `decision_ref`。从原记录读取目标，禁止请求覆盖 ref 或提交。
 - 续接时复核 authority、原外层请求与内部意图、有效规则、phase 基准及两条源 PR 的完整提交。用原组合算法重建并比对完整 `V`、tree 和构造阶段。通过后在同验证集锁内以短事务消费决定并为原操作登记一次尝试，再由 Integrate App 在事务外对该 ref 执行一次空期望 lease。原批准与同请求重放均不再派发。若回执丢失，后续只读对账，精确命中才结清原内外作业。ref 仍缺失、指向其他 SHA 或证据不足时保留原 `UNKNOWN`。历史保留，其他 ref 和交付门禁仍沿用现行合同。
 
