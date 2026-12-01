@@ -43,8 +43,9 @@ def test_native_queue_receipts_are_read_only_and_close_the_linked_job(monkeypatc
 
     async def exercise():
         daemon = Daemon(home)
+        server = None
         try:
-            async with asyncio.timeout(15), await asyncio.start_unix_server(daemon.handle, path=home / "delivery.sock"):
+            async with asyncio.timeout(15), await asyncio.start_unix_server(daemon.handle, path=home / "delivery.sock") as server:
                 async def submit(command, label, *, scope="p", **kwargs):
                     return await read(home, command, scope=scope, request_id=label, **kwargs)
 
@@ -57,16 +58,26 @@ def test_native_queue_receipts_are_read_only_and_close_the_linked_job(monkeypatc
                 assert operation["head_gate"]["head_sha"] == fixture.fixture.head
                 assert operation["head_gate"]["name"] == "CoCo phase gate [refs/heads/phase/current]"
 
-                write = {"operation_id": operation_id, "expected_revision": operation["revision"]}
+                # This is a persisted operation written by the old REST async runtime.
+                # Upgrade recovery must keep polling its UUID instead of dispatching GraphQL.
                 remote.async_result = "pending"
-                accepted = await submit("merge_queue.advance", "enqueue", **write)
-                pending = await wait(home, accepted)
-                assert pending["status"] == "SUCCEEDED"
-                observed = pending["result"]["result"]
-                assert observed["pending_step"] == "enqueue"
-                assert observed["enqueue_request"] == {"status": "pending", "request_uuid": queue_fixtures.REQUEST_UUID}
-                assert await submit("merge_queue.advance", "enqueue", **write) == accepted
-                assert remote.writes == [("check", fixture.fixture.head), ("enqueue", fixture.fixture.head)]
+                remote.delayed_entry = remote.make_entry(1, fixture.fixture.head)
+                stored = fixture.store.get("p", "merge_queue", operation_id)
+                legacy_pending = fixture.store.put("p", "merge_queue", operation_id, {
+                    **stored, "pending": {"step": "enqueue", "marker": "legacy-enqueue", "proof": None},
+                    "enqueue_request": {"status": "pending", "request_uuid": queue_fixtures.REQUEST_UUID},
+                }, stored["revision"])
+                assert "transport" not in legacy_pending["pending"]
+                assert legacy_pending["enqueue_request"] == {"status": "pending", "request_uuid": queue_fixtures.REQUEST_UUID}
+                assert remote.writes == [("check", fixture.fixture.head)]
+
+                server.close()
+                await server.wait_closed()
+                await asyncio.gather(*daemon.jobs.running)
+                daemon.core.close()
+                daemon.lock.close()
+                daemon = Daemon(home)
+                server = await asyncio.start_unix_server(daemon.handle, path=home / "delivery.sock")
 
                 contender = await submit("merge_queue.start", "other-project", scope="other", task_id="dev",
                                          expected_revision=1)
@@ -75,6 +86,10 @@ def test_native_queue_receipts_are_read_only_and_close_the_linked_job(monkeypatc
                 see_pending = await submit("merge_queue.reconcile", "observe-pending", operation_id=operation_id)
                 observed = await wait(home, see_pending)
                 assert observed["status"] == "FAILED" and observed["error"]["code"] == "OPERATION_UNKNOWN"
+                pending_after_poll = fixture.store.get("p", "merge_queue", operation_id)
+                assert pending_after_poll["enqueue_request"] == legacy_pending["enqueue_request"]
+                assert pending_after_poll["pending"]["marker"] == "legacy-enqueue"
+                assert "transport" not in pending_after_poll["pending"]
 
                 remote.async_result = "enqueued"
                 entry = await submit("merge_queue.reconcile", "observe-entry", operation_id=operation_id)
@@ -82,6 +97,9 @@ def test_native_queue_receipts_are_read_only_and_close_the_linked_job(monkeypatc
                 assert queued["status"] == "SUCCEEDED"
                 assert queued["result"]["result"]["state"] == "QUEUED"
                 assert receipts_read == [(1, queue_fixtures.REQUEST_UUID, fixture.fixture.head)] * 2
+                recovered_intent = fixture.store.get("p", "merge_queue", operation_id)
+                assert recovered_intent["pending"] is None
+                assert recovered_intent["enqueue_request"] == {"status": "enqueued", "request_uuid": queue_fixtures.REQUEST_UUID}
                 assert (await read(home, "task.get", task_id="dev"))["state"] == "OUTPUT_READY"
 
                 next_revision = queued["result"]["result"]["revision"]
@@ -115,13 +133,16 @@ def test_native_queue_receipts_are_read_only_and_close_the_linked_job(monkeypatc
                 assert done["result"]["result"]["merge_commit"] == fixture.fixture.merge
                 assert (await read(home, "task.get", task_id="dev"))["state"] == "DONE"
                 assert remote.writes == [
-                    ("check", fixture.fixture.head), ("enqueue", fixture.fixture.head), ("check", fixture.fixture.tested),
+                    ("check", fixture.fixture.head), ("check", fixture.fixture.tested),
                 ]
                 final = {row["id"]: row["status"] for row in fixture.store.db.execute(
                     "SELECT id,status FROM outbox WHERE scope='p'"
                 )}
                 assert final[operation_id] == final[group["job_id"]] == final[merged["job_id"]] == "CONFIRMED"
         finally:
+            if server is not None:
+                server.close()
+                await server.wait_closed()
             await asyncio.gather(*daemon.jobs.running)
             daemon.core.close()
             daemon.lock.close()

@@ -153,6 +153,16 @@ class MergeQueueTests(TestCase):
         self.assertEqual(self.start(), operation)
         operation = self.advance(operation, "enqueue")
         self.assertEqual(operation["state"], "QUEUED")
+        entry = self.remote.entries[1]
+        self.assertEqual(entry["enqueuer"]["login"], APP)
+        self.assertEqual(entry["pullRequest"], {"id": "pr1", "number": 1,
+                                                 "headRefOid": self.fixture.head, "baseRefName": "phase/current"})
+        self.assertEqual(entry["headCommit"]["oid"], self.fixture.tested)
+        self.assertNotEqual(entry["headCommit"]["oid"], self.fixture.head)
+        self.assertIs(entry["jump"], False)
+        self.assertEqual(entry["mergeQueue"], {"id": "queue/phase/current",
+                                                "repository": {"fullDatabaseId": "34"}})
+        self.assertEqual(operation["entry_id"], entry["id"])
         self.assertEqual(self.remote.branches["phase/current"], self.fixture.base)
         self.assertEqual(self.store.get("p", "task", "dev")["state"], "OUTPUT_READY")
         operation = self.advance(operation, "check-group", workflow_run_id=101, run_attempt=1, artifact_id=77)
@@ -170,9 +180,34 @@ class MergeQueueTests(TestCase):
         self.remote.lost_step = "enqueue"
         unknown = self.denied("OPERATION_UNKNOWN", self.advance, operation, "lost-enqueue")
         self.assertEqual(unknown.details["cause_code"], "GITHUB_WRITE_UNKNOWN")
+        self.flow = MergeQueueFlow(self.store, self.remote)
         result = self.reconcile(operation)
         self.assertEqual(result["state"], "QUEUED")
         self.assertEqual(result["entry_id"], "entry1")
+        self.assertEqual(self.remote.writes, [("check", self.fixture.head), ("enqueue", self.fixture.head)])
+
+    def test_wrong_graphql_entry_actor_or_head_never_confirms_the_enqueue(self):
+        operation = self.start()
+        make_entry = self.remote.make_entry
+        self.remote.make_entry = lambda number, head: {
+            **make_entry(number, head), "enqueuer": {"login": "untrusted[bot]"},
+        }
+        unknown = self.denied("OPERATION_UNKNOWN", self.advance, operation, "wrong-actor")
+        self.assertEqual(unknown.details["cause_code"], "GITHUB_QUEUE_ENTRY_UNCONFIRMED")
+        saved = self.store.get("p", "merge_queue", operation["operation_id"])
+        self.assertEqual(saved["state"], "HEAD_VERIFIED")
+        self.assertIsNone(saved.get("entry_id"))
+        self.assertEqual(saved["pending"]["transport"], "graphql")
+
+        entry = self.remote.entries[1]
+        entry["enqueuer"]["login"] = APP
+        entry["pullRequest"]["headRefOid"] = "f" * 40
+        self.remote.make_entry = make_entry
+        unknown = self.denied("OPERATION_UNKNOWN", self.reconcile, saved)
+        self.assertEqual(unknown.details["cause_code"], "GITHUB_QUEUE_ENTRY_UNCONFIRMED")
+        saved = self.store.get("p", "merge_queue", operation["operation_id"])
+        self.assertIsNone(saved.get("entry_id"))
+        self.assertEqual(self.store.get("p", "task", "dev")["state"], "OUTPUT_READY")
         self.assertEqual(self.remote.writes, [("check", self.fixture.head), ("enqueue", self.fixture.head)])
 
     def legacy_enqueue_pending(self):
@@ -299,18 +334,22 @@ class MergeQueueTests(TestCase):
         head = "a" * 40
         calls = []
         mutation_id = "stable-intent"
+        entry = {"id": "entry", "position": 1, "state": "QUEUED", "enqueuedAt": "2026-12-01T00:00:00Z",
+                 "enqueuer": {"login": APP}, "baseCommit": {"oid": "b" * 40}, "headCommit": {"oid": "c" * 40},
+                 "pullRequest": {"id": "PR_node", "number": 5, "headRefOid": head, "baseRefName": "main"},
+                 "jump": False, "mergeQueue": {"id": "queue-main", "repository": {"fullDatabaseId": "9876543210"}}}
 
         def transport(method, url, headers, body):
             calls.append((method, url, json.loads(body) if body else None))
             if method == "POST":
                 return 200, {}, json.dumps({"data": {"enqueuePullRequest": {
-                    "clientMutationId": mutation_id, "mergeQueueEntry": {"id": "entry"}}}}).encode()
+                    "clientMutationId": mutation_id, "mergeQueueEntry": entry}}}).encode()
             return 200, {}, b'{"status":"enqueued"}'
 
         adapter = GitHubAdapter("owner", "repo", transport=transport,
                                identities={"integrate": {"app_id": 42, "installation_id": 122, "token_ref": "testing"}},
                                token_provider=lambda ref: "synthetic-token")
-        self.assertEqual(adapter.enqueue_native_pull("PR_node", head, "stable-intent"), {"id": "entry"})
+        self.assertEqual(adapter.enqueue_native_pull("PR_node", head, "stable-intent"), entry)
         self.assertEqual(adapter.native_enqueue_status(5, REQUEST_UUID, head),
                          {"status": "enqueued", "request_uuid": REQUEST_UUID})
         self.assertEqual(calls[0][:2], ("POST", "https://api.github.com/graphql"))
@@ -322,3 +361,14 @@ class MergeQueueTests(TestCase):
         with self.assertRaises(delivery.DeliveryError) as wrong:
             adapter.enqueue_native_pull("PR_node", head, "stable-intent")
         self.assertEqual(wrong.exception.code, "GITHUB_WRITE_UNKNOWN")
+
+    def test_graphql_errors_cannot_confirm_an_enqueue(self):
+        def transport(method, url, headers, body):
+            return 200, {}, b'{"errors":[{"message":"not authorized"}],"data":{"enqueuePullRequest":{"clientMutationId":"intent","mergeQueueEntry":{"id":"entry"}}}}'
+
+        adapter = GitHubAdapter("owner", "repo", transport=transport,
+                               identities={"integrate": {"app_id": 42, "installation_id": 122, "token_ref": "testing"}},
+                               token_provider=lambda ref: "synthetic-token")
+        with self.assertRaises(delivery.DeliveryError) as rejected:
+            adapter.enqueue_native_pull("PR_node", "a" * 40, "intent")
+        self.assertEqual(rejected.exception.code, "GITHUB_WRITE_UNKNOWN")
