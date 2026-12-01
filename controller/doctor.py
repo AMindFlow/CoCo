@@ -11,11 +11,12 @@ from adapters.github_auth import InstallationTokenProvider
 from .delivery import DeliveryError as GitHubError
 from .permissions import permission_view
 from .resources import READER_VERSIONS, ResourceManager
-from .storage import SCHEMA_VERSION, Store
+from .storage import Store
 
 
-def runtime_info():
-    return {"python": platform.python_version(), "sqlite": sqlite3.sqlite_version, "database_schema": SCHEMA_VERSION,
+def runtime_info(store):
+    schema = store.db.execute("PRAGMA user_version").fetchone()[0]
+    return {"python": platform.python_version(), "sqlite": sqlite3.sqlite_version, "database_schema": schema,
             "platform": platform.system(), "permission_mode": "identity", "resource_readers": list(READER_VERSIONS)}
 
 
@@ -195,7 +196,7 @@ def run_doctor(home, scope, resource_source, last_valid, *, verify_github):
             if last_valid["snapshot"] is not None:
                 resources.restore(last_valid["snapshot"], last_valid["last_successful_load_at"])
             Controller.restore_resource_observations(store, resources)
-    runtime = runtime_info()
+        runtime = runtime_info(store)
     checks = list(_resource_checks(resources, observed))
     if project is not None:
         permission = permission_view(project)

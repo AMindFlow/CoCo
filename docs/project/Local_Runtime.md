@@ -21,7 +21,7 @@ python3 -m venv .venv
 .venv/bin/deliveryctl doctor --payload '{"scope_id":"authority"}'
 ```
 
-`doctor` 返回 `job_id`，用同一作用域调用 `job.status` 查询检查和配置待办。项目作用域可显式设置 `verify_github=true`，使用已配置的角色 App 验证 GitHub 仓库和目标分支访问。分支保护、CI 和独立 Review 仍需各自的远端证据。daemon 启动探针使用轻量的 `daemon.health`。
+`doctor` 返回 `job_id`，用同一作用域调用 `job.status` 查询检查和配置待办。项目作用域可显式设置 `verify_github=true`，使用已配置的角色 App 验证 GitHub 仓库和目标分支访问。分支保护、CI 和独立 Review 仍需各自的远端证据。daemon 启动探针使用轻量的 `daemon.health`。两者的 `database_schema` 都报告当前数据库的实际版本。
 
 `deliveryctl --home <目录> database.inspect_schema` 可在 daemon 离线时读取 schema。空库以版本 1 初始化。Controller 支持相同表布局的版本 1、2。首次采用项目配置修订时，Controller 随采用事务提升为版本 2，旧运行时会拒绝打开该状态库。带配置历史的私有交接导入同样提升版本。发现已有应用数据的无版本库、未知布局或未知版本时，Controller 拒绝打开并保留原数据库文件。 `database.backup` 使用 operator 的 authority scope 和 request_id 返回异步作业；结果提供 owner-only SQLite 快照、实际 schema 版本和 SHA256。快照包含本机 SQLite 全部项目记录，私有交接和对象文件使用各自的入口。
 
