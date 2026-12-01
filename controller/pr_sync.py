@@ -15,6 +15,8 @@ READY_RECONCILE = "pr.ready.reconcile"
 
 
 def _require_settled(store, scope, task_id):
+    from .verification import has_pending_test_verification_write
+
     require(all(attempt.get("terminal_confirmed") is True for attempt in store.find(scope, "attempt")
                 if attempt["task_id"] == task_id), "OPERATION_UNKNOWN", "Resolve the Test execution before syncing the PR")
     pending = store.db.execute(
@@ -22,7 +24,8 @@ def _require_settled(store, scope, task_id):
         " AND (json_extract(data,'$.task_id')=? OR json_extract(data,'$.intent.task_id')=?)",
         (scope, SYNC, task_id, task_id),
     ).fetchone()
-    require(pending is None, "OPERATION_UNKNOWN", "Reconcile the earlier Test PR write before syncing")
+    require(pending is None and not has_pending_test_verification_write(store, scope, task_id),
+            "OPERATION_UNKNOWN", "Reconcile the earlier write for this Test PR before syncing")
 
 
 def prepare(flow, scope, project, payload, expected):
