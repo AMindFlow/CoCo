@@ -153,10 +153,10 @@ def _wall_expired(folder, scope, now):
     return type(deadline) in {int, float} and isfinite(deadline) and 0 < deadline <= now
 
 
-def _stop_remaining(folder, exit_info, scope, cancelled, write_json):
+def _stop_remaining(folder, exit_info, scope, cancelled, write_json, *, sample_started_at):
     now = time.monotonic()
     timed_out = exit_info.get("failure_class") == "EXECUTION_TIMEOUT"
-    if not (cancelled or timed_out or _wall_expired(folder, scope, now)):
+    if not (cancelled or timed_out or _wall_expired(folder, scope, sample_started_at)):
         return
     if not cancelled and not timed_out:
         # An observed nonempty coalition at the frozen deadline is a timeout even if the parent exited 0.
@@ -293,11 +293,13 @@ def confirm_exit(folder, exit_info, write_json, *, cancelled=False):
         except OSError as error:
             if error.errno != ESRCH:
                 raise
+        # The read must begin after the deadline to prove that any member outlived it.
+        sample_started_at = time.monotonic()
         started, exited = _counts(coalition)
         if started <= 0 or started < exited:
             return None
         if started > exited:
-            _stop_remaining(folder, exit_info, scope, cancelled, write_json)
+            _stop_remaining(folder, exit_info, scope, cancelled, write_json, sample_started_at=sample_started_at)
             return None
         exit_info = {**exit_info, "terminal_confirmed": True, "terminal_proof": PROOF,
                      "tasks_started": started, "tasks_exited": exited}
