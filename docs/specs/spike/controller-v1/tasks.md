@@ -23,6 +23,8 @@ DSH Develop PR #1 已按用户的精确批准通过原生 Merge Queue 合入 `ph
 
 CoCo 的集成提交 `679be6f` 的 Candidate 完整比较门禁相关回归通过 65 项测试及 2 个子用例；覆盖专用 PR、只读恢复、完整 B→C 比较和旧 Candidate 缺证明时阻止新增晋升/发布。独立验证来自 `/root/promotion_oracle` 的隔离会话与旧版失败对照。真实 Candidate Review 尚待验收。
 
-旧版 `585291c` 的[CI](https://github.com/AMindFlow/CoCo/actions/runs/46595736835)在 macOS 和证据汇总通过，Linux 的两项 DSH 回退测试失败：bubblewrap 私有 `/tmp` 隐藏了原上下文路径。专用交换目录修复与真实 bubblewrap 验证正在进行；修复后的完整 CI 和当前提交 Review 尚未完成。AC-010 的结构化 findings 和单轮裁定已获批准。固定格式解析、权威 Schema 与随包提示词已实现；独立会话从固定 `ce2c56b` 构建并安装 wheel 后 33 项合同通过，根集成相关回归 48 项通过。真实来源关联、单轮裁定和格式探针仍待完成。整体不得以无发现 Review、受控 Provider 或本地测试代替真实端到端验收。
+DSH Linux Runner 已采用每次 attempt 的专用交换目录。独立测试保留实际 bubblewrap 参数、私有临时目录、结果采纳与清理断言；本地无网 DSH CLI 已验证假 Provider 连通、资源失败分类和 fallback 结果回写，未把 Landlock smoke 当作 bubblewrap 验收。`978aabc` 的[CI](https://github.com/AMindFlow/CoCo/actions/runs/46616977491)中，Linux 的 6 项 DSH 夹具配置失败已定位并修正，其余 445 项及 52 个子用例通过；macOS 因 hosted runner 未获取而取消，未执行测试。新提交仍须完整 CI 与当前 Review。
+
+AC-010 固定格式解析、权威 Schema、随包提示词及固定 Prompt 请求已实现。独立安装 wheel 后解析合同 33 项通过；请求接入与原文对账相关独立回归 58 项通过，根集成含策略边界的回归 31 项通过。真实服务格式、来源关联和单轮裁定仍待完成；结构化模式暂阻断放行。Codex Bot 与 App 身份映射已从实际 GitHub 对象核对，同一原生 Review 的完整报告可作为完成载体，但仍须真实探针证明。整体不得以无发现 Review、受控 Provider 或本地测试代替真实端到端验收。
 
 [策略修订与阶段切换](design.md#策略修订与阶段切换)已获用户批准并实现，独立 Test 的本地合同通过。验证使用实际 CLI、daemon、Git 和加密交接；GitHub 保护、发布及 Native Worker 事实使用受控替身，真实远端阶段切换待验收。固定版本的完整 CI 见 [CoCo PR #1](https://github.com/AMindFlow/CoCo/pull/1)。整体仍为 `approved / in_progress`。
