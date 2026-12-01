@@ -50,6 +50,8 @@ def _skill_root():
 
 
 def _task_instruction_tree(store, project, task, snapshot):
+    if commit := task.get("instruction_source_commit"):
+        return MarkdownTree(project["workspace"], commit)
     if commit := task.get("worktree_base_commit"):
         return MarkdownTree(task["workspace"], commit)
 
@@ -63,6 +65,14 @@ def _task_instruction_tree(store, project, task, snapshot):
         return None
     root, _ = _repo(workspace)
     return MarkdownTree(root, commit or _git_value(root, "rev-parse", "--verify", "HEAD^{commit}"))
+
+
+def task_profile(store, project, task):
+    """Resolve the Profile recorded in the frozen Task Brief."""
+    revision = task["spec_workflow_profile"]["revision"]
+    if project["spec_profile"]["profile_revision"] == revision:
+        return project["spec_profile"]
+    return store.get(project["project_id"], "project_profile", revision)["profile"]
 
 
 def task_context(store, project, task, attempt):
@@ -80,7 +90,7 @@ def task_context(store, project, task, attempt):
     if source is not None:
         inputs["instruction_source_commit"] = source.commit
         instructions = [{**ref, "content": source[ref["path"]]} for ref in
-                        resolve_instruction_refs(project["spec_profile"], source, task["owned_paths"])]
+                        resolve_instruction_refs(task_profile(store, project, task), source, task["owned_paths"])]
     if task.get("oracle_ref"):
         oracle = store.get(project["project_id"], "oracle", task["oracle_ref"])
         inputs["oracle_object_ref"] = oracle["oracle_content_ref"]

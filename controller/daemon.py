@@ -255,6 +255,8 @@ class Daemon:
                                               spec_workspace_binding=registered_checkout_digest(project))
             elif command == "subagent.start":
                 result = await self.start(payload, caller)
+            elif command == "project.policy.apply" or command == "decision.submit" and payload.get("kind") == "project_policy":
+                result = await asyncio.to_thread(self.run_policy_command, command, payload, caller)
             else:
                 result = self.core.execute(command, payload, caller)
             record = result.get("result", result) if isinstance(result, dict) else None
@@ -292,6 +294,13 @@ class Daemon:
         project = self.core.project(scope)
         assert_authority(project)
         require_supported_permission(project)
+
+    def run_policy_command(self, command, payload, caller):
+        controller = Controller(self.home)
+        try:
+            return controller.execute(command, payload, caller)
+        finally:
+            controller.close()
 
     def run_handoff_job(self, command, payload, caller, resource_source):
         from .handoff import run_handoff

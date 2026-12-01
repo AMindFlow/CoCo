@@ -252,7 +252,7 @@ class GitHubFlow:
     def _task_pr(self, scope, task_id):
         task = self.store.get(scope, "task", task_id)
         pr = self.store.get(scope, "github_pr", task_id)
-        require(task.get("task_revision") == pr["task_revision"]
+        require(not task.get("policy_revalidation") and task.get("task_revision") == pr["task_revision"]
                 and task.get("brief_digest") == pr["task_brief_digest"] and task.get("current_attempt_id") == pr["attempt_id"],
                 "EVIDENCE_STALE", "PR belongs to an earlier task version or attempt")
         return task, pr
@@ -269,6 +269,16 @@ class GitHubFlow:
                 "There are no configured pre-review checks for this task role")
         revision = _required_text(policy, "review_policy_revision")
         return checks, revision
+
+    @staticmethod
+    def _current_checkout_policy(pr, policy, role):
+        binding = (pr.get("ci", {}).get("checkout_evidence") or {}).get("binding") or {}
+        settings = (policy.get("pre_review_checkout") or {}).get(role, {})
+        if not binding or not settings or any(binding.get(key) != settings.get(key) for key in
+                ("workflow_id", "workflow_path", "workflow_blob", "producer_job", "untrusted_step")):
+            return False
+        tested = binding["workflow_commits"][-1] if policy.get("pre_review_context") == "test_merge" else pr["head_sha"]
+        return binding.get("tested_sha") == tested == pr["ci"].get("tested_sha")
 
     def _expected_failure(self, scope, task, declaration):
         if declaration is None:
@@ -336,12 +346,10 @@ class GitHubFlow:
             checks, policy_revision = self._check_policy(project, task["role"])
             ci = pr.get("ci", {})
             checkout = ci.get("checkout_evidence") or {}
-            binding = checkout.get("binding") or {}
-            policy = (self._policy(project).get("pre_review_checkout") or {}).get(task["role"], {})
+            policy = self._policy(project)
             require(ci.get("status") == "PASS" and ci.get("target_sha") == pr.get("head_sha")
                     and ci.get("checks_policy_digest") == digest(checks) and pr.get("paths_valid") is True
-                    and checkout and all(binding.get(field) == policy.get(field) for field in
-                                         ("workflow_id", "workflow_path", "workflow_blob"))
+                    and checkout and self._current_checkout_policy(pr, policy, task["role"])
                     and pr.get("remote_state") == "open", "CI_CHECKS_NOT_PASSED",
                     "Refresh the current PR and pass its required pre-review checks first")
             intent = {
@@ -847,6 +855,7 @@ class GitHubFlow:
                 and pr.get("ci", {}).get("status") == "PASS" and pr["ci"].get("target_sha") == pr.get("head_sha")
                 and pr["ci"].get("checkout_evidence")
                 and pr["ci"].get("checks_policy_digest") == digest(checks)
+                and self._current_checkout_policy(pr, policy, task["role"])
                 and pr.get("review", {}).get("status") == "PASS" and pr["review"].get("head_sha") == pr["head_sha"]
                 and pr["review"].get("policy_revision") == review_policy_revision
                 and pr["review"].get("actor") == policy.get("review_actor") and pr.get("evidence_ref")

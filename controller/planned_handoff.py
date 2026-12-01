@@ -135,6 +135,19 @@ def _unresolved_operations(store, project_id, attempts):
     return unresolved
 
 
+def project_activity(store, project_id):
+    """Use the same local settlement facts for paused project transitions."""
+    attempts = {row["attempt_id"]: row for row in store.find(project_id, "attempt")}
+    return {
+        "attempt_ids": sorted(key for key, row in attempts.items() if not _closed_attempt(row)),
+        "operations": _unresolved_operations(store, project_id, attempts),
+        "jobs": [
+            {key: job[key] for key in ("job_id", "command", "status")}
+            for job in store.find(project_id, "job") if job["status"] in {"RUNNING", "UNKNOWN"}
+        ],
+    }
+
+
 def _workspace(project, *, clean=False):
     root, _ = _repo(project.get("workspace"))
     head = _git_value(root, "rev-parse", "--verify", "HEAD^{commit}")
@@ -176,18 +189,10 @@ def prepare_handoff(store, project_id, *, expected_revision, request_id, target_
         current = store.get(project_id, "project", project_id)
         assert_authority(current)
         require(current == original, "STATE_CONFLICT", "Source project changed during handoff preparation")
-        attempts = {row["attempt_id"]: row for row in store.find(project_id, "attempt")}
-        active = sorted(attempt_id for attempt_id, row in attempts.items() if not _closed_attempt(row))
-        operations = _unresolved_operations(store, project_id, attempts)
-        # Planned handoff runs directly in a worker thread and does not create an outer job.
-        jobs = [
-            {"job_id": job["job_id"], "command": job["command"], "status": job["status"]}
-            for job in store.find(project_id, "job")
-            if job["status"] in {"RUNNING", "UNKNOWN"}
-        ]
-        if active or operations or jobs or plan["quarantined_attempts"] or plan["remote_operations_to_reconcile"]:
+        activity = project_activity(store, project_id)
+        if any(activity.values()) or plan["quarantined_attempts"] or plan["remote_operations_to_reconcile"]:
             raise DeliveryError("HANDOFF_SOURCE_NOT_QUIESCENT", "Resolve old execution and in-flight operations first",
-                                details={"attempt_ids": active, "operations": operations, "jobs": jobs})
+                                details=activity)
         require(bool(checkpoint), "RECOVERY_INCOMPLETE", "Record a dependency-closed checkpoint before handoff")
         receipt = {
             "prepare_id": str(uuid4()), "source_authority_id": local_id, "source_project_id": project_id,
@@ -330,11 +335,12 @@ def _restore_tasks(store, project_id, tasks, kept_rules, checkpoint_id):
         identifier = task["task_id"]
         if task["state"] in {"CANCELLED", "SUPERSEDED"}:
             continue
-        fields = _RUNTIME_TASK_FIELDS if identifier in kept_rules else _RUNTIME_TASK_FIELDS | _RESULT_TASK_FIELDS
+        pending_policy = bool(task.get("policy_revalidation"))
+        fields = _RUNTIME_TASK_FIELDS if identifier in kept_rules or pending_policy else _RUNTIME_TASK_FIELDS | _RESULT_TASK_FIELDS
         data = {key: value for key, value in task.items() if key not in fields}
         if identifier in kept_rules:
             data["rules_snapshot_ref"] = kept_rules[identifier]
-        else:
+        elif not pending_policy:
             rebuilt.append(identifier)
             data["state"] = "READY" if all(dep in kept_rules for dep in data["dependencies"]) else "PLANNED"
             data["task_revision"] += 1

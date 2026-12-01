@@ -41,6 +41,15 @@ def _ids(payload, field):
     return sorted(values)
 
 
+def dependent_tasks(tasks, changed):
+    affected = set(changed)
+    while True:
+        children = {task["task_id"] for task in tasks if affected.intersection(task["dependencies"])}
+        if children <= affected:
+            return affected
+        affected.update(children)
+
+
 def _plan(core, scope, project, proposed):
     current = {task["task_id"]: task for task in core.store.find(scope, "task")}
     edits = proposed["edits"]
@@ -52,13 +61,7 @@ def _plan(core, scope, project, proposed):
         require(old and old["state"] != "SUPERSEDED" and old["task_revision"] == edit["expected_task_revision"],
                 "STATE_CONFLICT", f"Task input changed or is retired: {key}")
 
-    affected = set(edits)
-    while True:
-        children = {key for key, task in current.items() if task["state"] != "SUPERSEDED"
-                    and affected.intersection(task["dependencies"])}
-        if children <= affected:
-            break
-        affected.update(children)
+    affected = dependent_tasks([task for task in current.values() if task["state"] != "SUPERSEDED"], edits)
 
     revised = {}
     specs = proposed["snapshots"]
@@ -280,7 +283,9 @@ def apply_change(core, scope, p, caller, *, active_states):
         task = revised[key] if key not in retire else {k: v for k, v in previous.items() if k in _TASK_FIELDS}
         target = project
         if key in retire:
-            target = {**project, "baseline_ref": previous["baseline_ref"]}
+            from .context import task_profile
+            target = {**project, "baseline_ref": previous["baseline_ref"],
+                      "spec_profile": task_profile(core.store, project, previous)}
         if previous:
             previous.pop("pending_change_id", None)
         frozen = core.freeze_task(scope, target, task, input_revision=previous["task_revision"] + 1 if previous else 1,

@@ -49,11 +49,15 @@ def validate_git_specs(workspace, profile, dimensions, commit):
     return validate_specs(profile, read_tree(workspace, commit), dimensions, commit)
 
 
-def snapshot_git_specs(workspace, profile, dimensions, official_commit, changes, decisions):
-    activation_ref = profile["activation_ref"]
+def activation_commit(workspace, activation_ref):
     observed = _git(workspace, "show-ref", "--verify", "--hash", activation_ref, check=False)
     require(observed.returncode == 0, "SPEC_SOURCE_MISSING", "The configured local activation branch is unavailable")
-    require(official_commit == observed.stdout.decode("ascii").strip(), "EVIDENCE_STALE",
+    return observed.stdout.decode("ascii").strip()
+
+
+def snapshot_git_specs(workspace, profile, dimensions, official_commit, changes, decisions):
+    activation_ref = profile["activation_ref"]
+    require(official_commit == activation_commit(workspace, activation_ref), "EVIDENCE_STALE",
             "The supplied official commit does not match the current local activation branch")
     official = validate_git_specs(workspace, profile, dimensions, official_commit)
     require(not official["blocking_reasons"], "SPEC_STRUCTURE_INVALID", "Pinned official structure is invalid")

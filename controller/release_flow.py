@@ -7,6 +7,7 @@ from . import delivery
 from .errors import DeliveryError, require
 from .github_flow import _branch, _gate_error, _nonempty, _repo_matches, _require_branch, _required_text, _sha, _write_transaction
 from .permissions import bind_report_permissions, permission_view, require_supported_permission
+from .project_policy import release_approval_mode, require_current_candidate_policy
 from .planned_handoff import assert_authority
 from .release_smoke import current_release_smoke, newer_release_smoke, observe_release_smoke, smoke_policy
 from .storage import canonical, digest
@@ -197,6 +198,7 @@ class ReleaseFlow:
     def _context(self, scope, candidate_id):
         project = self._project(scope)
         record = self.store.get(scope, "candidate", candidate_id)
+        require_current_candidate_policy(self.store, scope, candidate_id)
         candidate = _without_revision(record)
         require(candidate["project_id"] == scope and candidate["candidate_id"] == candidate_id,
                 "CANDIDATE_APPROVAL_MISMATCH", "Candidate does not belong to this project")
@@ -364,9 +366,7 @@ class ReleaseFlow:
         require(control and control["status"] == "ACCEPTED", "CANDIDATE_APPROVAL_MISMATCH",
                 "Candidate requires a recorded human acceptance")
         policy = context["project"].get("policy", {})
-        mode = policy.get("release", {}).get("approvalMode", "acceptance_implies_release")
-        require(mode in {"acceptance_implies_release", "separate_release_approval"}, "GITHUB_POLICY_MISSING",
-                "Unknown project release approval mode")
+        mode = release_approval_mode(policy)
         arguments = {
             "approval": self._approval(scope, control["acceptance_ref"]),
             "separate_release_approval": mode == "separate_release_approval",
