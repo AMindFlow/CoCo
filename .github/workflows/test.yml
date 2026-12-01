@@ -47,6 +47,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@v4
+        if: runner.os == 'Linux'
+        with:
+          node-version: '24.9.0'
+      - name: Install pinned DSH CLI for Linux runner contracts
+        if: runner.os == 'Linux'
+        run: npm install --global --ignore-scripts @deepseek-ai/dsh@0.2.2-rc.5
       # GitHub exposes artifact and job step times at one-second granularity.
       # Keep the recorded upload strictly earlier than the first project-controlled step.
       - name: Separate checkout upload from project execution
