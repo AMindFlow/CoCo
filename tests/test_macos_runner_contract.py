@@ -2,6 +2,7 @@
 
 import json
 import os
+import plistlib
 from pathlib import Path
 import signal
 import subprocess
@@ -193,7 +194,75 @@ def test_normal_host_process_exit_releases_capacity_only_after_pid_is_gone(local
     output_ref = project.write("object.put", content="Normal completion fixture result.")["object_ref"]
     token = "coco-normal-" + uuid.uuid4().hex
     started_path = tmp_path / "normal-process.json"
+    token_path = tmp_path / "worker-token.txt"
     release_process = tmp_path / "release-normal-process"
+    worker = """
+import json, os, sys, time
+from pathlib import Path
+
+token, started_path, token_path, release_path, output_ref = sys.argv[1:]
+Path(started_path).write_text(json.dumps({"pid": os.getpid(), "token": token}), encoding="utf-8")
+Path(token_path).write_text(os.environ.get("COCO_TOKEN", ""), encoding="utf-8")
+deadline = time.monotonic() + 10
+while not Path(release_path).exists():
+    if time.monotonic() >= deadline:
+        raise TimeoutError("test did not release the normal process")
+    time.sleep(0.01)
+context = json.loads(Path(os.environ["COCO_CONTEXT_PATH"]).read_text(encoding="utf-8"))
+context.update({"schema_version": 1, "outcome": "OUTPUT_READY",
+                "outputs": [{"kind": "object", "ref": output_ref}]})
+Path(os.environ["COCO_RESULT_PATH"]).write_text(json.dumps(context), encoding="utf-8")
+"""
+    invocation = {
+        "mode": "cli", "argv": [sys.executable, "-c", worker, token, str(started_path), str(token_path),
+                                   str(release_process), output_ref],
+        "cwd": str(daemon.workspace), "harness_family": "fixture",
+    }
+    held = project.write("subagent.reserve", **project.reservation(project.chain(), invocation))
+    project.write("subagent.start", **start_arguments(held))
+    identity = None
+    started = None
+    try:
+        started = json.loads(wait_for_file(started_path))
+        identity = process_identity(started["pid"])
+        assert identity is not None and token in identity[1]
+        assert project.wait_for_attempt(held["attempt_id"], {"RUNNING"})["state"] == "RUNNING"
+        credential = token_path.read_text(encoding="utf-8")
+        assert credential
+        attempt_folder = daemon.home / "spool" / held["attempt_id"]
+        launch_path = attempt_folder / "macos-job.plist"
+        launch_arguments = plistlib.loads(launch_path.read_bytes())["ProgramArguments"]
+        assert credential not in json.dumps(launch_arguments)
+        assert credential not in identity[1]
+        release_process.touch()
+        terminal = project.wait_for_attempt(held["attempt_id"], {"SUCCEEDED", "FAILED", "SUSPECT"})
+    finally:
+        release_process.touch()
+        if started is not None and identity is not None:
+            stop_owned_process(started["pid"], token, identity[0])
+
+    assert terminal["state"] == "SUCCEEDED", terminal
+    assert terminal.get("terminal_confirmed") is True, terminal
+    assert not owned_process_matches(started["pid"], token, identity[0])
+    exit_record = json.loads((daemon.home / "spool" / held["attempt_id"] / "exit.json").read_text())
+    assert exit_record["exit_code"] == 0 and exit_record["terminal_confirmed"] is True
+    assert exit_record["terminal_proof"] == "darwin_coalition_empty"
+    assert exit_record["macos_scope"]["attempt_id"] == held["attempt_id"]
+    for name in ("stdout.log", "stderr.log", "exit.json", "macos-launch.json", "macos-scope.json"):
+        content = (daemon.home / "spool" / held["attempt_id"] / name).read_bytes()
+        assert credential.encode() not in content, name
+    capacity = project.read("resources.candidates", role="test", config_groups=["g"])
+    assert capacity["capacity_by_group"]["g"]["available_for_admission"] == 1
+
+
+@pytest.mark.parametrize("damage", ["legacy_posix", "wrong_boot", "missing_coalition"])
+def test_macos_attempt_rejects_unbound_or_legacy_exit_evidence(local_delivery, tmp_path, damage):
+    daemon = local_delivery
+    project = ExecutionProject(daemon, daemon.workspace)
+    output_ref = project.write("object.put", content="Untrusted exit evidence fixture.")["object_ref"]
+    token = "coco-evidence-" + uuid.uuid4().hex
+    started_path = tmp_path / "evidence-process.json"
+    release_process = tmp_path / "release-evidence-process"
     worker = """
 import json, os, sys, time
 from pathlib import Path
@@ -203,7 +272,7 @@ Path(started_path).write_text(json.dumps({"pid": os.getpid(), "token": token}), 
 deadline = time.monotonic() + 10
 while not Path(release_path).exists():
     if time.monotonic() >= deadline:
-        raise TimeoutError("test did not release the normal process")
+        raise TimeoutError("test did not release the evidence process")
     time.sleep(0.01)
 context = json.loads(Path(os.environ["COCO_CONTEXT_PATH"]).read_text(encoding="utf-8"))
 context.update({"schema_version": 1, "outcome": "OUTPUT_READY",
@@ -217,24 +286,40 @@ Path(os.environ["COCO_RESULT_PATH"]).write_text(json.dumps(context), encoding="u
     }
     held = project.write("subagent.reserve", **project.reservation(project.chain(), invocation))
     project.write("subagent.start", **start_arguments(held))
-    identity = None
     started = None
+    identity = None
     try:
         started = json.loads(wait_for_file(started_path))
         identity = process_identity(started["pid"])
         assert identity is not None and token in identity[1]
-        assert project.wait_for_attempt(held["attempt_id"], {"RUNNING"})["state"] == "RUNNING"
-        release_process.touch()
-        terminal = project.wait_for_attempt(held["attempt_id"], {"SUCCEEDED", "FAILED", "SUSPECT"})
+        attempt_folder = daemon.home / "spool" / held["attempt_id"]
+        scope_path = attempt_folder / "macos-scope.json"
+        deadline = time.monotonic() + 5
+        while not scope_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert scope_path.exists(), "launchd wrapper did not persist its coalition binding"
+        scope = json.loads(scope_path.read_text(encoding="utf-8"))
+
+        if damage == "wrong_boot":
+            scope["boot_session"] = "wrong-boot-session"
+            scope_path.write_text(json.dumps(scope), encoding="utf-8")
+        elif damage == "missing_coalition":
+            scope.pop("resource_coalition_id")
+            scope_path.write_text(json.dumps(scope), encoding="utf-8")
+        else:
+            (attempt_folder / "exit.json").write_text(json.dumps({
+                "attempt_id": held["attempt_id"], "exit_code": 0, "terminal_confirmed": True,
+            }), encoding="utf-8")
+
+        if damage != "legacy_posix":
+            release_process.touch()
+        observed = project.wait_for_attempt(held["attempt_id"], {"SUSPECT"})
+        assert observed.get("terminal_confirmed") is not True, observed
+        capacity = project.read("resources.candidates", role="test", config_groups=["g"])
+        group = capacity["capacity_by_group"]["g"]
+        assert group["maxConcurrent"] == 1
+        assert group["available_for_admission"] == 0, group
     finally:
         release_process.touch()
         if started is not None and identity is not None:
             stop_owned_process(started["pid"], token, identity[0])
-
-    assert terminal["state"] == "SUCCEEDED", terminal
-    assert terminal.get("terminal_confirmed") is True, terminal
-    assert not owned_process_matches(started["pid"], token, identity[0])
-    exit_record = json.loads((daemon.home / "spool" / held["attempt_id"] / "exit.json").read_text())
-    assert exit_record["exit_code"] == 0 and exit_record["terminal_confirmed"] is True
-    capacity = project.read("resources.candidates", role="test", config_groups=["g"])
-    assert capacity["capacity_by_group"]["g"]["available_for_admission"] == 1
