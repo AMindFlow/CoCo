@@ -156,14 +156,7 @@ def test_untrusted_unsupported_or_conflicting_results_cannot_reuse_a_previous_pa
     assert comment_authors(daemon) == ["app"]
 
 
-def test_a_new_policy_and_request_cannot_relabel_adopted_review_evidence(result_daemon):
-    daemon, summary = result_daemon
-    original = review(daemon, "policy-one-request")["result"]["result"]
-    replace_summary(daemon, summary)
-    adopted = pr_view(daemon, "policy-one-adoption")
-    reviewed = adopted["review"]
-    assert (reviewed["status"], reviewed["policy_revision"], reviewed["request_id"]) == ("PASS", "rev1", original["remote_id"])
-
+def adopt_review_revision_two(daemon):
     project = daemon.cli("project.status", scope_id=SCOPE)["project"]
     daemon.cli("run.pause", scope_id=SCOPE, request_id="pause-for-policy", expected_revision=project["control_revision"])
     project = daemon.cli("project.status", scope_id=SCOPE)["project"]
@@ -178,6 +171,16 @@ def test_a_new_policy_and_request_cannot_relabel_adopted_review_evidence(result_
     assert applied["accepted"] is True
     assert daemon.cli("project.status", scope_id=SCOPE)["project"]["policy"]["github"]["review_policy_revision"] == "rev2"
 
+
+def test_a_new_policy_and_request_cannot_relabel_adopted_review_evidence(result_daemon):
+    daemon, summary = result_daemon
+    original = review(daemon, "policy-one-request")["result"]["result"]
+    replace_summary(daemon, summary)
+    adopted = pr_view(daemon, "policy-one-adoption")
+    reviewed = adopted["review"]
+    assert (reviewed["status"], reviewed["policy_revision"], reviewed["request_id"]) == ("PASS", "rev1", original["remote_id"])
+    adopt_review_revision_two(daemon)
+
     requested = review(daemon, "policy-two-request")
     assert requested["status"] == "SUCCEEDED", requested
     fresh = requested["result"]["result"]
@@ -187,6 +190,44 @@ def test_a_new_policy_and_request_cannot_relabel_adopted_review_evidence(result_
     historical = daemon.cli("object.get", scope_id=SCOPE, object_ref=adopted["evidence_ref"])
     assert json.loads(historical["content"])["review"] == reviewed
     assert comment_authors(daemon) == ["app", "app"]
+
+
+def test_pending_summaries_for_identified_old_heads_do_not_block_current_review(result_daemon):
+    daemon, summary = result_daemon
+    assert review(daemon, "request-for-current-head")["status"] == "SUCCEEDED"
+    old = []
+    uncompleted = summary["body"].replace('"has_any_findings":false', '"has_any_findings":null')
+    uncompleted = uncompleted.replace('"has_unresolved_findings":false', '"has_unresolved_findings":null')
+    for index, (prior, phase) in enumerate((("a" * 40, "running"), ("e" * 40, "pending")), start=1):
+        body = uncompleted.replace(D, prior).replace('"completed"', json.dumps(phase))
+        old.append({**summary, "id": summary["id"] + index, "body": body})
+    replace_summary(daemon, *old, summary)
+    current = pr_view(daemon, "current-completion-and-historical-pending")
+    assert current["ci"]["status"] == "PASS"
+    assert current["review"]["status"] == "PASS", current["review"]
+    assert current["review"]["review_id"] == summary["id"]
+
+
+def test_a_review_observed_before_its_gates_cannot_be_relabelled_after_rule_change(result_daemon):
+    daemon, summary = result_daemon
+    replace_summary(daemon, summary)
+    write_json(daemon.workspace / "remote.json", {"ci": "failure"})
+    observed = pr_view(daemon, "valid-summary-observed-while-ci-failed")
+    assert observed["ci"]["status"] == "FAIL" and observed["review"]["status"] == "BLOCKED"
+    earlier = daemon.cli("object.get", scope_id=SCOPE, object_ref=observed["evidence_ref"])
+    assert summary in json.loads(earlier["content"])["raw"]["review"]["issue_comments"]
+    assert comment_authors(daemon) == []
+
+    adopt_review_revision_two(daemon)
+    write_json(daemon.workspace / "remote.json", {})
+    ready = pr_view(daemon, "v2-current-ci-without-request")
+    assert ready["ci"]["status"] == "PASS" and ready["review"]["status"] == "BLOCKED"
+    sent = review(daemon, "v2-request-after-ci")
+    assert sent["status"] == "SUCCEEDED" and sent["result"]["result"]["policy_revision"] == "rev2", sent
+
+    current = pr_view(daemon, "v2-must-not-adopt-original-summary")
+    assert current["ci"]["status"] == "PASS" and current["review"]["status"] == "BLOCKED", current["review"]
+    assert comment_authors(daemon) == ["app"]
 
 
 def checkout_routes():
