@@ -18,6 +18,7 @@ from .github_flow import _require_branch, _required_text, _requires_pr, _sha, _w
 from .outputs import validate_git_changes
 from .planned_handoff import assert_authority
 from .permissions import require_supported_permission
+from . import pr_sync
 from .storage import Store, canonical, digest
 from .workspaces import validate_workspace
 
@@ -91,6 +92,15 @@ def _local_git(root, *args, check=True, input_bytes=None, commit_time=None):
     return result
 
 
+def _scratch_commits(source, bare, commits):
+    algorithm = "sha1" if len(commits[0]) == 40 else "sha256"
+    _local_git(bare.parent, "init", "--bare", "--template=", f"--object-format={algorithm}", str(bare))
+    _local_git(source, "pack-objects", str(bare / "objects" / "pack" / "verified"), "--revs",
+               input_bytes=("\n".join(commits) + "\n").encode("ascii"))
+    for commit in commits:
+        _local_git(bare, "cat-file", "-e", commit + "^{commit}")
+
+
 def _push_git(root, url, token, pin, *, proxy_url=None):
     ref = pin["ref"]
     expected = pin["previous_sha"] or ""
@@ -156,8 +166,11 @@ def _scratch(source, root, pin, task):
     if pin["previous_sha"]:
         require(_local_git(bare, "merge-base", "--is-ancestor", pin["previous_sha"], head, check=False).returncode == 0,
                 "BRANCH_NON_FAST_FORWARD", "The pinned commit does not extend the prior App-pushed commit")
-    paths = validate_git_changes(bare, pin["base_commit"], head, task["owned_paths"], git=_local_git)
+    paths = validate_git_changes(bare, pin["base_commit"], head, task["owned_paths"], git=_local_git,
+                                 phase_sync=task.get("phase_sync"))
     permissions = {"contents": "write"}
+    if pin.get("phase_sync"):
+        permissions["pull_requests"] = "read"
     if any(path.startswith(".github/workflows/") for path in paths):
         permissions["workflows"] = "write"
     return bare, permissions
@@ -226,6 +239,11 @@ class GitBranchPush:
                "git_output_receipt_ref": item["ref"]}
         owner = self._owner(scope, pin)
         pin["previous_sha"] = owner["head_sha"] if owner else None
+        if sync := task.get("phase_sync"):
+            require(owner and owner["head_sha"] in {sync["head_sha"], head}, "BRANCH_REMOTE_CONFLICT",
+                    "The confirmed Test branch no longer matches the prepared sync")
+            if owner["head_sha"] == sync["head_sha"]:
+                pin["phase_sync"] = sync
         return workspace["workspace"], pin
 
     def _owner(self, scope, pin):
@@ -285,9 +303,11 @@ class GitBranchPush:
                     status = "REJECTED"
                     response = {"error": error.as_dict()}
                 else:
-                    project, _ = self._context(scope, pin["task_id"], caller)
+                    project, task = self._context(scope, pin["task_id"], caller)
                     require(project["epoch"] == pin["authority_epoch"], "AUTHORITY_LOST", "Project authority changed")
                     owner = self._owner(scope, pin)
+                    if pin.get("phase_sync"):
+                        result.update(pr_sync.adopt_push(self.store, scope, task, pin))
                     self.store.put(scope, "branch_push", digest([pin["repository_id"], pin["ref"]]), result,
                                    owner["revision"] if owner else None)
                     status = "CONFIRMED"
@@ -316,11 +336,15 @@ class GitBranchPush:
             remote = adapter.branch_head(role, branch)
             if dispatched:
                 require(remote == pin["head_sha"], "OPERATION_UNKNOWN", "Remote branch does not yet confirm the pinned push")
+                if pin.get("phase_sync"):
+                    pr_sync.check_push(adapter, pin, observed_update=True)
                 return self._finish(operation, pin, caller, request, evidence="reconciled_remote_head")
             require(remote == pin["previous_sha"], "BRANCH_REMOTE_CONFLICT",
                     "Remote branch does not match this task's previously confirmed App push")
             if remote == pin["head_sha"]:
                 return self._finish(operation, pin, caller, request, evidence="verified_existing_app_head")
+            if pin.get("phase_sync"):
+                pr_sync.check_push(adapter, pin, observed_update=False)
             token = adapter.lease_token(role)
             with _write_transaction(self.store):
                 self._verify_pin(pin, caller)
@@ -332,6 +356,8 @@ class GitBranchPush:
                 dispatched = False
                 raise DeliveryError("BRANCH_REMOTE_CONFLICT", "Git rejected the exact branch update")
             if outcome == "UPDATED" and adapter.branch_head(role, branch) == pin["head_sha"]:
+                if pin.get("phase_sync"):
+                    pr_sync.check_push(adapter, pin, observed_update=True)
                 return self._finish(operation, pin, caller, request, evidence="git_update_and_remote_head")
             raise DeliveryError("OPERATION_UNKNOWN", "Check the prepared push against the remote branch before proceeding")
         except (DeliveryError, delivery.DeliveryError) as exc:

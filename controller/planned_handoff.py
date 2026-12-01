@@ -25,7 +25,7 @@ _TERMINAL = {"SUCCEEDED", "FAILED", "CANCELLED"}
 _RUNTIME_TASK_FIELDS = {
     "current_attempt_id", "current_chain_id", "workspace", "worktree_branch", "worktree_base_commit",
     "worktree_common_dir", "worktree_ref", "oracle_ref", "github_pr_number", "waiting_on",
-    "wait_reason", "failure_class",
+    "wait_reason", "failure_class", "phase_sync",
 }
 _RESULT_TASK_FIELDS = {
     "completion_review_ref", "verified_output_ref", "output_manifest_ref", "required_object_refs", "result_ref", "rules_snapshot_ref",

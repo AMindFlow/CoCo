@@ -6,6 +6,7 @@ import uuid
 
 from .errors import DeliveryError, require
 from .github_flow import GITHUB_RECONCILIATIONS, LOCAL_COMMIT_COMMANDS, PR_RECONCILE, _sha
+from .pr_sync import READY, READY_RECONCILE
 from .observability import correlation, identifier, public_error
 from .planned_handoff import assert_authority
 from .release_flow import LOCAL_RELEASE_COMMIT_COMMANDS, release_operation_receipt
@@ -18,9 +19,9 @@ from .verification import RETRY as VERIFICATION_RETRY, verification_operation
 
 BRANCH_COMMANDS = {"branch.push", "branch.push.reconcile"}
 PHASE_INTEGRATION_COMMANDS = {"pr.integrate", "pr.integrate.reconcile"}
-TASK_WRITE_COMMANDS = BRANCH_COMMANDS | {"pr.open", PR_RECONCILE}
+TASK_WRITE_COMMANDS = BRANCH_COMMANDS | {"pr.open", PR_RECONCILE, READY, READY_RECONCILE}
 _REMOTE_WRITE_IDENTITIES = {"branch.push": "task_id", "pr.integrate": "task_id", "pr.open": "task_id", "review.request": "task_id",
-                            "promotion.open": "candidate_id", "promotion.apply": "candidate_id"}
+                            READY: "task_id", "promotion.open": "candidate_id", "promotion.apply": "candidate_id"}
 _RECONCILIATIONS = {command + ".reconcile": command for command in _REMOTE_WRITE_IDENTITIES}
 _QUEUE_WRITES = {"merge_queue.start", "merge_queue.advance"}
 _QUEUE_RECONCILE = "merge_queue.reconcile"
@@ -47,7 +48,7 @@ class Jobs:
         self.running = set()
         # In-process jobs cannot be presumed finished after an authority restart.
         for scope, job in self.core.store.all("job"):
-            if job["command"] in _LEGACY_PREDISPATCH and job["status"] in {"RUNNING", "UNKNOWN"}:
+            if job["command"] in _LEGACY_PREDISPATCH | {READY} and job["status"] in {"RUNNING", "UNKNOWN"}:
                 store = self.core.store
                 with store.db:
                     store.db.execute("BEGIN IMMEDIATE")
@@ -55,12 +56,13 @@ class Jobs:
                         if (receipt := self._workspace_receipt(scope, job)) is not None:
                             self.finish(scope, job, "SUCCEEDED", {"result": receipt})
                             continue
-                    elif job["command"] == "pr.open":
-                        status, value = self._pr_open_outcome(scope, job, {"error": job.get("error", {})})
+                    elif job["command"] in {"pr.open", READY}:
+                        status, value = self._pr_write_outcome(scope, job, {"error": job.get("error", {})})
                         if status != "UNKNOWN":
                             self.finish(scope, job, status, value)
                             continue
-                    if job["status"] == "UNKNOWN" and self._legacy_predispatch_rejected(scope, job):
+                    if (job["command"] in _LEGACY_PREDISPATCH and job["status"] == "UNKNOWN"
+                            and self._legacy_predispatch_rejected(scope, job)):
                         self.finish(scope, job, "FAILED", {"error": job["error"]})
                         continue
             if job["command"] == CREATE_STAGE and job["status"] in {"RUNNING", "UNKNOWN"}:
@@ -338,7 +340,7 @@ class Jobs:
         # The flow saves local records and the terminal command receipt in the same transaction.
         return "FAILED", value
 
-    def _pr_open_outcome(self, scope, job, value, *, returned=False):
+    def _pr_write_outcome(self, scope, job, value, *, returned=False):
         original = self._github_job_command(scope, job)
         if original is None:
             return "UNKNOWN", value
@@ -448,8 +450,8 @@ class Jobs:
                 rejected = status == "FAILED" and ((confirmed_origin and evidence.get("operation_status") == "REJECTED")
                             or value["error"]["code"] == not_dispatched)
                 if original["status"] == "UNKNOWN" and (status == "SUCCEEDED" and confirmed_origin or rejected):
-                    if job["command"] == PR_RECONCILE:
-                        original_status, original_value = self._pr_open_outcome(
+                    if job["command"] in {PR_RECONCILE, READY_RECONCILE}:
+                        original_status, original_value = self._pr_write_outcome(
                             scope, original, {"error": original.get("error", {})},
                         )
                         require(original_status == status, "STATE_CONFLICT", "The original PR disposition was not committed")
@@ -458,8 +460,8 @@ class Jobs:
                         self.finish(scope, original, status, value)
             if job["command"] == CREATE_STAGE:
                 status, value = self._stage_outcome(scope, job, value)
-            elif job["command"] == "pr.open" and status == "UNKNOWN":
-                status, value = self._pr_open_outcome(scope, job, value, returned=True)
+            elif job["command"] in {"pr.open", READY} and status == "UNKNOWN":
+                status, value = self._pr_write_outcome(scope, job, value, returned=True)
             elif job["command"] == _WORKSPACE_PREPARE:
                 if status == "UNKNOWN" and (receipt := self._workspace_receipt(scope, job)) is not None:
                     status, value = "SUCCEEDED", {"result": receipt}

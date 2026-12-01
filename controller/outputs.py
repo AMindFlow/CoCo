@@ -8,13 +8,21 @@ from .storage import canonical
 from .workspaces import _git, _git_value, validate_workspace
 
 
-def validate_git_changes(root, base, commit, owned_paths, *, git=_git):
+def validate_git_changes(root, base, commit, owned_paths, *, git=_git, phase_sync=None):
     """Check every commit and parent against the task's ordinary-file scope."""
     # Every new commit is checked, including changes reverted before the final tree.
-    commits = os.fsdecode(git(root, "rev-list", base + ".." + commit, "--").stdout).splitlines()
+    if phase_sync:
+        parents = os.fsdecode(git(root, "show", "-s", "--format=%P", commit, "--").stdout).split()
+        tree = os.fsdecode(git(root, "rev-parse", commit + "^{tree}").stdout).strip()
+        require(base == phase_sync["phase_commit"] and parents == [phase_sync["head_sha"], base]
+                and tree == phase_sync["tree"], "PR_SYNC_TREE_MISMATCH",
+                "Test output must be the exact clean merge of the pinned Test head and phase")
+        commits = [commit]
+    else:
+        commits = os.fsdecode(git(root, "rev-list", base + ".." + commit, "--").stdout).splitlines()
     names = set()
     for current in commits:
-        parents = os.fsdecode(git(root, "show", "-s", "--format=%P", current, "--").stdout).split()
+        parents = [base] if phase_sync else os.fsdecode(git(root, "show", "-s", "--format=%P", current, "--").stdout).split()
         for parent in parents or [None]:
             command = ["diff", parent, current] if parent else ["diff-tree", "--root", "--no-commit-id", "-r", current]
             raw = git(root, *command, "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff", "--no-textconv",
@@ -42,7 +50,7 @@ def resolve_git_output(store, project, task, commit):
     binding = validate_workspace(project, task, allow_advanced=True)
     require(binding["head"] == commit, "RESULT_GIT_INVALID", "Output must be the bound task HEAD")
     root, base = binding["workspace"], binding["base_commit"]
-    validate_git_changes(root, base, commit, task["owned_paths"])
+    validate_git_changes(root, base, commit, task["owned_paths"], phase_sync=task.get("phase_sync"))
     patch = _git(root, "diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
                  "--no-relative", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", base, commit, "--").stdout
     tree = _git_value(root, "rev-parse", commit + "^{tree}")

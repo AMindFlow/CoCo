@@ -219,7 +219,8 @@ class Controller:
                 prior = [a for a in self.store.find(scope, "attempt") if a["task_id"] == task["task_id"] and a["task_revision"] == task["task_revision"]
                          and a["attempt_id"] != attempt["attempt_id"] and a.get("began_at")]
                 project = self.project(scope)
-                receipt = validate_workspace(project, task, allow_advanced=bool(prior))
+                sync_head = (task.get("phase_sync") or {}).get("head_sha") if not prior else None
+                receipt = validate_workspace(project, task, allow_advanced=bool(prior), initial_head=sync_head)
                 require(attempt["workspace"] == receipt["workspace"], "WORKSPACE_CONFLICT", "Launch plan uses another workspace")
                 workspace_version = (project["workspace"], project["epoch"], task["task_id"], task["revision"])
         db.execute("BEGIN IMMEDIATE")
