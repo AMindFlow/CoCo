@@ -7,6 +7,7 @@ import pytest
 from controller import github_runtime
 from controller.daemon import Daemon
 from controller.errors import DeliveryError
+from controller.storage import Store
 import test_merge_queue_dev as queue_fixtures
 from test_serial_integration_contract import read, wait
 
@@ -138,6 +139,92 @@ def test_native_queue_receipts_are_read_only_and_close_the_linked_job(monkeypatc
                     "SELECT id,status FROM outbox WHERE scope='p'"
                 )}
                 assert final[operation_id] == final[group["job_id"]] == final[merged["job_id"]] == "CONFIRMED"
+        finally:
+            if server is not None:
+                server.close()
+                await server.wait_closed()
+            await asyncio.gather(*daemon.jobs.running)
+            daemon.core.close()
+            daemon.lock.close()
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        fixture.doCleanups()
+
+
+def test_graphql_lost_reply_survives_store_restart_and_settles_original_job(monkeypatch):
+    fixture = queue_fixtures.MergeQueueTests()
+    fixture.setUp()
+    home, remote = fixture.store.root, fixture.remote
+    monkeypatch.setattr(remote, "outside", lambda: None)
+
+    class Provider:
+        def __init__(self, path):
+            assert path == home / "github-apps.json"
+
+        def identities(self, repository_id, *, permissions_by_role=None):
+            assert repository_id == 34
+            return {"integrate": {"app_id": 42, "installation_id": 404}}
+
+    enqueues = []
+    enqueue = remote.enqueue_native_pull
+
+    def record_enqueue(pull_request_id, head_sha, marker):
+        enqueues.append((pull_request_id, head_sha, marker))
+        return enqueue(pull_request_id, head_sha, marker)
+
+    monkeypatch.setattr(github_runtime, "InstallationTokenProvider", Provider)
+    monkeypatch.setattr(github_runtime.GitHubAdapter, "for_repository_id", lambda *args, **kwargs: remote)
+    monkeypatch.setattr(remote, "enqueue_native_pull", record_enqueue)
+
+    async def exercise():
+        daemon = Daemon(home)
+        server = None
+        try:
+            async with asyncio.timeout(15), await asyncio.start_unix_server(daemon.handle, path=home / "delivery.sock") as server:
+                async def submit(command, label, **kwargs):
+                    return await read(home, command, scope="p", request_id=label, **kwargs)
+
+                started = await submit("merge_queue.start", "start", task_id="dev", expected_revision=1)
+                operation_job = await wait(home, started)
+                assert operation_job["status"] == "SUCCEEDED"
+                operation = operation_job["result"]["result"]
+                operation_id = operation["operation_id"]
+                remote.lost_step = "enqueue"
+                enqueue_request = {"operation_id": operation_id, "expected_revision": operation["revision"]}
+                accepted = await submit("merge_queue.advance", "enqueue-once", **enqueue_request)
+                unknown = await wait(home, accepted)
+                assert unknown["status"] == "UNKNOWN"
+                assert unknown["error"]["remote_operation_id"] == operation_id
+                assert len(enqueues) == 1
+                assert remote.writes == [("check", fixture.fixture.head), ("enqueue", fixture.fixture.head)]
+
+                server.close()
+                await server.wait_closed()
+                await asyncio.gather(*daemon.jobs.running)
+                daemon.core.close()
+                daemon.lock.close()
+                fixture.store.close()
+                reopened = Store(home)
+                fixture.store = reopened
+                fixture.fixture.store = reopened
+                remote.store = reopened
+                fixture.addCleanup(reopened.close)
+                daemon = Daemon(home)
+                server = await asyncio.start_unix_server(daemon.handle, path=home / "delivery.sock")
+
+                assert await submit("merge_queue.advance", "enqueue-once", **enqueue_request) == accepted
+                assert (await read(home, "job.status", scope="p", job_id=accepted["job_id"]))["status"] == "UNKNOWN"
+                reconciled = await submit("merge_queue.reconcile", "read-enqueued-entry", operation_id=operation_id)
+                final = await wait(home, reconciled)
+                original = await wait(home, accepted)
+                assert final["status"] == original["status"] == "SUCCEEDED"
+                assert final["result"]["result"]["state"] == "QUEUED"
+                assert original["result"] == final["result"]
+                assert len(enqueues) == 1
+                assert remote.writes == [("check", fixture.fixture.head), ("enqueue", fixture.fixture.head)]
+                assert fixture.store.get("p", "merge_queue", operation_id)["entry_id"] == "entry1"
         finally:
             if server is not None:
                 server.close()
