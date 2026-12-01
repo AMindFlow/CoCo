@@ -35,6 +35,13 @@ def handoff_job(daemon, command, *, scope_id, **payload):
         time.sleep(0.025)
 
 
+def assert_read_only_writer_boundary(project):
+    assert (project["permission_mode"], project["permission_status"]) == ("identity", "SUPPORTED")
+    boundary = project["permission_boundary"].casefold()
+    assert "blocks new project credentials and github writes" in boundary
+    assert "previously issued github credentials may remain active" in boundary
+
+
 @pytest.fixture
 def exported_project(local_delivery):
     daemon = local_delivery
@@ -237,6 +244,8 @@ def test_handoff_import_rejects_tampering_and_keeps_new_namespace_read_only(expo
             assert plan["selected_checkpoint"] == export["checkpoint_id"]
             assert export["source_attempt"] in plan["quarantined_attempts"]
             assert "VERIFY_OLD_WRITER_ISOLATION" in plan["next_actions"]
+            assert_read_only_writer_boundary(project)
+            assert plan["permission_boundary"] == project["permission_boundary"]
             source_attempt = export["daemon"].cli(
                 "subagent.status", scope_id="alpha", attempt_id=export["source_attempt"]
             )
