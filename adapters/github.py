@@ -449,7 +449,7 @@ class GitHubAdapter:
         from .codex_review import completed_review
 
         return completed_review(raw_facts, issue_url=f"{self._api}{self._path}/issues/{pr_number}",
-                                head_sha=request["head_sha"], actor=actor, trust=trust)
+                                head_sha=raw_facts["head_sha"], actor=actor, trust=trust)
 
     def _review_comment(self, item, role, number, marker, trigger):
         if not isinstance(item, dict) or type(item.get("id")) is not int or item["id"] <= 0:
