@@ -19,6 +19,7 @@ STAGE = "stage"
 ARCHIVE = "stage_archive"
 RECEIPT = "stage_receipt"
 _TERMINAL = {"RELEASED", "CANCELLED"}
+_ACTIVE_ATTEMPTS = {"RESERVED", "STARTING", "RUNNING", "WAITING_INPUT", "CANCEL_REQUESTED", "SUSPECT"}
 _PROJECT_KINDS = {"project", "project_policy", "project_profile", "handoff", "handoff_prepare", "session", STAGE, ARCHIVE, RECEIPT}
 _RUN_FIELDS = {
     "run_id", "previous_run_id", "phase_id", "target_branch", "base_commit", "stage_decision_ref", "stage_protection_ref",
@@ -34,6 +35,15 @@ _HISTORICAL_KINDS = {
     "historical_attempt", "job", "oracle", "outbox", "promotion", "promotion_pull", "release", "remote_fact", "report", "spec_activation",
     "spec_snapshot", "task", "verification_set",
 }
+
+
+def attempt_active(attempt):
+    state = attempt.get("state")
+    return state in _ACTIVE_ATTEMPTS or state == "LOST" and attempt.get("terminal_confirmed") is not True
+
+
+def attempt_open(attempt):
+    return attempt.get("state") == "QUEUED" or attempt_active(attempt)
 
 
 def run_id(project):

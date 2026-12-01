@@ -16,6 +16,7 @@ import time
 
 INTENT = "macos-launch.json"
 SCOPE = "macos-scope.json"
+MISSING_EXIT_PROOF = "macos-exit-proof.json"
 PIPE = "macos-environment.pipe"
 PROOF = "darwin_coalition_empty"
 WRAPPER_ACTIVE = object()
@@ -153,21 +154,21 @@ def _wall_expired(folder, scope, now):
     return type(deadline) in {int, float} and isfinite(deadline) and 0 < deadline <= now
 
 
-def _stop_remaining(folder, exit_info, scope, cancelled, write_json, *, sample_started_at):
+def _stop_remaining(evidence_path, exit_info, scope, cancelled, write_json, *, sample_started_at):
     now = time.monotonic()
     timed_out = exit_info.get("failure_class") == "EXECUTION_TIMEOUT"
-    if not (cancelled or timed_out or _wall_expired(folder, scope, sample_started_at)):
+    if not (cancelled or timed_out or _wall_expired(evidence_path.parent, scope, sample_started_at)):
         return
     if not cancelled and not timed_out:
         # An observed nonempty coalition at the frozen deadline is a timeout even if the parent exited 0.
         exit_info = {**exit_info, "failure_class": "EXECUTION_TIMEOUT"}
-        write_json(folder / "exit.json", exit_info, sync_directory=True)
+        write_json(evidence_path, exit_info, sync_directory=True)
 
     coalition, wrapper = scope["resource_coalition_id"], scope["wrapper_pid"]
     began = exit_info.get("termination_started_monotonic")
     if began is None:
         _signal_members(coalition, wrapper, signal.SIGTERM)
-        write_json(folder / "exit.json", {**exit_info, "termination_started_monotonic": time.monotonic()},
+        write_json(evidence_path, {**exit_info, "termination_started_monotonic": time.monotonic()},
                    sync_directory=True)
     elif type(began) not in {int, float} or not isfinite(began) or not 0 < began <= now:
         raise OSError("macOS scoped termination grace evidence is invalid")
@@ -271,12 +272,23 @@ def confirm_exit(folder, exit_info, write_json, *, cancelled=False):
     coalition = scope.get("resource_coalition_id")
     launcher_coalition = intent.get("launcher_coalition_id")
     wrapper_pid = scope.get("wrapper_pid")
-    if (exit_info.get("attempt_id") != folder.name or exit_info.get("macos_scope") != scope
-            or any(intent.get(key) != value for key, value in _identity(folder).items())
+    if (any(intent.get(key) != value for key, value in _identity(folder).items())
             or any(scope.get(key) != value for key, value in intent.items())
             or type(coalition) is not int or not 0 < coalition < 2**64
             or type(launcher_coalition) is not int or not 0 < launcher_coalition < 2**64 or coalition == launcher_coalition
             or type(wrapper_pid) is not int or not 0 < wrapper_pid < 2**31):
+        return None
+
+    evidence_path = folder / "exit.json"
+    if exit_info is None:
+        # Keep recovery evidence separate from the wrapper's original exit receipt.
+        evidence_path = folder / MISSING_EXIT_PROOF
+        if evidence_path.exists():
+            exit_info = json.loads(evidence_path.read_text())
+        else:
+            exit_info = {"attempt_id": folder.name, "macos_scope": scope, "terminal_confirmed": False}
+    if (not isinstance(exit_info, dict) or exit_info.get("attempt_id") != folder.name
+            or exit_info.get("macos_scope") != scope):
         return None
 
     if exit_info.get("terminal_proof") == PROOF:
@@ -299,11 +311,11 @@ def confirm_exit(folder, exit_info, write_json, *, cancelled=False):
         if started <= 0 or started < exited:
             return None
         if started > exited:
-            _stop_remaining(folder, exit_info, scope, cancelled, write_json, sample_started_at=sample_started_at)
+            _stop_remaining(evidence_path, exit_info, scope, cancelled, write_json, sample_started_at=sample_started_at)
             return None
         exit_info = {**exit_info, "terminal_confirmed": True, "terminal_proof": PROOF,
                      "tasks_started": started, "tasks_exited": exited}
-        write_json(folder / "exit.json", exit_info, sync_directory=True)
+        write_json(evidence_path, exit_info, sync_directory=True)
 
     cleaned = _launchctl("bootout", intent["target"])
     if cleaned.returncode != 0:

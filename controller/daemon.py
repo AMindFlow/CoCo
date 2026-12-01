@@ -13,7 +13,7 @@ import sys
 import time
 import uuid
 
-from .core import Caller, Controller, ACTIVE
+from .core import Caller, Controller
 from .errors import DeliveryError, require
 from .github_flow import CANDIDATE_REVIEW_COMMANDS, validate_candidate_review_action
 from .observability import correlation, identifier, operation_log, public_error, request_secrets
@@ -432,7 +432,7 @@ class Daemon:
                 await asyncio.to_thread(macos_runner.launch, folder, intent, env)
             except OSError:
                 latest = self.core.attempt(scope, attempt["attempt_id"])
-                if latest["state"] in ACTIVE:
+                if stages.attempt_active(latest):
                     self.quarantine(scope, latest, "macOS launchd dispatch remains unconfirmed")
             finally:
                 self.macos_launches.discard(attempt["attempt_id"])
@@ -459,7 +459,7 @@ class Daemon:
             if self.core.resources is not None:
                 self.core.refresh_resources()
             for scope, attempt in self.core.store.all("attempt"):
-                if attempt["invocation"]["mode"] != "cli" or attempt["state"] not in ACTIVE:
+                if attempt["invocation"]["mode"] != "cli" or not stages.attempt_active(attempt):
                     continue
                 try:
                     await self.reconcile_attempt(scope, attempt)
@@ -503,33 +503,36 @@ class Daemon:
                                                      and (folder / macos_runner.INTENT).exists())) and (folder / "child.json").exists():
             attempt = self.core.execute("subagent.bind", {"scope_id": scope, **stage, "request_id": "bind-" + attempt["attempt_id"],
                 "attempt_id": attempt["attempt_id"], "expected_revision": attempt["revision"], "handle": {"spool": attempt["attempt_id"]}}, caller)["result"]
-        if not (folder / "exit.json").exists():
-            if (folder / "receipt.json").exists() or (folder / macos_runner.SCOPE).exists():
+        exit_path = folder / "exit.json"
+        if not exit_path.exists():
+            scope_bound = (folder / macos_runner.SCOPE).exists()
+            if (folder / "receipt.json").exists() or scope_bound:
                 with (folder / "launch.lock").open("a") as lock:
                     try:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:
                         return
                     fcntl.flock(lock, fcntl.LOCK_UN)
-                if not (folder / "exit.json").exists():
+                if not exit_path.exists() and not (sys.platform == "darwin" and scope_bound):
                     self.quarantine(scope, attempt, "Wrapper exited without a terminal receipt")
-            if not (folder / "exit.json").exists():
-                if ((folder / macos_runner.INTENT).exists() and not (folder / macos_runner.SCOPE).exists()
-                        and attempt["attempt_id"] not in self.macos_launches):
+                    return
+            elif not exit_path.exists():
+                if (folder / macos_runner.INTENT).exists() and attempt["attempt_id"] not in self.macos_launches:
                     self.quarantine(scope, attempt, "macOS launchd dispatch remains unconfirmed")
                 return
-        exit_info = json.loads((folder / "exit.json").read_text())
-        if not isinstance(exit_info, dict):
+        missing_receipt = not exit_path.exists()
+        exit_info = None if missing_receipt else json.loads(exit_path.read_text())
+        if not missing_receipt and not isinstance(exit_info, dict):
             self.quarantine(scope, attempt, "Process termination receipt is invalid")
             return
-        confirmed = exit_info.get("terminal_confirmed") is True
+        confirmed = not missing_receipt and exit_info.get("terminal_confirmed") is True
         if sys.platform == "linux":
             proof = exit_info.get("terminal_proof")
             no_process = exit_info.get("failure_class") == "CANCELLED_BEFORE_START"
             confirmed = (confirmed and exit_info.get("attempt_id") == attempt["attempt_id"]
                          and (no_process or proof in {PROOF_LINUX_TREE_ENDED, PROOF_NOT_STARTED}))
         elif sys.platform == "darwin":
-            if (folder / macos_runner.INTENT).exists():
+            if missing_receipt or (folder / macos_runner.INTENT).exists():
                 exit_info = await asyncio.to_thread(macos_runner.confirm_exit, folder, exit_info, write_json,
                                                      cancelled=attempt.get("cancel_requested") is True)
                 if exit_info is macos_runner.WRAPPER_ACTIVE:
@@ -542,6 +545,11 @@ class Daemon:
                              and exit_info.get("failure_class") == "CANCELLED_BEFORE_START")
         if not confirmed:
             self.quarantine(scope, attempt, "Process tree termination remains unconfirmed")
+            return
+        if missing_receipt:
+            self.core.execute("subagent.confirm_exit", {"scope_id": scope, **stage, "request_id": "exit-" + attempt["attempt_id"],
+                "attempt_id": attempt["attempt_id"], "expected_revision": attempt["revision"], "receipt_missing": True,
+                "evidence_ref": str(folder / macos_runner.MISSING_EXIT_PROOF), "failure_class": exit_info.get("failure_class")}, caller)
             return
         cancelled = attempt["state"] == "CANCEL_REQUESTED" or attempt.get("cancel_requested")
         failure = exit_info.get("failure_class", "EXECUTION_FAILED")
