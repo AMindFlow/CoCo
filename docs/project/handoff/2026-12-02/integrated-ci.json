@@ -1,0 +1,24 @@
+{
+  "commit": "e3bdb253b92d52d3e2a90d37b6bf0fa909cd1257",
+  "run_id": 46642917158,
+  "conclusion": "success",
+  "linux": {
+    "job_id": 142626470983,
+    "passed": 461,
+    "skipped": 15,
+    "subtests": 52,
+    "seconds": 699.33
+  },
+  "macos": {
+    "job_id": 142626471762,
+    "passed": 463,
+    "skipped": 13,
+    "subtests": 52,
+    "seconds": 1066.08
+  },
+  "checkout_producer": {
+    "job_id": 142637043985,
+    "conclusion": "success"
+  },
+  "source": "GitHub connector job metadata and actual logs; no rerun during handoff"
+}

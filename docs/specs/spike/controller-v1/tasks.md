@@ -1,5 +1,7 @@
 # 实施任务
 
+2026-12-02 换 Harness 的最新现场、未验归档和待批准事项见[接续交接](../../../project/Continuation_Handoff.md)；本清单保留各切片既有证据。
+
 - [x] T001 核对现有实现与授权；建立独立 Oracle 并由 Leader 复核。
 - [ ] T002 M0：记录实际 Harness/资源/项目 profile/GitHub Review 能力及人工待办。
 - [ ] T003 M1：持久状态、对象、配置/迁移、调度/启动协议、规格门禁和检查点。

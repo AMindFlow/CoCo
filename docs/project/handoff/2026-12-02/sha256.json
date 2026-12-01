@@ -1,0 +1,13 @@
+{
+  "portable-import-status-red.txt": "5a19c67a3323a268fc1296b425649e7e56c3a34ec501778c27c9ea78a78b2f76",
+  "build-input.json": "a0d0db66ca034e69a638f19e501bb2279bb2c47ee76e0f9cb923c0373729152c",
+  "portable-live.json": "1f2454e52a9434e2605167252f2c328d7f1ef86e92aa7b83835205d9b6082468",
+  "portable-fixed-green.txt": "053c6257c2720607b0c980b87db9e7f3cb764df2df445f63e2cb1a52c8b7f40e",
+  "repository-inventory.json": "0c74d436a655afe1b8e07928af0e98e1540a80706021495053f2b61005ef1893",
+  "integrated-ci.json": "e3955b57920a906e7e01558b85e4024be2a2e3478dade348764a80c8f38a3019",
+  "README.md": "a1ee00c5c2e1a836caf19e7b66001322f9ed45caefdf6c8a793f94f9db019c72",
+  "remote-delivery.json": "aa31213a3fb33d7a34c7eb76dfc5c77f2ad7fad5531402a6561f8e7f8d5034a2",
+  "portable-baseline-red.txt": "42e6d8ffdb5b15db0b8718d4c211849a4af22a7ae08919ac2a823f12ba1b896b",
+  "coco_add_fixture-0.0.0-py3-none-any.whl": "0bf8deb27b764cc632650461b356b3990453bae5fcd79529eeff1f9faacfe918",
+  "validation-sources.json": "ded16c8e4f26bd45ccd57ac9848d2bf428bca3d51143c0a617a5b1fa768958f6"
+}

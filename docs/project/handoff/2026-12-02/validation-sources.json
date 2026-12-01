@@ -1,0 +1,20 @@
+{
+  "coco-portable-handoff-04d-final-ad7927.log": {
+    "original_sha256": "d4fd2408aab2d39af55b333051ba7bed4934084ccab323405f026eec288c42b7",
+    "sanitization": "local paths replaced; trailing whitespace removed"
+  },
+  "coco-portable-handoff-0506-final-ad7927.log": {
+    "original_sha256": "053c6257c2720607b0c980b87db9e7f3cb764df2df445f63e2cb1a52c8b7f40e",
+    "sanitization": "local paths replaced; trailing whitespace removed"
+  },
+  "coco-portable-handoff-47ae-input-rejection-red.log": {
+    "original_sha256": "2c19e6139e1e561090c882ef258b0ff53a3b217319e951e939eb050422dab8b5",
+    "sanitization": "local paths replaced; trailing whitespace removed"
+  },
+  "integrated_validation": {
+    "commit": "7129ba382c07541434e82563f9339a94f23aeead",
+    "command": "python -m pytest -q tests/test_portable_handoff_contract.py tests/test_recovery_dev.py tests/test_planned_handoff_dev.py tests/test_paired_handoff_transport_contract.py tests/test_github_only_recovery_dev.py tests/test_handoff_contract.py",
+    "result": "29 passed in 40.07s",
+    "exit_code": 0
+  }
+}

@@ -17,6 +17,8 @@ CoCo 由角色 Skill、独立运行的本地 Controller、CLI/MCP 和 Harness �
 
 ## 开发入口
 
+- **换 Harness 接手请先读[接续交接](docs/project/Continuation_Handoff.md)**：最新事实、归档源码、脱敏证据与必须停住的事项。
+
 - [实现交接](docs/project/Implementation_Handoff.md) 提供启动步骤、职责分工与里程碑。
 - [需求规格](docs/project/Multi_Agent_Delivery_Requirements.md) 定义产品范围、行为和验收条件。
 - [系统设计](docs/project/Multi_Agent_Delivery_Design.md) 定义组件、状态协议、工程门禁与恢复策略。
