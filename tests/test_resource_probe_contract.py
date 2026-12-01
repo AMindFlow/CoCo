@@ -381,9 +381,19 @@ def test_localhost_models_with_bearer_uses_numeric_loopback_without_hostname_loo
     local = origin.replace("127.0.0.1", "localhost")
     bindings(daemon, {option: {"models_url": f"{local}/v1/models", "credential_file": path.name, "credential_revision": 1}})
     release.set()
+    # Control only ordering so the observed CI race is reproducible.
+    await_models(daemon, [LISTED])
+    assert calls == [("GET", "/v1/models", "original")]
     completed = handoff_job(daemon, "resources.probe", scope_id="authority", request_id="localhost-http-model-list",
                             configuration_revision=diagnostics(daemon)["configuration_revision"], option_id=option)
     assert completed["status"] == "SUCCEEDED", completed
+    events = daemon.cli("events.read", scope_id="authority", cursor=0)
+    jobs = [daemon.cli("job.status", scope_id="authority", job_id=event["data"]["operation_id"])
+            for event in events if event["kind"] == "resources.probed"]
+    print("probe job commands/statuses:", [(job["command"], job["status"]) for job in jobs])
+    assert [(job["command"], job["status"]) for job in jobs] == [
+        ("resources.probe_auto", "SUCCEEDED"), ("resources.probe", "SUCCEEDED"),
+    ]
     report = diagnostics(daemon)
     assert by_model(report)[LISTED]["availability"] == "EXPECTED_AVAILABLE"
     assert {item["signal"] for item in report["observations"].values()} == {"MODEL_LISTED", "CREDENTIAL_PRESENT"}
