@@ -7,7 +7,7 @@ from pathlib import Path
 import time
 import uuid
 
-from .context import RULES_SNAPSHOT_KIND, capture_rules_ref, legacy_adopted_rules_ref
+from .context import RULES_SNAPSHOT_KIND, capture_rules_ref, legacy_adopted_rules_ref, task_profile
 from .errors import DeliveryError, require
 from .github_flow import _branch
 from .jobs import BRANCH_COMMANDS, PHASE_INTEGRATION_COMMANDS
@@ -18,7 +18,7 @@ from .storage import Store, canonical, digest
 from .specs import ACTIVATION_OBSERVATION, validate_profile, validate_oracle
 from .schemas import DEFAULT_CLI_WALL_SECONDS, RESULT, execution_wall_limit, task_attempt_limit, validate_task
 from .workspaces import registered_checkout_digest
-from . import changes
+from . import changes, project_policy
 from .planned_handoff import assert_authority, authority_identity
 
 ACTIVE = {"RESERVED", "STARTING", "RUNNING", "WAITING_INPUT", "CANCEL_REQUESTED", "SUSPECT", "LOST"}
@@ -56,6 +56,7 @@ class Controller:
             "task_submit_result", "task_complete", "task_retry", "events_ack", "checkpoint_create", "oracle_register", "object_put",
             "resources_observe", "harness_observe", "session_bind", "session_yield",
             "change_propose", "change_apply", "feedback_record")}
+        self.handlers["project.policy.apply"] = self.project_policy_apply
 
     @staticmethod
     def restore_resource_observations(store, resources):
@@ -140,6 +141,9 @@ class Controller:
         workspace_version = None
         resolved_outputs, output_error, output_version = None, None, None
         prepared_context = None
+        prepared_policy = None
+        if command == "project.policy.apply" or command == "decision.submit" and payload.get("kind") == "project_policy":
+            prepared_policy = project_policy.prepare(self.store, scope, command, payload)
         if command == "subagent.reserve":
             from .context import PLACEHOLDER, task_context
             task, project = self.task(scope, payload["task_id"]), self.project(scope)
@@ -215,6 +219,8 @@ class Controller:
                 result = self.task_submit_result(scope, payload, caller, resolved_outputs=resolved_outputs, output_error=output_error)
             elif command == "subagent.resume":
                 result = self.subagent_resume(scope, payload, caller, host_event=host_event)
+            elif prepared_policy is not None:
+                result = self.handlers[command](scope, payload, caller, prepared=prepared_policy)
             else:
                 result = self.handlers[command](scope, payload, caller)
             fields = correlation(scope, payload, record=result, store=self.store)
@@ -247,14 +253,17 @@ class Controller:
     def save(self, scope, kind, key, value):
         return self.store.put(scope, kind, key, value, value["revision"])
 
-    def decision_submit(self, scope, p, caller):
+    def decision_submit(self, scope, p, caller, *, prepared=None):
         project = self.project(scope)
-        require(p.get("expected_revision") == project["baseline_revision"], "STATE_CONFLICT", "Decision baseline changed")
-        require(p.get("kind") in {"spec_change", "change_plan"}, "INPUT_INVALID", "Expected a scoped change decision")
+        if prepared is None:
+            require(p.get("expected_revision") == project["baseline_revision"], "STATE_CONFLICT", "Decision baseline changed")
+        require(p.get("kind") in {"spec_change", "change_plan", "project_policy"}, "INPUT_INVALID", "Expected a scoped change decision")
         require(isinstance(p.get("raw_message"), str) and p["raw_message"].strip()
                 and isinstance(p.get("actor_id"), str) and p["actor_id"].strip(),
                 "INPUT_INVALID", "Actual user expression and actor are required")
-        if p["kind"] == "change_plan":
+        if p["kind"] == "project_policy":
+            binding = project_policy.decision_binding(self.store, scope, prepared)
+        elif p["kind"] == "change_plan":
             binding = changes.approval_binding(self, scope, p)
         else:
             from .specs import change_set_digest
@@ -265,6 +274,9 @@ class Controller:
         return self.store.put(scope, "decision", key, {"decision_id": key, "kind": p["kind"], **binding,
             "source_ref": self.store.object_put(scope, p["raw_message"]), "recorded_by": caller.identity,
             "actor_id": p["actor_id"], "authentication_source": "operator_cli" if caller.role == "operator" else "leader_attested"}, None)
+
+    def project_policy_apply(self, scope, p, caller, *, prepared):
+        return project_policy.apply(self.store, scope, prepared)
 
     def change_propose(self, scope, p, caller):
         return changes.propose_change(self, scope, p, caller)
@@ -407,7 +419,7 @@ class Controller:
                 and snapshot["profile_revision"] == task["spec_workflow_profile"]["revision"],
                 "EVIDENCE_STALE", "Task snapshot is outside its frozen baseline approval")
         self.store.object_get(scope, baseline_ref)
-        self.store.object_get(scope, snapshot["content_ref"])
+        return self.store.object_get(scope, snapshot["content_ref"])
 
     def validate_plan_tasks(self, project, tasks):
         by_id = {}
@@ -459,8 +471,12 @@ class Controller:
                   "effective_specs_digest": task.get("effective_specs_digest", project["effective_specs_digest"]),
                   "spec_workflow_profile": {"revision": project["spec_profile"]["profile_revision"]},
                   "state": state or ("READY" if set(task["dependencies"]) <= set(completed) else "PLANNED")}
-        self.require_task_baseline(scope, frozen)
+        snapshot_bytes = self.require_task_baseline(scope, frozen)
         if previous is not None:
+            if state != "SUPERSEDED" and (previous.get("policy_revalidation") or previous.get("instruction_source_commit")):
+                source = json.loads(snapshot_bytes).get("official_ref")
+                require(source, "EVIDENCE_STALE", "Renew the task using a Git-backed specification snapshot")
+                frozen["instruction_source_commit"] = source["commit"]
             frozen["previous_task_ref"] = self.store.object_put(scope, canonical(previous))
         frozen["brief_digest"] = digest(frozen)
         return frozen
@@ -606,6 +622,7 @@ class Controller:
                 "Use managed CLI execution to enforce an explicit wall-time budget")
         require(project["state"] == "EXECUTING" and project["control_status"] == "RUNNING", "STATE_CONFLICT", "Project is not dispatching")
         require(not task.get("pending_change_id"), "STATE_CONFLICT", "An approved change is waiting for this task")
+        require(not task.get("policy_revalidation"), "EVIDENCE_STALE", "Adopt a current specification snapshot for this task")
         self.require_task_baseline(scope, task)
         if task.get("feedback_id") and task["kind"] == "change":
             changes.require_feedback_repair(self, scope, task)
@@ -628,7 +645,7 @@ class Controller:
             actual = {**author, "role": author_task["role"], "effective_specs_digest": author_task["effective_specs_digest"],
                       "execution_handle_ref": canonical(author["handle"]), "launch_plan_ref": author["plan_digest"],
                       "harness_family": author.get("observed_harness_family")}
-            validate_oracle(project["spec_profile"], {**task, "effective_specs_snapshot": {"digest": task["effective_specs_digest"]}},
+            validate_oracle(task_profile(self.store, project, task), {**task, "effective_specs_snapshot": {"digest": task["effective_specs_digest"]}},
                 oracle, actual, {"attempt_id": attempt_id, "harness_family": self.harness_family(option)},
                 review_decision=self.store.get(scope, "decision", oracle["review"]["decision_ref"]))
         return current
@@ -979,10 +996,11 @@ class Controller:
         task = self.task(scope, p["task_id"])
         require(p.get("expected_revision") == task["task_revision"], "STATE_CONFLICT", "Task inputs changed")
         require(not task.get("pending_change_id"), "STATE_CONFLICT", "An approved change is waiting for this task")
+        require(not task.get("policy_revalidation"), "EVIDENCE_STALE", "Renew the task's inputs before registering an Oracle")
         author = self.attempt(scope, p["author_attempt_id"])
         author_task = self.task(scope, author["task_id"])
         require(author_task["role"] == "test" and author["state"] == "SUCCEEDED"
-                and author_task["task_revision"] == author["task_revision"],
+                and author_task["task_revision"] == author["task_revision"] and not author_task.get("policy_revalidation"),
                 "ORACLE_NOT_READY", "Successful Test author for the current Test input is required")
         require(author_task["effective_specs_digest"] == task["effective_specs_digest"], "EVIDENCE_STALE", "Oracle author baseline differs")
         self.store.object_get(scope, p["content_ref"])
@@ -1001,7 +1019,7 @@ class Controller:
                     "launch_plan_ref": author["plan_digest"], "harness_family": author.get("observed_harness_family")}
         result = self.store.put(scope, "oracle", key, {"oracle_id": key, "task_ids": [task["task_id"]],
             "task_revision": task["task_revision"], "task_input_digest": changes.oracle_input_digest(task),
-            "effective_specs_digest": task["effective_specs_digest"], "profile_revision": self.project(scope)["spec_profile"]["profile_revision"],
+            "effective_specs_digest": task["effective_specs_digest"], "profile_revision": task["spec_workflow_profile"]["revision"],
             "author_attempt_id": author["attempt_id"], "executor": executor,
             "oracle_content_ref": p["content_ref"], "oracle_content_sha256": p["content_ref"],
             "review": {"reviewer_role": "leader", "decision_ref": decision_id, "outcome": "accepted", "evidence_ref": p["review_ref"]},
@@ -1155,8 +1173,12 @@ class Controller:
             return self.store.get(scope, kind, p[kind + "_id"])
         if command == "project.status":
             project = self.project(scope)
-            return {"project": project | permission_view(project), "tasks": self.store.find(scope, "task"),
+            return {"project": project | permission_view(project) | project_policy.versions(self.store, project),
+                    "tasks": self.store.find(scope, "task"),
                     "attempts": self.store.find(scope, "attempt")}
+        if command == "project.policy.get":
+            require(p.keys() == {"scope_id", "policy_revision"}, "INPUT_INVALID", "Provide scope and policy revision")
+            return project_policy.get_policy(self.store, scope, p["policy_revision"])
         if command == "task.get":
             require((not caller.delegated and caller.role in {"operator", "leader"}) or caller.task_id == p["task_id"], "PERMISSION_REQUIRED", "Task is outside connection scope")
             return self.task(scope, p["task_id"])

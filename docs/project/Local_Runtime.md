@@ -23,7 +23,7 @@ python3 -m venv .venv
 
 `doctor` 返回 `job_id`，用同一作用域调用 `job.status` 查询检查和配置待办。项目作用域可显式设置 `verify_github=true`，使用已配置的角色 App 验证 GitHub 仓库和目标分支访问。分支保护、CI 和独立 Review 仍需各自的远端证据。daemon 启动探针使用轻量的 `daemon.health`。
 
-`deliveryctl --home <目录> database.inspect_schema` 可在 daemon 离线时读取 schema。当前只支持初始化空库和打开匹配的版本 1。发现已有应用数据的无版本库、未知布局或未知版本时，Controller 拒绝打开并保留原数据库文件。 `database.backup` 使用 operator 的 authority scope 和 request_id 返回异步作业；结果提供 owner-only SQLite 快照、schema 和 SHA256。快照包含本机 SQLite 全部项目记录，私有交接和对象文件使用各自的入口。
+`deliveryctl --home <目录> database.inspect_schema` 可在 daemon 离线时读取 schema。空库以版本 1 初始化。Controller 支持相同表布局的版本 1、2。首次采用项目配置修订时，Controller 随采用事务提升为版本 2，旧运行时会拒绝打开该状态库。带配置历史的私有交接导入同样提升版本。发现已有应用数据的无版本库、未知布局或未知版本时，Controller 拒绝打开并保留原数据库文件。 `database.backup` 使用 operator 的 authority scope 和 request_id 返回异步作业；结果提供 owner-only SQLite 快照、实际 schema 版本和 SHA256。快照包含本机 SQLite 全部项目记录，私有交接和对象文件使用各自的入口。
 
 运行数据默认在 `~/.agent/delivery`，资源只读导入 `~/.agent/resources/orchestrator.json`。`COCO_HOME` 或 `--home` 可改状态目录；启动时 `--resources` 指定资源源。运行状态不进入业务仓库。自动登录启动尚未安装。
 
@@ -53,6 +53,7 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 | 命令 | 预期版本与关键输入 |
 | --- | --- |
 | `project.register` | operator；`expected_absent=true`、稳定 scope_id、repository_id、name、workspace、target_branch |
+| `project.policy.apply/get` | 同一项目采用或查询策略修订。参见[项目配置修订](#项目配置修订)。 |
 | `baseline.confirm` | baseline revision（初始 0）；`baseline` 为非空 JSON 对象，同时提交 `raw_message` 和 `actor_id`；已确认基线暂不支持原地修改 |
 | `plan.commit` | plan revision（初始 0）；baseline_ref、tasks；Task 含 task_id/role/kind/goal/owned_paths/dependencies/effective_specs_digest |
 | `run.start/pause/resume/cancel` | control_revision；暂停不改阶段和运行中名额，取消等待实际执行终止 |
@@ -88,9 +89,17 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 
 写入类任务在 `begin/start` 前检查独立工作树、固定仓库身份、分支、HEAD 和授权路径。配置文件事件与轮询共同唤醒刷新，每次调度仍读取当前配置。
 
-任务上下文在预留时固定项目规则来源。有独立工作树的任务使用其基准提交。没有独立工作树时使用已批准规格快照的 `official_ref.commit`，旧简易基线使用实际 Git checkout 当时的完整 HEAD。Git 项目的登记路径须指向 checkout 根目录。局部规则仍按任务路径作用域选择。
+任务上下文在预留时固定项目规则来源。有独立工作树的任务使用其基准提交。Profile 修订后重新批准的任务使用获准规格快照的 `official_ref.commit`。没有独立工作树时也使用该快照提交，旧简易基线使用实际 Git checkout 当时的完整 HEAD。Git 项目的登记路径须指向 checkout 根目录。局部规则按任务路径作用域选择。
 
 可用 `policy.resources.config_groups` 和 `policy.resources.constraints` 限定项目资源。Task Brief 的 `resource_policy` 可限定 `config_group`、`allowed_roles` 和 `constraints`。约束可按 `model`、`effort`、`harness` 或 `option_id` 选择，项目、任务和本次查询的约束同时生效。批准链记录筛选和当前修订，预留、启动和回退继续按当前硬约束和原链检查。
+
+### 项目配置修订
+
+1. 暂停本项目，等执行、工作树和外部写入确认收束。用 `project.status` 取 `project.revision`。
+2. 用 `decision.submit` 的 `kind="project_policy"` 记录批准。除 `scope_id` 和 `request_id` 外，提交 `expected_revision`、`decision_id`、`actor_id`、`raw_message`、`changes` 和 `task_ids`。 `changes` 提交完整替换的 `policy`、`spec_profile` 或两者，`task_ids` 必须精确覆盖 Controller 算出的影响范围。
+3. 用 `project.policy.apply` 提交 `scope_id`、`request_id`、同一 `expected_revision` 和 `decision_ref`（已记录的 `decision_id`）。Controller 复核内容与影响范围后原子采用。用 `project.policy.get` 和 `scope_id`、`policy_revision` 查询当前或历史的配置与批准引用。
+
+`policy_revision` 标识本项目的一次采用。 `profile_revision` 标识规范化 Profile 内容。 `configuration_revision` 标识 ResourceManager 当前加载的资源源配置，项目策略编辑不改该版本。资源约束影响后续资源准入。受规则变更影响的任务保留原证据并等待重新确认，用新 Profile 生成 `specs.snapshot`，再经 `change.propose`、批准和 `change.apply` 恢复。无关任务继续使用原获准 Profile 和证据。恢复旧策略内容也须提交新的批准与采用。
 
 显式执行时限用 Task Brief 的 `budget.max_execution_wall_minutes` 或 `max_execution_wall_seconds`。受托 CLI Runner 在实际子进程启动后计时。当前 native 路径无法强制终止超时的宿主执行，Controller 会拒绝为带显式时限的任务预留或启动 native attempt。
 

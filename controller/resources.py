@@ -503,24 +503,17 @@ def _selection_groups(config_groups):
     return list(dict.fromkeys(groups))
 
 
-def resource_selection(project, task, role, config_groups, constraints):
-    """Combine the project policy, optional task policy and this selection's constraints."""
-    groups = _selection_groups(config_groups)
+def _selection_policy(project, task):
     policy = project["policy"] if project else {}
     project_policy = policy.get("resources", {})
     task_policy = task.get("resource_policy", {}) if task else {}
     if not isinstance(project_policy, dict) or not isinstance(task_policy, dict):
         raise ResourceError("RESOURCE_SCOPE_INVALID", "Resource policies must be objects")
     allowed_groups = _selection_groups(project_policy["config_groups"]) if "config_groups" in project_policy else None
-    if allowed_groups is not None and not set(groups) <= set(allowed_groups):
-        raise ResourceError("RESOURCE_SCOPE_INVALID", "Configuration group is outside the project resource policy")
     if task:
         allowed_roles = task_policy.get("allowed_roles", [task["role"]])
-        if (role != task["role"] or not isinstance(allowed_roles, list)
-                or not all(map(_name, allowed_roles)) or role not in allowed_roles):
+        if not isinstance(allowed_roles, list) or not all(map(_name, allowed_roles)) or task["role"] not in allowed_roles:
             raise ResourceError("RESOURCE_SCOPE_INVALID", "Role is outside the task resource policy")
-        if "config_group" in task_policy and groups != [task_policy["config_group"]]:
-            raise ResourceError("RESOURCE_SCOPE_INVALID", "Configuration group is outside the task resource policy")
 
     project_constraints = _selection_constraints(project_policy.get("constraints"))
     task_constraints = _selection_constraints(task_policy.get("constraints"))
@@ -529,11 +522,39 @@ def resource_selection(project, task, role, config_groups, constraints):
     if task_policy:
         selection_policy["task"] = {"config_group": task_policy.get("config_group"),
                                     "allowed_roles": sorted(set(allowed_roles)), "constraints": task_constraints}
-    effective = project_constraints.copy()
-    for source in (task_constraints, _selection_constraints(constraints)):
-        for field, values in source.items():
-            effective[field] = sorted(set(values) & set(effective.get(field, values)))
-    return groups, effective, "sha256:" + _revision(selection_policy)
+    return selection_policy
+
+
+def _intersection(effective, constraints):
+    return {**effective, **{field: sorted(set(values) & set(effective.get(field, values)))
+                          for field, values in constraints.items()}}
+
+
+def resource_admission_inputs(project, task=None):
+    actual = _selection_policy(project, task)
+    selected = actual.get("task", {})
+    groups = actual["config_groups"]
+    if group := selected.get("config_group"):
+        groups = [group] if groups is None or group in groups else []
+    return {"config_groups": groups, "constraints": _intersection(actual["constraints"], selected.get("constraints", {})),
+            "allow_cross_group": actual["allow_cross_group"]}
+
+
+def resource_selection(project, task, role, config_groups, constraints):
+    """Combine the project policy, optional task policy and this selection's constraints."""
+    groups = _selection_groups(config_groups)
+    policy = _selection_policy(project, task)
+    allowed = policy["config_groups"]
+    if allowed is not None and not set(groups) <= set(allowed):
+        raise ResourceError("RESOURCE_SCOPE_INVALID", "Configuration group is outside the project resource policy")
+    selected = policy.get("task", {})
+    if task:
+        if role != task["role"]:
+            raise ResourceError("RESOURCE_SCOPE_INVALID", "Role is outside the task resource policy")
+        if "config_group" in task.get("resource_policy", {}) and groups != [selected["config_group"]]:
+            raise ResourceError("RESOURCE_SCOPE_INVALID", "Configuration group is outside the task resource policy")
+    effective = _intersection(policy["constraints"], selected.get("constraints", {}))
+    return groups, _intersection(effective, _selection_constraints(constraints)), "sha256:" + _revision(policy)
 
 
 def _migration_plan(source_bytes, to):

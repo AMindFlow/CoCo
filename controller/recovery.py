@@ -28,6 +28,7 @@ _PORTABLE_KINDS = frozenset({
     "acceptance", "release", "remote_fact", "report", "verification_set", "evidence",
     "baseline", "contract", "historical_attempt", "spec_snapshot", "github_pr", "artifact",
     "candidate_control", "promotion", "promotion_pull", "spec_activation", "change", "feedback", "branch_push", "merge_queue",
+    "project_policy", "project_profile", "candidate_policy_stale",
 })
 _REMOTE_KINDS = {"release", "remote_fact", "github_pr", "promotion", "promotion_pull", "spec_activation", "branch_push", "merge_queue", "verification_set"}
 _REMOTE_OPERATION_KINDS = {
@@ -349,6 +350,11 @@ def _typed_output_refs(data, kind):
 
 
 def _delivery_objects(kind, value):
+    if kind == "project_policy" or kind == "decision" and value.get("kind") == "project_policy":
+        for field in ("configuration_input_ref", "source_ref"):
+            if _sha(value.get(field)):
+                yield value[field], "evidence"
+        return
     if kind == "candidate":
         files = value.get("artifacts", [])
         manifest = (value.get("build") or {}).get("input_manifest")
@@ -594,6 +600,8 @@ def import_project(store, source, project_id, *, key):
         validate_import_receipt(prepare, source_project, project_id)
     with _transaction(store.db, write=True):
         require_unused_namespace(store, project_id)
+        if any(row["kind"] in {"project_policy", "project_profile", "candidate_policy_stale"} for row in records):
+            store.enable_versioned_project_state()
         for ref, raw in objects.items():
             store.object_put(project_id, raw)
             store.object_get(project_id, ref)
@@ -721,6 +729,9 @@ def _task_plan(snapshot, current, available, get_object):
     missing = []
     for task_id, task in frontier.items():
         latest = current.get(task_id, {})
+        if latest.get("policy_revalidation"):
+            reasons[task_id] = "TASK_POLICY_REVALIDATION_REQUIRED"
+            continue
         if latest and any(
             task.get(field) != latest.get(field) for field in ("task_revision", "baseline_ref", "brief_digest")
         ):

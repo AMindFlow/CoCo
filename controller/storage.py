@@ -10,7 +10,9 @@ import tempfile
 from .errors import DeliveryError, require
 
 
-SCHEMA_VERSION = 1
+_INITIAL_SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+_SUPPORTED_VERSIONS = (_INITIAL_SCHEMA_VERSION, SCHEMA_VERSION)
 _SCHEMA = {
     "records": """CREATE TABLE records (
         scope TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL,
@@ -34,16 +36,16 @@ _LAYOUT = {name: _normalized_sql(sql) for name, sql in _SCHEMA.items()}
 
 def _schema_report(db):
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    report = {"schema_version": version, "supported_versions": [SCHEMA_VERSION], "migration": None}
-    if version not in (0, SCHEMA_VERSION):
+    report = {"schema_version": version, "supported_versions": list(_SUPPORTED_VERSIONS), "migration": None}
+    if version != 0 and version not in _SUPPORTED_VERSIONS:
         return report | {"status": "UNSUPPORTED_VERSION"}
     schema = {name: _normalized_sql(sql) for name, sql in db.execute(
         "SELECT name,sql FROM sqlite_schema WHERE type IN ('table','view','trigger') AND name NOT GLOB 'sqlite_*'")}
-    if schema == _LAYOUT and version == SCHEMA_VERSION:
+    if schema == _LAYOUT and version in _SUPPORTED_VERSIONS:
         return report | {"status": "CURRENT"}
     if version == 0 and not schema:
         return report | {"status": "UNVERSIONED",
-                         "migration": {"from": 0, "to": SCHEMA_VERSION, "action": "INITIALIZE"}}
+                         "migration": {"from": 0, "to": _INITIAL_SCHEMA_VERSION, "action": "INITIALIZE"}}
     return report | {"status": "UNSUPPORTED_LAYOUT"}
 
 
@@ -56,7 +58,8 @@ def inspect_database(root):
     """Report schema eligibility without initializing or modifying the database."""
     path = Path(root).resolve() / "state.sqlite"
     if not path.exists():
-        return {"status": "MISSING", "schema_version": None, "supported_versions": [SCHEMA_VERSION], "migration": None}
+        return {"status": "MISSING", "schema_version": None,
+                "supported_versions": list(_SUPPORTED_VERSIONS), "migration": None}
     try:
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
             db.execute("BEGIN")
@@ -92,7 +95,7 @@ class Store:
                 if report["migration"]:
                     for sql in _SCHEMA.values():
                         self.db.execute(sql)
-                    self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+                    self.db.execute(f"PRAGMA user_version={_INITIAL_SCHEMA_VERSION}")
                 self.db.execute("COMMIT")
             self.db.execute("PRAGMA foreign_keys=ON")
             self.db.execute("PRAGMA journal_mode=WAL")
@@ -102,6 +105,12 @@ class Store:
 
     def close(self):
         self.db.close()
+
+    def enable_versioned_project_state(self):
+        """Fence older runtimes before committing project state they cannot interpret."""
+        require(self.db.in_transaction, "STATE_CONFLICT", "Versioned project state requires its write transaction")
+        if self.db.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+            self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     def get(self, scope, kind, key):
         row = self.db.execute("SELECT revision,data FROM records WHERE scope=? AND kind=? AND id=?",
