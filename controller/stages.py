@@ -30,7 +30,7 @@ _CREATE_FIELDS = _SELECTION | {"scope_id", "request_id", "decision_ref"}
 _SUMMARY_FIELDS = ("project_id", "previous_run_id", "phase_id", "target_branch", "base_commit", "state", "control_status",
                    "stage_decision_ref", "stage_protection_ref")
 _HISTORICAL_KINDS = {
-    "approval", "attempt", "acceptance", "candidate", "candidate_control", "checkpoint", "decision", "evidence", "github_pr",
+    "approval", "attempt", "acceptance", "candidate", "candidate_control", "candidate_review", "checkpoint", "decision", "evidence", "github_pr",
     "historical_attempt", "job", "oracle", "outbox", "promotion", "promotion_pull", "release", "remote_fact", "report", "spec_activation",
     "spec_snapshot", "task", "verification_set",
 }

@@ -5,7 +5,7 @@ import re
 
 from . import delivery
 from .errors import DeliveryError, require
-from .github_flow import _branch, _gate_error, _nonempty, _repo_matches, _require_branch, _required_text, _sha, _write_transaction
+from .github_flow import GitHubFlow, _branch, _gate_error, _nonempty, _repo_matches, _require_branch, _required_text, _sha, _write_transaction
 from .permissions import bind_report_permissions, permission_view, require_supported_permission
 from .project_policy import release_approval_mode, require_current_candidate_policy
 from .planned_handoff import assert_authority
@@ -414,7 +414,15 @@ class ReleaseFlow:
             repository = int(context["project"]["repository_id"])
             identity = {"head": source, "base": target, "head_sha": candidate["source_commit"],
                         "base_sha": candidate["main_base_sha"], "candidate_id": ident}
-            operation = delivery.operation_marker("promotion.open", repository_id=repository, **identity)
+            review_pull = None
+            review_ref = candidate.get("candidate_review_ref")
+            if review_ref:
+                review = json.loads(self.store.object_get(scope, review_ref))
+                if review["status"] == "PASS":
+                    review_pull = review["binding"]
+            operation = (delivery.operation_marker("promotion.adopt", repository_id=repository, **identity,
+                         request_id=original or request.removeprefix("github-flow:")) if review_pull else
+                         delivery.operation_marker("promotion.open", repository_id=repository, **identity))
             owned = self.store.db.execute("SELECT scope,status,data FROM outbox WHERE id=?", (operation,)).fetchone()
             require(not owned or owned["scope"] == scope, "STATE_CONFLICT",
                     "Another project owns this promotion pull request operation")
@@ -434,14 +442,17 @@ class ReleaseFlow:
                 require(owned["status"] == "CONFIRMED", "OPERATION_UNKNOWN", "Reconcile the original promotion PR request first")
                 origin = {}
         try:
-            receipt = self.adapter.open_promotion_pull(**identity, marker=operation, reconcile_only=bool(owned))
-            require(receipt and type(receipt.get("number")) is int, "OPERATION_UNKNOWN", "Promotion pull request is unconfirmed")
-            remote = self.adapter.pull_request("integrate", receipt["number"])
-            require(remote["repository_id"] == remote["head_repository_id"] == repository
-                    and remote["head_ref"] == source and remote["base_ref"] == target,
-                    "PR_SCOPE_MISMATCH", "Promotion PR does not match its repository and refs")
+            if review_pull:
+                remote = self._observe_review_pull_for_promotion(context, review_pull, identity)
+            else:
+                receipt = self.adapter.open_promotion_pull(**identity, marker=operation, reconcile_only=bool(owned))
+                require(receipt and type(receipt.get("number")) is int, "OPERATION_UNKNOWN", "Promotion pull request is unconfirmed")
+                remote = self.adapter.pull_request("integrate", receipt["number"])
+                require(remote["repository_id"] == remote["head_repository_id"] == repository
+                        and remote["head_ref"] == source and remote["base_ref"] == target,
+                        "PR_SCOPE_MISMATCH", "Promotion PR does not match its repository and refs")
         except (DeliveryError, delivery.DeliveryError) as exc:
-            rejection = (not owned and (exc.code in {"PROMOTION_PREFLIGHT_STALE", "GITHUB_OPERATION_CONFLICT"}
+            rejection = review_pull or (not owned and (exc.code in {"PROMOTION_PREFLIGHT_STALE", "GITHUB_OPERATION_CONFLICT"}
                          or exc.code == "GITHUB_HTTP_ERROR" and exc.details.get("operation_marker") == operation
                          and exc.details.get("status") in {403, 404, 422}))
             status = "REJECTED" if rejection else "UNKNOWN"
@@ -458,12 +469,39 @@ class ReleaseFlow:
             record = self._find(scope, "promotion_pull", ident)
             if not record:
                 record = self.store.put(scope, "promotion_pull", ident, {**identity, "number": remote["number"],
-                                        "url": remote["url"], "repository_id": repository, "operation_id": operation}, None)
+                                        "url": remote["url"], "repository_id": repository, "operation_id": operation,
+                                        **({"candidate_review_ref": review_ref} if review_pull else {})}, None)
             self.store.db.execute("UPDATE outbox SET status='CONFIRMED' WHERE id=?", (operation,))
             exact = remote["base_sha"] == identity["base_sha"] and remote["head_sha"] == identity["head_sha"]
             response = self._accepted(scope, command, {**record, **origin, "frozen_refs_current": exact})
             self._respond(caller, request, fingerprint, response)
             return response
+
+    def _observe_review_pull_for_promotion(self, context, binding, identity):
+        project, candidate = context["project"], context["candidate"]
+        github = GitHubFlow(self.store, self.adapter)
+        expected = github._candidate_review_identity(project, candidate["candidate_id"],
+                                                     identity["base_sha"], identity["head_sha"])
+        require(all(binding[key] == value for key, value in expected.items())
+                and binding["base_ref"] == identity["base"] and binding["head_ref"] == identity["head"],
+                "PROMOTION_PREFLIGHT_STALE", "Frozen Review pull request binding no longer matches the project")
+        comparison = github._candidate_review_comparison(binding)
+        policy = project["policy"]["github"]
+        if (policy.get("merge_queue") or {}).get("promotion"):
+            from .merge_queue import _queue_policy, _queue_protection
+            _queue_protection(self.adapter, identity["base"], _queue_policy(project, "promotion")["gate"])
+            require(self.adapter.commit_tree("integrate", identity["head_sha"]) == candidate["source_tree"],
+                    "PROMOTION_SOURCE_MISMATCH", "Frozen candidate tree differs from its pull request source")
+        else:
+            from .serial_integration import observe_combination
+            observe_combination(self.adapter, repository_id=binding["repository_id"], number=binding["number"],
+                                target=identity["base"], source=identity["head"], head=identity["head_sha"],
+                                base=identity["base_sha"], required_checks=policy.get("promotion_checks"),
+                                expected_tree=candidate["source_tree"])
+        require(self.adapter.branch_sha("integrate", identity["base"]) == identity["base_sha"]
+                and self.adapter.branch_sha("integrate", identity["head"]) == identity["head_sha"],
+                "PROMOTION_PREFLIGHT_STALE", "Promotion refs moved during protected preflight")
+        return {**comparison, "base_sha": identity["base_sha"], "head_sha": identity["head_sha"]}
 
     def _observe_preflight(self, scope, context):
         project, candidate = context["project"], context["candidate"]

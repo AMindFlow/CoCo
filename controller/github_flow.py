@@ -10,15 +10,22 @@ from .ci_checkout import checkout_binding, checkout_selection, evaluate_checkout
 from .errors import DeliveryError, require
 from .permissions import bind_report_permissions, require_supported_permission
 from . import pr_sync
+from .stages import run_id
 from .storage import canonical, digest
 from .path_scope import changed_paths
 
 
 _READ = {"report.validate"}
-_REMOTE_WRITES = {"pr.open", "review.request", pr_sync.READY}
+CANDIDATE_REVIEW_OPEN = "candidate.review.open"
+CANDIDATE_REVIEW_REQUEST = "candidate.review.request"
+CANDIDATE_REVIEW_WRITES = {CANDIDATE_REVIEW_OPEN, CANDIDATE_REVIEW_REQUEST}
+CANDIDATE_REVIEW_RECONCILE = {f"{command}.reconcile": command for command in CANDIDATE_REVIEW_WRITES}
+CANDIDATE_REVIEW_COMMANDS = CANDIDATE_REVIEW_WRITES | CANDIDATE_REVIEW_RECONCILE.keys()
+_REMOTE_WRITES = {"pr.open", "review.request", pr_sync.READY} | CANDIDATE_REVIEW_WRITES
 PR_RECONCILE = "pr.open.reconcile"
 REVIEW_RECONCILE = "review.request.reconcile"
-GITHUB_RECONCILIATIONS = {PR_RECONCILE: "pr.open", REVIEW_RECONCILE: "review.request", pr_sync.READY_RECONCILE: pr_sync.READY}
+GITHUB_RECONCILIATIONS = {PR_RECONCILE: "pr.open", REVIEW_RECONCILE: "review.request",
+                          pr_sync.READY_RECONCILE: pr_sync.READY} | CANDIDATE_REVIEW_RECONCILE
 LOCAL_COMMIT_COMMANDS = {"pr.refresh", "artifacts.fetch", "report.submit", "candidate.freeze", pr_sync.SYNC}
 _ROUTES = _READ | _REMOTE_WRITES | LOCAL_COMMIT_COMMANDS | GITHUB_RECONCILIATIONS.keys()
 _DEFINITE_NO_WRITE = {
@@ -44,7 +51,12 @@ _PLAIN_FIELDS = {
     "report.submit": {"report_id", "report_ref"},
     "report.validate": {"report_id"},
     "candidate.freeze": {"report_id", "checkout_evidence"},
+    CANDIDATE_REVIEW_OPEN: {"candidate_id", "main_base_sha", "source_commit"},
+    CANDIDATE_REVIEW_REQUEST: {"candidate_id", "checkout_evidence", "review_attempt"},
+    **{command: {"candidate_id", "original_request_id"} for command in CANDIDATE_REVIEW_RECONCILE},
 }
+_COMPARISON_EVENTS = {"base_ref_changed", "automatic_base_change_succeeded", "base_ref_force_pushed",
+                      "head_ref_force_pushed", "head_ref_deleted", "head_ref_restored"}
 
 
 def _nonempty(value):
@@ -75,6 +87,27 @@ def validate_pr_action(command, payload):
                 "INPUT_INVALID", "Review request needs a positive revision and attempt")
     for field in fields:
         _required_text(payload, field)
+
+
+def validate_candidate_review_action(command, payload):
+    fields = {"scope_id", "request_id"} | _PLAIN_FIELDS[command]
+    if command in CANDIDATE_REVIEW_WRITES:
+        fields.add("expected_revision")
+        require(_positive(payload.get("expected_revision")), "INPUT_INVALID", "Supply the current record revision")
+    optional = {"review_attempt"} if command == CANDIDATE_REVIEW_REQUEST else set()
+    require(payload.keys() in (fields, fields - optional), "INPUT_INVALID",
+            "Use the exact Candidate Review command fields")
+    for field in fields & {"scope_id", "request_id", "candidate_id", "original_request_id"}:
+        _required_text(payload, field)
+    if command == CANDIDATE_REVIEW_OPEN:
+        require(_sha(payload.get("main_base_sha")) and _sha(payload.get("source_commit")),
+                "INPUT_INVALID", "Provide full main and phase commits")
+    if command == CANDIDATE_REVIEW_REQUEST:
+        require(_positive(payload.get("review_attempt", 1)), "INPUT_INVALID", "Review attempt must be positive")
+        try:
+            checkout_selection(payload.get("checkout_evidence"))
+        except delivery.DeliveryError as error:
+            raise _gate_error(error) from None
 
 
 def _required_text(data, key):
@@ -227,6 +260,7 @@ class GitHubFlow:
     def _accepted(self, scope, command, result):
         cursor = self.store.event(scope, command, {
             "operation_id": result.get("operation_id"), "task_id": result.get("task_id"),
+            **({"candidate_id": result["candidate_id"]} if "candidate_id" in result else {}),
         })
         return {"accepted": True, "result": result, "events_cursor": cursor}
 
@@ -240,6 +274,8 @@ class GitHubFlow:
                 "Request contains fields outside this GitHub command contract")
         if command in {pr_sync.SYNC, pr_sync.READY, pr_sync.READY_RECONCILE}:
             validate_pr_action(command, payload)
+        if command in CANDIDATE_REVIEW_COMMANDS:
+            validate_candidate_review_action(command, payload)
         self._authorize(scope, caller, command, payload)
         if command in GITHUB_RECONCILIATIONS:
             return self._reconcile_write(scope, command, payload, caller)
@@ -266,7 +302,7 @@ class GitHubFlow:
                         scope, command, payload, caller, project, expected, previous,
                     )
                 except (DeliveryError, delivery.DeliveryError) as error:
-                    if command in {"review.request", pr_sync.READY} and previous is None:
+                    if command in {"review.request", pr_sync.READY} | CANDIDATE_REVIEW_WRITES and previous is None:
                         raise _error(error.code, str(error), **error.details, operation_status="REJECTED") from None
                     raise
                 pending = {"flow_pending": operation["operation_id"]}
@@ -359,6 +395,8 @@ class GitHubFlow:
             require(operation is not None and operation["scope"] == scope and operation["command"] == command,
                     "STATE_CONFLICT", "Stored GitHub operation is missing or mismatched")
             return operation, True
+        if command in CANDIDATE_REVIEW_WRITES:
+            return self._prepare_candidate_review(scope, command, payload, project, expected)
         task_id = _required_text(payload, "task_id")
         if command == "pr.open":
             task = self.store.get(scope, "task", task_id)
@@ -485,12 +523,120 @@ class GitHubFlow:
         )
         return {**operation, "status": "PREPARED"}, False
 
+    def _candidate_review_identity(self, project, candidate_id, base, head):
+        policy = self._policy(project)
+        main = _require_branch(project.get("spec_profile", {}).get("activation_ref", "refs/heads/main"))
+        phase = _require_branch(project["target_branch"])
+        require(phase.startswith("phase/") and phase != main, "INTEGRATION_TARGET_INVALID",
+                "Candidate review requires separate phase and activation refs")
+        require(_nonempty(policy.get("review_actor")) and isinstance(policy.get("review_evidence"), dict),
+                "REVIEW_UNCONFIRMED", "Configure the trusted Review service")
+        return {"candidate_id": candidate_id, "role": "integrate", "repository_id": int(project["repository_id"]),
+                "run_id": run_id(project), "authority_epoch": project["epoch"],
+                "base_ref": main, "head_ref": phase, "base_sha": base, "head_sha": head,
+                "review_policy_revision": _required_text(policy, "review_policy_revision"),
+                "review_policy_digest": digest([policy["review_actor"], policy["review_evidence"]])}
+
+    def _candidate_review_record(self, scope, project, candidate_id):
+        record = self._find_record(scope, "candidate_review", candidate_id)
+        require(record is not None, "CANDIDATE_REVIEW_UNCONFIRMED", "Open the exact Candidate review pull request")
+        identity = self._candidate_review_identity(project, candidate_id, record["base_sha"], record["head_sha"])
+        require(all(record[key] == value for key, value in identity.items()), "EVIDENCE_STALE",
+                "Candidate review belongs to another run, authority or Review policy")
+        return record
+
+    def _prepare_candidate_review(self, scope, command, payload, project, expected):
+        candidate = payload["candidate_id"]
+        if command == CANDIDATE_REVIEW_OPEN:
+            require(project["revision"] == expected, "STATE_CONFLICT", "Project revision changed")
+            require(self._find_record(scope, "candidate_review", candidate) is None
+                    and self._find_record(scope, "candidate", candidate) is None,
+                    "STATE_CONFLICT", "Candidate ID is already bound")
+            intent = self._candidate_review_identity(project, candidate, payload["main_base_sha"], payload["source_commit"])
+            kind = "pull_request.candidate_review"
+            collision = self.store.db.execute(
+                "SELECT 1 FROM outbox WHERE kind=? AND status IN ('PREPARED','DISPATCHED','UNKNOWN')"
+                " AND json_extract(data,'$.intent.repository_id')=? AND json_extract(data,'$.intent.base_ref')=?"
+                " AND json_extract(data,'$.intent.head_ref')=?",
+                (kind, intent["repository_id"], intent["base_ref"], intent["head_ref"]),
+            ).fetchone()
+            key = {"candidate_id": candidate, "base_sha": intent["base_sha"], "head_sha": intent["head_sha"]}
+        else:
+            record = self._candidate_review_record(scope, project, candidate)
+            require(record["revision"] == expected, "STATE_CONFLICT", "Candidate review revision changed")
+            attempt = payload.get("review_attempt", 1)
+            require(all(request["review_attempt"] != attempt for request in record["review_requests"]),
+                    "STATE_CONFLICT", "Review attempt already has a confirmed request")
+            require(self.review_trigger is not None, "GITHUB_REVIEW_TRIGGER_UNAVAILABLE",
+                    "Configure the approved Candidate Review trigger user")
+            trigger = self.review_trigger.binding(record["repository_id"], f"{self.adapter.owner}/{self.adapter.repo}")
+            require(trigger is not None, "GITHUB_REVIEW_TRIGGER_UNAVAILABLE", "No approved Review trigger for this repository")
+            marker = delivery.operation_marker("review", repository_id=record["repository_id"], pr_number=record["number"],
+                                               head_sha=record["head_sha"], policy_revision=record["review_policy_revision"],
+                                               attempt=attempt)
+            intent = {**record, "attempt": attempt, "checkout_selection": payload["checkout_evidence"],
+                      "review_trigger": {**trigger, "marker": marker, "head_ref": record["head_ref"], "base_ref": record["base_ref"]}}
+            kind = "review.candidate"
+            collision = self.store.db.execute(
+                "SELECT 1 FROM outbox WHERE kind=? AND status IN ('PREPARED','DISPATCHED','UNKNOWN')"
+                " AND json_extract(data,'$.intent.repository_id')=? AND json_extract(data,'$.intent.number')=?",
+                (kind, record["repository_id"], record["number"]),
+            ).fetchone()
+            key = {"number": record["number"], "head_sha": record["head_sha"],
+                   "policy": record["review_policy_revision"], "attempt": attempt}
+        require(collision is None, "OPERATION_UNKNOWN", "Reconcile the original Candidate Review operation")
+        operation_id = delivery.operation_marker(command, scope=scope, run_id=run_id(project), **key)
+        operation = {"operation_id": operation_id, "scope": scope, "command": command, "intent": intent,
+                     "repository_id": project["repository_id"], "authority_epoch": project["epoch"]}
+        self.store.db.execute(
+            "INSERT INTO outbox VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,data=excluded.data",
+            (operation_id, scope, kind, "PREPARED", canonical(operation)),
+        )
+        return {**operation, "status": "PREPARED"}, False
+
+    def _candidate_review_refs(self, intent):
+        role, base, head = (intent[key] for key in ("role", "base_sha", "head_sha"))
+        require(self.adapter._repo_id(role) == intent["repository_id"]
+                and self.adapter.branch_sha(role, intent["base_ref"]) == base
+                and self.adapter.branch_sha(role, intent["head_ref"]) == head
+                and self.adapter.is_ancestor(role, base, head),
+                "CANDIDATE_SOURCE_STALE", "Require the current main and phase commits with main included in phase")
+        protection = {branch: self.adapter.candidate_review_protection(branch)
+                      for branch in (intent["base_ref"], intent["head_ref"])}
+        require(all(facts == {"enforce_admins": True, "allow_deletions": False, "allow_force_pushes": False}
+                    for facts in protection.values()), "CANDIDATE_REVIEW_PROTECTION_UNVERIFIED",
+                "Candidate Review requires protection against ref deletion and force pushes")
+        return protection
+
+    def _candidate_review_comparison(self, intent):
+        protection = self._candidate_review_refs(intent)
+        role, number = intent["role"], intent["number"]
+        remote = self.adapter.candidate_review_pull(role, number, intent)
+        events = self.adapter.pull_timeline(role, number)
+        require(not _COMPARISON_EVENTS.intersection(events), "CANDIDATE_REVIEW_COMPARISON_CHANGED",
+                "The dedicated pull request comparison changed in GitHub history")
+        require(self.adapter.candidate_review_pull(role, number, intent) == remote,
+                "CANDIDATE_REVIEW_COMPARISON_CHANGED", "Pull request changed during timeline observation")
+        return {**remote, "protection": protection, "comparison_events": []}
+
+    def _candidate_integration_ci(self, project, *, base, source, branch, selection, role):
+        policy = self._policy(project)
+        binding = checkout_binding(policy.get("integration_checkout"), repository_id=int(project["repository_id"]),
+                                   head_sha=source, base_sha=base, tested_sha=source, workflow_commits=[base, source],
+                                   phase_ref=branch)
+        proof = self.adapter.checkout_evidence(role, binding, selection)
+        runs = self.adapter.check_runs(role, source)
+        return evaluate_checkout(policy.get("integration_checks"), runs, proof, binding), runs
+
     def _deliver_write(self, scope, command, payload, caller, request_id, fingerprint, operation, reconcile_only):
         intent = operation["intent"]
         operation_id = operation["operation_id"]
         try:
             if operation["status"] == "CONFIRMED":
                 remote = operation["remote"]
+            elif command in CANDIDATE_REVIEW_WRITES:
+                remote = (self._observe_candidate_review_write(operation) if reconcile_only
+                          else self._send_candidate_review(scope, caller, payload, operation))
             elif command == "pr.open":
                 if not reconcile_only:
                     head = self._check_open_diff(intent)
@@ -530,11 +676,18 @@ class GitHubFlow:
         except (DeliveryError, delivery.DeliveryError, OSError) as exc:
             error = (_gate_error(exc) if isinstance(exc, delivery.DeliveryError) else exc if isinstance(exc, DeliveryError)
                      else _error("OPERATION_UNKNOWN", "Remote outcome could not be determined"))
-            known = not reconcile_only and error.code in _DEFINITE_NO_WRITE
+            if command in CANDIDATE_REVIEW_WRITES:
+                dispatched = self._load_operation(operation_id).get("dispatch_binding")
+                known = not reconcile_only and (not dispatched or error.code in {
+                    "CI_CHECKS_NOT_PASSED", "CI_CHECKOUT_UNVERIFIED", "GITHUB_PR_HEAD_CHANGED",
+                    "GITHUB_OPERATION_CONFLICT",
+                } or error.code == "GITHUB_HTTP_ERROR" and error.details.get("status") in {401, 403, 404, 410, 422})
+            else:
+                known = not reconcile_only and error.code in _DEFINITE_NO_WRITE
             if not reconcile_only:
                 self._write_outcome(scope, operation_id, caller, request_id, fingerprint, error, rejected=known)
             if known:
-                if command in {"review.request", pr_sync.READY}:
+                if command in {"review.request", pr_sync.READY} | CANDIDATE_REVIEW_WRITES:
                     raise _error(error.code, str(error), **error.details, operation_status="REJECTED") from None
                 raise error from None
             raise _error("OPERATION_UNKNOWN", "GitHub operation requires read-only reconciliation",
@@ -556,11 +709,103 @@ class GitHubFlow:
             if persisted["status"] == "CONFIRMED":
                 result = persisted["result"]
             else:
-                result = self._adopt_write(scope, command, current, operation_id, intent, remote)
+                result = (self._adopt_candidate_review(scope, current, persisted, remote)
+                          if command in CANDIDATE_REVIEW_WRITES
+                          else self._adopt_write(scope, command, current, operation_id, intent, remote))
                 self._update_operation(scope, persisted, "CONFIRMED", remote=remote, result=result)
             response = self._accepted(scope, command, result)
             self._save_response(caller, request_id, fingerprint, response, already_saved=True)
             return response
+
+    def _send_candidate_review(self, scope, caller, payload, operation):
+        intent, command = operation["intent"], operation["command"]
+        role, marker = intent["role"], operation["operation_id"]
+        if command == CANDIDATE_REVIEW_OPEN:
+            protection = self._candidate_review_refs(intent)
+            require(intent["base_sha"] != intent["head_sha"]
+                    and self.adapter.commit_tree(role, intent["base_sha"]) != self.adapter.commit_tree(role, intent["head_sha"]),
+                    "CANDIDATE_REVIEW_NOT_REQUIRED", "The candidate introduces no tree changes")
+            binding = {"protection": protection, "actor": self.adapter.pull_request_actor(role)}
+        else:
+            project = self._context(scope, caller, command, payload)
+            checked_policy = self._policy(project)
+            comparison = self._candidate_review_comparison(intent)
+            integration, _ = self._candidate_integration_ci(
+                project, base=intent["base_sha"], source=intent["head_sha"], branch=intent["head_ref"],
+                selection=intent["checkout_selection"], role=role,
+            )
+            post = self.review_trigger.authenticate(intent["review_trigger"])
+            binding = {"comparison": comparison, "integration_ref": digest(integration)}
+        with _write_transaction(self.store):
+            project = self._context(scope, caller, command, payload)
+            saved = self._load_operation(marker)
+            require(saved["status"] == "PREPARED" and not saved.get("dispatch_binding")
+                    and self._candidate_review_current(scope, project, operation)
+                    and (project["revision"] == payload["expected_revision"] if command == CANDIDATE_REVIEW_OPEN
+                         else all(checked_policy.get(key) == self._policy(project).get(key)
+                                  for key in ("integration_checks", "integration_checkout"))),
+                    "EVIDENCE_STALE", "Candidate Review input changed before dispatch")
+            self._update_operation(scope, saved, "DISPATCHED", dispatch_binding=binding)
+        if command == CANDIDATE_REVIEW_OPEN:
+            return self.adapter.open_candidate_review_pull(role, {**intent, "actor": binding["actor"]}, marker,
+                                                           reconcile_only=False)
+        return self.adapter.ensure_review_request(
+            role, intent["number"], head_sha=intent["head_sha"], policy_revision=intent["review_policy_revision"],
+            attempt=intent["attempt"], required_checks=checked_policy["integration_checks"],
+            checkout_proof=integration["checkout_evidence"], trigger=intent["review_trigger"], user_post=post,
+        )
+
+    def _candidate_review_current(self, scope, project, operation):
+        intent = operation["intent"]
+        ident = intent["candidate_id"]
+        identity = self._candidate_review_identity(project, ident, intent["base_sha"], intent["head_sha"])
+        record = self._find_record(scope, "candidate_review", ident)
+        return (all(intent[key] == value for key, value in identity.items())
+                and self._find_record(scope, "candidate", ident) is None
+                and (record is None if operation["command"] == CANDIDATE_REVIEW_OPEN
+                     else record is not None and record["revision"] == intent["revision"]))
+
+    def _observe_candidate_review_write(self, operation):
+        intent, marker = operation["intent"], operation["operation_id"]
+        binding = operation.get("dispatch_binding")
+        require(binding is not None, "OPERATION_UNKNOWN", "The original Candidate Review dispatch is unconfirmed")
+        role = intent["role"]
+        if operation["command"] == CANDIDATE_REVIEW_OPEN:
+            remote = self.adapter.open_candidate_review_pull(role, {**intent, "actor": binding["actor"]}, marker,
+                                                             reconcile_only=True)
+            if remote:
+                self._candidate_review_comparison({**intent, "actor": binding["actor"], "open_marker": marker,
+                                                   "remote_id": remote["remote_id"], "number": remote["number"]})
+        else:
+            trigger = intent["review_trigger"]
+            require(self.adapter._repo_id(role) == intent["repository_id"], "PR_SCOPE_MISMATCH",
+                    "Original Review trigger belongs to another repository")
+            remote = self.adapter.reconcile_review_request(role, intent["number"], trigger["marker"], trigger=trigger)
+        require(remote is not None, "OPERATION_UNKNOWN", "The original Candidate Review write has not been verified")
+        return remote
+
+    def _adopt_candidate_review(self, scope, project, operation, remote):
+        intent, marker, binding = (operation[key] for key in ("intent", "operation_id", "dispatch_binding"))
+        ident = intent["candidate_id"]
+        current = self._candidate_review_current(scope, project, operation)
+        require(_positive(remote.get("remote_id")) and _nonempty(remote.get("operation_marker")),
+                "OPERATION_UNKNOWN", "Candidate Review remote write identity is unconfirmed")
+        if operation["command"] == CANDIDATE_REVIEW_OPEN:
+            require(_positive(remote.get("number")) and remote["operation_marker"] == marker,
+                    "OPERATION_UNKNOWN", "Candidate Review pull request is unconfirmed")
+            record = {**intent, "number": remote["number"], "remote_id": remote["remote_id"], "url": remote.get("url"),
+                      "open_marker": marker, "operation_id": marker, "actor": binding["actor"],
+                      "opening_protection": binding["protection"], "review_requests": []}
+            return (self.store.put(scope, "candidate_review", ident, record, None) if current
+                    else {**record, "current_candidate_updated": False})
+        request = {**self._review_request_receipt(marker, intent, remote), "integration_ref": binding["integration_ref"],
+                   "comparison": binding["comparison"]}
+        if current:
+            record = self.store.get(scope, "candidate_review", ident)
+            saved = self.store.put(scope, "candidate_review", ident,
+                                   {**record, "review_requests": [*record["review_requests"], request]}, record["revision"])
+            return {**request, "candidate_id": ident, "revision": saved["revision"]}
+        return {**request, "candidate_id": ident, "current_candidate_updated": False}
 
     def _send_or_read_pr(self, intent, binding, *, reconcile_only):
         return self.adapter.create_pull_request(
@@ -652,7 +897,9 @@ class GitHubFlow:
 
     def _reconcile_write(self, scope, command, payload, caller):
         original_command = GITHUB_RECONCILIATIONS[command]
-        task_id = _required_text(payload, "task_id")
+        candidate = original_command in CANDIDATE_REVIEW_WRITES
+        target_field = "candidate_id" if candidate else "task_id"
+        target = _required_text(payload, target_field)
         request = _required_text(payload, "request_id")
         original = _required_text(payload, "original_request_id")
         fingerprint = digest({"command": command, "payload": payload})
@@ -671,7 +918,7 @@ class GitHubFlow:
         operation_id = saved.get("flow_pending") or saved.get("result", {}).get("operation_id")
         operation = self._load_operation(operation_id)
         require(operation and operation["scope"] == scope and operation["command"] == original_command
-                and operation["intent"]["task_id"] == task_id, "OPERATION_UNKNOWN", "No matching original dispatch intent")
+                and operation["intent"][target_field] == target, "OPERATION_UNKNOWN", "No matching original dispatch intent")
         intent = operation["intent"]
         remote = operation["remote"] if operation["status"] == "CONFIRMED" else self._observe_original_write(operation)
         with _write_transaction(self.store):
@@ -681,6 +928,9 @@ class GitHubFlow:
             project = self._context(scope, caller, command, payload)
             require(project["epoch"] == operation["authority_epoch"] and project["repository_id"] == operation["repository_id"],
                     "AUTHORITY_LOST", "The original operation belongs to another authority")
+            if candidate:
+                require(intent["run_id"] == run_id(project), "EVIDENCE_STALE",
+                        "The original Candidate Review belongs to another run")
             persisted = self._load_operation(operation_id)
             require(persisted is not None and persisted["intent"] == intent
                     and persisted.get("dispatch_binding") == operation.get("dispatch_binding"),
@@ -690,7 +940,11 @@ class GitHubFlow:
                     "OPERATION_UNKNOWN", "The original write changed during reconciliation")
             if persisted["status"] == "CONFIRMED":
                 result = persisted["result"]
+            elif candidate:
+                result = self._adopt_candidate_review(scope, project, persisted, remote)
+                self._update_operation(scope, persisted, "CONFIRMED", remote=remote, result=result)
             else:
+                task_id = target
                 task = self._find_record(scope, "task", task_id)
                 pr = self._find_record(scope, "github_pr", task_id)
                 current_task = (task and not task.get("policy_revalidation") and task["task_revision"] == intent["task_revision"]
@@ -722,7 +976,9 @@ class GitHubFlow:
         try:
             require(self.adapter._repo_id(role) == repo, "OPERATION_UNKNOWN",
                     "Repository identity differs from the original operation")
-            if operation["command"] == "pr.open":
+            if operation["command"] in CANDIDATE_REVIEW_WRITES:
+                remote = self._observe_candidate_review_write(operation)
+            elif operation["command"] == "pr.open":
                 binding = operation.get("dispatch_binding")
                 require(binding is not None, "OPERATION_UNKNOWN", "The original pull request head was not recorded")
                 remote = self._send_or_read_pr(intent, binding, reconcile_only=True)
@@ -784,6 +1040,7 @@ class GitHubFlow:
             except delivery.DeliveryError as error:
                 raise _gate_error(error) from None
             return {"report": report, "body": body, "binding": binding, "tasks": tasks, "prs": prs,
+                    "candidate_review": self._find_record(scope, "candidate_review", body["candidate_id"]),
                     "checkout_selection": selection}
         return {}
 
@@ -1186,24 +1443,17 @@ class GitHubFlow:
                 and self.adapter.is_ancestor(role, base, source), "CANDIDATE_SOURCE_STALE",
                 "Final source must match the phase and incorporate the current main base")
         source_tree = self.adapter.commit_tree(role, source)
-        checkout = checkout_binding(policy.get("integration_checkout"), repository_id=int(project["repository_id"]),
-                                    head_sha=source, base_sha=base, tested_sha=source, workflow_commits=[base, source],
-                                    phase_ref=phase_branch)
-        checkout_proof = self.adapter.checkout_evidence(role, checkout, lookup["checkout_selection"])
-        runs = self.adapter.check_runs(role, source)
-        integration = evaluate_checkout(policy.get("integration_checks"), runs, checkout_proof, checkout)
+        base_tree = source_tree if base == source else self.adapter.commit_tree(role, base)
+        require(_sha(source_tree) and _sha(base_tree), "CANDIDATE_SOURCE_STALE", "GitHub did not identify both source trees")
+        integration, runs = self._candidate_integration_ci(
+            project, base=base, source=source, branch=phase_branch, selection=lookup["checkout_selection"], role=role,
+        )
         integration_ref = digest(integration)
         revision = _required_text(policy, "review_policy_revision")
         pairs = self._phase_pairs(scope, project, tasks, prs, policy, source, role, revision)
-        exact = next((pr for pr in prs if pr.get("head_sha") == source and pr.get("evidence_ref")), None)
-        if exact is None:
-            verifier = getattr(self.adapter, "integration_review_evidence", None)
-            final_evidence = verifier(role, source) if verifier else None
-            final_review = delivery.check_review(source, final_evidence, actor=policy.get("review_actor"),
-                                                policy_revision=revision)
-            final_refs = [str(final_review["review_id"])]
-        else:
-            final_refs = [exact["evidence_ref"]]
+        review = self._final_candidate_review(project, body, lookup["candidate_review"], integration_ref,
+                                              base_tree, source_tree)
+        final_ref = digest(review)
         installs = policy.get("installation_checks", {})
         installation = {
             platform: delivery.check_ci(source, [installs[platform]], runs)
@@ -1237,6 +1487,7 @@ class GitHubFlow:
             "project_id": scope, "phase_id": phase_branch, "source_commit": source, "source_tree": source_tree,
             "main_base_sha": base, "candidate_report_ref": report["report_ref"], "artifacts": artifacts,
             "integration_checkout_ref": integration_ref,
+            "candidate_review_ref": final_ref,
             "baseline_refs": {
                 "requirements": project["baseline_ref"],
                 "specs": project.get("effective_specs_digest") or project["baseline_ref"],
@@ -1247,7 +1498,7 @@ class GitHubFlow:
                 "workflow_revision": f"{source}:{build['workflow_path'].split('@', 1)[0]}",
                 "input_manifest": build["object_ref"],
             },
-            "evidence_refs": [integration_ref, *final_refs, *(str(check["id"]) for check in integration["checks"]),
+            "evidence_refs": [integration_ref, final_ref, *(str(check["id"]) for check in integration["checks"]),
                               *(pr["evidence_ref"] for pr in prs),
                               *(ref for pair in pairs for item in pair.values() if (ref := item.get("verification_evidence_ref")))],
         }
@@ -1273,9 +1524,46 @@ class GitHubFlow:
                 "CANDIDATE_SOURCE_STALE", "Phase or main changed during candidate evaluation")
         candidate = delivery.freeze_candidate(
             manifest, phase=phase, integration_ci=integration, required_platforms=binding["platforms"],
-            review={"status": "PASS", "head_sha": source, "evidence_refs": final_refs}, artifact_bytes=raw,
+            review={**review, "evidence_refs": [final_ref]}, artifact_bytes=raw,
         )
-        return candidate, integration
+        return candidate, integration, review
+
+    def _final_candidate_review(self, project, body, record, integration_ref, base_tree, source_tree):
+        base, source = body["main_base_sha"], body["source_commit"]
+        trees = {"base_sha": base, "head_sha": source, "base_tree": base_tree, "head_tree": source_tree}
+        if base_tree == source_tree:
+            return {**trees, "status": "NOT_REQUIRED"}
+        identity = self._candidate_review_identity(project, body["candidate_id"], base, source)
+        require(record is not None and all(record[key] == value for key, value in identity.items()),
+                "CANDIDATE_REVIEW_UNCONFIRMED", "The exact main to candidate comparison has no dedicated Review")
+        role, number = record["role"], record["number"]
+        request = next((item for item in reversed(record["review_requests"])
+                        if item["integration_ref"] == integration_ref), None)
+        require(request is not None, "CANDIDATE_REVIEW_UNCONFIRMED", "Request Review after the selected integration CI")
+        actor = request["trigger_actor"]
+        trigger = {"actor": actor}
+        receipt = self.adapter.reconcile_review_request(role, number, request["operation_marker"], trigger=trigger)
+        require(receipt and receipt["remote_id"] == request["remote_id"] and receipt["trigger_actor"] == actor,
+                "CANDIDATE_REVIEW_UNCONFIRMED", "The approved CI-after Review request is unconfirmed")
+        raw = self.adapter.review_facts(role, number)
+        require(raw.get("repository_id") == record["repository_id"] and raw.get("pr_number") == number
+                and raw.get("head_sha") == source and raw.get("base_sha") == base,
+                "CANDIDATE_REVIEW_COMPARISON_CHANGED", "Review facts do not match the dedicated comparison")
+        policy = self._policy(project)
+        evidence = self.adapter.review_evidence(role, number, request=request, raw_facts=raw,
+                                                actor=policy["review_actor"], trust=policy["review_evidence"])
+        provider = (evidence or {}).get("provider_evidence")
+        require(provider and provider.get("repository_id") == record["repository_id"]
+                and provider.get("pr_number") == number,
+                "CANDIDATE_REVIEW_UNCONFIRMED", "Trusted Review completion is outside the dedicated comparison")
+        checked = delivery.check_review(source, {**evidence, "request_id": request["remote_id"],
+                                        "policy_revision": identity["review_policy_revision"]},
+                                        actor=policy["review_actor"], policy_revision=identity["review_policy_revision"])
+        comparison = self._candidate_review_comparison(record)
+        return {**checked, **trees, "comparison": comparison, "provider_evidence": provider, "raw": raw,
+                "request": request, "binding": {**identity, **{key: record[key] for key in (
+                    "number", "remote_id", "actor", "open_marker", "opening_protection",
+                )}}}
 
     def _save_observation(self, scope, command, facts, lookup):
         if command == pr_sync.SYNC:
@@ -1289,8 +1577,9 @@ class GitHubFlow:
                 return previous
             return self.store.put(scope, "artifact", key, facts, None)
         if command == "candidate.freeze":
-            candidate, integration = facts
+            candidate, integration, review = facts
             self.store.object_put(scope, canonical(integration))
+            self.store.object_put(scope, canonical(review))
             return self.store.put(scope, "candidate", candidate["candidate_id"], candidate, None)
 
         task, pr, attempt = (lookup[key] for key in ("task", "pr", "attempt"))

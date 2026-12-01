@@ -15,6 +15,7 @@ import uuid
 
 from .core import Caller, Controller, ACTIVE
 from .errors import DeliveryError, require
+from .github_flow import CANDIDATE_REVIEW_COMMANDS, validate_candidate_review_action
 from .observability import correlation, identifier, operation_log, public_error, request_secrets
 from .permissions import require_supported_permission
 from .planned_handoff import assert_authority
@@ -225,8 +226,13 @@ class Daemon:
                 result = self.jobs.submit(command, payload, caller, lambda: run_github(self.home, command, business, caller))
             elif command in {"pr.open", "pr.open.reconcile", "pr.refresh", SYNC, READY, READY_RECONCILE,
                              "review.request", "review.request.reconcile",
-                             "artifacts.fetch", "report.submit", "report.validate", "candidate.freeze"} | RELEASE_COMMANDS:
+                             "artifacts.fetch", "report.submit", "report.validate", "candidate.freeze"
+                             } | RELEASE_COMMANDS | CANDIDATE_REVIEW_COMMANDS:
                 from .github_runtime import run_github
+                if command in CANDIDATE_REVIEW_COMMANDS:
+                    validate_candidate_review_action(command, business)
+                    require(isinstance(payload.get("run_id"), str) and bool(payload["run_id"]),
+                            "INPUT_INVALID", "Provide the current run ID for Candidate Review")
                 if command in {"pr.open.reconcile", "review.request", "review.request.reconcile", SYNC, READY, READY_RECONCILE}:
                     from .github_flow import validate_pr_action
                     validate_pr_action(command, business)

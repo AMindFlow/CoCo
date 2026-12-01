@@ -28,14 +28,14 @@ _PORTABLE_KINDS = frozenset({
     "project", "task", "approval", "decision", "oracle", "checkpoint", "candidate",
     "acceptance", "release", "remote_fact", "report", "verification_set", "evidence",
     "baseline", "contract", "historical_attempt", "spec_snapshot", "github_pr", "artifact",
-    "candidate_control", "promotion", "promotion_pull", "spec_activation", "change", "feedback", "branch_push", "merge_queue",
+    "candidate_control", "candidate_review", "promotion", "promotion_pull", "spec_activation", "change", "feedback", "branch_push", "merge_queue",
     "project_policy", "project_profile", "candidate_policy_stale",
     stages.STAGE, stages.ARCHIVE, stages.RECEIPT,
 })
 _ARCHIVED_KINDS = (_PORTABLE_KINDS - {"project", "project_policy", "project_profile", stages.STAGE, stages.ARCHIVE,
                                     stages.RECEIPT}) | {"attempt", "job", "outbox"}
 _HISTORICAL_ATTEMPT = {"attempt_id", "task_id", "run_id", "state", "terminal_confirmed", "result_ref", "failure_class", "created_at"}
-_REMOTE_KINDS = {"release", "remote_fact", "github_pr", "promotion", "promotion_pull", "spec_activation", "branch_push", "merge_queue", "verification_set"}
+_REMOTE_KINDS = {"release", "remote_fact", "github_pr", "candidate_review", "promotion", "promotion_pull", "spec_activation", "branch_push", "merge_queue", "verification_set"}
 _REMOTE_OPERATION_KINDS = {
     "artifact", "artifacts", "asset", "check", "draft", "issue", "merge", "pr", "promotion", "publish", "pull_request",
     "release", "report", "review", "tag",
@@ -56,6 +56,7 @@ _OBJECT_FIELDS = {
     "rules_snapshot_ref": RULES_SNAPSHOT_KIND,
     "candidate_report_ref": "report", "download_evidence_ref": "evidence",
     "verification_evidence_ref": "evidence", "integration_checkout_ref": "evidence",
+    "candidate_review_ref": "evidence",
     "smoke_evidence_ref": "evidence", "smoke_observation_ref": "evidence", "workflow_smoke_ref": "evidence",
     "stage_protection_ref": "evidence", "exit_evidence_ref": "evidence",
 }

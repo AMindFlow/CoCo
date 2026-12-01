@@ -304,6 +304,26 @@ class GitHubAdapter:
             raise DeliveryError("GITHUB_QUEUE_PROTECTION_UNVERIFIED", "GitHub did not expose the target's effective required checks")
         return {**facts, "actor_login": identity["actor_login"], "active_rules": rules}
 
+    def candidate_review_protection(self, branch):
+        """Read the exact ref's effective classic protection without an admin write."""
+        try:
+            raw = self._queue_graphql(_QUEUE_PROTECTION, {"owner": self.owner, "repo": self.repo,
+                                                         "ref": f"refs/heads/{branch}"})
+        except DeliveryError:
+            if not self._protection_reader:
+                raise
+            raw = {}
+        ref = ((raw.get("repository") or {}).get("ref") or {})
+        rule = ref.get("branchProtectionRule") or {}
+        if ref.get("name") == branch and ref.get("prefix") == "refs/heads/" and rule:
+            return {"enforce_admins": rule.get("isAdminEnforced"), "allow_deletions": rule.get("allowsDeletions"),
+                    "allow_force_pushes": rule.get("allowsForcePushes")}
+        if not self._protection_reader:
+            raise DeliveryError("CANDIDATE_REVIEW_PROTECTION_UNVERIFIED", "GitHub did not expose exact ref protection")
+        raw = self.serial_protection(branch)["protection"]
+        return {key: (raw.get(key) or {}).get("enabled")
+                for key in ("enforce_admins", "allow_deletions", "allow_force_pushes")}
+
     def native_queue_actor_matches(self, protection, actor):
         if not isinstance(actor, dict) or actor.get("__typename") != "Bot":
             return False
@@ -474,6 +494,33 @@ class GitHubAdapter:
             "issue_comments": list(self._pages(role, f"/issues/{number}/comments")),
         }
 
+    def candidate_review_pull(self, role, number, binding):
+        pull = self._pr(role, number)
+        if (not isinstance(pull, dict) or not self._pull_matches_binding(
+                pull, binding["head_ref"], binding["base_ref"], binding)
+                or pull.get("number") != number or pull.get("id") != binding["remote_id"]
+                or pull.get("state") != "open" or pull.get("merged") is not False or pull.get("draft") is not False
+                or not isinstance(pull.get("body"), str) or not pull["body"].endswith(_comment(binding["open_marker"]))
+                or not self._is_actor(role, pull, identity=binding["actor"])):
+            raise DeliveryError("CANDIDATE_REVIEW_COMPARISON_CHANGED", "GitHub pull request differs from the recorded comparison")
+        return {"number": number, "remote_id": pull["id"], "url": pull.get("html_url")}
+
+    def pull_timeline(self, role, number):
+        """Return the complete, minimally projected GitHub PR timeline."""
+        events = []
+        page = 1
+        while True:
+            values = self._get(role, f"/issues/{int(number)}/timeline?per_page=100&page={page}")
+            if not isinstance(values, list) or any(
+                not isinstance(item, dict) or not isinstance(item.get("event"), str) or not item["event"].strip()
+                for item in values
+            ):
+                raise DeliveryError("GITHUB_RESPONSE_INVALID", "GitHub returned a malformed pull request timeline")
+            events.extend(item["event"] for item in values)
+            if len(values) < 100:
+                return events
+            page += 1
+
     def review_evidence(self, role, pr_number, *, request, raw_facts, actor, trust):
         from .codex_review import completed_review
 
@@ -526,6 +573,8 @@ class GitHubAdapter:
                                      or trigger["marker"] != marker):
             raise DeliveryError("GITHUB_REVIEW_TRIGGER_UNAVAILABLE", "The persisted Review trigger does not match its repository")
         previous = self.reconcile_review_request(role, number, marker, trigger=trigger)
+        if previous and not reconcile_only and checkout_proof and checkout_proof["binding"].get("phase_ref"):
+            raise DeliveryError("GITHUB_OPERATION_CONFLICT", "Candidate Review comment predates this dispatch")
         if previous or reconcile_only:
             return previous
         pull = self._pr(role, number)
@@ -542,10 +591,12 @@ class GitHubAdapter:
             }
         if checkout_proof:
             binding = checkout_proof["binding"]
-            if (binding["repository_id"] != self._repo_id(role) or binding["pr_number"] != number
+            phase_ref = binding.get("phase_ref")
+            if (binding["repository_id"] != self._repo_id(role) or not phase_ref and binding["pr_number"] != number
                     or binding["head_sha"] != head_sha or binding["base_sha"] != pull["base"]["sha"]
                     or binding["tested_sha"] != (tested_sha or head_sha)
-                    or pull.get("merge_commit_sha") != binding["workflow_commits"][-1]):
+                    or (pull["head"]["ref"] != phase_ref if phase_ref
+                        else pull.get("merge_commit_sha") != binding["workflow_commits"][-1])):
                 raise DeliveryError("CI_CHECKOUT_UNVERIFIED", "Checkout evidence no longer matches the current pull request")
             evaluate_checkout(required_checks, self.check_runs(role, checkout_proof["reported_sha"]), checkout_proof, binding)
         else:
@@ -556,7 +607,8 @@ class GitHubAdapter:
                 or relationship and (current.get("merge_commit_sha") != tested_sha
                                      or current["base"]["sha"] != relationship["base_sha"])
                 or checkout_proof and (current["base"]["sha"] != binding["base_sha"]
-                                       or current.get("merge_commit_sha") != binding["workflow_commits"][-1])):
+                                       or (current["head"]["ref"] != phase_ref if phase_ref
+                                           else current.get("merge_commit_sha") != binding["workflow_commits"][-1]))):
             raise DeliveryError("GITHUB_PR_HEAD_CHANGED", "PR SHA relationship changed before the review request")
         body = _with_marker("@codex review", marker)
         if trigger is not None:
@@ -566,6 +618,9 @@ class GitHubAdapter:
                     or (current["head"].get("repo") or {}).get("id") != repository_id
                     or current["head"].get("ref") != trigger["head_ref"] or current["base"].get("ref") != trigger["base_ref"]):
                 raise DeliveryError("GITHUB_PR_HEAD_CHANGED", "Review trigger no longer targets the bound pull request")
+            if (checkout_proof and phase_ref and (self.branch_sha(role, trigger["head_ref"]) != head_sha
+                                                  or self.branch_sha(role, trigger["base_ref"]) != binding["base_sha"])):
+                raise DeliveryError("GITHUB_PR_HEAD_CHANGED", "Candidate refs moved before the Review trigger")
             comment = user_post(number, marker)
         else:
             comment = self._request(role, "POST", self._path + f"/issues/{number}/comments",
@@ -594,6 +649,7 @@ class GitHubAdapter:
             return False
         repository = binding["repository_id"]
         return (source.get("sha") == binding["head_sha"] and source.get("ref") == head and target.get("ref") == base
+                and ("base_sha" not in binding or target.get("sha") == binding["base_sha"])
                 and source_repo.get("id") == repository and target_repo.get("id") == repository
                 and type(pull.get("id")) is int and pull["id"] > 0
                 and type(pull.get("number")) is int and pull["number"] > 0)
@@ -689,6 +745,18 @@ class GitHubAdapter:
             raise DeliveryError("PROMOTION_PREFLIGHT_STALE", "Promotion source or frozen main base moved")
         return self._post_pull("integrate", head, base, f"Promote Candidate {candidate_id}",
                                f"CoCo Candidate {candidate_id} at {head_sha}.", False, marker)
+
+    def open_candidate_review_pull(self, role, intent, marker, *, reconcile_only):
+        head, base = intent["head_ref"], intent["base_ref"]
+        existing = self.reconcile_pull_request(role, head=head, base=base, marker=marker, binding=intent)
+        if existing or reconcile_only:
+            return existing
+        if self.branch_sha(role, base) != intent["base_sha"] or self.branch_sha(role, head) != intent["head_sha"]:
+            raise DeliveryError("GITHUB_PR_HEAD_CHANGED", "Main or phase moved before Candidate Review creation")
+        candidate = intent["candidate_id"]
+        return self._post_pull(role, head, base, f"Review Candidate {candidate}",
+                               "Final source review. Promotion requires separate approval.",
+                               False, marker, binding=intent)
 
     def artifact_files(self, role, artifact_id, *, source_commit, workflow_run_id):
         path = f"/actions/artifacts/{int(artifact_id)}"

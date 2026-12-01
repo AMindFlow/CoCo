@@ -213,8 +213,10 @@ def freeze_candidate(manifest, *, phase, integration_ci, review, artifact_bytes,
         and integration_ci.get("tested_sha") == manifest["source_commit"] and integration_ci.get("checks"),
         "CANDIDATE_CI_UNCONFIRMED", "Final integration CI must pass on the actual build commit",
     )
+    empty_comparison = (review.get("status") == "NOT_REQUIRED" and review.get("base_sha") == manifest["main_base_sha"]
+                        and review.get("base_tree") == review.get("head_tree") == manifest["source_tree"])
     _need(
-        review.get("status") == "PASS" and review.get("head_sha") == manifest["source_commit"]
+        (review.get("status") == "PASS" or empty_comparison) and review.get("head_sha") == manifest["source_commit"]
         and review.get("evidence_refs"), "CANDIDATE_REVIEW_UNCONFIRMED",
         "Review must cover all new changes incorporated into candidate source",
     )

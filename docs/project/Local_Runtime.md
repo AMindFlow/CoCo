@@ -79,7 +79,9 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 | `branch.push` | task record revision、task_id、可选完整 expected_commit；将当前任务提交显式推到绑定的远端分支 |
 | `branch.push.reconcile` | 同一 scope_id、task_id、原推送的 original_request_id，加本次新 request_id；读取远端分支并登记可确认结果 |
 | `pr.integrate` | phase 集成；task_id、当前 PR record revision；项目 Leader、operator 或具名非委派 Integrate |
-| `promotion.open` / `promotion.apply` | 创建晋升 PR 或执行受保护的晋升；candidate_id、当前 Candidate record revision；项目 Leader 或 operator |
+| `candidate.review.open` | 当前 run 的项目 Leader 或 operator 提交 candidate_id、完整 main_base_sha、source_commit 和项目 expected_revision，登记最终比较的专用 PR |
+| `candidate.review.request` | 同一 run 提交 candidate_id、专用 Review record expected_revision、集成 checkout_evidence，及可选 review_attempt；校验通过后由已授权的单仓用户发起 Review |
+| `promotion.open` / `promotion.apply` | 晋升登记及受保护晋升；candidate_id、当前 Candidate record revision；项目 Leader 或 operator |
 | `verification.prepare` / `verification.observe` / `verification.reconcile` | 项目 Leader 或 operator 异步构造、观察或对账独立 Test/Develop PR 的组合。参见[组合验证](#组合验证)。 |
 | `merge_queue.start` / `merge_queue.advance` / `merge_queue.reconcile` | 原生队列异步作业；start 固定 task_id 或 candidate_id 和当前记录版本，advance 使用队列 operation_id 和当前版本，reconcile 按 operation_id 读取远端事实 |
 | `session.bind/status/yield`、`events.read/ack` | 绑定当前 Harness、`session_id` 和已认证调用者。带 `session_id` 的读取默认从已消费游标接续，显式 `cursor=0` 可回看 |
@@ -87,6 +89,10 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 | `recover.github` | operator 的 authority scope、request_id、expected_absent=true、target_project_id、数字字符串 repository_id、target_branch；可选 pull_requests 编号与 release_tags，各至多 20 项 |
 
 普通写响应含 `accepted/result/events_cursor`；异步作业返回 `job_id`，以 `job.status` 查询。`resources.migrate_plan` 只读，`resources.migrate` 要求 operator、源摘要和显式请求，先保存意图，再备份/CAS/原子替换。未知结果先对账，不重放写入。
+
+最终比较审阅命令均要求 `scope_id`、`run_id` 和 `request_id`。两个 `.reconcile` 使用相同的项目、run 和 Candidate ID，加新的请求 ID 和原 `original_request_id`，由原请求者执行只读对账。必需 CI 的 `checkout_evidence` 含 `workflow_run_id`、`run_attempt`、`artifact_id`。冻结核对专用 PR 的完整比较及当前请求，将证明存入 Candidate 清单。main 与 phase 树相同时存入空变更事实。同一 ref 对已有其他开放 PR 时，具备权限的用户先处理占用 PR，再以新 Candidate ID 继续。
+
+已审阅的专用 PR 可以在 Candidate 获得现有批准、通过保护预检后由 `promotion.open` 采用。采用沿用同一 GitHub PR 编号并创建独立晋升记录。合并和发布继续遵循现有门禁。
 
 升级后启动 daemon 时，会用原请求摘要和派发意图核对旧作业。只有能证明工作树、PR 打开或 Review 请求在派发前已被拒时，才将原作业记为 `FAILED`，保留原错误和事件。沿用原 `job_id` 查询，无法证明的作业继续等待对账。
 
