@@ -15,6 +15,11 @@ import sys
 from tempfile import mkdtemp
 import time
 
+if __package__:
+    from . import macos_runner
+else:
+    import macos_runner
+
 
 _REDACTED = b"[REDACTED]"
 PROOF_NOT_STARTED = "not_started"
@@ -106,7 +111,7 @@ def request_cancel(folder, *, confirm_not_started=False):
         # Any registration or execution trace makes a synthetic exit unsafe.
         if any((folder / name).exists() for name in (
             "receipt.json", "child.json", "child.tmp", "heartbeat.json",
-            "stdout.log", "stderr.log", "result.json", "exit.json",
+            "stdout.log", "stderr.log", "result.json", "exit.json", macos_runner.INTENT,
         )):
             return
         # A prior daemon may have stopped after creating the marker.
@@ -371,21 +376,48 @@ async def _run_linux_process(process, folder, plan, sensitive, exchange):
                                      "finished_at": time.time(), **outcome}, sync_directory=True)
 
 
-async def run(folder):
+async def run(folder, *, launchd=False):
     with _launch_lock(folder) as acquired:
         if acquired:
-            await _run_locked(folder)
+            await _run_locked(folder, launchd=launchd)
 
 
-async def _run_locked(folder):
+async def _run_locked(folder, *, launchd):
     # A durable receipt means this ticket has already been used, including when
     # the prior wrapper died between registration and creation of the child.
-    if any((folder / name).exists() for name in ("receipt.json", "cancel", "exit.json")):
+    if any((folder / name).exists() for name in ("receipt.json", "exit.json", macos_runner.SCOPE)):
         return
+    scope = macos_runner.bind_scope(folder, write_json) if launchd else None
+    if (folder / "cancel").exists():
+        if scope:
+            write_json(folder / "exit.json", {"attempt_id": folder.name, "exit_code": -signal.SIGTERM,
+                "failure_class": "CANCELLED_BEFORE_START", "terminal_confirmed": False,
+                "macos_scope": scope}, sync_directory=True)
+        return
+    if scope:
+        try:
+            environment = macos_runner.read_environment(folder)
+        except (OSError, ValueError):
+            write_json(folder / "exit.json", {"attempt_id": folder.name, "exit_code": 127,
+                "failure_class": "START_NOT_CREATED", "terminal_confirmed": False,
+                "macos_scope": scope}, sync_directory=True)
+            return
+        os.environ.clear()
+        os.environ.update(environment)
     plan = json.loads((folder / "plan.json").read_text())
     argv = plan["argv"]
     sensitive = (os.environ.get("COCO_TOKEN", "").encode(),)
     raw_context = None
+
+    def record_exit(outcome):
+        if scope:
+            outcome.update(attempt_id=plan["attempt_id"], terminal_confirmed=False, macos_scope=scope)
+        write_json(folder / "exit.json", outcome, sync_directory=True)
+
+    if scope and (folder / "cancel").exists():
+        record_exit({"exit_code": -signal.SIGTERM, "failure_class": "CANCELLED_BEFORE_START"})
+        return
+
     if plan.get("context_ref"):
         try:
             raw_context = (folder / "context.json").read_bytes()
@@ -394,9 +426,9 @@ async def _run_locked(folder):
             if marker := plan.get("context_placeholder"):
                 argv = [raw_context.decode("utf-8") if arg == marker else arg for arg in argv]
         except (OSError, ValueError) as exc:
-            write_json(folder / "exit.json", {"attempt_id": plan["attempt_id"], "terminal_proof": PROOF_NOT_STARTED,
+            record_exit({"attempt_id": plan["attempt_id"], "terminal_proof": PROOF_NOT_STARTED,
                 "exit_code": 1, "failure_class": "CONTEXT_INPUT_INVALID",
-                "error": redact_text(exc, sensitive), "terminal_confirmed": True}, sync_directory=True)
+                "error": redact_text(exc, sensitive), "terminal_confirmed": True})
             return
     write_json(folder / "receipt.json", {"attempt_id": plan["attempt_id"], "wrapper_pid": os.getpid(),
                                          "registered_at": time.time()}, sync_directory=True)
@@ -439,7 +471,7 @@ async def _run_locked(folder):
             os.close(exchange[1])
         if ended:
             outcome["terminal_proof"] = PROOF_LINUX_TREE_ENDED if linux else PROOF_NOT_STARTED
-        write_json(folder / "exit.json", outcome, sync_directory=True)
+        record_exit(outcome)
         return
     write_json(folder / "child.json", {"attempt_id": plan["attempt_id"], "child_pid": process.pid, "started_at": time.time()})
     if linux:
@@ -461,41 +493,51 @@ async def _run_locked(folder):
                     os.killpg(process.pid, signal.SIGTERM)
                 except ProcessLookupError:
                     pass
-                try:
-                    await asyncio.wait_for(process.wait(), timeout=2)
-                except TimeoutError:
+                grace = time.monotonic() + 2
+                while process.returncode is None and time.monotonic() < grace:
+                    await asyncio.sleep(0.02)
+                if process.returncode is None:
                     try:
                         os.killpg(process.pid, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
-                    await process.wait()
+                    while process.returncode is None:
+                        await asyncio.sleep(0.02)
                 return
             await asyncio.sleep(0.2)
         try:
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-    await asyncio.gather(drain(process.stdout, folder / "stdout.log", plan["log_limit"], sensitive),
-                         drain(process.stderr, folder / "stderr.log", plan["log_limit"], sensitive), process.wait(), supervise())
+    logs = [asyncio.create_task(drain(stream, folder / name, plan["log_limit"], sensitive))
+            for stream, name in ((process.stdout, "stdout.log"), (process.stderr, "stderr.log"))]
+    await supervise()
+    _, pending = await asyncio.wait(logs, timeout=2)
+    for task in pending:
+        task.cancel()
+    for result in await asyncio.gather(*logs, return_exceptions=True):
+        if isinstance(result, Exception):
+            raise result
     # Descendants must not outlive an exited parent and keep a second writer alive.
     try:
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
     group_ended = False
-    for _ in range(100):
-        try:
-            os.killpg(process.pid, 0)
-        except ProcessLookupError:
-            group_ended = True
-            break
-        await asyncio.sleep(0.02)
-    write_json(folder / "exit.json", {"exit_code": process.returncode, "terminal_confirmed": group_ended,
-                                     "finished_at": time.time(), **outcome}, sync_directory=True)
+    if not scope:
+        for _ in range(100):
+            try:
+                os.killpg(process.pid, 0)
+            except ProcessLookupError:
+                group_ended = True
+                break
+            await asyncio.sleep(0.02)
+    record_exit({"exit_code": process.returncode, "terminal_confirmed": group_ended,
+                 "finished_at": time.time(), **outcome})
 
 
 def main():
-    asyncio.run(run(Path(sys.argv[1]).resolve()))
+    asyncio.run(run(Path(sys.argv[1]).resolve(), launchd=sys.argv[2:] == ["--launchd"]))
 
 
 if __name__ == "__main__":
