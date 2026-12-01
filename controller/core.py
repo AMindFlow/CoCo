@@ -14,6 +14,7 @@ from .jobs import PHASE_INTEGRATION_COMMANDS, TASK_WRITE_COMMANDS
 from .observability import correlation, identifier
 from .permissions import permission_view, require_supported_permission
 from .resources import resource_selection
+from .runner import DSH_HEADLESS_PROTOCOL, observes_dsh_headless
 from .storage import Store, canonical, digest
 from .specs import ACTIVATION_OBSERVATION, validate_profile, validate_oracle
 from .schemas import DEFAULT_CLI_WALL_SECONDS, RESULT, execution_wall_limit, task_attempt_limit, validate_task
@@ -605,9 +606,13 @@ class Controller:
             "source": p["source"], "version": p["version"], "observed_at": time.time(), "recorded_by": caller.identity},
             existing[0]["revision"] if existing else None)
 
+    def harness_observation(self, option):
+        return next((record for record in self.store.find("authority", "harness")
+                     if record["harness"] == option["entry"]["harness"]), None)
+
     def harness_family(self, option):
-        records = [record for record in self.store.find("authority", "harness") if record["harness"] == option["entry"]["harness"]]
-        return records[0]["family"] if records else None
+        observed = self.harness_observation(option)
+        return observed["family"] if observed else None
 
     def resources_observe(self, scope, p, caller):
         require(caller.role == "operator" and scope == "authority", "PERMISSION_REQUIRED", "Resource observations require operator authority")
@@ -743,12 +748,13 @@ class Controller:
         capacity = current["capacity_by_group"][option["config_group"]]["available_for_admission"]
         waiting = self._eligible_waiters(option["config_group"])
         state = "RESERVED" if capacity > 0 and not waiting else "QUEUED"
+        observed = self.harness_observation(option)
         attempt = {"attempt_id": attempt_id, "ticket": str(uuid.uuid4()), "project_id": scope, "task_id": task["task_id"],
             "task_revision": task["task_revision"], "task_brief_digest": task["brief_digest"], "chain_id": chain["chain_id"],
             "option_id": option["option_id"], "config_group": option["config_group"], "option": option,
             "configuration_revision": current["configuration_revision"], "policy_revision": current["policy_revision"],
             "probe_revision": current["probe_revision"], "invocation": invocation,
-            "observed_harness_family": self.harness_family(option),
+            "observed_harness_family": observed["family"] if observed else None,
             "workspace": task.get("workspace", project["workspace"]),
             "context_ref": self.store.object_put(scope, prepared_context["content"]),
             "context_transport": prepared_context["context_transport"],
@@ -759,6 +765,8 @@ class Controller:
             attempt["run_id"] = task["run_id"]
         if invocation["mode"] == "cli":
             attempt["max_execution_wall_seconds"] = execution_wall_limit(task) or DEFAULT_CLI_WALL_SECONDS
+            if observes_dsh_headless(observed, invocation["argv"]):
+                attempt["terminal_protocol"] = DSH_HEADLESS_PROTOCOL
         attempt["plan_digest"] = digest(attempt)
         result = self.store.put(scope, "attempt", attempt_id, attempt, None)
         task.update(state="ACTIVE", current_attempt_id=attempt_id, current_chain_id=chain["chain_id"])
