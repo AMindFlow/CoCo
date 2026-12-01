@@ -21,7 +21,9 @@ from .schemas import DEFAULT_CLI_WALL_SECONDS, RESULT, execution_wall_limit, tas
 from .workspaces import registered_checkout_digest
 from . import changes, project_policy, stages
 from .planned_handoff import assert_authority, authority_identity
-from .verification import RETRY_DECISION, retry_decision_binding, retry_exit_evidence
+from .verification import (
+    RETRY_DECISION, read_retry_proxy, retry_decision_binding, retry_exit_evidence, retry_transport_digest,
+)
 
 ACTIVE = {"RESERVED", "STARTING", "RUNNING", "WAITING_INPUT", "CANCEL_REQUESTED", "SUSPECT", "LOST"}
 RESOURCE_FAILURES = {"RESOURCE_AUTH", "RESOURCE_UNSUPPORTED", "RESOURCE_TRANSIENT", "START_NOT_CREATED"}
@@ -171,7 +173,9 @@ class Controller:
             require(payload.keys() == {"scope_id", "run_id", "request_id", "decision_id", "kind", "expected_revision",
                                       "verification_id", "exit_evidence_ref", "raw_message", "actor_id"},
                     "INPUT_INVALID", "Use the exact verification retry decision fields")
-            prepared = retry_exit_evidence(self.store, scope, payload["exit_evidence_ref"])
+            evidence = retry_exit_evidence(self.store, scope, payload["exit_evidence_ref"])
+            transport = retry_transport_digest(read_retry_proxy(self.store)) if "previous_job_id" in evidence else None
+            prepared = (evidence, transport)
         if command == "subagent.reserve":
             from .context import PLACEHOLDER, task_context
             task, project = self.task(scope, payload["task_id"]), self.project(scope)
@@ -316,7 +320,7 @@ class Controller:
                     and p.get("run_id") == stages.run_id(project), "INPUT_INVALID",
                     "Provide a decision ID and the current run ID")
             binding = {RETRY_DECISION: retry_decision_binding(self.store, scope, project, p["verification_id"],
-                p["expected_revision"], p["exit_evidence_ref"], prepared)}
+                p["expected_revision"], p["exit_evidence_ref"], *prepared)}
         else:
             from .specs import change_set_digest
             change = p["change_set"]
