@@ -72,6 +72,8 @@ def record(**fields):
         out.write(json.dumps(fields) + '\\n')
 
 class Provider:
+    git_https_proxy = None
+
     def identities(self, repository, *, permissions_by_role):
         record(event='identity', repository=repository, roles=permissions_by_role)
         return {'test': {'app_id': 12, 'installation_id': 34, 'token_ref': 'test-ref'}}

@@ -128,6 +128,8 @@ def test_verification_recovery_and_new_base_require_an_exact_fresh_set(monkeypat
     remote.lost_response = True
 
     class Provider:
+        git_https_proxy = None
+
         def __init__(self, path):
             assert path == home / "github-apps.json"
 
@@ -137,7 +139,8 @@ def test_verification_recovery_and_new_base_require_an_exact_fresh_set(monkeypat
 
     monkeypatch.setattr(github_runtime, "InstallationTokenProvider", Provider)
     monkeypatch.setattr(github_runtime.GitHubAdapter, "for_repository_id", lambda *args, **kwargs: remote)
-    monkeypatch.setattr(github_runtime, "VerificationFlow", lambda state, adapter: VerificationFlow(state, adapter, push_git=remote.push))
+    monkeypatch.setattr(github_runtime, "VerificationFlow", lambda state, adapter, *, push_git=None:
+                        VerificationFlow(state, adapter, push_git=remote.push))
 
     project = fixture.project
     project["control_status"] = "RUNNING"
