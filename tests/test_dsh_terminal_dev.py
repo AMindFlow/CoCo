@@ -18,6 +18,7 @@ FINAL = {"type": "final", "sessionId": "session-fixture", "text": "",
     ([SESSION, {**FINAL, "sessionId": "another-session"}], None),
     ([SESSION, {"type": "tool_result", "error": {"code": "AUTH"}}, {"type": "text", "text": "429 AUTH"}], None),
     ([SESSION, {**FINAL, "reason": {"kind": "error", "error": {"code": "OTHER"}}}], None),
+    ([SESSION], None),
     ([SESSION, FINAL, {"type": "text", "text": "after terminal"}], None),
 ])
 def test_terminal_classification_reads_stdout_independent_of_log_limit(tmp_path, events, expected):
