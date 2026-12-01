@@ -156,19 +156,33 @@ def test_untrusted_unsupported_or_conflicting_results_cannot_reuse_a_previous_pa
     assert comment_authors(daemon) == ["app"]
 
 
+def policy_requests(daemon, scope, label, policy):
+    project = daemon.cli("project.status", scope_id=scope)["project"]
+    binding = {"scope_id": scope, "expected_revision": project["revision"]}
+    return (
+        ("decision.submit", {**binding, "request_id": f"approve-{label}", "decision_id": label, "kind": "project_policy",
+         "actor_id": "fixture-user", "raw_message": "Approve the explicit project policy change.",
+         "task_ids": [], "changes": {"policy": policy}}),
+        ("project.policy.apply", {**binding, "request_id": f"adopt-{label}", "decision_ref": label}),
+    )
+
+
+def adopt_policy(daemon, scope, label, policy):
+    for command, payload in policy_requests(daemon, scope, label, policy):
+        assert daemon.cli(command, **payload)["accepted"] is True
+    return daemon.cli("project.status", scope_id=scope)["project"]
+
+
+def pause_for_policy(daemon, scope):
+    project = daemon.cli("project.status", scope_id=scope)["project"]
+    daemon.cli("run.pause", scope_id=scope, request_id=f"pause-{scope}-policy", expected_revision=project["control_revision"])
+    return project["policy"]
+
+
 def adopt_review_revision_two(daemon):
-    project = daemon.cli("project.status", scope_id=SCOPE)["project"]
-    daemon.cli("run.pause", scope_id=SCOPE, request_id="pause-for-policy", expected_revision=project["control_revision"])
-    project = daemon.cli("project.status", scope_id=SCOPE)["project"]
-    changes = {"policy": {**project["policy"], "github": {**project["policy"]["github"], "review_policy_revision": "rev2"}}}
-    approval = daemon.cli("decision.submit", scope_id=SCOPE, request_id="approve-review-rule-change",
-                          expected_revision=project["revision"], decision_id="review-rule-v2", kind="project_policy",
-                          actor_id="fixture-user", raw_message="Approve a change to the review requirements.",
-                          task_ids=[], changes=changes)
-    assert approval["accepted"] is True
-    applied = daemon.cli("project.policy.apply", scope_id=SCOPE, request_id="adopt-review-rule-change",
-                         expected_revision=project["revision"], decision_ref="review-rule-v2")
-    assert applied["accepted"] is True
+    policy = pause_for_policy(daemon, SCOPE)
+    v2 = {**policy, "github": {**policy["github"], "review_policy_revision": "rev2"}}
+    adopt_policy(daemon, SCOPE, "review-rule-v2", v2)
     assert daemon.cli("project.status", scope_id=SCOPE)["project"]["policy"]["github"]["review_policy_revision"] == "rev2"
 
 
@@ -228,6 +242,47 @@ def test_a_review_observed_before_its_gates_cannot_be_relabelled_after_rule_chan
     current = pr_view(daemon, "v2-must-not-adopt-original-summary")
     assert current["ci"]["status"] == "PASS" and current["review"]["status"] == "BLOCKED", current["review"]
     assert comment_authors(daemon) == ["app"]
+
+
+def test_review_label_cannot_be_rebound_to_new_rules_in_the_same_project(result_daemon):
+    daemon, _ = result_daemon
+    original = daemon.cli("project.status", scope_id=SCOPE)["project"]
+    v1 = pause_for_policy(daemon, SCOPE)
+    trust = v1["github"]["review_evidence"]
+    v2 = {**v1, "github": {**v1["github"], "review_policy_revision": "rev2",
+                            "review_evidence": {**trust, "app_id": trust["app_id"] + 1}}}
+    active = adopt_policy(daemon, SCOPE, "first-trust-change", v2)
+
+    def history(revision):
+        return daemon.cli("project.policy.get", scope_id=SCOPE, policy_revision=revision)
+
+    revisions = [original["policy_revision"], active["policy_revision"]]
+    before = [history(revision) for revision in revisions]
+    rebind = {**v2, "github": {**v2["github"], "review_policy_revision": "rev1",
+                                "review_evidence": {**trust, "app_id": trust["app_id"] + 2}}}
+    for command, payload in policy_requests(daemon, SCOPE, "reuse-historical-review-label", rebind):
+        response = daemon.cli_process(command, payload)
+        if response.returncode:
+            assert json.loads(response.stderr)["error"]["code"] == "INPUT_INVALID", response.stderr
+            break
+    else:
+        pytest.fail("A new Review trust policy was adopted under a previously used label")
+    assert daemon.cli("project.status", scope_id=SCOPE)["project"] == active
+    assert [history(revision) for revision in revisions] == before
+
+    unchanged_review = adopt_policy(daemon, SCOPE, "unrelated-policy-change", {**v2, "log_limit_bytes": 65536})
+    assert unchanged_review["policy_revision"] != active["policy_revision"]
+    assert unchanged_review["policy"]["github"] == v2["github"]
+    restored = {**unchanged_review["policy"], "github": {**v1["github"], "review_policy_revision": "rev3"}}
+    assert adopt_policy(daemon, SCOPE, "restore-older-rules-as-new", restored)["policy"] == restored
+    assert [history(revision) for revision in revisions] == before
+
+    other = "other-project"
+    daemon.cli("project.register", scope_id=other, request_id="register-independent-review-policy",
+               expected_absent=True, name="Independent project", repository_id=str(REPOSITORY_ID),
+               target_branch="phase/independent", workspace=str(daemon.workspace), policy=v1)
+    pause_for_policy(daemon, other)
+    assert adopt_policy(daemon, other, "other-project-uses-same-label", v2)["policy"]["github"] == v2["github"]
 
 
 def checkout_routes():
