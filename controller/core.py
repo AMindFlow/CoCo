@@ -1285,5 +1285,5 @@ class Controller:
             return inspect_database(self.store.root)
         if command == "daemon.health":
             from .doctor import runtime_info
-            return runtime_info()
+            return runtime_info(self.store)
         raise DeliveryError("COMMAND_UNSUPPORTED", f"Unknown command {command}")
