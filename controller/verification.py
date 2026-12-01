@@ -615,6 +615,19 @@ def verifies_integration(store, scope, project, task, pr, integration):
             and evidence["ci"]["status"] == "PASS" and evidence["ci"]["tested_sha"] == evidence["tested_sha"])
 
 
+def has_pending_test_verification_write(store, scope, task_id):
+    """Find an unsettled VerificationSet write bound to this Test task."""
+    pending = store.db.execute(
+        "SELECT 1 FROM outbox AS o WHERE o.scope=? AND o.status IN ('PREPARED','DISPATCHED','UNKNOWN') AND ("
+        " (o.kind=? AND json_extract(o.data,'$.basis.test.task_id')=?)"
+        " OR (o.kind='verification.prepare' AND json_extract(o.data,'$.test_task_id')=?)"
+        " OR (o.kind=? AND EXISTS (SELECT 1 FROM records AS v WHERE v.scope=o.scope AND v.kind='verification_set'"
+        " AND v.id=json_extract(o.data,'$.verification_id') AND json_extract(v.data,'$.basis.test.task_id')=?))) LIMIT 1",
+        (scope, _OPERATION, task_id, task_id, RETRY, task_id),
+    ).fetchone()
+    return pending is not None
+
+
 def _verification_task_ids(record):
     return [record["basis"][role]["task_id"] for role in ("test", "develop")]
 
