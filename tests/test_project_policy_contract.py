@@ -126,6 +126,14 @@ def pause(daemon, scope, label="pause"):
     return status(daemon, scope)["project"]
 
 
+def assert_database_schema(daemon, expected):
+    actual = daemon.cli("database.inspect_schema", scope_id="authority")["schema_version"]
+    health = daemon.cli("daemon.health", scope_id="authority")["database_schema"]
+    diagnosis = handoff_job(daemon, "doctor", scope_id="authority", request_id=f"doctor-schema-{expected}")
+    assert diagnosis["status"] == "SUCCEEDED", diagnosis
+    assert (actual, health, diagnosis["result"]["runtime"]["database_schema"]) == (expected, expected, expected)
+
+
 def test_policy_adoption_is_versioned_and_only_changes_future_eligible_work(local_delivery):
     daemon = local_delivery
     configure_resources(daemon)
@@ -159,7 +167,7 @@ def test_policy_adoption_is_versioned_and_only_changes_future_eligible_work(loca
     reject(daemon, "alpha", "project.policy.apply", "stale-apply", "STATE_CONFLICT",
            expected_revision=revision - 1, decision_ref="resource-policy")
     assert status(daemon, "alpha") == before
-    assert daemon.cli("database.inspect_schema", scope_id="authority")["schema_version"] == 1
+    assert_database_schema(daemon, 1)
 
     other = finish_analysis(daemon, "beta", begin_analysis(daemon, "beta", "other"))
     adopted = invoke(daemon, "alpha", "project.policy.apply", "adopt-policy",
@@ -180,7 +188,7 @@ def test_policy_adoption_is_versioned_and_only_changes_future_eligible_work(loca
     assert historical["decision_ref"] == "resource-policy"
     raw = daemon.cli("object.get", scope_id="alpha", object_ref=historical["source_ref"])
     assert raw["content"] == APPROVAL_MESSAGE
-    assert daemon.cli("database.inspect_schema", scope_id="authority")["schema_version"] == 2
+    assert_database_schema(daemon, 2)
 
     # A former CAS version is valid only as an exact replay of the already adopted request.
     after = status(daemon, "alpha")
