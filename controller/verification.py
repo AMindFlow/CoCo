@@ -122,6 +122,7 @@ def retry_decision_binding(store, scope, project, verification_id, expected_revi
         "verification_revision": expected_revision, "operation_id": operation_id,
         "ref": f"refs/heads/{record['branch']}", "tested_sha": record["tested_sha"],
         "basis_digest": digest(basis), "exit_evidence_ref": reference,
+        "original_completion": {**evidence, "error": {"code": error["code"], "message": error["message"]}},
         "origin": {"caller": caller, "request_id": payload["request_id"], "digest": fingerprint},
     }
 
