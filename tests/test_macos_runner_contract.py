@@ -7,16 +7,46 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
 import uuid
 
 import pytest
 
 from test_execution_contract import ExecutionProject, start_arguments
-from test_transport_contract import local_delivery
+from test_transport_contract import LocalDelivery
 
 
 pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="macOS native process-group behavior")
+
+
+@pytest.fixture
+def local_delivery(tmp_path):
+    resources = tmp_path / "orchestrator.json"
+    resources.write_text(json.dumps({
+        "g": {"maxConcurrent": 1,
+              "pool": {"test": [{"model": "fixture", "effort": "high", "harness": "fixture"}]}},
+    }), encoding="utf-8")
+    with TemporaryDirectory(prefix="cc-macos-") as directory:
+        daemon = LocalDelivery(Path(directory), tmp_path, resources)
+        with daemon.log.open("ab") as log:
+            daemon.daemon = subprocess.Popen(
+                [sys.executable, "-m", "controller.daemon", "--home", str(daemon.home),
+                 "--resources", str(daemon.resources)],
+                cwd=tmp_path.parent, stdout=subprocess.DEVNULL, stderr=log,
+            )
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and daemon.daemon.poll() is None:
+            if daemon.cli_process("daemon.health", {"scope_id": "authority"}).returncode == 0:
+                break
+            time.sleep(0.025)
+        else:
+            pytest.fail(f"packaged daemon did not become reachable: {daemon.log.read_text()}")
+        try:
+            yield daemon
+        finally:
+            (tmp_path / "release-worker").touch()
+            daemon.close()
 
 
 def process_identity(pid):
