@@ -21,8 +21,74 @@ from test_transport_contract import LocalDelivery
 pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="macOS native process-group behavior")
 
 
+@pytest.fixture(scope="session")
+def packaged_runtime(tmp_path_factory):
+    project_root = Path(__file__).resolve().parents[1]
+    runtime = tmp_path_factory.mktemp("coco-macos-wheel")
+    wheelhouse = runtime / "wheelhouse"
+    wheelhouse.mkdir()
+    base_python = Path(sys.base_prefix) / "bin" / f"python{sys.version_info.major}.{sys.version_info.minor}"
+    pip_python = next((candidate for candidate in (Path(sys.executable), base_python)
+                       if subprocess.run([str(candidate), "-m", "pip", "--version"],
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                         check=False).returncode == 0), None)
+    assert pip_python is not None, "An installed Python pip is required to build the packaged daemon fixture"
+    subprocess.run([str(pip_python), "-m", "pip", "wheel", "--no-deps", "--wheel-dir",
+                    str(wheelhouse), str(project_root)], cwd=project_root, check=True)
+    wheel, = wheelhouse.glob("*.whl")
+    environment = runtime / "venv"
+    subprocess.run([str(pip_python), "-m", "venv", str(environment)], check=True)
+    python = environment / "bin" / "python"
+    subprocess.run([str(python), "-m", "pip", "install", "--no-deps", str(wheel)], check=True)
+    package_site = subprocess.run([str(python), "-c",
+                                   "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
+                                  capture_output=True, text=True, check=True).stdout.strip()
+    dependency_site = subprocess.run([sys.executable, "-c",
+                                      "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
+                                     capture_output=True, text=True, check=True).stdout.strip()
+    child_env = os.environ.copy()
+    child_env["PYTHONPATH"] = os.pathsep.join((package_site, dependency_site))
+    packaged_module = subprocess.run(
+        [str(python), "-c", "import controller.daemon; print(controller.daemon.__file__)"],
+        cwd=runtime, env=child_env, capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert Path(packaged_module).is_relative_to(Path(package_site)), packaged_module
+    return {"python": python, "env": child_env}
+
+
+class PackagedLocalDelivery(LocalDelivery):
+    def __init__(self, home, workspace, resources, runtime):
+        super().__init__(home, workspace, resources)
+        self.runner_python = runtime["python"]
+        self.runner_env = runtime["env"]
+
+    def start(self):
+        with self.log.open("ab") as log:
+            self.daemon = subprocess.Popen(
+                [str(self.runner_python), "-m", "controller.daemon", "--home", str(self.home),
+                 "--resources", str(self.resources)],
+                cwd=self.home.parent, env=self.runner_env,
+                stdout=subprocess.DEVNULL, stderr=log,
+            )
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and self.daemon.poll() is None:
+            if self.cli_process("daemon.health", {"scope_id": "authority"}).returncode == 0:
+                return
+            time.sleep(0.025)
+        pytest.fail(f"packaged daemon did not become reachable: {self.log.read_text()}")
+
+    def cli_process(self, command, payload):
+        env = self.runner_env.copy()
+        env.pop("COCO_TOKEN", None)
+        return subprocess.run(
+            [str(self.runner_python.with_name("deliveryctl")), "--home", str(self.home),
+             command, "--payload", json.dumps(payload)],
+            capture_output=True, text=True, timeout=5, check=False, env=env,
+        )
+
+
 @pytest.fixture
-def local_delivery(tmp_path):
+def local_delivery(tmp_path, packaged_runtime):
     resources = tmp_path / "orchestrator.json"
     resources.write_text(json.dumps({
         "g": {"maxConcurrent": 1,
@@ -31,25 +97,8 @@ def local_delivery(tmp_path):
                     "pool": {"test": [{"model": "fixture", "effort": "high", "harness": "fixture"}]}},
     }), encoding="utf-8")
     with TemporaryDirectory(prefix="cc-macos-") as directory:
-        packaged_module = subprocess.run(
-            [sys.executable, "-c", "import controller.daemon; print(controller.daemon.__file__)"],
-            cwd=tmp_path.parent, capture_output=True, text=True, check=True,
-        ).stdout.strip()
-        assert Path(packaged_module).is_relative_to(Path(sys.prefix)), packaged_module
-        daemon = LocalDelivery(Path(directory), tmp_path, resources)
-        with daemon.log.open("ab") as log:
-            daemon.daemon = subprocess.Popen(
-                [sys.executable, "-m", "controller.daemon", "--home", str(daemon.home),
-                 "--resources", str(daemon.resources)],
-                cwd=tmp_path.parent, stdout=subprocess.DEVNULL, stderr=log,
-            )
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and daemon.daemon.poll() is None:
-            if daemon.cli_process("daemon.health", {"scope_id": "authority"}).returncode == 0:
-                break
-            time.sleep(0.025)
-        else:
-            pytest.fail(f"packaged daemon did not become reachable: {daemon.log.read_text()}")
+        daemon = PackagedLocalDelivery(Path(directory), tmp_path, resources, packaged_runtime)
+        daemon.start()
         try:
             yield daemon
         finally:
@@ -60,9 +109,10 @@ def local_delivery(tmp_path):
 def restart_packaged_daemon(daemon):
     with daemon.log.open("ab") as log:
         daemon.daemon = subprocess.Popen(
-            [sys.executable, "-m", "controller.daemon", "--home", str(daemon.home),
+            [str(daemon.runner_python), "-m", "controller.daemon", "--home", str(daemon.home),
              "--resources", str(daemon.resources)],
-            cwd=daemon.home.parent, stdout=subprocess.DEVNULL, stderr=log,
+            cwd=daemon.home.parent, env=daemon.runner_env,
+            stdout=subprocess.DEVNULL, stderr=log,
         )
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline and daemon.daemon.poll() is None:
@@ -543,8 +593,10 @@ main()
 """
     with daemon.log.open("ab") as log:
         daemon.daemon = subprocess.Popen(
-            [sys.executable, "-c", fault, "--home", str(daemon.home), "--resources", str(daemon.resources)],
-            cwd=daemon.home.parent, stdout=subprocess.DEVNULL, stderr=log,
+            [str(daemon.runner_python), "-c", fault, "--home", str(daemon.home),
+             "--resources", str(daemon.resources)],
+            cwd=daemon.home.parent, env=daemon.runner_env,
+            stdout=subprocess.DEVNULL, stderr=log,
         )
     attempt_folder = daemon.home / "spool" / held["attempt_id"]
     try:
