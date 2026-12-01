@@ -74,8 +74,11 @@ def completed_review(raw, *, issue_url, head_sha, actor, trust):
             or not all(isinstance(comment.get(key), str) and comment[key] for key in ("created_at", "updated_at"))):
         raise _unconfirmed("review_summary_incomplete")
 
-    states = [line for line in comment["body"].splitlines() if "<!-- codex-review-state:" in line]
-    state = _STATE.fullmatch(states[0]) if len(states) == 1 else None
+    lines = comment["body"].splitlines()
+    offset = int(lines[0] == _SUMMARY)
+    # A quoted marker in a conversational bot reply is not a machine summary.
+    states = [index for index, line in enumerate(lines) if "<!-- codex-review-state:" in line]
+    state = _STATE.fullmatch(lines[offset]) if states == [offset] else None
     if state is None:
         raise _unconfirmed("review_format_unsupported")
     try:
