@@ -14,6 +14,7 @@ import uuid
 import pytest
 
 from test_execution_contract import ExecutionProject, start_arguments
+from test_controller_contract import task
 from test_transport_contract import LocalDelivery
 
 
@@ -26,8 +27,15 @@ def local_delivery(tmp_path):
     resources.write_text(json.dumps({
         "g": {"maxConcurrent": 1,
               "pool": {"test": [{"model": "fixture", "effort": "high", "harness": "fixture"}]}},
+        "g-beta": {"maxConcurrent": 1,
+                    "pool": {"test": [{"model": "fixture", "effort": "high", "harness": "fixture"}]}},
     }), encoding="utf-8")
     with TemporaryDirectory(prefix="cc-macos-") as directory:
+        packaged_module = subprocess.run(
+            [sys.executable, "-c", "import controller.daemon; print(controller.daemon.__file__)"],
+            cwd=tmp_path.parent, capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        assert Path(packaged_module).is_relative_to(Path(sys.prefix)), packaged_module
         daemon = LocalDelivery(Path(directory), tmp_path, resources)
         with daemon.log.open("ab") as log:
             daemon.daemon = subprocess.Popen(
@@ -47,6 +55,62 @@ def local_delivery(tmp_path):
         finally:
             (tmp_path / "release-worker").touch()
             daemon.close()
+
+
+def restart_packaged_daemon(daemon):
+    with daemon.log.open("ab") as log:
+        daemon.daemon = subprocess.Popen(
+            [sys.executable, "-m", "controller.daemon", "--home", str(daemon.home),
+             "--resources", str(daemon.resources)],
+            cwd=daemon.home.parent, stdout=subprocess.DEVNULL, stderr=log,
+        )
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and daemon.daemon.poll() is None:
+        if daemon.cli_process("daemon.health", {"scope_id": "authority"}).returncode == 0:
+            return
+        time.sleep(0.025)
+    pytest.fail(f"packaged daemon did not restart: {daemon.log.read_text()}")
+
+
+def cleanup_launchd_attempt(daemon, attempt_id):
+    folder = daemon.home / "spool" / attempt_id
+    intent_path = folder / "macos-launch.json"
+    if not intent_path.exists():
+        return
+    intent = json.loads(intent_path.read_text(encoding="utf-8"))
+    assert intent["attempt_id"] == attempt_id
+    assert intent["label"] == "org.coco.runner." + attempt_id
+    assert intent["target"] == f"gui/{os.geteuid()}/{intent['label']}"
+    printed = subprocess.run(["/bin/launchctl", "print", intent["target"]],
+                             capture_output=True, text=True, check=False)
+    if printed.returncode == 0:
+        removed = subprocess.run(["/bin/launchctl", "bootout", intent["target"]],
+                                 capture_output=True, text=True, check=False)
+        assert removed.returncode == 0, removed.stderr
+
+
+def prepare_beta_project(daemon, workspace):
+    daemon.cli("project.register", scope_id="beta", request_id="register-beta", expected_absent=True,
+               name="second fixture project", repository_id="fixture-repo-beta", target_branch="main",
+               workspace=str(workspace), policy={})
+    daemon.cli("baseline.confirm", scope_id="beta", request_id="baseline-beta",
+               expected_revision=0, baseline={"requirements": ["second project fixture"]},
+               raw_message="Approve second fixture project.", actor_id="fixture-user")
+    project = daemon.cli("project.status", scope_id="beta")["project"]
+    daemon.cli("plan.commit", scope_id="beta", request_id="plan-beta", expected_revision=0,
+               baseline_ref=project["baseline_ref"], tasks=[task("work")])
+    daemon.cli("run.start", scope_id="beta", request_id="run-beta", expected_revision=0)
+
+
+def reserve_beta_attempt(daemon, invocation):
+    candidates = daemon.cli("resources.candidates", scope_id="beta", role="test", config_groups=["g-beta"])
+    chain = daemon.cli("subagent.plan_chain", scope_id="beta", request_id="chain-beta", task_id="work",
+                       expected_revision=1, config_groups=["g-beta"],
+                       ordered_option_ids=[candidates["candidates"][0]["option_id"]],
+                       selection_reason="Keep the second project on its own group.")["result"]
+    return daemon.cli("subagent.reserve", scope_id="beta", request_id="reserve-beta", task_id="work",
+                      expected_revision=1, chain_id=chain["chain_id"], invocation=invocation,
+                      requested_model="fixture", requested_effort="high")["result"]
 
 
 def process_identity(pid):
@@ -166,7 +230,8 @@ Path(os.environ["COCO_RESULT_PATH"]).write_text(json.dumps(context), encoding="u
         capacity = project.read("resources.candidates", role="test", config_groups=["g"])
         assert capacity["capacity_by_group"]["g"]["available_for_admission"] == 0
 
-        release_parent.touch()
+        project.write("subagent.cancel", attempt_id=held["attempt_id"],
+                      expected_revision=running["revision"])
         deadline = time.monotonic() + 5
         while owned_process_matches(parent_data["pid"], parent_token, parent_identity[0]):
             assert time.monotonic() < deadline, "host command did not exit after release"
@@ -201,6 +266,18 @@ Path(os.environ["COCO_RESULT_PATH"]).write_text(json.dumps(context), encoding="u
                         "group_capacity": group,
                     }, sort_keys=True)
             assert owned_process_matches(child_data["pid"], child_token, child_identity[0])
+            unresolved = project.wait_for_attempt(held["attempt_id"], {"SUSPECT"})
+            assert unresolved.get("terminal_confirmed") is not True, unresolved
+            daemon.close()
+            restart_packaged_daemon(daemon)
+            after_restart = project.read("subagent.status", attempt_id=held["attempt_id"])
+            assert after_restart["state"] == "SUSPECT"
+            assert after_restart.get("terminal_confirmed") is not True, after_restart
+            marker_before = marker.read_bytes()
+            time.sleep(0.15)
+            assert marker.read_bytes() != marker_before
+            capacity = project.read("resources.candidates", role="test", config_groups=["g"])
+            assert capacity["capacity_by_group"]["g"]["available_for_admission"] == 0
         else:
             capacity = project.read("resources.candidates", role="test", config_groups=["g"])
             if observed.get("terminal_confirmed") is True:
@@ -353,3 +430,156 @@ Path(os.environ["COCO_RESULT_PATH"]).write_text(json.dumps(context), encoding="u
         release_process.touch()
         if started is not None and identity is not None:
             stop_owned_process(started["pid"], token, identity[0])
+
+
+def test_same_uid_projects_keep_launchd_attempts_and_capacity_isolated(local_delivery, tmp_path):
+    daemon = local_delivery
+    alpha = ExecutionProject(daemon, daemon.workspace)
+    alpha_output = alpha.write("object.put", content="First project output.")["object_ref"]
+    prepare_beta_project(daemon, daemon.workspace)
+    beta_output = daemon.cli("object.put", scope_id="beta", request_id="object-beta",
+                             content="Second project output.")["result"]["object_ref"]
+    token_alpha = "coco-alpha-" + uuid.uuid4().hex
+    token_beta = "coco-beta-" + uuid.uuid4().hex
+    started_alpha = tmp_path / "alpha-process.json"
+    started_beta = tmp_path / "beta-process.json"
+    release_alpha = tmp_path / "release-alpha"
+    release_beta = tmp_path / "release-beta"
+    worker = """
+import json, os, sys, time
+from pathlib import Path
+
+token, started_path, release_path, output_ref = sys.argv[1:]
+Path(started_path).write_text(json.dumps({"pid": os.getpid(), "token": token}), encoding="utf-8")
+deadline = time.monotonic() + 10
+while not Path(release_path).exists():
+    if time.monotonic() >= deadline:
+        raise TimeoutError("test did not release the project worker")
+    time.sleep(0.01)
+context = json.loads(Path(os.environ["COCO_CONTEXT_PATH"]).read_text(encoding="utf-8"))
+context.update({"schema_version": 1, "outcome": "OUTPUT_READY",
+                "outputs": [{"kind": "object", "ref": output_ref}]})
+Path(os.environ["COCO_RESULT_PATH"]).write_text(json.dumps(context), encoding="utf-8")
+"""
+    invocation_alpha = {"mode": "cli", "argv": [sys.executable, "-c", worker, token_alpha,
+                                                    str(started_alpha), str(release_alpha), alpha_output],
+                        "cwd": str(daemon.workspace), "harness_family": "fixture"}
+    invocation_beta = {"mode": "cli", "argv": [sys.executable, "-c", worker, token_beta,
+                                                   str(started_beta), str(release_beta), beta_output],
+                       "cwd": str(daemon.workspace), "harness_family": "fixture"}
+    held_alpha = alpha.write("subagent.reserve", **alpha.reservation(alpha.chain(), invocation_alpha))
+    held_beta = reserve_beta_attempt(daemon, invocation_beta)
+    alpha.write("subagent.start", **start_arguments(held_alpha))
+    daemon.cli("subagent.start", scope_id="beta", request_id="start-beta", **start_arguments(held_beta))
+    started_records = []
+    try:
+        started_records = [json.loads(wait_for_file(started_alpha)), json.loads(wait_for_file(started_beta))]
+        identities = [process_identity(record["pid"]) for record in started_records]
+        assert all(identity is not None for identity in identities)
+        assert token_alpha in identities[0][1] and token_beta in identities[1][1]
+        folders = [daemon.home / "spool" / held["attempt_id"] for held in (held_alpha, held_beta)]
+        launches = [json.loads((folder / "macos-launch.json").read_text()) for folder in folders]
+        scopes = [json.loads((folder / "macos-scope.json").read_text()) for folder in folders]
+        assert launches[0]["attempt_id"] == held_alpha["attempt_id"]
+        assert launches[1]["attempt_id"] == held_beta["attempt_id"]
+        assert launches[0]["label"] != launches[1]["label"]
+        assert scopes[0]["resource_coalition_id"] != scopes[1]["resource_coalition_id"]
+        assert scopes[0]["target"].startswith(f"gui/{os.geteuid()}/")
+        assert scopes[1]["target"].startswith(f"gui/{os.geteuid()}/")
+
+        release_alpha.touch()
+        alpha_terminal = alpha.wait_for_attempt(held_alpha["attempt_id"], {"SUCCEEDED", "FAILED", "SUSPECT"})
+        assert alpha_terminal["state"] == "SUCCEEDED", alpha_terminal
+        alpha_capacity = alpha.read("resources.candidates", role="test", config_groups=["g"])
+        beta_status = daemon.cli("subagent.status", scope_id="beta", attempt_id=held_beta["attempt_id"])
+        beta_capacity = daemon.cli("resources.candidates", scope_id="beta", role="test", config_groups=["g-beta"])
+        assert alpha_capacity["capacity_by_group"]["g"]["available_for_admission"] == 1
+        assert beta_status["state"] == "RUNNING" and beta_status.get("terminal_confirmed") is not True
+        assert beta_capacity["capacity_by_group"]["g-beta"]["available_for_admission"] == 0
+
+        release_beta.touch()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            beta_status = daemon.cli("subagent.status", scope_id="beta", attempt_id=held_beta["attempt_id"])
+            if beta_status["state"] in {"SUCCEEDED", "FAILED", "SUSPECT"}:
+                break
+            time.sleep(0.025)
+        assert beta_status["state"] == "SUCCEEDED", beta_status
+        beta_capacity = daemon.cli("resources.candidates", scope_id="beta", role="test", config_groups=["g-beta"])
+        assert beta_capacity["capacity_by_group"]["g-beta"]["available_for_admission"] == 1
+    finally:
+        release_alpha.touch()
+        release_beta.touch()
+        for token, record in zip((token_alpha, token_beta), started_records):
+            identity = process_identity(record["pid"])
+            if identity is not None:
+                stop_owned_process(record["pid"], token, identity[0])
+
+
+def test_lost_launch_reply_restart_and_replay_do_not_launch_a_second_worker(local_delivery, tmp_path):
+    daemon = local_delivery
+    project = ExecutionProject(daemon, daemon.workspace)
+    marker = tmp_path / "worker-started-after-lost-reply"
+    worker = "from pathlib import Path; Path(" + repr(str(marker)) + ").touch()"
+    invocation = {"mode": "cli", "argv": [sys.executable, "-c", worker],
+                  "cwd": str(daemon.workspace), "harness_family": "fixture"}
+    held = project.write("subagent.reserve", **project.reservation(project.chain(), invocation))
+    start_payload = {"scope_id": "alpha", "request_id": "launch-lost-reply",
+                     **start_arguments(held)}
+    daemon.close()
+    fault = """
+import os
+import controller.macos_runner as runner
+
+original = runner._launchctl
+def crash_after_bootstrap(*args, **kwargs):
+    result = original(*args, **kwargs)
+    if args and args[0] == "bootstrap":
+        os._exit(73)
+    return result
+runner._launchctl = crash_after_bootstrap
+from controller.daemon import main
+main()
+"""
+    with daemon.log.open("ab") as log:
+        daemon.daemon = subprocess.Popen(
+            [sys.executable, "-c", fault, "--home", str(daemon.home), "--resources", str(daemon.resources)],
+            cwd=daemon.home.parent, stdout=subprocess.DEVNULL, stderr=log,
+        )
+    attempt_folder = daemon.home / "spool" / held["attempt_id"]
+    try:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and daemon.daemon.poll() is None:
+            if daemon.cli_process("daemon.health", {"scope_id": "authority"}).returncode == 0:
+                break
+            time.sleep(0.025)
+        reply_lost = daemon.cli_process("subagent.start", start_payload)
+        assert reply_lost.returncode != 0
+        assert daemon.daemon.wait(timeout=5) == 73
+        intent_path = attempt_folder / "macos-launch.json"
+        deadline = time.monotonic() + 8
+        while not intent_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert intent_path.exists(), "launch intent must persist before launchd bootstrap"
+        original_intent = intent_path.read_bytes()
+
+        restart_packaged_daemon(daemon)
+        scope_path = attempt_folder / "macos-scope.json"
+        deadline = time.monotonic() + 8
+        while not scope_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        observed = project.read("subagent.status", attempt_id=held["attempt_id"])
+        assert observed["attempt_id"] == held["attempt_id"]
+        assert observed.get("terminal_confirmed") is not True or observed["state"] in {"FAILED", "CANCELLED"}
+        replay = daemon.cli("subagent.start", **start_payload)
+        assert replay["result"]["attempt_id"] == held["attempt_id"]
+        assert intent_path.read_bytes() == original_intent
+        assert not marker.exists(), "worker must not start after the bootstrap reply was lost"
+        assert not (attempt_folder / "child.json").exists()
+        current = project.read("subagent.status", attempt_id=held["attempt_id"])
+        assert current["attempt_id"] == held["attempt_id"]
+        if current["state"] in {"STARTING", "RUNNING", "CANCEL_REQUESTED", "SUSPECT"}:
+            capacity = project.read("resources.candidates", role="test", config_groups=["g"])
+            assert capacity["capacity_by_group"]["g"]["available_for_admission"] == 0
+    finally:
+        cleanup_launchd_attempt(daemon, held["attempt_id"])
