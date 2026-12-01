@@ -17,6 +17,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .context import RULES_SNAPSHOT_KIND, rules_snapshot_binding, rules_snapshot_metadata
 from .errors import DeliveryError
+from . import stages
 from .storage import canonical, digest
 
 
@@ -29,7 +30,11 @@ _PORTABLE_KINDS = frozenset({
     "baseline", "contract", "historical_attempt", "spec_snapshot", "github_pr", "artifact",
     "candidate_control", "promotion", "promotion_pull", "spec_activation", "change", "feedback", "branch_push", "merge_queue",
     "project_policy", "project_profile", "candidate_policy_stale",
+    stages.STAGE, stages.ARCHIVE, stages.RECEIPT,
 })
+_ARCHIVED_KINDS = (_PORTABLE_KINDS - {"project", "project_policy", "project_profile", stages.STAGE, stages.ARCHIVE,
+                                    stages.RECEIPT}) | {"attempt", "job", "outbox"}
+_HISTORICAL_ATTEMPT = {"attempt_id", "task_id", "run_id", "state", "terminal_confirmed", "result_ref", "failure_class", "created_at"}
 _REMOTE_KINDS = {"release", "remote_fact", "github_pr", "promotion", "promotion_pull", "spec_activation", "branch_push", "merge_queue", "verification_set"}
 _REMOTE_OPERATION_KINDS = {
     "artifact", "artifacts", "asset", "check", "draft", "issue", "merge", "pr", "promotion", "publish", "pull_request",
@@ -52,6 +57,7 @@ _OBJECT_FIELDS = {
     "candidate_report_ref": "report", "download_evidence_ref": "evidence",
     "verification_evidence_ref": "evidence", "integration_checkout_ref": "evidence",
     "smoke_evidence_ref": "evidence", "smoke_observation_ref": "evidence", "workflow_smoke_ref": "evidence",
+    "stage_protection_ref": "evidence",
 }
 _CHECKPOINT_REFS = (
     "object_refs", "required_private_inputs", "source_commits", "evidence_refs", "acceptance_refs",
@@ -350,7 +356,7 @@ def _typed_output_refs(data, kind):
 
 
 def _delivery_objects(kind, value):
-    if kind == "project_policy" or kind == "decision" and value.get("kind") == "project_policy":
+    if kind == "project_policy" or kind == "decision" and value.get("kind") in {"project_policy", "stage_create"}:
         for field in ("configuration_input_ref", "source_ref"):
             if _sha(value.get(field)):
                 yield value[field], "evidence"
@@ -380,6 +386,67 @@ def _project_operations(store, project_id, project_ids):
     return operations
 
 
+def _portable_record(store, project_id, kind, identifier, value, project_ids, missing):
+    if kind == "checkpoint":
+        try:
+            manifest = _portable(_manifest(store, project_id, identifier, value), project_ids)
+        except DeliveryError as exc:
+            missing.append({"checkpoint_id": identifier, "reason": exc.code})
+            return _OMIT
+        if manifest is _OMIT:
+            missing.append({"checkpoint_id": identifier, "reason": "CHECKPOINT_SCOPE_MISMATCH"})
+            return _OMIT
+        value = {"checkpoint_id": identifier, "object_refs": manifest.get("object_refs", []),
+                 "manifest": manifest, "portable_manifest_digest": digest(manifest)}
+    cleaned = _portable(value, project_ids)
+    if cleaned is not _OMIT and kind in {"approval", "acceptance"}:
+        cleaned["requires_reconfirmation"] = True
+    return cleaned
+
+
+def _portable_archive(store, project_id, value, project_ids, missing):
+    kind, identifier, data = (value[key] for key in ("record_kind", "record_id", "record_data"))
+    if kind not in _ARCHIVED_KINDS or not _name(identifier):
+        return _OMIT
+    if kind == "attempt":
+        data = {key: data[key] for key in _HISTORICAL_ATTEMPT if key in data}
+    if kind == "outbox":
+        if data["status"] not in {"CONFIRMED", "SUCCEEDED", "REJECTED"}:
+            return _OMIT
+        data = {key: data[key] for key in ("operation_id", "kind", "status")}
+    cleaned = _portable_record(store, project_id, kind, identifier, data, project_ids, missing)
+    return _OMIT if cleaned is _OMIT else {**value, "record_data": cleaned}
+
+
+def _validate_stage_history(records):
+    stages_by_id = {row["id"]: row["data"] for row in records if row["kind"] == stages.STAGE}
+    for identifier, stage in stages_by_id.items():
+        project = stage.get("project")
+        if (stage.get("run_id") != identifier or not isinstance(project, dict)
+                or project.get("run_id") != identifier or project.get("state") not in stages._TERMINAL):
+            _fail("RECOVERY_BUNDLE_INVALID", "An archived stage is missing its terminal run identity")
+    for row in records:
+        kind, value = row["kind"], row["data"]
+        if kind == "project" and "previous_run_id" in value:
+            predecessor, current = value["previous_run_id"], value.get("run_id")
+            if not _name(predecessor) or predecessor not in stages_by_id or not _name(current) or current in stages_by_id:
+                _fail("RECOVERY_BUNDLE_INVALID", "The current stage is missing its predecessor binding")
+        if kind != stages.ARCHIVE:
+            continue
+        identifier, record_kind, key = (value.get(field) for field in ("run_id", "record_kind", "record_id"))
+        record = value.get("record_data")
+        revision = value.get("record_revision")
+        if (not all(_name(item) for item in (identifier, record_kind, key)) or identifier not in stages_by_id
+                or record_kind not in _ARCHIVED_KINDS or row["id"] != stages._archive_key(identifier, record_kind, key)
+                or type(revision) is not int or revision < 1 or not isinstance(record, dict)):
+            _fail("RECOVERY_BUNDLE_INVALID", "A historical record is missing its archived run binding")
+        if record_kind == "checkpoint" and (not isinstance(record.get("manifest"), dict)
+                or digest(record["manifest"]) != record.get("portable_manifest_digest")):
+            _fail("RECOVERY_BUNDLE_CORRUPT", "An archived checkpoint manifest digest differs", checkpoint_id=key)
+        if record_kind == "attempt" and (record.get("terminal_confirmed") is not True or record.get("state") in _OPEN_ATTEMPTS):
+            _fail("RECOVERY_BUNDLE_INVALID", "An archived stage cannot carry an open attempt")
+
+
 def _export_snapshot(store, project_id):
     rows = _project_rows(store, project_id)
     if not any(row["kind"] == "project" and row["id"] == project_id for row in rows):
@@ -391,7 +458,6 @@ def _export_snapshot(store, project_id):
     missing = []
     objects = {}
     refs = {}
-    historical_attempts = {"attempt_id", "task_id", "state", "result_ref", "failure_class", "created_at"}
     for row in rows:
         kind, identifier, value = row["kind"], row["id"], row["data"]
         if not _name(identifier):
@@ -401,30 +467,20 @@ def _export_snapshot(store, project_id):
                 quarantine[identifier] = {"attempt_id": identifier, "task_id": value.get("task_id"),
                                           "reason": "OLD_EXECUTION_UNVERIFIED"}
                 continue
-            value = {key: value[key] for key in historical_attempts if key in value}
+            value = {key: value[key] for key in _HISTORICAL_ATTEMPT if key in value}
             kind = "historical_attempt"
         if kind not in _PORTABLE_KINDS:
             continue
-        if kind == "checkpoint":
-            try:
-                manifest = _portable(_manifest(store, project_id, identifier, value), project_ids)
-            except DeliveryError as exc:
-                missing.append({"checkpoint_id": identifier, "reason": exc.code})
-                continue
-            if manifest is _OMIT:
-                missing.append({"checkpoint_id": identifier, "reason": "CHECKPOINT_SCOPE_MISMATCH"})
-                continue
-            value = {
-                "checkpoint_id": identifier, "object_refs": manifest.get("object_refs", []),
-                "manifest": manifest, "portable_manifest_digest": digest(manifest),
-            }
-        cleaned = _portable(value, project_ids)
+        if kind == stages.ARCHIVE:
+            cleaned = _portable_archive(store, project_id, value, project_ids, missing)
+        else:
+            cleaned = _portable_record(store, project_id, kind, identifier, value, project_ids, missing)
         if cleaned is _OMIT:
             continue
-        if kind in {"approval", "acceptance"}:
-            cleaned["requires_reconfirmation"] = True
         portable_rows.append({**row, "kind": kind, "data": cleaned})
-        for ref, ref_kind in (*_record_object_refs(cleaned), *_delivery_objects(kind, cleaned)):
+        delivery_kind, delivery_data = ((cleaned["record_kind"], cleaned["record_data"])
+                                        if kind == stages.ARCHIVE else (kind, cleaned))
+        for ref, ref_kind in (*_record_object_refs(cleaned), *_delivery_objects(delivery_kind, delivery_data)):
             if ref not in refs or ref_kind in {"output_manifest", "git_output_receipt", RULES_SNAPSHOT_KIND}:
                 refs[ref] = ref_kind
     pending = deque(refs)
@@ -446,11 +502,15 @@ def _export_snapshot(store, project_id):
                     refs[output_ref] = output_kind
                     pending.append(output_ref)
     for row in portable_rows:
-        if row["kind"] == "checkpoint":
-            for ref in row["data"]["manifest"].get("object_refs", []):
+        original = row["data"]
+        kind = row["kind"]
+        if kind == stages.ARCHIVE:
+            kind, original = original["record_kind"], original["record_data"]
+        if kind == "checkpoint":
+            for ref in original["manifest"].get("object_refs", []):
                 key = _reference(ref)
                 if key and key not in refs:
-                    missing.append({"checkpoint_id": row["id"], "ref": key, "reason": "OBJECT_PROVENANCE_REQUIRED"})
+                    missing.append({"checkpoint_id": original["checkpoint_id"], "ref": key, "reason": "OBJECT_PROVENANCE_REQUIRED"})
     known_missing = {digest(item) for item in missing}
     for item in handoff.get("missing_inputs", []):
         ref = item.get("ref")
@@ -564,6 +624,7 @@ def _validated_content(payload):
                 _fail("RECOVERY_BUNDLE_CORRUPT", "Handoff checkpoint manifest digest differs", checkpoint_id=row["id"])
     if {key for key in seen if key[0] == "project"} != {("project", source_project)}:
         _fail("RECOVERY_BUNDLE_INVALID", "Handoff must contain exactly its declared project")
+    _validate_stage_history(records)
     history = {}
     for field in ("operations", "quarantined_attempts", "missing_inputs"):
         value = payload.get(field)
@@ -600,7 +661,8 @@ def import_project(store, source, project_id, *, key):
         validate_import_receipt(prepare, source_project, project_id)
     with _transaction(store.db, write=True):
         require_unused_namespace(store, project_id)
-        if any(row["kind"] in {"project_policy", "project_profile", "candidate_policy_stale"} for row in records):
+        if any(row["kind"] in {"project_policy", "project_profile", "candidate_policy_stale", stages.STAGE,
+                               stages.ARCHIVE, stages.RECEIPT} for row in records):
             store.enable_versioned_project_state()
         for ref, raw in objects.items():
             store.object_put(project_id, raw)
@@ -812,6 +874,8 @@ def plan_recovery(store, project_id, *, remote_facts=(), remote_checkpoints=()):
     _check_scope(project_id)
     with _transaction(store.db):
         rows = _project_rows(store, project_id)
+        project = next((row["data"] for row in rows if row["kind"] == "project" and row["id"] == project_id), {})
+        current_run = stages.run_id(project)
         handoff = next((row["data"] for row in rows if row["kind"] == "handoff"), {})
         project_ids = _lineage(project_id, handoff)
         current = {row["id"]: row["data"] for row in rows if row["kind"] == "task"}
@@ -828,12 +892,14 @@ def plan_recovery(store, project_id, *, remote_facts=(), remote_checkpoints=()):
             except DeliveryError as exc:
                 missing.append({"checkpoint_id": row["id"], "reason": exc.code})
                 continue
-            if manifest.get("checkpoint_id") != row["id"] or manifest.get("project_id") not in project_ids:
+            if (manifest.get("checkpoint_id") != row["id"] or manifest.get("project_id") not in project_ids
+                    or stages.run_id(manifest) != current_run):
                 missing.append({"checkpoint_id": row["id"], "reason": "CHECKPOINT_SCOPE_MISMATCH"})
                 continue
             checkpoints[row["id"]] = manifest
         for checkpoint in remote_checkpoints:
-            if isinstance(checkpoint, dict) and _name(checkpoint.get("checkpoint_id")):
+            if (isinstance(checkpoint, dict) and _name(checkpoint.get("checkpoint_id"))
+                    and stages.run_id(checkpoint) == current_run):
                 canonical_checkpoint = _portable(checkpoint, project_ids)
                 if canonical_checkpoint is not _OMIT:
                     checkpoints.setdefault(checkpoint["checkpoint_id"], canonical_checkpoint)

@@ -118,7 +118,7 @@ class Controller:
         if command not in self.handlers:
             if refresh:
                 self.refresh_resources()
-            if caller.delegated or caller.role not in {"operator", "leader"}:
+            if stages.worker_credential(caller):
                 from .recovery import _transaction
                 with _transaction(self.store.db):
                     stages.require_caller_run(self.project(scope), caller)
@@ -128,6 +128,8 @@ class Controller:
         require(isinstance(request, str) and bool(request), "INPUT_INVALID", "request_id is required")
         fingerprint = digest({"command": command, "payload": payload})
         db = self.store.db
+        if scope != "authority" and stages.worker_credential(caller):
+            stages.require_current_run(self.project(scope), payload.get("run_id"))
         previous = db.execute("SELECT digest,response FROM commands WHERE caller=? AND request_id=?", (caller.identity, request)).fetchone()
         if previous:
             require(previous["digest"] == fingerprint, "STATE_CONFLICT", "request_id was used for different input")
@@ -214,6 +216,10 @@ class Controller:
         db.execute("BEGIN IMMEDIATE")
         try:
             self.require_mutation_authority(scope, command)
+            if selected_run is not None and stages.worker_credential(caller):
+                project = self.project(scope)
+                stages.require_current_run(project, selected_run)
+                stages.require_caller_run(project, caller)
             previous = db.execute("SELECT digest,response FROM commands WHERE caller=? AND request_id=?", (caller.identity, request)).fetchone()
             if previous:
                 require(previous["digest"] == fingerprint, "STATE_CONFLICT", "request_id was used for different input")
@@ -263,6 +269,10 @@ class Controller:
 
     def project(self, scope):
         return self.store.get(scope, "project", scope)
+
+    def project_view(self, project):
+        return (project | permission_view(project) | project_policy.versions(self.store, project)
+                | {"run_id": stages.run_id(project)})
 
     def task(self, scope, task_id):
         return self.store.get(scope, "task", task_id)
@@ -357,7 +367,7 @@ class Controller:
         require(path.is_dir(), "INPUT_INVALID", "workspace must be a directory")
         project["workspace"] = str(path)
         project["workspace_binding_revision"] = project.get("workspace_binding_revision", 0) + 1
-        return self.save(scope, "project", scope, project)
+        return self.project_view(self.save(scope, "project", scope, project))
 
     def baseline_confirm(self, scope, p, caller):
         project = self.project(scope)
@@ -1211,9 +1221,7 @@ class Controller:
         if command == "project.status":
             from .recovery import _transaction
             with _transaction(self.store.db):
-                project = self.project(scope)
-                return {"project": project | permission_view(project) | project_policy.versions(self.store, project)
-                                   | {"run_id": stages.run_id(project)},
+                return {"project": self.project_view(self.project(scope)),
                         "tasks": self.store.find(scope, "task"), "attempts": self.store.find(scope, "attempt")}
         if command == "project.policy.get":
             require(p.keys() == {"scope_id", "policy_revision"}, "INPUT_INVALID", "Provide scope and policy revision")

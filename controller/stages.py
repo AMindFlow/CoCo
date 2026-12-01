@@ -30,8 +30,9 @@ _CREATE_FIELDS = _SELECTION | {"scope_id", "request_id", "decision_ref"}
 _SUMMARY_FIELDS = ("project_id", "previous_run_id", "phase_id", "target_branch", "base_commit", "state", "control_status",
                    "stage_decision_ref", "stage_protection_ref")
 _HISTORICAL_KINDS = {
-    "approval", "attempt", "acceptance", "candidate", "checkpoint", "decision", "evidence", "github_pr", "job", "oracle",
-    "outbox", "release", "remote_fact", "report", "spec_snapshot", "task", "verification_set",
+    "approval", "attempt", "acceptance", "candidate", "candidate_control", "checkpoint", "decision", "evidence", "github_pr",
+    "historical_attempt", "job", "oracle", "outbox", "promotion", "promotion_pull", "release", "remote_fact", "report", "spec_activation",
+    "spec_snapshot", "task", "verification_set",
 }
 
 
@@ -48,8 +49,12 @@ def require_current_run(project, selected):
         require(selected == run_id(project), "EVIDENCE_STALE", "Request belongs to a different stage run")
 
 
+def worker_credential(caller):
+    return caller.delegated or caller.role not in {"operator", "leader"}
+
+
 def require_caller_run(project, caller):
-    if caller.delegated or caller.role not in {"operator", "leader"}:
+    if worker_credential(caller):
         require((caller.run_id or INITIAL_RUN_ID) == run_id(project),
                 "PERMISSION_REQUIRED", "Credential belongs to an old stage run")
 
@@ -94,7 +99,8 @@ def _require_predecessor(project, selection):
 
 def approval_binding(project, payload):
     selection = _selection(payload)
-    _require_predecessor(project, selection)
+    require_current_run(project, selection["run_id"])
+    require(project["revision"] == selection["expected_revision"], "STATE_CONFLICT", "The current project revision changed")
     return {**selection, "repository_id": project["repository_id"]}
 
 
@@ -135,12 +141,12 @@ def observe_target(home, project, target_branch, base_commit):
         require(all((check["name"], check["app_id"]) in registered for check in checks),
                 "GITHUB_QUEUE_PROTECTION_UNVERIFIED", "The phase target must require the pinned integration checks")
     else:
-        mode = "atomic_base"
+        mode = "classic"
         protection = validate_serial_protection(adapter.serial_protection(target_branch), {"checks": checks})
     require(adapter.branch_head(role, target_branch) == base_commit, "EVIDENCE_STALE",
             "The phase ref moved while inspecting its protection")
     return {"repository_id": repository_id, "target_ref": f"refs/heads/{target_branch}", "base_commit": base_commit,
-            "integration_mode": mode, "protection": protection, "observed_at": time.time(), "policy_digest": digest(github)}
+            "protection_mode": mode, "protection": protection, "observed_at": time.time(), "policy_digest": digest(github)}
 
 
 def _summary(project, *, current):
@@ -168,7 +174,9 @@ def query(store, scope, command, payload, caller):
                 "INPUT_INVALID", "Provide scope_id, run_id and optionally a historical record kind and ID")
         identifier = _text(payload, "run_id")
         active = identifier == current["run_id"]
-        summary = current if active else _summary(store.get(scope, STAGE, identifier)["project"], current=False)
+        selected = project if active else store.get(scope, STAGE, identifier)["project"]
+        summary = _summary(selected, current=active)
+        summary.update({key: selected[key] for key in ("released_candidate_id", "release_report_ref") if key in selected})
         if "record_kind" in payload:
             kind, key = (_text(payload, field) for field in ("record_kind", "record_id"))
             require(kind in _HISTORICAL_KINDS, "INPUT_INVALID", "Unsupported stage record kind")
@@ -178,6 +186,13 @@ def query(store, scope, command, payload, caller):
             else:
                 entry = store.get(scope, ARCHIVE, _archive_key(identifier, kind, key))
                 summary["record"] = {**entry["record_data"], "revision": entry["record_revision"]}
+        elif not active:
+            rows = store.db.execute(
+                "SELECT json_extract(data,'$.record_kind') AS record_kind, json_extract(data,'$.record_id') AS record_id"
+                " FROM records WHERE scope=? AND kind=? AND json_extract(data,'$.run_id')=? ORDER BY rowid",
+                (scope, ARCHIVE, identifier),
+            )
+            summary["record_index"] = [dict(row) for row in rows if row["record_kind"] in _HISTORICAL_KINDS]
         return summary
 
 
@@ -231,6 +246,7 @@ def create(home, payload, caller, job_id):
         assert_authority(previous)
         require_supported_permission(previous)
         binding = approval_binding(previous, payload)
+        _require_predecessor(previous, binding)
         decision_ref = payload["decision_ref"]
         _require_approval(store, scope, binding, decision_ref)
         _require_drained(store, scope, job_id)

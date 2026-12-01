@@ -12,6 +12,7 @@ from .recovery import (
     _REMOTE_OPERATION_KINDS, _check_scope, _frontier, _manifest, _sha, _transaction, plan_recovery,
 )
 from .storage import Store, canonical, digest
+from .stages import require_current_run
 from .workspaces import _git_value, _repo
 
 
@@ -159,7 +160,7 @@ def _workspace(project, *, clean=False):
 
 
 def prepare_handoff(store, project_id, *, expected_revision, request_id, target_authority_id,
-                    target_project_id, caller):
+                    target_project_id, caller, selected_run=None):
     """Fence a paused, drained source and name its single intended recovery target."""
     _operator(caller)
     _check_scope(project_id)
@@ -171,12 +172,14 @@ def prepare_handoff(store, project_id, *, expected_revision, request_id, target_
     fingerprint = digest({
         "command": "handoff.prepare", "project_id": project_id, "expected_revision": expected_revision,
         "target_authority_id": target_authority_id, "target_project_id": target_project_id,
+        **({"run_id": selected_run} if selected_run is not None else {}),
     })
     previous = _request(store, caller, request_id, fingerprint)
     if previous:
         return previous
     original = store.get(project_id, "project", project_id)
     assert_authority(original)
+    require_current_run(original, selected_run)
     require(original["revision"] == expected_revision and original["control_status"] == "PAUSED",
             "STATE_CONFLICT", "Pause the source project and supply its current revision")
     head = _workspace(original)
@@ -354,7 +357,7 @@ def _restore_tasks(store, project_id, tasks, kept_rules, checkpoint_id):
 
 
 def apply_recovery(store, project_id, *, expected_revision, request_id, checkpoint_id, caller,
-                   resource_manager, trusted_source_store=None):
+                   resource_manager, trusted_source_store=None, selected_run=None):
     """Claim one locally verified fence and re-establish target authority."""
     _operator(caller)
     _check_scope(project_id)
@@ -362,11 +365,13 @@ def apply_recovery(store, project_id, *, expected_revision, request_id, checkpoi
     fingerprint = digest({
         "command": "recover.apply", "project_id": project_id, "expected_revision": expected_revision,
         "checkpoint_id": checkpoint_id,
+        **({"run_id": selected_run} if selected_run is not None else {}),
     })
     previous = _request(store, caller, request_id, fingerprint)
     if previous:
         return previous
     project = store.get(project_id, "project", project_id)
+    require_current_run(project, selected_run)
     require(project["revision"] == expected_revision and project["control_status"] == "RECOVERY_READ_ONLY"
             and project.get("authority_status") == "RECOVERY_READ_ONLY", "STATE_CONFLICT",
             "Apply recovery to the current read-only project revision")
