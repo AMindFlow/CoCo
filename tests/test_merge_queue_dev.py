@@ -14,6 +14,8 @@ from test_serial_integration_dev import check, run
 WORKFLOW = ".github/workflows/native-queue.yml"
 APP = "integrate[bot]"
 BOT = {"__typename": "Bot", "id": "BOT_integrate", "databaseId": 1234}
+PINNED_APP = "amindflow-integrate[bot]"
+PINNED_BOT = {"__typename": "Bot", "id": "BOT_kgDOFaT6eQ", "databaseId": 363133561}
 REQUEST_UUID = "6095c370-7400-414a-b3dd-056b89d7193b"
 
 
@@ -378,3 +380,35 @@ class MergeQueueTests(TestCase):
         with self.assertRaises(delivery.DeliveryError) as rejected:
             adapter.enqueue_native_pull("PR_node", "a" * 40, "intent")
         self.assertEqual(rejected.exception.code, "GITHUB_WRITE_UNKNOWN")
+
+    def test_native_queue_actor_matches_the_exact_pinned_rest_bot_identity(self):
+        protection = {"app_id": 42, "installation_id": 122, "actor_login": PINNED_APP}
+
+        def make_adapter(rest_user):
+            calls = []
+
+            def transport(method, url, headers, body):
+                calls.append((method, url))
+                assert method == "GET"
+                return 200, {}, json.dumps(rest_user).encode()
+
+            adapter = GitHubAdapter("owner", "repo", transport=transport,
+                identities={"integrate": {**protection, "token_ref": "testing"}},
+                token_provider=lambda ref: "synthetic-token")
+            return adapter, calls
+
+        rest_bot = {"type": "Bot", "login": PINNED_APP, "node_id": PINNED_BOT["id"], "id": 363133561}
+        adapter, calls = make_adapter(rest_bot)
+        self.assertTrue(adapter.native_queue_actor_matches(protection, PINNED_BOT))
+        self.assertEqual(calls, [("GET", "https://api.github.com/users/amindflow-integrate%5Bbot%5D")])
+        self.assertEqual(rest_bot["login"], protection["actor_login"])
+
+        wrong_type = {**PINNED_BOT, "__typename": "User"}
+        adapter, calls = make_adapter(rest_bot)
+        self.assertFalse(adapter.native_queue_actor_matches(protection, wrong_type))
+        self.assertEqual(calls, [])
+
+        wrong_node = {**PINNED_BOT, "id": "BOT_other"}
+        adapter, calls = make_adapter(rest_bot)
+        self.assertFalse(adapter.native_queue_actor_matches(protection, wrong_node))
+        self.assertEqual(calls, [("GET", "https://api.github.com/users/amindflow-integrate%5Bbot%5D")])

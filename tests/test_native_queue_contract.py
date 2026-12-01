@@ -1,6 +1,7 @@
 """Exercise native queue Jobs with a real daemon and Git history."""
 
 import asyncio
+import json
 
 import pytest
 
@@ -165,10 +166,35 @@ def test_graphql_lost_reply_survives_store_restart_and_settles_original_job(monk
 
         def identities(self, repository_id, *, permissions_by_role=None):
             assert repository_id == 34
-            return {"integrate": {"app_id": 42, "installation_id": 404}}
+            return {"integrate": {"app_id": 42, "installation_id": 404,
+                                   "actor_login": queue_fixtures.PINNED_APP}}
 
     enqueues = []
     enqueue = remote.enqueue_native_pull
+
+    bot_reads = []
+
+    def bot_transport(method, url, headers, body):
+        bot_reads.append((method, url))
+        assert method == "GET"
+        return 200, {}, json.dumps({
+            "type": "Bot", "login": queue_fixtures.PINNED_APP,
+            "node_id": queue_fixtures.PINNED_BOT["id"], "id": queue_fixtures.PINNED_BOT["databaseId"],
+        }).encode()
+
+    bot_identity_adapter = queue_fixtures.GitHubAdapter("owner", "repo", transport=bot_transport,
+        identities={"integrate": {"app_id": 42, "installation_id": 404, "token_ref": "testing",
+                                   "actor_login": queue_fixtures.PINNED_APP}},
+        token_provider=lambda ref: "synthetic-token")
+    native_protection = remote.native_queue_protection
+    remote.native_queue_protection = lambda target: {
+        **native_protection(target), "actor_login": queue_fixtures.PINNED_APP,
+    }
+    make_entry = remote.make_entry
+    remote.make_entry = lambda number, head_sha: {
+        **make_entry(number, head_sha), "enqueuer": dict(queue_fixtures.PINNED_BOT),
+    }
+    remote.native_queue_actor_matches = bot_identity_adapter.native_queue_actor_matches
 
     def record_enqueue(pull_request_id, head_sha, marker):
         enqueues.append((pull_request_id, head_sha, marker))
@@ -225,6 +251,9 @@ def test_graphql_lost_reply_survives_store_restart_and_settles_original_job(monk
                 assert len(enqueues) == 1
                 assert remote.writes == [("check", fixture.fixture.head), ("enqueue", fixture.fixture.head)]
                 assert fixture.store.get("p", "merge_queue", operation_id)["entry_id"] == "entry1"
+                restored = fixture.store.get("p", "merge_queue", operation_id)
+                assert restored["protection"]["actor_login"] == queue_fixtures.PINNED_APP
+                assert bot_reads == [("GET", "https://api.github.com/users/amindflow-integrate%5Bbot%5D")]
         finally:
             if server is not None:
                 server.close()
