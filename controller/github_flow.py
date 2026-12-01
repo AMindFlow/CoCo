@@ -806,6 +806,10 @@ class GitHubFlow:
                         if verifier else None)
             provider = evidence.get("provider_evidence") if evidence else None
             if provider:
+                adopted = comparison.get("adopted")
+                if adopted and adopted["policy_revision"] != policy_revision:
+                    raise delivery.DeliveryError("REVIEW_UNCONFIRMED", "Review evidence does not establish the changed rules",
+                                                 reason="review_policy_changed")
                 base = ci["checkout_evidence"]["binding"]["base_sha"]
                 previous_base = comparison["base_sha"]
                 if base != previous_base:
@@ -814,8 +818,9 @@ class GitHubFlow:
                     if not _sha(previous) or previous != current:
                         raise delivery.DeliveryError("REVIEW_UNCONFIRMED", "The observed PR comparison changed",
                                                      reason="review_comparison_changed")
-            if evidence:
                 evidence = {**evidence, "request_id": request["remote_id"], "policy_revision": policy_revision}
+            elif evidence and evidence.get("request_id") != request["remote_id"]:
+                evidence = None
             result = delivery.check_review(
                 head, evidence, actor=actor, policy_revision=policy_revision,
             )
@@ -838,8 +843,8 @@ class GitHubFlow:
         raw_review = self.adapter.review_facts(task["role"], pr["number"])
         require(raw_review["head_sha"] == remote["head_sha"] and raw_review["base_sha"] == remote["base_sha"],
                 "EVIDENCE_STALE", "PR refs changed while reading review facts")
-        comparison = pr.get("review_comparison") or {}
-        if policy.get("review_evidence") is not None and comparison.get("head_sha") != remote["head_sha"]:
+        comparison = pr.get("review_history", {}).get(remote["head_sha"], {})
+        if policy.get("review_evidence") is not None and not comparison:
             proof = (ci.get("checkout_evidence") or {}).get("binding") or {}
             prior_base = pr.get("base_sha") if pr.get("head_sha") == remote["head_sha"] else None
             if remote["merged"] and proof.get("base_sha"):
@@ -1196,6 +1201,12 @@ class GitHubFlow:
             facts.pop("integration", None)
         facts["output_matches_head"] = facts["head_sha"] in task.get("verified_git_commits", [])
         evidence = self.store.object_put(scope, canonical(facts))
+        if (comparison := facts.get("review_comparison")) is not None:
+            if facts["review"].get("provider_evidence") and "adopted" not in comparison:
+                comparison = {**comparison, "adopted": {
+                    "policy_revision": facts["review"]["policy_revision"], "evidence_ref": evidence,
+                }}
+            facts["review_history"] = {**pr.get("review_history", {}), facts["head_sha"]: comparison}
         saved = self.store.put(scope, "github_pr", task["task_id"], {
             **{key: val for key, val in pr.items() if key != "integration"},
             **{key: val for key, val in facts.items() if key != "raw"}, "evidence_ref": evidence,
