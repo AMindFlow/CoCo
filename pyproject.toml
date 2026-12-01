@@ -27,3 +27,4 @@ testpaths = ["tests"]
 
 [tool.setuptools.package-data]
 "controller.skills" = ["*.md", "roles/*.md", "procedures/*.md"]
+"adapters" = ["codex-review-v1.schema.json", "codex-review-v1.prompt.md"]

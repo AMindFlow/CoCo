@@ -1,7 +1,10 @@
 """Read the observed Codex Code Review completion format."""
 
+from importlib.resources import files
 import json
 import re
+
+from jsonschema import Draft202012Validator
 
 from controller.delivery import DeliveryError
 
@@ -11,6 +14,11 @@ _SUMMARY = "<!-- codex-pull-request-review-summary -->"
 _STATE = re.compile(r"<!-- codex-review-state:v1 (\{.+\}) -->")
 _SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _CODE_REVIEW = {"commit_sha", "has_any_findings", "has_unresolved_findings", "status"}
+_REPORT_MARKS = ("COCO_REVIEW_V1_BEGIN", "COCO_REVIEW_V1_END")
+_REPORT_MARKERS = re.compile(rf"^({'|'.join(_REPORT_MARKS)})\r?$", re.MULTILINE)
+_REPORT_SCHEMA = Draft202012Validator(json.loads(
+    files(__package__).joinpath("codex-review-v1.schema.json").read_text(encoding="utf-8")
+))
 
 
 def valid_review_trust(trust):
@@ -28,6 +36,41 @@ def _unique_fields(pairs):
 
 def _unconfirmed(reason):
     return DeliveryError("REVIEW_UNCONFIRMED", "The Codex Review completion could not be verified", reason=reason)
+
+
+def _reject_report_number(_value):
+    raise ValueError("Expected a JSON integer")
+
+
+def parse_structured_report(body):
+    """Validate the machine report while leaving provenance and gate evaluation to the caller."""
+    if not isinstance(body, str):
+        raise _unconfirmed("review_report_block_invalid")
+    markers = list(_REPORT_MARKERS.finditer(body))
+    if tuple(marker[1] for marker in markers) != _REPORT_MARKS:
+        raise _unconfirmed("review_report_block_invalid")
+    try:
+        report = json.loads(body[markers[0].end():markers[1].start()], object_pairs_hook=_unique_fields,
+                            parse_float=_reject_report_number, parse_constant=_reject_report_number)
+    except (ValueError, RecursionError) as error:
+        raise _unconfirmed("review_report_json_invalid") from error
+    if not _REPORT_SCHEMA.is_valid(report):
+        raise _unconfirmed("review_report_schema_invalid")
+    try:
+        serialized = json.dumps(report, ensure_ascii=False).encode("utf-8")
+    except UnicodeError as error:
+        raise _unconfirmed("review_report_json_invalid") from error
+    if any(marker.encode("ascii") in serialized for marker in _REPORT_MARKS):
+        raise _unconfirmed("review_report_reserved_marker")
+    identifiers = set()
+    for finding in report["findings"]:
+        if finding["id"] in identifiers:
+            raise _unconfirmed("review_report_duplicate_finding")
+        identifiers.add(finding["id"])
+        location = finding["location"]
+        if location is not None and location["end_line"] < location["start_line"]:
+            raise _unconfirmed("review_report_location_invalid")
+    return report
 
 
 def _by_reviewer(entry, actor, user_id):
