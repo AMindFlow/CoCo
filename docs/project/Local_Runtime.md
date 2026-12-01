@@ -130,9 +130,11 @@ Linux 受托 CLI 需要本机 `/proc`、child subreaper 和 pidfd 支持。Runne
 
 ## 资源信号采集
 
-在状态目录的私有 `resource-probes.json` 中使用 `schema_version: 1`，以 `options` 对象的键绑定当前 `resources.diagnose` 返回的 `option_id`。每项填写精确的 OpenAI-compatible `models_url`（如 `http://127.0.0.1:8080/v1/models`）或 `credential_file`，也可同时填写。凭据文件为 owner-only 的纯文本 Bearer 密钥文件，路径可相对于状态目录，并与正整数 `credential_revision` 一起设置。轮换时更新文件和版本。Bearer 只发往配置的 HTTPS 地址或本机回环 HTTP 地址。私有配置及凭据文件不进入 orchestrator 或交接包。
+在状态目录的私有 `resource-probes.json` 中使用 `schema_version: 1`，以 `options` 对象的键绑定当前 `resources.diagnose` 返回的 `option_id`。每项填写精确的 OpenAI-compatible `models_url`（如 `http://localhost:8080/v1/models`）或 `credential_file`，也可同时填写。凭据文件为 owner-only 的纯文本 Bearer 密钥文件，路径可相对于状态目录，并与正整数 `credential_revision` 一起设置。轮换时更新文件和版本。Bearer 只发往配置的 HTTPS 地址或本机回环 HTTP 地址。带鉴权的 HTTP `localhost` 固定连接 `127.0.0.1`，仅监听 IPv6 回环的服务可显式使用 `[::1]`。私有配置及凭据文件不进入 orchestrator 或交接包。
 
 daemon 自动观察已配置且启用的选项，启动时复用新鲜记录，绑定变化或缓存将到期时安排后台作业。候选读取不等待网络。`/models` 查询失败只产生诊断，仍可凭适用的凭据或 Host 信号预计可用。已确认的资源失败及有效冷却保持优先。没有探测配置时继续使用 Host 或 operator 登记的信号。
+
+登记观察前先在 SQLite 写事务外重读私有绑定，事务内再核对当前资源版本。外部文件编辑与 SQLite 提交之间没有共同事务，文件可能在最终读取后变化。
 
 ## GitHub 与交接
 

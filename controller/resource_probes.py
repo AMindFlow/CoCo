@@ -89,7 +89,8 @@ def _models_url(value, authenticated):
             or "?" in value or "#" in value or not url.path.endswith("/models")
             or url.port == 0 or "\\" in value):
         raise ValueError
-    if authenticated and url.scheme == "http" and not ipaddress.ip_address(url.hostname).is_loopback:
+    if (authenticated and url.scheme == "http" and url.hostname != "localhost"
+            and not ipaddress.ip_address(url.hostname).is_loopback):
         raise ValueError
     return value
 
@@ -142,6 +143,11 @@ def _list_models(url, bearer):
     headers = {"Accept": "application/json"}
     if bearer is not None:
         headers["Authorization"] = "Bearer " + bearer
+        target = urlsplit(url)
+        if target.scheme == "http" and target.hostname == "localhost":
+            headers["Host"] = target.netloc
+            loopback = "127.0.0.1" if target.port is None else f"127.0.0.1:{target.port}"
+            url = target._replace(netloc=loopback).geturl()
     request = Request(url, headers=headers, method="GET")
     deadline = monotonic() + _HTTP_TIMEOUT
     try:
@@ -192,6 +198,15 @@ def enabled_options(snapshot, bindings):
             if snapshot["options"].get(option_id, {}).get("enabled")}
 
 
+def verify_binding(home, option_ids, revision):
+    try:
+        current = read_bindings(home)
+    except DeliveryError:
+        current = {}
+    require(all(option_id in current and current[option_id].revision == revision for option_id in option_ids),
+            "EVIDENCE_STALE", "Resource probe binding changed during collection")
+
+
 class ProbeAdapter:
     def __init__(self, home, resource_source):
         self.home = home
@@ -218,7 +233,6 @@ class ProbeAdapter:
                 and (binding_revision is None or binding.revision == binding_revision),
                 "EVIDENCE_STALE", "Resource probe binding changed before collection")
         credential, models, listed, sampled = self._sample(option_ids, binding)
-        self._verify_binding(option_ids, binding)
         checked = sampled.isoformat()
         expiry = (sampled + timedelta(seconds=POSITIVE_SECONDS)).isoformat()
         observations = []
@@ -235,14 +249,6 @@ class ProbeAdapter:
                                      "credential_ref": option_id, "credential_revision": str(binding.credential_revision)})
         return ProbeSample(configuration_revision, binding.revision, checked, results, observations)
 
-    def _verify_binding(self, option_ids, binding):
-        try:
-            current = read_bindings(self.home)
-        except DeliveryError:
-            current = {}
-        require(all(current.get(option_id) == binding for option_id in option_ids), "EVIDENCE_STALE",
-                "Resource probe binding changed during collection")
-
     def _sample(self, option_ids, binding):
         with self._lock:
             future = self._active.get(binding)
@@ -251,9 +257,9 @@ class ProbeAdapter:
                 future = self._active[binding] = Future()
         if reader:
             try:
-                self._verify_binding(option_ids, binding)
+                verify_binding(self.home, option_ids, binding.revision)
                 credential, bearer = _credential(binding.credential_file)
-                self._verify_binding(option_ids, binding)
+                verify_binding(self.home, option_ids, binding.revision)
                 models, listed = _list_models(binding.models_url, bearer)
                 future.set_result((credential, models, listed, datetime.now(timezone.utc)))
             except Exception as error:
