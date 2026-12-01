@@ -444,25 +444,52 @@ class GitHubAdapter:
             "issue_comments": list(self._pages(role, f"/issues/{number}/comments")),
         }
 
-    def reconcile_review_request(self, role, pr_number, marker):
-        """Find a previously sent command from the actual configured role actor."""
+    def _review_comment(self, item, role, number, marker, trigger):
+        if not isinstance(item, dict) or type(item.get("id")) is not int or item["id"] <= 0:
+            return False
+        if trigger is None:
+            return (item.get("body") or "").endswith(_comment(marker)) and self._is_actor(role, item)
+        user = item.get("user") or {}
+        actor = trigger["actor"]
+        return (item.get("body") == _with_marker("@codex review", marker)
+                and item.get("issue_url") == self._api + self._path + f"/issues/{number}"
+                and item.get("performed_via_github_app") is None
+                and isinstance(user, dict) and user.get("type") == "User" and type(user.get("id")) is int
+                and user["id"] == actor["id"] and user.get("login") == actor["login"])
+
+    def reconcile_review_request(self, role, pr_number, marker, *, trigger=None):
+        """Find a previously sent command from the identity bound to this attempt."""
+        number = int(pr_number)
         found = [
-            item for item in self._pages(role, f"/issues/{int(pr_number)}/comments")
-            if (item.get("body") or "").endswith(_comment(marker)) and self._is_actor(role, item)
+            item for item in self._pages(role, f"/issues/{number}/comments")
+            if self._review_comment(item, role, number, marker, trigger)
         ]
         if len(found) > 1:
             raise DeliveryError("GITHUB_OPERATION_CONFLICT", "Multiple review requests share the operation marker",
                                 operation_marker=marker)
-        return _result(found[0], marker) if found else None
+        return self._review_receipt(found[0], marker, trigger) if found else None
+
+    @staticmethod
+    def _review_receipt(comment, marker, trigger):
+        result = _result(comment, marker)
+        if trigger is not None:
+            result["trigger_actor"] = {"kind": "github_user", "id": comment["user"]["id"], "login": comment["user"]["login"]}
+        return result
 
     def ensure_review_request(self, role, pr_number, *, head_sha, policy_revision, attempt,
-                              required_checks, tested_sha=None, reconcile_only=False, checkout_proof=None):
+                              required_checks, tested_sha=None, reconcile_only=False, checkout_proof=None,
+                              trigger=None, user_post=None):
         number = int(pr_number)
+        repository_id = self._repo_id(role)
         marker = operation_marker(
-            "review", repository_id=self._repo_id(role), pr_number=number, head_sha=head_sha,
+            "review", repository_id=repository_id, pr_number=number, head_sha=head_sha,
             policy_revision=policy_revision, attempt=attempt,
         )
-        previous = self.reconcile_review_request(role, number, marker)
+        if trigger is not None and (trigger["repository_id"] != repository_id
+                                     or trigger["repository"] != f"{self.owner}/{self.repo}"
+                                     or trigger["marker"] != marker):
+            raise DeliveryError("GITHUB_REVIEW_TRIGGER_UNAVAILABLE", "The persisted Review trigger does not match its repository")
+        previous = self.reconcile_review_request(role, number, marker, trigger=trigger)
         if previous or reconcile_only:
             return previous
         pull = self._pr(role, number)
@@ -495,14 +522,24 @@ class GitHubAdapter:
                 or checkout_proof and (current["base"]["sha"] != binding["base_sha"]
                                        or current.get("merge_commit_sha") != binding["workflow_commits"][-1])):
             raise DeliveryError("GITHUB_PR_HEAD_CHANGED", "PR SHA relationship changed before the review request")
-        comment = self._request(
-            role, "POST", self._path + f"/issues/{number}/comments",
-            payload={"body": _with_marker("@codex review", marker)}, allowed=(201,), operation=marker,
-        )
-        if not self._is_actor(role, comment):
+        body = _with_marker("@codex review", marker)
+        if trigger is not None:
+            if user_post is None:
+                raise DeliveryError("GITHUB_REVIEW_TRIGGER_UNAVAILABLE", "No verified Review trigger credential")
+            if (current.get("number") != number or (current["base"].get("repo") or {}).get("id") != repository_id
+                    or (current["head"].get("repo") or {}).get("id") != repository_id
+                    or current["head"].get("ref") != trigger["head_ref"] or current["base"].get("ref") != trigger["base_ref"]):
+                raise DeliveryError("GITHUB_PR_HEAD_CHANGED", "Review trigger no longer targets the bound pull request")
+            comment = user_post(number, marker)
+        else:
+            comment = self._request(role, "POST", self._path + f"/issues/{number}/comments",
+                                    payload={"body": body}, allowed=(201,), operation=marker)
+        origin_matches = (self._review_comment(comment, role, number, marker, trigger)
+                          if trigger is not None else self._is_actor(role, comment))
+        if not origin_matches:
             raise DeliveryError("GITHUB_WRITE_UNKNOWN", "Review request actor could not be verified",
                                 operation_marker=marker)
-        return _result(comment, marker)
+        return self._review_receipt(comment, marker, trigger)
 
     def _matching_pulls(self, role, head, base):
         return self._pages(role, "/pulls", head=f"{self.owner}:{head}", base=base, state="all")

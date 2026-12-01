@@ -1,6 +1,9 @@
 """Connect persisted project jobs to repository-scoped GitHub App identities."""
+from os.path import lexists
+
 from adapters.github import GitHubAdapter
 from adapters.github_auth import InstallationTokenProvider, branch_protection_reader
+from adapters.github_review_trigger import ReviewUserTrigger
 
 from . import delivery
 from .errors import DeliveryError, require
@@ -61,10 +64,12 @@ def run_github(home, command, payload, caller):
             return SerialIntegration(store, adapter).execute(command, inner, caller)
         if command in VERIFICATION_COMMANDS:
             return VerificationFlow(store, adapter).execute(command, inner, caller)
-        flow = ReleaseFlow(store, adapter) if command in RELEASE_COMMANDS else GitHubFlow(store, adapter)
+        trigger_path = store.root / "github-review-trigger.json"
+        trigger = ReviewUserTrigger(trigger_path) if command == "review.request" and lexists(trigger_path) else None
+        flow = ReleaseFlow(store, adapter) if command in RELEASE_COMMANDS else GitHubFlow(store, adapter, review_trigger=trigger)
         return flow.execute(command, inner, caller)
     except (DeliveryError, delivery.DeliveryError) as exc:
-        if (not dispatched_to_flow and command in SERIAL_COMMANDS | {"promotion.open", "promotion.open.reconcile"}
+        if (not dispatched_to_flow and command in SERIAL_COMMANDS | {"promotion.open", "promotion.open.reconcile", "review.request"}
                 and "operation_status" not in exc.details and exc.code != "OPERATION_UNKNOWN"):
             raise DeliveryError(exc.code, str(exc), details={**exc.details, "operation_status": "REJECTED"}) from None
         raise
