@@ -96,6 +96,10 @@ Leader 将发现交责任执行者，不自行读代码调查。无争议项直�
 3. 真实非阻断项在已确认的开放 Issue 承接后通过。错仓、PR 伪装为 Issue、未承接、关单或撤掉相关内容后阻断。若执行已授权的写入，丢回执后重启只读确认原对象，证据不足时仍阻断且不重复写入。
 4. 同一代码重审更换原生 Review ID 或局部 finding ID，既有争议次数不重置，旧裁定不自动采用。原分支和 PR 提交新代码后重新核对 CI 和 Review。门禁变化不自动创建修复工作。
 
+**固定 Prompt 探针。** `github.review_prompt_sha256` 可显式固定[随包 Prompt](../../../../adapters/codex-review-v1.prompt.md)的实际 SHA256。新增、修改或移除该项需新的 `review_policy_revision`。沿用 `review.request` 的参数、当前 CI、单仓保护和授权用户。未配置时保持 plain 请求。配置后只发送 `@codex review`、固定 Prompt 和操作标记组成的评论。派发前将完整正文及其 SHA256、Prompt 与 [Schema](../../../../adapters/codex-review-v1.schema.json)摘要绑定到原意图，回执保留该绑定。重放和只读对账按原意图核验唯一原作者、原仓库 PR、原标记和精确正文。变更策略、包或账号后仍采用原意图。错误正文、无匹配或多匹配均保留未知。旧 plain 意图按原有合同恢复。
+
+**探针验收。** 使用上述受控夹具验证精确 POST、丢回执重启和零额外评论。固定 Prompt 模式暂以 `REVIEW_UNCONFIRMED` 阻断任务与 Candidate，`pr.refresh` 保存服务原文 CAS 供复核。真实探针只在获准测试 PR 的当前 CI 通过后发帖一次，分别确认投递、机器块产出及平台来源。由既有读身份保留分页原始摘要、原生 Review、行内评论和比较事实。评论回执或请求中自带的示例均不能证明服务产出。缺同轮或受审比较证据时继续阻断。
+
 ## 低成本资源信号采集
 
 落实 AC-002 的 FR-030/031/039、AT-02/43 与设计 C.5.2、D.2：配置后的正常候选路径自动获得廉价信号，`resources.probe` 仅为可选现场重查。可用性判断仍由现有 `ResourceManager` 的 OR 规则和负面优先级负责，不运行模型或配置中的 Harness 字符串。
