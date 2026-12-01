@@ -749,8 +749,10 @@ class GitHubAdapter:
     def open_candidate_review_pull(self, role, intent, marker, *, reconcile_only):
         head, base = intent["head_ref"], intent["base_ref"]
         existing = self.reconcile_pull_request(role, head=head, base=base, marker=marker, binding=intent)
-        if existing or reconcile_only:
+        if reconcile_only:
             return existing
+        if existing:
+            raise DeliveryError("GITHUB_OPERATION_CONFLICT", "Candidate Review pull request predates this dispatch")
         if self.branch_sha(role, base) != intent["base_sha"] or self.branch_sha(role, head) != intent["head_sha"]:
             raise DeliveryError("GITHUB_PR_HEAD_CHANGED", "Main or phase moved before Candidate Review creation")
         candidate = intent["candidate_id"]
