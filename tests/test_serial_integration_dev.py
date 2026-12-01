@@ -101,7 +101,7 @@ class Remote:
         pr = self.pull_request(role, number)
         return {"head_sha": pr["head_sha"], "base_sha": pr["base_sha"]}
 
-    def review_evidence(self, role, number, *, request, raw_facts):
+    def review_evidence(self, role, number, *, request, raw_facts, actor=None, trust=None):
         return {"actor": "reviewer", "head_sha": raw_facts["head_sha"], "policy_revision": "v1", "completed": True,
                 "parsed": True, "request_id": request["remote_id"], "review_id": 502, "findings": []}
 

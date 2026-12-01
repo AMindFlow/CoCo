@@ -87,6 +87,7 @@ class ReviewHTTP:
             actor = settings.get("reply_actor", USER) if token_kind == "user" else BOT
             item = {"id": 701 + len(existing), "body": body, "issue_url": ISSUE, "user": actor,
                     "html_url": f"https://github.com/{REPOSITORY}/pull/{PR}#issuecomment-{701 + len(existing)}",
+                    "created_at": "2026-12-01T01:12:00Z", "updated_at": "2026-12-01T01:12:00Z",
                     "performed_via_github_app": {"id": 42} if token_kind == "app" else None}
             write_json(self.comments, [*existing, item])
             if settings.get("lose_reply"):
@@ -95,13 +96,15 @@ class ReviewHTTP:
         assert method == "GET" and token_kind == "app"
         head = settings.get("head", D)
         check = run(head, "develop", settings.get("ci", "success"))
+        check["completed_at"] = "2026-12-01T01:11:00Z"
         tested = digest([B, D])[:40]
         suffix = path.removeprefix(f"/repos/{REPOSITORY}")
         facts = {
             "": repo,
             f"/pulls/{PR}": {"number": PR, "state": "open", "draft": False, "merged": False,
                              "head": {"sha": head, "ref": "feature/dev", "repo": repo},
-                             "base": {"sha": B, "ref": "phase", "repo": repo}, "merge_commit_sha": tested,
+                             "base": {"sha": B, "ref": settings.get("base_ref", "phase"), "repo": repo},
+                             "merge_commit_sha": tested,
                              "url": f"https://api.github.com/repos/{REPOSITORY}/pulls/{PR}",
                              "html_url": f"https://github.com/{REPOSITORY}/pull/{PR}", "changed_files": 1},
             f"/pulls/{PR}/reviews": [], f"/pulls/{PR}/comments": [],
