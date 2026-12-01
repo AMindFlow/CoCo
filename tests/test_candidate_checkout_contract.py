@@ -10,6 +10,7 @@ from test_serial_integration_contract import read, wait
 from test_verification_contract import listen
 import test_ci_checkout_dev as checkout_fixtures
 import test_github_flow_dev as github_fixtures
+from test_controller_contract import ControllerFixture, task as controller_task
 
 
 class PhaseActions(checkout_fixtures.Actions):
@@ -167,5 +168,131 @@ def test_candidate_fails_until_approved_phase_ci_actually_checks_out_c(monkeypat
                     assert {key: proof[key] for key in checkout_fixtures.EVIDENCE} == checkout_fixtures.EVIDENCE
 
         asyncio.run(exercise())
+    finally:
+        fixture.doCleanups()
+
+
+def retired_task_from_approved_change(root):
+    retirement_root = root / "retirement"
+    retirement_root.mkdir(parents=True, exist_ok=True)
+    app = ControllerFixture(retirement_root)
+    try:
+        project = "retirement"
+        app.register(project)
+        app.confirm_baseline(project)
+        app.write("plan.commit", project, expected_revision=0,
+                  baseline_ref=app.controller.project(project)["baseline_ref"],
+                  tasks=[controller_task("edit")])
+        app.write("run.start", project, expected_revision=0)
+        current = app.controller.project(project)
+        proposal = app.write(
+            "change.propose", project, change_id="retire-edit", expected_plan_revision=current["plan_revision"],
+            expected_baseline_revision=current["baseline_revision"], raw_message="Retire the obsolete task.",
+            actor_id="fixture-user", edits=[{"task_id": "edit", "expected_task_revision": 1, "retire": True}],
+        )["result"]
+        decision = app.write(
+            "decision.submit", project, decision_id="approve-retirement", kind="change_plan",
+            expected_revision=current["baseline_revision"], change_id=proposal["change_id"],
+            proposal_digest=proposal["proposal_digest"], task_ids=["edit"], actor_id="fixture-user",
+            raw_message="Approve retiring the obsolete task.",
+        )["result"]
+        applied = app.write(
+            "change.apply", project, change_id=proposal["change_id"], expected_revision=proposal["revision"],
+            decision_ref=decision["decision_id"],
+        )["result"]
+        assert applied["state"] == "APPLIED"
+        retired = app.controller.task(project, "edit")
+        assert retired["state"] == "SUPERSEDED"
+        return retired
+    finally:
+        app.controller.close()
+
+
+def candidate_fixture(retired_task, *, historical_pr=False):
+    fixture = github_fixtures.GitHubFlowTests()
+    fixture.setUp()
+    receipt = fixture.ready_for_candidate()
+    retired = {key: value for key, value in retired_task.items() if key != "revision"}
+    retired.update(task_id="retired-extra", role="develop", kind="change")
+    fixture.store.put("project", "task", "retired-extra", retired, None)
+    if historical_pr:
+        previous_pr = fixture.store.get("project", "github_pr", "dev")
+        fixture.store.put("project", "github_pr", "retired-extra",
+                          {**previous_pr, "task_id": "retired-extra", "task_revision": retired["task_revision"],
+                           "evidence_ref": fixture.store.object_put("project", b"Historical retired PR evidence")}, None)
+
+    test_pr = fixture.store.get("project", "github_pr", "test")
+    observed = {"requirement_id": "AC-WORK", "observation": "The implementation and independent test are integrated.",
+                "evidence_refs": [test_pr["evidence_ref"]]}
+    report = {
+        "schema_version": 1, "candidate_id": "rc-retirement", "version": "1.0.0",
+        "summary": "Freeze the phase after a scoped task retirement.",
+        "source_commit": github_fixtures.T, "main_base_sha": github_fixtures.B,
+        "requirements": [observed], "verification": [observed],
+        "manual_acceptance": [{"requirement_id": "AC-WORK", "steps": ["Install the app"], "expected": "App starts"}],
+        "open_items": [],
+        "artifact_files": [{"artifact_ref": receipt["artifact_ref"], "file_name": "app.dmg", "platform": "macos-arm64"}],
+        "build_input_file": {"artifact_ref": receipt["artifact_ref"], "file_name": "inputs.json"},
+    }
+    report_ref = fixture.store.object_put("project", json.dumps(report, sort_keys=True, separators=(",", ":")))
+    fixture.command("report.submit", report_id="report", report_ref=report_ref, expected_revision=1)
+    fixture.github.phase_checkout = github_fixtures.T
+    return fixture
+
+
+def freeze_candidate(fixture):
+    return fixture.command("candidate.freeze", report_id="report", expected_revision=1,
+                           checkout_evidence={"workflow_run_id": 61, "run_attempt": 2, "artifact_id": 70})
+
+
+def test_retired_task_without_pr_does_not_block_complete_candidate(tmp_path):
+    retired = retired_task_from_approved_change(tmp_path)
+    fixture = candidate_fixture(retired)
+    try:
+        frozen = freeze_candidate(fixture)
+        assert frozen["candidate_id"] == "rc-retirement"
+        assert fixture.store.get("project", "task", "retired-extra")["state"] == "SUPERSEDED"
+        assert fixture.store.find("project", "candidate")
+    finally:
+        fixture.doCleanups()
+
+
+def test_retired_task_with_historical_pr_does_not_block_or_replace_active_pr_evidence(tmp_path):
+    retired = retired_task_from_approved_change(tmp_path)
+    fixture = candidate_fixture(retired, historical_pr=True)
+    try:
+        historical = fixture.store.get("project", "github_pr", "retired-extra")
+        frozen = freeze_candidate(fixture)
+        assert frozen["candidate_id"] == "rc-retirement"
+        assert fixture.store.get("project", "github_pr", "retired-extra") == historical
+        active_evidence = {fixture.store.get("project", "github_pr", task_id)["evidence_ref"]
+                           for task_id in ("dev", "test")}
+        assert active_evidence <= set(frozen["evidence_refs"])
+        assert historical["evidence_ref"] not in frozen["evidence_refs"]
+    finally:
+        fixture.doCleanups()
+
+
+def test_only_retired_tasks_cannot_freeze_an_empty_candidate(tmp_path):
+    retired = retired_task_from_approved_change(tmp_path)
+    fixture = candidate_fixture(retired, historical_pr=True)
+    try:
+        for task_id in ("dev", "test"):
+            task = fixture.store.get("project", "task", task_id)
+            fixture.store.put("project", "task", task_id, {**task, "state": "SUPERSEDED"}, task["revision"])
+        fixture.reject("CANDIDATE_PHASE_INCOMPLETE", freeze_candidate, fixture)
+        assert fixture.store.find("project", "candidate") == []
+    finally:
+        fixture.doCleanups()
+
+
+def test_active_incomplete_task_still_blocks_candidate_after_retirement(tmp_path):
+    retired = retired_task_from_approved_change(tmp_path)
+    fixture = candidate_fixture(retired, historical_pr=True)
+    try:
+        active = fixture.store.get("project", "task", "test")
+        fixture.store.put("project", "task", "test", {**active, "state": "OUTPUT_READY"}, active["revision"])
+        fixture.reject("CANDIDATE_PHASE_INCOMPLETE", freeze_candidate, fixture)
+        assert fixture.store.find("project", "candidate") == []
     finally:
         fixture.doCleanups()
