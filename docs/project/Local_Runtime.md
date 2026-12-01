@@ -127,6 +127,10 @@ Linux 受托 CLI 需要本机 `/proc`、child subreaper 和 pidfd 支持。Runne
 
 `setup.github_apps` 生成角色 App 注册清单。私有配置放在状态目录的 `github-apps.json`，配置和 PEM 文件使用 owner-only 权限。共享组织安装可服务多个项目；每个执行令牌只申请配置允许的当前仓库和角色权限。项目 `repository_id` 使用 GitHub 数字 ID。App 私钥和令牌不进入项目数据库或交接包。
 
+配置了受限用户触发的仓库可由专用用户凭据发表固定的 `@codex review` 评论。状态目录使用 owner-only 的 `github-review-trigger.json`，包含 `schema_version: 1`、`actor` 的 GitHub 数字 `id` 和 `login`，以及 `repositories`。后者以数字仓库 ID 为键，每项写入完整 `repository`（`owner/name`）和本机 `token_file`（相对路径以配置目录为基准）。为每个获准仓库创建一个短期细粒度 PAT，只选择该仓库并授予 Pull requests 读写权限。PAT 文件也使用 owner-only 权限。GitHub 令牌的范围由创建者配置，Controller 另外只允许该仓库的 Review 触发接口。角色 App 继续核对 PR 和 CI。
+
+`review.request` 使用当前 PR record revision，可显式填写正整数 `review_attempt`，默认 1。同一审阅尝试始终绑定原请求身份。已发表的历史 App 请求可用新的显式尝试发送获准的用户请求，有未决请求时先对账。通过 `review.request.reconcile` 提交 `scope_id`、新 `request_id`、`task_id` 和 `original_request_id`，在已切换阶段时同时提交当前 `run_id`。对账作业只读取原评论，找到原作者和精确标记才结清原作业。PR head 已变化时，原回执继续绑定发帖前核验的提交。
+
 `pr.open/refresh`、`review.request`、`artifacts.fetch`、`report.submit` 和 `candidate.freeze` 返回异步作业。`report.validate` 和 `release.status` 直接读取本地记录。`candidate.freeze` 需要 `report_id`、当前项目记录版本及 `checkout_evidence`（`workflow_run_id`、`run_attempt`、`artifact_id`）。`policy.github.integration_checkout` 固定工作流 ID、路径、blob、汇总作业和首个受审步骤。通过的证明绑定实际 phase push 或 dispatch、最终 C 和构建时 main B。PR 与工程门禁以远端事实为准，缺少可信 Review 完成信号会阻塞。`policy.github` 声明当前项目检查集合、Review 身份、平台和发布工作流。外部写入结果不确定时先对账。
 
 GitHub REST 固定使用 `2022-11-28` 版本，PR 门禁通过该版本的 `merge_commit_sha` 核对测试合并和实际合并提交。GitHub 公布的支持期限为 2028 年 3 月 10 日。升级前需迁移这两类提交的远端证据读取。[GitHub API 版本](https://docs.github.com/en/rest/about-the-rest-api/api-versions)

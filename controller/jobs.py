@@ -4,7 +4,7 @@ import json
 import uuid
 
 from .errors import DeliveryError, require
-from .github_flow import LOCAL_COMMIT_COMMANDS
+from .github_flow import LOCAL_COMMIT_COMMANDS, REVIEW_RECONCILE
 from .observability import correlation, identifier, public_error
 from .planned_handoff import assert_authority
 from .release_flow import LOCAL_RELEASE_COMMIT_COMMANDS, release_operation_receipt
@@ -16,7 +16,7 @@ from .verification import verification_operation
 
 BRANCH_COMMANDS = {"branch.push", "branch.push.reconcile"}
 PHASE_INTEGRATION_COMMANDS = {"pr.integrate", "pr.integrate.reconcile"}
-_REMOTE_WRITE_IDENTITIES = {"branch.push": "task_id", "pr.integrate": "task_id",
+_REMOTE_WRITE_IDENTITIES = {"branch.push": "task_id", "pr.integrate": "task_id", "review.request": "task_id",
                             "promotion.open": "candidate_id", "promotion.apply": "candidate_id"}
 _RECONCILIATIONS = {command + ".reconcile": command for command in _REMOTE_WRITE_IDENTITIES}
 _QUEUE_WRITES = {"merge_queue.start", "merge_queue.advance"}
@@ -161,6 +161,9 @@ class Jobs:
             if original_command:
                 original = self.original_operation(scope, original_command, key, payload, caller)
                 require(original["status"] != "RUNNING", "STATE_CONFLICT", "The original operation is still running")
+                if command == REVIEW_RECONCILE:
+                    require(original.get("run_id", INITIAL_RUN_ID) == selected_run, "EVIDENCE_STALE",
+                            "The Review request belongs to a different run")
                 job.update(original_job_id=original["job_id"], original_caller_identity=original["caller_identity"],
                            original_request_id=payload["original_request_id"])
             store.put(scope, "job", job_id, job, None)
@@ -192,7 +195,8 @@ class Jobs:
             "WHERE c.request_id=? AND o.scope=? AND o.kind=? AND json_extract(o.data,?)=?",
             (payload["original_request_id"], scope, command, "$." + key, payload[key]),
         )
-        matches = [row for row in rows if coordinator or row["caller"] == caller.identity]
+        matches = [row for row in rows if row["caller"] == caller.identity
+                   or coordinator and command != "review.request"]
         require(matches, "NOT_FOUND", "No original operation for this target and caller")
         require(len(matches) == 1, "STATE_CONFLICT", "Original operation request is ambiguous")
         original = matches[0]
