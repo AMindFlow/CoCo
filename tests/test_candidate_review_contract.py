@@ -632,11 +632,12 @@ def test_empty_candidate_difference_needs_no_review_but_still_needs_final_ci(mon
                 assert frozen["source_tree"] == tree
                 assert frozen["main_base_sha"] == base and frozen["source_commit"] == source
                 assert case.store.find(SCOPE, "candidate_review") == []
-                facts = []
-                for ref in frozen["evidence_refs"]:
-                    if len(ref) == 64:
-                        obj = await cli(client, "object.get", object_ref=ref)
-                        facts.append(json.loads(obj["content"]))
-                assert any(fact.get("status") == "NOT_REQUIRED" for fact in facts if isinstance(fact, dict)), frozen
+                ref = frozen["candidate_review_ref"]
+                assert {ref, frozen["integration_checkout_ref"]} <= set(frozen["evidence_refs"])
+                fact = json.loads((await cli(client, "object.get", object_ref=ref))["content"])
+                assert (fact["status"], fact["base_sha"], fact["head_sha"]) == ("NOT_REQUIRED", base, source)
+                assert (fact["base_tree"], fact["head_tree"]) == (tree, tree)
+                assert frozen["build"]["head_sha"] == source
+                assert [item["file_name"] for item in frozen["artifacts"]] == ["app.dmg"]
 
         asyncio.run(exercise())
