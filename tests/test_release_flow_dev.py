@@ -11,7 +11,7 @@ from controller import delivery
 from controller.errors import DeliveryError
 from controller.jobs import Jobs
 from controller.release_flow import ReleaseFlow
-from controller.storage import Store, canonical
+from controller.storage import Store, canonical, digest
 
 
 B, C, M, P, L = (letter * 40 for letter in "bcade")
@@ -146,7 +146,53 @@ class Remote:
                 "assets": expected_assets if self.smoke_bound else {}}
 
 
+def with_frozen_candidate_review(store, manifest, *, base_tree, pr_number=3):
+    """Provide the nonempty final-review receipt for tests of later delivery stages."""
+    scope = manifest["project_id"]
+    project = store.get(scope, "project", scope)
+    github = project["policy"]["github"]
+    github.setdefault("review_actor", "fixture-codex[bot]")
+    github.setdefault("review_policy_revision", "fixture-review-v1")
+    github.setdefault("review_evidence", {"format": "codex-review-state:v1", "user_id": 701, "app_id": 97})
+    store.put(scope, "project", scope, project, project["revision"])
+    base, source, tree = manifest["main_base_sha"], manifest["source_commit"], manifest["source_tree"]
+    assert base_tree != tree
+    integration = store.object_put(scope, canonical({
+        "status": "PASS", "target_sha": source, "reported_sha": source, "tested_sha": source,
+    }))
+    comment_id = 802
+    repository = int(project["repository_id"])
+    binding = {"candidate_id": manifest["candidate_id"], "role": "integrate", "repository_id": repository,
+               "run_id": project.get("run_id", "initial"), "authority_epoch": project["epoch"],
+               "base_ref": "main", "head_ref": manifest["phase_id"], "base_sha": base, "head_sha": source,
+               "review_policy_revision": github.get("review_policy_revision", "fixture-review-v1"),
+               "review_policy_digest": digest([github.get("review_actor"), github.get("review_evidence")]),
+               "number": pr_number, "remote_id": 9000 + pr_number, "open_marker": "coco:candidate-review:fixture"}
+    evidence = {"status": "PASS", "base_sha": base, "head_sha": source, "base_tree": base_tree, "head_tree": tree,
+                "binding": binding, "comparison": {"number": pr_number, "remote_id": binding["remote_id"],
+                                                    "comparison_events": []},
+                "provider_evidence": {"pr_number": pr_number, "repository_id": repository},
+                "request_id": comment_id, "request": {"remote_id": comment_id, "integration_ref": integration}}
+    review = store.object_put(scope, canonical(evidence))
+    return {**manifest, "candidate_review_ref": review, "integration_checkout_ref": integration,
+            "evidence_refs": [integration, review]}
+
+
+def bind_open_promotion_fixture(store, candidate, *, pr_number):
+    scope = candidate["project_id"]
+    project = store.get(scope, "project", scope)
+    return store.put(scope, "promotion_pull", candidate["candidate_id"], {
+        "candidate_id": candidate["candidate_id"], "number": pr_number, "repository_id": int(project["repository_id"]),
+        "base": "main", "head": candidate["phase_id"], "base_sha": candidate["main_base_sha"],
+        "head_sha": candidate["source_commit"], "url": f"https://github.com/owner/repo/pull/{pr_number}",
+        "candidate_review_ref": candidate["candidate_review_ref"],
+    }, None)
+
+
 class ReleaseFlowTests(unittest.TestCase):
+    legacy_candidate = False
+    phase = "phase/current"
+
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -158,6 +204,7 @@ class ReleaseFlowTests(unittest.TestCase):
         self.flow = ReleaseFlow(self.store, self.remote)
         self.project = self.store.put("project", "project", "project", {
             "project_id": "project", "repository_id": "42", "epoch": 1, "permission_mode": "identity",
+            "target_branch": self.phase,
             "control_status": "RUNNING", "state": "AWAITING_ACCEPTANCE",
             "policy": {"github": {"promotion_checks": [{"name": "promote", "app_id": 92}],
                                   "release_smoke_checks": ["smoke"]}},
@@ -168,7 +215,11 @@ class ReleaseFlowTests(unittest.TestCase):
             files.append({"file_name": name, "sha256": ref, "object_ref": ref, "size_bytes": len(source)})
         manifest = {"schema_version": 1, "candidate_id": "rc1", "project_id": "project", "version": "1.0",
                     "source_commit": C, "source_tree": TREE, "main_base_sha": B, "baseline_refs": {"specs": "spec"},
+                    "phase_id": self.phase,
                     "effective_specs_snapshot": "spec", "artifacts": files}
+        if not self.legacy_candidate:
+            manifest = with_frozen_candidate_review(self.store, manifest, base_tree="0" * 40)
+            self.project = self.store.get("project", "project", "project")
         self.candidate = {**manifest, "candidate_digest": delivery._digest(manifest)}
         self.store.put("project", "candidate", "rc1", self.candidate, None)
         self.approval = {"expected_candidate_digest": self.candidate["candidate_digest"],

@@ -40,7 +40,7 @@ def promotion_fixture(monkeypatch, workspace):
         project = store.get(SCOPE, "project", SCOPE)
         baseline = store.object_put(SCOPE, '{"requirements":["Promotion recovery fixture"]}')
         store.put(SCOPE, "project", SCOPE, {
-            **project, "workspace": str(workspace), "target_branch": "main", "control_revision": 0,
+            **project, "workspace": str(workspace), "target_branch": "phase/current", "control_revision": 0,
             "plan_revision": 0, "baseline_ref": baseline, "baseline_revision": 1,
         }, project["revision"])
         candidate = store.get(SCOPE, "candidate", "rc1")
