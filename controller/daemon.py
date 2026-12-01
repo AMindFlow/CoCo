@@ -24,7 +24,7 @@ from .runner import (DSH_HEADLESS_PROTOCOL, DSH_RESOURCE_FAILURES, PROOF_LINUX_T
                      observes_dsh_headless, request_cancel, write_json)
 from .runner import __file__ as runner_file
 from .schemas import DEFAULT_CLI_WALL_SECONDS, execution_wall_limit
-from . import stages
+from . import macos_runner, stages
 from .storage import digest
 from .jobs import BRANCH_COMMANDS, Jobs
 from .merge_queue import COMMANDS as QUEUE_COMMANDS, validate_queue_payload
@@ -59,6 +59,7 @@ class Daemon:
         self.jobs = Jobs(self.core)
         self.resource_probes = ProbeAdapter(self.home, resources)
         self.children = set()
+        self.macos_launches = set()
         self.samples = deque(maxlen=1024)
 
     def caller(self, token):
@@ -397,7 +398,7 @@ class Daemon:
         from .context import PLACEHOLDER
         scope = attempt["project_id"]
         folder = self.home / "spool" / attempt["attempt_id"]
-        if any((folder / name).exists() for name in ("receipt.json", "cancel", "exit.json")) or attempt["state"] != "STARTING" or attempt.get("cancel_requested"):
+        if any((folder / name).exists() for name in ("receipt.json", "cancel", "exit.json", macos_runner.INTENT)) or attempt["state"] != "STARTING" or attempt.get("cancel_requested"):
             return {"attempt_id": attempt["attempt_id"], "state": attempt["state"]}
         project = self.core.project(scope)
         assert_authority(project)
@@ -422,10 +423,23 @@ class Daemon:
             "role": task["role"], "identity": "worker:" + attempt["attempt_id"], "task_id": task["task_id"],
             "attempt_id": attempt["attempt_id"]}, Caller("controller-runner", "operator"))["result"]["token"]
         env = {key: value for key, value in os.environ.items() if key in {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT"}}
-        env.update(COCO_TOKEN=credential, COCO_HOME=str(self.home))
+        env.update(COCO_TOKEN=credential, COCO_HOME=str(self.home.resolve()))
+        argv = [sys.executable, str(Path(runner_file).resolve()), str(folder.resolve())]
+        if sys.platform == "darwin":
+            self.macos_launches.add(attempt["attempt_id"])
+            try:
+                intent = macos_runner.prepare(folder, [*argv, "--launchd"], write_json)
+                await asyncio.to_thread(macos_runner.launch, folder, intent, env)
+            except OSError:
+                latest = self.core.attempt(scope, attempt["attempt_id"])
+                if latest["state"] in ACTIVE:
+                    self.quarantine(scope, latest, "macOS launchd dispatch remains unconfirmed")
+            finally:
+                self.macos_launches.discard(attempt["attempt_id"])
+            return {"attempt_id": attempt["attempt_id"], "state": "STARTING"}
         # The wrapper owns its lifetime after launch. An asyncio subprocess
         # transport can kill its child when the daemon's loop shuts down.
-        process = subprocess.Popen([sys.executable, str(Path(runner_file).resolve()), str(folder)], env=env,
+        process = subprocess.Popen(argv, env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         self.children.add(process)
         return {"attempt_id": attempt["attempt_id"], "state": "STARTING"}
@@ -485,11 +499,12 @@ class Daemon:
             return
         caller = Caller("controller-runner", "operator")
         stage = {"run_id": attempt["run_id"]} if "run_id" in attempt else {}
-        if attempt["state"] == "STARTING" and (folder / "child.json").exists():
+        if (attempt["state"] == "STARTING" or (attempt["state"] == "SUSPECT" and not attempt.get("handle")
+                                                     and (folder / macos_runner.INTENT).exists())) and (folder / "child.json").exists():
             attempt = self.core.execute("subagent.bind", {"scope_id": scope, **stage, "request_id": "bind-" + attempt["attempt_id"],
                 "attempt_id": attempt["attempt_id"], "expected_revision": attempt["revision"], "handle": {"spool": attempt["attempt_id"]}}, caller)["result"]
         if not (folder / "exit.json").exists():
-            if (folder / "receipt.json").exists():
+            if (folder / "receipt.json").exists() or (folder / macos_runner.SCOPE).exists():
                 with (folder / "launch.lock").open("a") as lock:
                     try:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -499,14 +514,31 @@ class Daemon:
                 if not (folder / "exit.json").exists():
                     self.quarantine(scope, attempt, "Wrapper exited without a terminal receipt")
             if not (folder / "exit.json").exists():
+                if ((folder / macos_runner.INTENT).exists() and not (folder / macos_runner.SCOPE).exists()
+                        and attempt["attempt_id"] not in self.macos_launches):
+                    self.quarantine(scope, attempt, "macOS launchd dispatch remains unconfirmed")
                 return
         exit_info = json.loads((folder / "exit.json").read_text())
+        if not isinstance(exit_info, dict):
+            self.quarantine(scope, attempt, "Process termination receipt is invalid")
+            return
         confirmed = exit_info.get("terminal_confirmed") is True
         if sys.platform == "linux":
             proof = exit_info.get("terminal_proof")
             no_process = exit_info.get("failure_class") == "CANCELLED_BEFORE_START"
             confirmed = (confirmed and exit_info.get("attempt_id") == attempt["attempt_id"]
                          and (no_process or proof in {PROOF_LINUX_TREE_ENDED, PROOF_NOT_STARTED}))
+        elif sys.platform == "darwin":
+            if (folder / macos_runner.INTENT).exists():
+                exit_info = await asyncio.to_thread(macos_runner.confirm_exit, folder, exit_info, write_json)
+                if exit_info is macos_runner.WRAPPER_ACTIVE:
+                    return
+                attempt = self.core.attempt(scope, attempt["attempt_id"])
+                confirmed = exit_info is not None
+            else:
+                confirmed = (confirmed and exit_info.get("terminal_proof") == PROOF_NOT_STARTED
+                             and exit_info.get("attempt_id") == attempt["attempt_id"]
+                             and exit_info.get("failure_class") == "CANCELLED_BEFORE_START")
         if not confirmed:
             self.quarantine(scope, attempt, "Process tree termination remains unconfirmed")
             return

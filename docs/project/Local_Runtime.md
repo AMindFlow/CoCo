@@ -130,7 +130,9 @@ Review 信任规则变更须使用本项目未采用过的 `review_policy_revisi
 
 Linux 受托 CLI 需要本机 `/proc`、child subreaper 和 pidfd 支持。Runner 在 Harness 退出、取消或超时时终止该次执行的后代，待内核确认没有剩余子进程才释放名额。缺少整树终止回执的活动 attempt 进入 `SUSPECT` 并保留名额。
 
-Operator 通过 `harness.observe` 核实 Harness 对应 `family=dsh`、`version=0.2.2-rc.5` 后，Linux Runner 可识别直接运行 `dsh --profile headless --json` 的结构化资源失败。正常非零退出且内核已确认整树终止时，只采用同一 session 的完整 `final.reason`，将 `AUTH` 记为 `RESOURCE_AUTH`、`RATE_LIMIT` 记为 `RESOURCE_TRANSIENT`。Leader 可按原批准链回退。取消、超时、业务工具错误、Codex 消息、缺失或不匹配的终态继续走各自原处理路径。退出 0 仍校验结果 manifest。macOS 的前台进程组回执不触发此分类。[DSH 固定版本事件协议](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/packages/bundle/headless/README.md#machine-readable-output)
+macOS 受托 CLI 使用当前用户 GUI launchd 域中的临时一次性 job。Controller 读取该 attempt 独占资源 coalition 的内核计数，在零成员证明持久化并清理 job 后释放名额。普通退出、取消或超时之后，脱离原进程组的后代仍可占用名额，直到自行退出并可核验。job 登记、计数或归属无法确认时，原 attempt 保持 `SUSPECT`，重启后只读对账。连接凭据只通过本次执行的内存管道交给 Runner。
+
+Operator 通过 `harness.observe` 核实 Harness 对应 `family=dsh`、`version=0.2.2-rc.5` 后，Linux Runner 可识别直接运行 `dsh --profile headless --json` 的结构化资源失败。正常非零退出且内核已确认整树终止时，只采用同一 session 的完整 `final.reason`，将 `AUTH` 记为 `RESOURCE_AUTH`、`RATE_LIMIT` 记为 `RESOURCE_TRANSIENT`。Leader 可按原批准链回退。取消、超时、业务工具错误、Codex 消息、缺失或不匹配的终态继续走各自原处理路径。退出 0 仍校验结果 manifest。[DSH 固定版本事件协议](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/packages/bundle/headless/README.md#machine-readable-output)
 
 同一 Linux DSH CLI 路径使用每次 attempt 的临时交换目录。Runner 以 DSH `--add-dir` 仅授该目录，并通过 `COCO_CONTEXT_PATH` 与 `COCO_RESULT_PATH` 传递冻结上下文副本和结果写入位置。内核确认整树终止后，Runner 收取普通结果文件并清理该目录。Controller 按现有 manifest、任务版本和产物验证接收结果。原控制文件、凭据及工作树不进入交换目录。[DSH 固定版本目录授权](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/packages/bundle/headless/README.md#supervising-implementation-tasks)
 
@@ -220,4 +222,4 @@ MCP 经 `delivery_command` 提交相同命令和参数。单独的 Test、Develo
 
 执行 `python -m pytest -q`。测试使用临时状态、合成资源、实际本机子进程、官方 MCP SDK 和合成 GitHub 响应；不调用付费模型或自动写真实 GitHub。远端 CI 结果需实际运行后确认。
 
-完整发布仍需保护规则、真实 CI/Review/集成探针、Candidate 与人工验收。macOS Runner 当前只验证前台进程组。Windows daemon、真实签名安装及跨设备实机恢复尚未验证。
+完整发布仍需保护规则、真实 CI/Review/集成探针、Candidate 与人工验收。Windows daemon、真实签名安装及跨设备实机恢复尚未验证。
