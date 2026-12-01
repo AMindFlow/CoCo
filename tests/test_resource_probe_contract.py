@@ -13,7 +13,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cli.client import request
 from controller.errors import DeliveryError
 from test_controller_contract import task
-from test_execution_contract import start_arguments
+from test_execution_contract import start_arguments, start_daemon_with_fault
 from test_handoff_contract import handoff_job
 from test_transport_contract import issue_leader_credential, local_delivery, register_project
 
@@ -272,3 +272,119 @@ def test_obsoleted_probe_cannot_publish_model_availability(local_delivery, model
     assert result["status"] == "SUCCEEDED", result
     assert by_model(diagnostics(daemon))[LISTED]["availability"] == "UNKNOWN"
     assert calls[0] == ("GET", "/v1/models", "none") and all(path != "/unexpected/models" for _, path, _ in calls)
+
+
+PROBE_BOUNDARY_DAEMON = """
+import asyncio
+from pathlib import Path
+import socket
+import sys
+import time
+
+from controller.core import Controller
+from controller.daemon import main
+from controller.resource_probes import ProbeSample
+
+signals, mode = Path(sys.argv[1]), sys.argv[2]
+if mode == 'revoke':
+    sampled = False
+    normal_to_thread = asyncio.to_thread
+    normal_refresh = Controller.refresh_resources
+
+    async def mark_sample_finished(work, *args, **kwargs):
+        global sampled
+        result = await normal_to_thread(work, *args, **kwargs)
+        if isinstance(result, ProbeSample) and not (signals / 'awaiting-adoption').exists():
+            sampled = True
+        return result
+
+    def pause_after_config_refresh(core):
+        global sampled
+        result = normal_refresh(core)
+        if sampled:
+            sampled = False
+            (signals / 'awaiting-adoption').touch()
+            deadline = time.monotonic() + 20
+            while not (signals / 'allow-adoption').exists():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('Fixture timed out before granting the adoption step')
+                time.sleep(0.01)
+        return result
+
+    asyncio.to_thread = mark_sample_finished
+    Controller.refresh_resources = pause_after_config_refresh
+else:
+    resolve = socket.getaddrinfo
+
+    def refuse_hostname_lookup(host, *args, **kwargs):
+        if host == 'localhost':
+            raise OSError('Fixture disabled hostname lookup; use the numeric local address')
+        return resolve(host, *args, **kwargs)
+
+    socket.getaddrinfo = refuse_hostname_lookup
+
+sys.argv[1:] = sys.argv[3:]
+main()
+"""
+
+
+def await_probe_outcome(daemon, submitted):
+    deadline = time.monotonic() + 10
+    while True:
+        outcome = daemon.cli("job.status", scope_id="authority", job_id=submitted["job_id"])
+        if outcome["status"] != "RUNNING":
+            return outcome
+        assert time.monotonic() < deadline, outcome
+        time.sleep(0.025)
+
+
+def test_revocation_after_sampling_cannot_register_an_observation(local_delivery, models_server):
+    daemon = local_delivery
+    origin, calls, _, release, _ = models_server
+    option, = configure(daemon, [LISTED]).values()
+    daemon.close()
+    start_daemon_with_fault(daemon, PROBE_BOUNDARY_DAEMON, str(daemon.workspace), "revoke")
+    revision = diagnostics(daemon)["configuration_revision"]
+    release.set()
+    bindings(daemon, {option: {"models_url": f"{origin}/v1/models"}})
+    submitted = daemon.cli("resources.probe", scope_id="authority", request_id="revoked-after-collection",
+                           configuration_revision=revision, option_id=option)
+    assert submitted["accepted"] is True
+    try:
+        deadline = time.monotonic() + 10
+        marker = daemon.workspace / "awaiting-adoption"
+        while not marker.exists():
+            assert time.monotonic() < deadline and daemon.daemon.poll() is None, daemon.log.read_text(encoding="utf-8")
+            time.sleep(0.02)
+        assert calls == [("GET", "/v1/models", "none")]
+        bindings(daemon, {})
+    finally:
+        (daemon.workspace / "allow-adoption").touch()
+    final = await_probe_outcome(daemon, submitted)
+    assert (final["status"], final.get("error", {}).get("code")) == ("FAILED", "EVIDENCE_STALE"), final
+    daemon.close()
+    daemon.start()
+    report = diagnostics(daemon)
+    assert by_model(report)[LISTED]["availability"] == "UNKNOWN" and report["observations"] == {}
+    assert calls == [("GET", "/v1/models", "none")]
+
+
+def test_localhost_models_with_bearer_uses_numeric_loopback_without_hostname_lookup(local_delivery, models_server):
+    daemon = local_delivery
+    origin, calls, _, release, _ = models_server
+    option, = configure(daemon, [LISTED]).values()
+    daemon.close()
+    # A real IPv4 loopback socket is used with a localhost-only DNS fault in the daemon.
+    start_daemon_with_fault(daemon, PROBE_BOUNDARY_DAEMON, str(daemon.workspace), "localhost")
+    path = daemon.home / "localhost-only.key"
+    put_private(path, KEY + "\n")
+    local = origin.replace("127.0.0.1", "localhost")
+    bindings(daemon, {option: {"models_url": f"{local}/v1/models", "credential_file": path.name, "credential_revision": 1}})
+    release.set()
+    completed = handoff_job(daemon, "resources.probe", scope_id="authority", request_id="localhost-http-model-list",
+                            configuration_revision=diagnostics(daemon)["configuration_revision"], option_id=option)
+    assert completed["status"] == "SUCCEEDED", completed
+    report = diagnostics(daemon)
+    assert by_model(report)[LISTED]["availability"] == "EXPECTED_AVAILABLE"
+    assert {item["signal"] for item in report["observations"].values()} == {"MODEL_LISTED", "CREDENTIAL_PRESENT"}
+    assert calls == [("GET", "/v1/models", "original")]
