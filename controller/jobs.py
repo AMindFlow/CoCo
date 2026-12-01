@@ -5,7 +5,7 @@ import uuid
 
 from .errors import require
 from .github_flow import LOCAL_COMMIT_COMMANDS
-from .observability import correlation, public_error
+from .observability import correlation, identifier, public_error
 from .planned_handoff import assert_authority
 from .release_flow import release_operation_receipt
 from .storage import canonical, digest
@@ -22,8 +22,16 @@ _QUEUE_WRITES = {"merge_queue.start", "merge_queue.advance"}
 _QUEUE_RECONCILE = "merge_queue.reconcile"
 _VERIFICATION_WRITE = "verification.prepare"
 _VERIFICATION_RECONCILE = "verification.reconcile"
+_GIT_PUSH_DIAGNOSTIC_ERRORS = {"branch.push", "branch.push.reconcile", _VERIFICATION_RECONCILE}
 _OBSERVATION_COMMANDS = {"doctor", "release.smoke.observe", "specs.validate", "specs.snapshot",
                          "verification.observe", _VERIFICATION_RECONCILE, _QUEUE_RECONCILE} | _RECONCILIATIONS.keys()
+
+
+def _record_git_push_diagnostic(job, evidence):
+    if diagnostic := evidence.get("git_push_diagnostic"):
+        job["git_push_diagnostic"] = diagnostic
+        if task_ids := evidence.get("task_ids"):
+            job["task_ids"] = [identifier(task_id) for task_id in task_ids]
 
 
 class Jobs:
@@ -200,6 +208,7 @@ class Jobs:
         receipt = verification_operation(store, scope, row["id"])
         require(receipt is not None, "STATE_CONFLICT", "Verification request lost its durable outbox intent")
         job.update(verification_id=receipt["verification_id"], remote_operation_id=row["id"])
+        _record_git_push_diagnostic(job, receipt)
         if receipt["status"] == "CONFIRMED":
             return "SUCCEEDED", {"result": receipt["response"]}
         if receipt["status"] == "REJECTED":
@@ -280,6 +289,9 @@ class Jobs:
         store.db.execute("BEGIN IMMEDIATE")
         try:
             job = store.get(scope, "job", job_id)
+            if job["command"] in _GIT_PUSH_DIAGNOSTIC_ERRORS and error and error.get("git_push_diagnostic"):
+                _record_git_push_diagnostic(job, error)
+                job["remote_operation_id"] = error["operation_id"]
             if error is not None and (job["command"] in _OBSERVATION_COMMANDS
                     or job["command"] in _REMOTE_WRITE_IDENTITIES and error.get("operation_status") == "REJECTED"):
                 status = "FAILED"
@@ -334,4 +346,7 @@ class Jobs:
         store.put(scope, "job", job_id, {**job, "status": status, **value}, job["revision"])
         outbox_status = {"SUCCEEDED": "CONFIRMED", "FAILED": "REJECTED", "UNKNOWN": "UNKNOWN"}[status]
         store.db.execute("UPDATE outbox SET status=? WHERE id=?", (outbox_status, job_id))
-        store.event(scope, "job.completed", {"job_id": job_id, "status": status, **fields})
+        event = {"job_id": job_id, "status": status, **fields}
+        if "git_push_diagnostic" in job:
+            event.update({key: job[key] for key in ("git_push_diagnostic", "remote_operation_id", "task_ids") if key in job})
+        store.event(scope, "job.completed", event)

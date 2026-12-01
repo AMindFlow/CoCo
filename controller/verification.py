@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from . import delivery
 from .ci_checkout import checkout_binding, checkout_selection, evaluate_checkout
 from .errors import DeliveryError, require
-from .git_push import _local_git, _push_git, _task_lock
+from .git_push import _GitPushUnconfirmed, _git_push_diagnostic, _local_git, _mark_git_push_unknown, _push_git, _task_lock
 from .github_flow import GitHubFlow, _gate_error, _require_branch, _required_text, _requires_pr, _sha, _write_transaction
 from .observability import correlation
 from .permissions import require_supported_permission
@@ -255,8 +255,12 @@ class VerificationFlow:
                     fields = correlation(scope, {}, record=record, operation_id=operation)
                     self.store.event(scope, "verification.prepared", {**fields, "verification_id": verification_id})
                 url = f"https://github.com/{self.adapter.owner}/{self.adapter.repo}.git"
-                outcome = self.push_git(bare, url, token, {"ref": f"refs/heads/{branch}", "head_sha": record["tested_sha"],
-                                                             "previous_sha": None})
+                pin = {"ref": f"refs/heads/{branch}", "head_sha": record["tested_sha"], "previous_sha": None}
+                try:
+                    outcome = self.push_git(bare, url, token, pin)
+                except _GitPushUnconfirmed as exc:
+                    raise self._unknown(scope, record, "Reconcile the prepared verification ref before continuing",
+                                        diagnostic=exc.diagnostic) from None
                 if outcome == "REJECTED":
                     with _write_transaction(self.store):
                         record = self.store.put(scope, "verification_set", verification_id,
@@ -268,12 +272,13 @@ class VerificationFlow:
                     raise self._unknown(scope, record, "Reconcile the prepared verification ref before continuing")
                 return self._confirm(scope, record, caller, request, fingerprint, previous=True, dispatch=True)
 
-    def _unknown(self, scope, record, message, *, cause_code=None):
+    def _unknown(self, scope, record, message, *, cause_code=None, diagnostic=None):
         operation = record["operation_id"]
         with _write_transaction(self.store):
-            self.store.db.execute("UPDATE outbox SET status='UNKNOWN' WHERE scope=? AND id=? AND status='DISPATCHED'",
-                                  (scope, operation))
+            saved = _mark_git_push_unknown(self.store, scope, operation, diagnostic)
         details = {"operation_id": operation, "verification_id": record["verification_id"]}
+        if saved is not None:
+            details.update(git_push_diagnostic=saved, task_ids=_verification_task_ids(record))
         if cause_code:
             details["cause_code"] = cause_code
         return DeliveryError("OPERATION_UNKNOWN", message, details=details)
@@ -296,8 +301,10 @@ class VerificationFlow:
             if record["state"] == "PUSH_UNKNOWN":
                 record = self.store.put(scope, "verification_set", record["verification_id"], {**record, "state": "PUSHED",
                     "push_evidence": "git_update_and_remote_head" if dispatch else "reconciled_remote_head"}, record["revision"])
+                diagnostic = _git_push_diagnostic(self.store, scope, operation)
+                outbox = {**record, "git_push_diagnostic": diagnostic} if diagnostic is not None else record
                 self.store.db.execute("UPDATE outbox SET status='CONFIRMED',data=? WHERE id=?",
-                                      (canonical(record), record["operation_id"]))
+                                      (canonical(outbox), operation))
             if previous:
                 response = {"accepted": True, "result": record, "events_cursor": self.store.event(scope, "verification.confirmed",
                             correlation(scope, {}, record=record, operation_id=record["operation_id"]))}
@@ -364,6 +371,10 @@ def verifies_integration(store, scope, project, task, pr, integration):
             and evidence["ci"]["status"] == "PASS" and evidence["ci"]["tested_sha"] == evidence["tested_sha"])
 
 
+def _verification_task_ids(record):
+    return [record["basis"][role]["task_id"] for role in ("test", "develop")]
+
+
 def verification_operation(store, scope, operation_id):
     """Read the durable dispatch state and the settled prepare receipt, if any."""
     row = store.db.execute("SELECT status,data FROM outbox WHERE scope=? AND id=? AND kind=?",
@@ -372,6 +383,8 @@ def verification_operation(store, scope, operation_id):
         return None
     record = json.loads(row["data"])
     result = {"status": row["status"], "verification_id": record["verification_id"]}
+    if diagnostic := record.pop("git_push_diagnostic", None):
+        result.update(git_push_diagnostic=diagnostic, task_ids=_verification_task_ids(record))
     if row["status"] == "CONFIRMED":
         event = store.db.execute("SELECT MIN(seq) AS cursor FROM events WHERE scope=? AND kind='verification.confirmed'"
                                  " AND json_extract(data,'$.operation_id')=?", (scope, operation_id)).fetchone()
