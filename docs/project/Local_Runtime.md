@@ -109,6 +109,8 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 
 `policy_revision` 标识本项目的一次采用。 `profile_revision` 标识规范化 Profile 内容。 `configuration_revision` 标识 ResourceManager 当前加载的资源源配置，项目策略编辑不改该版本。资源约束影响后续资源准入。受规则变更影响的任务保留原证据并等待重新确认，用新 Profile 生成 `specs.snapshot`，再经 `change.propose`、批准和 `change.apply` 恢复。无关任务继续使用原获准 Profile 和证据。恢复旧策略内容也须提交新的批准与采用。
 
+Review 信任规则变更须使用本项目未采用过的 `review_policy_revision`。恢复旧 Review 规则也需要新标签。无关配置修订可继续使用当前标签。
+
 显式执行时限用 Task Brief 的 `budget.max_execution_wall_minutes` 或 `max_execution_wall_seconds`。受托 CLI Runner 在实际子进程启动后计时。当前 native 路径无法强制终止超时的宿主执行，Controller 会拒绝为带显式时限的任务预留或启动 native attempt。
 
 用选定宿主的实际工具完成输入或授权。`subagent.resume` 只登记已观察事件，按填报者保留 `leader_attested` 或 `operator_cli` 来源。`host_event_ref` 指向含 `project_id`、`attempt_id`、`authority_epoch`、`handle`、`request_ref`、`event_id` 和 `event` 的对象，`event` 为 `input_accepted` 或 `resumed`。IPC 事件保存引用，输入原文留在宿主。

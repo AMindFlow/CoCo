@@ -68,7 +68,7 @@ def release_approval_mode(policy, *, error_code="GITHUB_POLICY_MISSING"):
     return mode
 
 
-def _configuration(project, changes):
+def _configuration(store, project, changes):
     require(isinstance(changes, dict) and changes and changes.keys() <= {"policy", "spec_profile"},
             "INPUT_INVALID", "Provide the complete replacement policy, Profile, or both")
     original = project["policy"]
@@ -87,15 +87,21 @@ def _configuration(project, changes):
     require(isinstance(old_github, dict), "INPUT_INVALID", "Current GitHub policy is not an object")
     github_changes = _changed_fields(old_github, github)
     require(github_changes <= _GITHUB_FIELDS, "INPUT_INVALID", "Use supported GitHub policy fields")
+    review_revision = github.get("review_policy_revision")
     if "review_evidence" in github:
         actor = github.get("review_actor")
-        revision = github.get("review_policy_revision")
         require(valid_review_trust(github["review_evidence"])
-                and all(isinstance(value, str) and bool(value.strip()) for value in (actor, revision)),
+                and all(isinstance(value, str) and bool(value.strip()) for value in (actor, review_revision)),
                 "INPUT_INVALID", "Pin the Codex Review format, actor, user ID, App ID, and local policy revision")
     if github_changes & {"review_actor", "review_evidence"}:
-        require(github.get("review_policy_revision") != old_github.get("review_policy_revision"),
+        require(review_revision != old_github.get("review_policy_revision"),
                 "INPUT_INVALID", "A changed Review trust policy requires a distinct Review policy revision")
+    if "review_policy_revision" in github_changes and "review_policy_revision" in github:
+        require(isinstance(review_revision, str) and bool(review_revision.strip()),
+                "INPUT_INVALID", "Provide a nonempty Review policy revision")
+        history = store.find(project["project_id"], _KIND)
+        require(all(row["policy"].get("github", {}).get("review_policy_revision") != review_revision for row in history),
+                "INPUT_INVALID", "A previously used Review policy revision cannot be reused")
     resources = policy.get("resources", {})
     require(isinstance(resources, dict) and resources.keys() <= {"config_groups", "constraints"},
             "INPUT_INVALID", "Use the supported project resource policy fields")
@@ -234,7 +240,7 @@ def prepare(store, scope, command, payload):
                 "EVIDENCE_STALE", "Decision does not approve the current project policy revision")
         store.object_get(scope, decision["source_ref"])
         changes = json.loads(store.object_get(scope, decision["configuration_input_ref"]))
-    proposed = _configuration(project, changes)
+    proposed = _configuration(store, project, changes)
     tasks = store.find(scope, "task")
     activation, tree = None, None
     ref = proposed["spec_profile"]["activation_ref"]
