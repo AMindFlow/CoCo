@@ -5,7 +5,8 @@ import re
 
 from . import delivery
 from .errors import DeliveryError, require
-from .github_flow import GitHubFlow, _branch, _gate_error, _nonempty, _repo_matches, _require_branch, _required_text, _sha, _write_transaction
+from .github_flow import (GitHubFlow, _branch, _gate_error, _nonempty, _positive, _repo_matches, _require_branch,
+                          _required_text, _sha, _write_transaction)
 from .permissions import bind_report_permissions, permission_view, require_supported_permission
 from .project_policy import release_approval_mode, require_current_candidate_policy
 from .planned_handoff import assert_authority
@@ -385,6 +386,45 @@ class ReleaseFlow:
             "repository_id": project["repository_id"],
         }
 
+    def require_frozen_candidate_review(self, scope, context, *, pull=None):
+        """Require the exact immutable Candidate review before a new promotion or release write."""
+        candidate, project = context["candidate"], context["project"]
+        code = "CANDIDATE_REVIEW_UNCONFIRMED"
+        message = "Freeze and approve a Candidate with evidence for the exact main to candidate comparison"
+        ref = candidate.get("candidate_review_ref")
+        require(_sha(ref) and len(ref) == 64 and ref in candidate.get("evidence_refs", []), code, message)
+        try:
+            proof = json.loads(self.store.object_get(scope, ref))
+        except (ValueError, OSError) as error:
+            raise _error(code, message) from error
+        base, head, tree = (candidate[key] for key in ("main_base_sha", "source_commit", "source_tree"))
+        require(isinstance(proof, dict) and proof.get("base_sha") == base and proof.get("head_sha") == head
+                and proof.get("head_tree") == tree and _sha(proof.get("base_tree")), code, message)
+        if proof.get("status") == "NOT_REQUIRED":
+            require(proof["base_tree"] == tree, code, message)
+            return None
+        require(proof.get("status") == "PASS" and proof["base_tree"] != tree, code, message)
+        binding, comparison, request, provider = (proof.get(key) for key in (
+            "binding", "comparison", "request", "provider_evidence",
+        ))
+        require(all(isinstance(item, dict) for item in (binding, comparison, request, provider)), code, message)
+        expected = GitHubFlow(self.store, self.adapter)._candidate_review_identity(project, candidate["candidate_id"], base, head)
+        number, remote_id = binding.get("number"), binding.get("remote_id")
+        require(all(binding.get(key) == value for key, value in expected.items())
+                and _positive(number) and _positive(remote_id) and _nonempty(binding.get("open_marker"))
+                and comparison.get("number") == number and comparison.get("remote_id") == remote_id
+                and comparison.get("comparison_events") == [] and provider.get("pr_number") == number
+                and provider.get("repository_id") == expected["repository_id"]
+                and _positive(request.get("remote_id")) and request["remote_id"] == proof.get("request_id")
+                and _sha(request.get("integration_ref")) and request["integration_ref"] == candidate.get("integration_checkout_ref"),
+                code, message)
+        if pull is not None:
+            require(pull.get("candidate_review_ref") == ref and pull.get("number") == number
+                    and pull.get("repository_id") == expected["repository_id"]
+                    and pull.get("head") == expected["head_ref"] and pull.get("base") == expected["base_ref"]
+                    and pull.get("head_sha") == head and pull.get("base_sha") == base, code, message)
+        return binding
+
     def _promotion_pull(self, scope, ident, caller, request, expected, fingerprint, original):
         command = "promotion.open.reconcile" if original else "promotion.open"
         with _write_transaction(self.store):
@@ -405,7 +445,12 @@ class ReleaseFlow:
                     raise
                 raise _error(error.code, str(error), operation_status="REJECTED") from None
             require(context["candidate_revision"] == expected, "STATE_CONFLICT", "Candidate revision changed")
-            self._authorizations(scope, context)
+            try:
+                self._authorizations(scope, context)
+            except (DeliveryError, delivery.DeliveryError) as error:
+                if original:
+                    raise
+                raise _error(error.code, str(error), **error.details, operation_status="REJECTED") from None
             candidate = context["candidate"]
             source = _require_branch(candidate["phase_id"])
             target = _require_branch(_main_ref(context["project"]))
@@ -414,12 +459,15 @@ class ReleaseFlow:
             repository = int(context["project"]["repository_id"])
             identity = {"head": source, "base": target, "head_sha": candidate["source_commit"],
                         "base_sha": candidate["main_base_sha"], "candidate_id": ident}
-            review_pull = None
             review_ref = candidate.get("candidate_review_ref")
-            if review_ref:
-                review = json.loads(self.store.object_get(scope, review_ref))
-                if review["status"] == "PASS":
-                    review_pull = review["binding"]
+            registered = self._find(scope, "promotion_pull", ident)
+            try:
+                review_pull = (self.require_frozen_candidate_review(scope, context, pull=registered)
+                               if not original or review_ref else None)
+            except DeliveryError as error:
+                if original:
+                    raise
+                raise _error(error.code, str(error), **error.details, operation_status="REJECTED") from None
             operation = (delivery.operation_marker("promotion.adopt", repository_id=repository, **identity,
                          request_id=original or request.removeprefix("github-flow:")) if review_pull else
                          delivery.operation_marker("promotion.open", repository_id=repository, **identity))
@@ -480,11 +528,6 @@ class ReleaseFlow:
     def _observe_review_pull_for_promotion(self, context, binding, identity):
         project, candidate = context["project"], context["candidate"]
         github = GitHubFlow(self.store, self.adapter)
-        expected = github._candidate_review_identity(project, candidate["candidate_id"],
-                                                     identity["base_sha"], identity["head_sha"])
-        require(all(binding[key] == value for key, value in expected.items())
-                and binding["base_ref"] == identity["base"] and binding["head_ref"] == identity["head"],
-                "PROMOTION_PREFLIGHT_STALE", "Frozen Review pull request binding no longer matches the project")
         comparison = github._candidate_review_comparison(binding)
         policy = project["policy"]["github"]
         if (policy.get("merge_queue") or {}).get("promotion"):
@@ -510,9 +553,10 @@ class ReleaseFlow:
         arguments, approval = self._authorizations(scope, context)
         policy = self._promotion_policy(project)
         main_ref, source, base = policy["main_ref"], candidate["source_commit"], candidate["main_base_sha"]
+        pull = self._find(scope, "promotion_pull", candidate["candidate_id"])
+        self.require_frozen_candidate_review(scope, context, pull=pull)
         actual = self.adapter.branch_sha("integrate", main_ref)
         require(actual == base, "PROMOTION_MAIN_MOVED", "Main SHA no longer matches the frozen base")
-        pull = self._find(scope, "promotion_pull", candidate["candidate_id"])
         if pull:
             from .serial_integration import observe_combination
             combination = observe_combination(self.adapter, repository_id=pull["repository_id"], number=pull["number"],
@@ -632,6 +676,7 @@ class ReleaseFlow:
         candidate, promotion = context["candidate"], context["promotion"]
         _, approval = self._authorizations(scope, context)
         _verified_promotion(promotion)
+        self.require_frozen_candidate_review(scope, context)
         require(context["release"] is None, "STATE_CONFLICT", "Candidate already has a release record")
         require(promotion["authority_epoch"] == context["project"]["epoch"]
                 and approval["release_authority_ref"] == promotion["release_authority_ref"],
@@ -706,6 +751,7 @@ class ReleaseFlow:
         previous_operation = self._operation(ident)
         if previous_operation:
             return step, {**previous_operation, "reconcile_only": True}
+        self.require_frozen_candidate_review(scope, context)
         operation = {
             "scope": scope, "candidate_id": candidate["candidate_id"], "operation_id": ident,
             "step": step, "file_name": file_name, "tag": release["tag"], "revision": release["revision"],
