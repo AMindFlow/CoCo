@@ -18,6 +18,7 @@ COMMANDS = frozenset({
     "promotion.reconcile", "release.request", "release.advance", "release.smoke.observe", "release.finalize", "release.status",
 })
 _DECISIONS = {"candidate.accept", "candidate.reject", "release.approve"}
+LOCAL_RELEASE_COMMIT_COMMANDS = _DECISIONS | {"release.request", "release.finalize"}
 _DECISION_FIELDS = {"expected_candidate_digest", "artifact_digests", "spec_revision", "raw_message", "actor_id"}
 _FIELDS = {
     "candidate.accept": _DECISION_FIELDS | {"hold"},
@@ -390,7 +391,19 @@ class ReleaseFlow:
             previous = self._previous(caller, request, fingerprint)
             if previous:
                 return previous
-            context = self._context(scope, ident)
+            try:
+                context = self._context(scope, ident)
+            except DeliveryError as error:
+                if original or error.code != "EVIDENCE_STALE":
+                    raise
+                pending = self.store.db.execute(
+                    "SELECT 1 FROM outbox WHERE scope=? AND kind='promotion.open'"
+                    " AND status IN ('DISPATCHED','UNKNOWN') AND json_extract(data,'$.candidate_id')=?"
+                    " AND json_extract(data,'$.original_request_id') IS NOT NULL", (scope, ident),
+                ).fetchone()
+                if pending:
+                    raise
+                raise _error(error.code, str(error), operation_status="REJECTED") from None
             require(context["candidate_revision"] == expected, "STATE_CONFLICT", "Candidate revision changed")
             self._authorizations(scope, context)
             candidate = context["candidate"]

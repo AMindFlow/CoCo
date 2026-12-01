@@ -7,7 +7,7 @@ from .errors import DeliveryError, require
 from .github_flow import LOCAL_COMMIT_COMMANDS
 from .observability import correlation, identifier, public_error
 from .planned_handoff import assert_authority
-from .release_flow import release_operation_receipt
+from .release_flow import LOCAL_RELEASE_COMMIT_COMMANDS, release_operation_receipt
 from .stages import CREATE as CREATE_STAGE, RECEIPT as STAGE_RECEIPT, require_caller_run, require_current_run, run_id
 from .storage import canonical, digest
 from .workspaces import registered_checkout_digest
@@ -24,6 +24,7 @@ _QUEUE_RECONCILE = "merge_queue.reconcile"
 _VERIFICATION_WRITE = "verification.prepare"
 _VERIFICATION_RECONCILE = "verification.reconcile"
 _GIT_PUSH_DIAGNOSTIC_ERRORS = {"branch.push", "branch.push.reconcile", _VERIFICATION_RECONCILE}
+_LOCAL_COMMIT_COMMANDS = LOCAL_COMMIT_COMMANDS | LOCAL_RELEASE_COMMIT_COMMANDS
 _OBSERVATION_COMMANDS = {"doctor", "release.smoke.observe", "specs.validate", "specs.snapshot",
                          "verification.observe", _VERIFICATION_RECONCILE, _QUEUE_RECONCILE} | _RECONCILIATIONS.keys()
 
@@ -67,7 +68,7 @@ class Jobs:
                     status, value = self._verification_write_outcome(scope, job, "UNKNOWN", {"error": error})
                     if status != before["status"] or job != before:
                         self.finish(scope, job, status, value)
-            elif job["command"] in LOCAL_COMMIT_COMMANDS and job["status"] in {"RUNNING", "UNKNOWN"}:
+            elif job["command"] in _LOCAL_COMMIT_COMMANDS and job["status"] in {"RUNNING", "UNKNOWN"}:
                 store = self.core.store
                 with store.db:
                     store.db.execute("BEGIN IMMEDIATE")
@@ -270,7 +271,7 @@ class Jobs:
         _, inner = command
         if inner and inner.get("accepted") is True and isinstance(inner.get("result"), dict):
             return "SUCCEEDED", {"result": inner}
-        # GitHubFlow saves the object record and terminal command receipt in the same transaction.
+        # The flow saves local records and the terminal command receipt in the same transaction.
         return "FAILED", value
 
     def _release_write_outcome(self, scope, job, status, value):
@@ -360,7 +361,7 @@ class Jobs:
                 status, value = self._release_write_outcome(scope, job, status, value)
                 if status == "SUCCEEDED" and job.get("remote_operation_id"):
                     self._close_observed_release_writes(scope, job["remote_operation_id"])
-            elif job["command"] in LOCAL_COMMIT_COMMANDS:
+            elif job["command"] in _LOCAL_COMMIT_COMMANDS:
                 if status == "SUCCEEDED":
                     value = {"error": {"code": "JOB_RECEIPT_MISSING", "message": "The local commit has no matching receipt"}}
                 status, value = self._local_github_write_outcome(scope, job, value)
