@@ -12,6 +12,12 @@ def test_reserved_authority_scope_never_registers_a_new_project(local_delivery):
     existing = daemon.cli("events.read", **scope, cursor=0)
     fields = {"expected_absent": True, "name": "Ordinary project", "repository_id": "123", "target_branch": "main",
               "workspace": str(daemon.workspace), "policy": {}}
+    control = {"scope_id": "authority-demo"}
+    registered = daemon.cli("project.register", **control, **fields, request_id="valid-registration")["result"]
+    before = daemon.cli("project.status", **control)
+    assert before["project"]["project_id"] == registered["project_id"] == control["scope_id"]
+    assert before["project"]["revision"] == registered["revision"]
+
     for label in ("first-invalid-registration", "second-invalid-registration"):
         rejected = daemon.cli_process("project.register", {**scope, **fields, "request_id": label})
         assert rejected.returncode != 0
@@ -24,6 +30,4 @@ def test_reserved_authority_scope_never_registers_a_new_project(local_delivery):
     assert reported["capacity_scope"] == global_capacity["capacity_scope"] == "controller_local"
     assert reported["capacity_by_group"] == global_capacity["capacity_by_group"]
 
-    control = {"scope_id": "authority-demo"}
-    registered = daemon.cli("project.register", **control, **fields, request_id="valid-registration")["result"]
-    assert registered == daemon.cli("project.status", **control)["project"]
+    assert daemon.cli("project.status", **control) == before
