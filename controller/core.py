@@ -10,7 +10,7 @@ import uuid
 from .context import RULES_SNAPSHOT_KIND, capture_rules_ref, legacy_adopted_rules_ref, task_profile
 from .errors import DeliveryError, require
 from .github_flow import _branch
-from .jobs import BRANCH_COMMANDS, PHASE_INTEGRATION_COMMANDS
+from .jobs import BRANCH_COMMANDS, PHASE_INTEGRATION_COMMANDS, TASK_WRITE_COMMANDS
 from .observability import correlation, identifier
 from .permissions import permission_view, require_supported_permission
 from .resources import resource_selection
@@ -1256,10 +1256,10 @@ class Controller:
         if command == "job.status":
             job = self.store.get(scope, "job", p["job_id"])
             if caller.delegated or caller.role not in {"operator", "leader"}:
-                own_branch = job["command"] in BRANCH_COMMANDS and job.get("task_id") == caller.task_id
+                own_task_write = job["command"] in TASK_WRITE_COMMANDS and job.get("task_id") == caller.task_id
                 own_integration = (caller.role == "integrate" and not caller.delegated
                                    and job["command"] in PHASE_INTEGRATION_COMMANDS)
-                require((own_branch or own_integration) and job.get("caller_identity") == caller.identity,
+                require((own_task_write or own_integration) and job.get("caller_identity") == caller.identity,
                         "PERMISSION_REQUIRED", "This connection can only read its own authorized operation jobs")
             return job
         if command == "events.read":

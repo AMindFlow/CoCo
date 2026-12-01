@@ -16,6 +16,7 @@ from .verification import verification_operation
 
 BRANCH_COMMANDS = {"branch.push", "branch.push.reconcile"}
 PHASE_INTEGRATION_COMMANDS = {"pr.integrate", "pr.integrate.reconcile"}
+TASK_WRITE_COMMANDS = BRANCH_COMMANDS | {"pr.open"}
 _REMOTE_WRITE_IDENTITIES = {"branch.push": "task_id", "pr.integrate": "task_id", "review.request": "task_id",
                             "promotion.open": "candidate_id", "promotion.apply": "candidate_id"}
 _RECONCILIATIONS = {command + ".reconcile": command for command in _REMOTE_WRITE_IDENTITIES}
@@ -156,7 +157,8 @@ class Jobs:
             if command in {"merge_queue.advance", _QUEUE_RECONCILE}:
                 job["remote_operation_id"] = payload["operation_id"]
             original_command = _RECONCILIATIONS.get(command)
-            if key := _REMOTE_WRITE_IDENTITIES.get(original_command or command):
+            key = "task_id" if command == "pr.open" else _REMOTE_WRITE_IDENTITIES.get(original_command or command)
+            if key:
                 job.update(caller_identity=caller.identity, request_id=request_id, **{key: payload[key]})
             if original_command:
                 original = self.original_operation(scope, original_command, key, payload, caller)
@@ -263,22 +265,39 @@ class Jobs:
                 if status != "UNKNOWN":
                     self.finish(scope, original, status, value)
 
-    def _github_job_command(self, scope, job):
+    def _original_job_input(self, scope, job):
         # Use the original authenticated caller and exact input even for older job records.
-        row = self.core.store.db.execute(
-            "SELECT o.data,c.request_id,i.digest,i.response FROM outbox o"
+        rows = self.core.store.db.execute(
+            "SELECT o.data,c.caller,c.request_id,c.digest FROM outbox o"
             " JOIN commands c ON json_extract(c.response,'$.job_id')=o.id"
-            " LEFT JOIN commands i ON i.caller=c.caller AND i.request_id='github-flow:'||c.request_id"
             " WHERE o.scope=? AND o.id=? AND o.kind=?",
             (scope, job["job_id"], job["command"]),
-        ).fetchone()
-        if row is None:
+        ).fetchall()
+        if len(rows) != 1:
             return None
+        row = rows[0]
         payload = json.loads(row["data"])
+        if (payload.get("scope_id") != scope or payload.get("request_id") != row["request_id"]
+                or job.get("caller_identity", row["caller"]) != row["caller"]
+                or job.get("request_id", row["request_id"]) != row["request_id"]
+                or row["digest"] != digest({"command": job["command"], "payload": payload})):
+            return None
+        return row["caller"], payload
+
+    def _github_job_command(self, scope, job):
+        original = self._original_job_input(scope, job)
+        if original is None:
+            return None
+        caller, payload = original
         payload.pop("run_id", None)
-        payload["request_id"] = "github-flow:" + row["request_id"]
-        matches = row["digest"] == digest({"command": job["command"], "payload": payload})
-        return payload, json.loads(row["response"]) if matches else None
+        payload["request_id"] = "github-flow:" + payload["request_id"]
+        row = self.core.store.db.execute("SELECT digest,response FROM commands WHERE caller=? AND request_id=?",
+                                         (caller, payload["request_id"])).fetchone()
+        if row is None:
+            return payload, None
+        if row["digest"] != digest({"command": job["command"], "payload": payload}):
+            return None
+        return payload, json.loads(row["response"])
 
     def _local_github_write_outcome(self, scope, job, value):
         command = self._github_job_command(scope, job)
@@ -374,6 +393,11 @@ class Jobs:
                     self.finish(scope, original, status, value)
             if job["command"] == CREATE_STAGE:
                 status, value = self._stage_outcome(scope, job, value)
+            elif job["command"] == "pr.open" and status == "UNKNOWN":
+                original = self._github_job_command(scope, job)
+                # The GitHub flow commits the inner request before it can send a PR write.
+                if original is not None and (original[1] is None or "flow_rejected" in original[1]):
+                    status = "FAILED"
             elif job["command"] == _WORKSPACE_PREPARE:
                 if status == "UNKNOWN" and (receipt := self._workspace_receipt(scope, job)) is not None:
                     status, value = "SUCCEEDED", {"result": receipt}
