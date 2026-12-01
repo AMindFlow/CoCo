@@ -34,6 +34,12 @@ Codex Desktop 与 DSH Desktop 各自运行一次。两端从同一需求和可�
 
 NFR 验证使用空载及 20 项目/100 任务，记录 submit/status/inbox p95；低于 1 秒为阈值。写事务 50ms 为目标。真实 GitHub App、用户 steer、MFA、签名和最终 Candidate 人工验收不以模拟替代。
 
+### 产物对象持久化
+
+对应 AC-001、NFR-01～03 与系统设计 G.1。`artifacts.fetch` 在数据库写事务外完成逐文件落盘与读取校验，短事务只复核相关版本、登记引用并提交事件及幂等回执。保留现有产物身份和失败语义；落盘成功但登记失败可以留下无引用对象。
+
+独立 Tester `/root/oracle` 制定、Leader 复核的合同：通过真实 CLI、Unix daemon、SQLite 和临时磁盘，替换外部 GitHub 事实。两个不同小文件在真实落盘边界暂停时，另一项目仍能完成轻量状态写入；释放后逐文件字节、SHA256 和大小一致。分别注入 I/O 失败及合法项目变更引起的版本冲突，均不得登记成功回执或产物引用。内层事务提交后丢失外层回执，再重启并重放同一请求，须恢复同一结果、对象可读且不重复下载。同步使用显式屏障，仅以 watchdog 防挂，不以执行秒数判断成功。
+
 ## 策略修订与阶段切换
 
 用户已批准下列操作边界，对应 [Spec 的 AC-008、AC-009](spec.md#范围和验收)。独立 Tester 已制定验证合同，Leader 已复核。需求与术语沿用 [v1.0 需求](../../../project/Multi_Agent_Delivery_Requirements.md) 和 [系统设计](../../../project/Multi_Agent_Delivery_Design.md)。
