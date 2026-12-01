@@ -1,0 +1,139 @@
+name: demo-candidate
+on:
+  workflow_dispatch:
+    inputs:
+      main_base_sha:
+        description: Current main commit already incorporated into the frozen phase
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  build:
+    name: demo-candidate-build-macOS
+    if: github.ref == 'refs/heads/phase/delivery'
+    runs-on: macos-latest
+    outputs:
+      wheel_id: ${{ steps.wheel.outputs.artifact-id }}
+      wheel_sha256: ${{ steps.details.outputs.wheel_sha256 }}
+      run_attempt: ${{ steps.details.outputs.run_attempt }}
+      python_version: ${{ steps.details.outputs.python_version }}
+      setuptools_version: ${{ steps.details.outputs.setuptools_version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify candidate checkout and base
+        env:
+          EXPECTED_BASE: ${{ inputs.main_base_sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse refs/remotes/origin/main)" = "$EXPECTED_BASE"
+          git merge-base --is-ancestor "$EXPECTED_BASE" "$GITHUB_SHA"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build the candidate wheel
+        run: |
+          python -m pip install --disable-pip-version-check setuptools==80.9.0
+          python -m pip wheel --no-build-isolation --no-deps --wheel-dir dist .
+          git diff --quiet HEAD --
+      - name: Record the wheel digest and toolchain
+        id: details
+        run: |
+          python - <<'PYTHON'
+          from hashlib import sha256
+          from importlib.metadata import version
+          import os
+          from pathlib import Path
+          import platform
+
+          wheel, = Path("dist").glob("*.whl")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"wheel_sha256={sha256(wheel.read_bytes()).hexdigest()}", file=output)
+              print(f"run_attempt={os.environ['GITHUB_RUN_ATTEMPT']}", file=output)
+              print(f"python_version={platform.python_version()}", file=output)
+              print(f"setuptools_version={version('setuptools')}", file=output)
+          PYTHON
+      - name: Freeze the candidate wheel
+        id: wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: demo-candidate-wheel-${{ github.run_attempt }}
+          path: dist/*.whl
+          if-no-files-found: error
+  install:
+    name: demo-candidate-install-macOS
+    needs: build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify installer checkout and build attempt
+        env:
+          BUILD_RUN_ATTEMPT: ${{ needs.build.outputs.run_attempt }}
+          WHEEL_ID: ${{ needs.build.outputs.wheel_id }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if [ "$BUILD_RUN_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]; then
+            echo "Build and install must run in the same attempt. Re-run all jobs." >&2
+            exit 1
+          fi
+          case "$WHEEL_ID" in
+            ''|0*|*[!0-9]*) echo "Missing or invalid frozen wheel artifact ID." >&2; exit 1 ;;
+          esac
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Download the frozen wheel by artifact ID
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.build.outputs.wheel_id }}
+          path: frozen-wheel
+          # v4 nests downloads selected by ID under the artifact name by default.
+          merge-multiple: true
+      - name: Install and test the frozen wheel
+        env:
+          WHEEL_ID: ${{ needs.build.outputs.wheel_id }}
+          WHEEL_SHA256: ${{ needs.build.outputs.wheel_sha256 }}
+          BUILD_PYTHON_VERSION: ${{ needs.build.outputs.python_version }}
+          BUILD_SETUPTOOLS_VERSION: ${{ needs.build.outputs.setuptools_version }}
+          CHECK_ID: ${{ job.check_run_id }}
+          MAIN_BASE_SHA: ${{ inputs.main_base_sha }}
+        run: |
+          python - <<'PYTHON'
+          from hashlib import sha256
+          import json
+          import os
+          from pathlib import Path
+          import platform
+          import subprocess
+          import sys
+
+          wheel, = Path("frozen-wheel").glob("*.whl")
+          expected = os.environ["WHEEL_SHA256"]
+          if sha256(wheel.read_bytes()).hexdigest() != expected:
+              raise SystemExit("Downloaded wheel differs from the frozen build digest")
+          subprocess.run([sys.executable, "scripts/check_wheel.py", wheel], check=True)
+          if sha256(wheel.read_bytes()).hexdigest() != expected:
+              raise SystemExit("Downloaded wheel changed during installation checks")
+          files = [Path(name) for name in ("pyproject.toml", "coco_add.py", "scripts/check_wheel.py", ".github/workflows/demo-candidate.yml")]
+          proof = {"artifact_id": int(os.environ["WHEEL_ID"]), "file_name": wheel.name, "platform": "macos",
+                   "sha256": expected, "check_id": int(os.environ["CHECK_ID"])}
+          manifest = {"source_commit": os.environ["GITHUB_SHA"], "main_base_sha": os.environ["MAIN_BASE_SHA"],
+                      "workflow_run_id": int(os.environ["GITHUB_RUN_ID"]), "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+                      "inputs": {"python": os.environ["BUILD_PYTHON_VERSION"], "setuptools": os.environ["BUILD_SETUPTOOLS_VERSION"],
+                                 "installer_python": platform.python_version(),
+                                 "files": {str(file): sha256(file.read_bytes()).hexdigest() for file in files}},
+                      "installation_artifacts": [proof]}
+          Path("build-input.json").write_text(json.dumps(manifest, sort_keys=True))
+          PYTHON
+      - uses: actions/upload-artifact@v4
+        with:
+          name: demo-candidate-build-input-${{ github.run_attempt }}
+          path: build-input.json
+          if-no-files-found: error

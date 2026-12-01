@@ -1,0 +1,31 @@
+name: demo-release-smoke
+on:
+  release:
+    types: [published]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    name: demo-release-smoke-macOS
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install and launch the published asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECK_ID: ${{ job.check_run_id }}
+          RELEASE_ID: ${{ github.event.release.id }}
+        run: python scripts/check_release.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: demo-release-smoke-${{ github.run_attempt }}
+          path: release-smoke.json
+          if-no-files-found: error
