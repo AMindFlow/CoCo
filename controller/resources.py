@@ -284,10 +284,10 @@ class ResourceManager:
                 "new_dispatch_blocked": self._snapshot is None,
             }
 
-    def observe(self, signal, *, source, device_id=None, option_id=None, config_group=None,
-                harness=None, model=None, credential_ref=None, credential_revision=None,
-                checked_at=None, expires_at=None):
-        """Publish a positive signal scoped to an option or applicable execution path."""
+    def observation(self, signal, *, source, device_id=None, option_id=None, config_group=None,
+                    harness=None, model=None, credential_ref=None, credential_revision=None,
+                    checked_at=None, expires_at=None):
+        """Validate and identify a positive signal before publishing it."""
         scope = {key: value for key, value in {
             "option_id": option_id, "config_group": config_group, "harness": harness, "model": model,
         }.items() if value is not None}
@@ -302,7 +302,12 @@ class ResourceManager:
         )
         observation.update({"signal": signal, "scope": scope})
         observation["observation_id"] = _revision(observation)
-        key = (observation["device_id"], source, signal, tuple(scope.items()), credential_ref)
+        return observation
+
+    def observe(self, signal, **arguments):
+        observation = self.observation(signal, **arguments)
+        key = (observation["device_id"], observation["source"], signal,
+               tuple(observation["scope"].items()), observation["credential_ref"])
         with self._lock:
             prev = self._observations.get(key)
             if prev is None or prev["checked_at"] <= observation["checked_at"]:

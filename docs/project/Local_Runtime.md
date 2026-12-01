@@ -63,6 +63,7 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 | `change.propose/apply/get` | 提案冻结显式编辑与 DAG 影响范围；`decision.submit` 的 `change_plan` 绑定该摘要及确切任务范围。等待取消时读取提案的新 revision，用新 request_id 接续同一变更。 |
 | `feedback.record/get` | 绑定候选摘要、需求与用户观察。缺陷先创建 Test 分析任务固化回归依据；该任务的输出用来放行修复提案，后续可执行测试仍须走独立 Test PR。 |
 | `resources.observe` | operator authority scope；observation 含 signal/source 及适用 harness 或 option_id |
+| `resources.probe` | operator authority scope 的可选异步现场重查；提交 `request_id`、当前 `configuration_revision`、`option_id`，用 `job.status` 读结果。 |
 | `resources.candidates/diagnose` | role、config_groups、可选 task_id 和 constraints；`capacity_scope=controller_local` 表示当前 Controller 的按组额度，已登记交接身份时附 `authority_id` |
 | `subagent.plan_chain` | task_revision；候选 option IDs、选择理由及有界预算。收到 `source_candidate_set_id` 时核对当前同约束的候选集合 |
 | `subagent.reserve` | task_revision；chain_id、模型/effort 和显式 native 参数或 CLI argv |
@@ -126,6 +127,12 @@ Linux 受托 CLI 需要本机 `/proc`、child subreaper 和 pidfd 支持。Runne
 读 Inbox 不改变游标。`events.ack` 默认只确认展示，提交 `consumed=true` 才确认业务消费。`session.yield` 保存 `waiting_on`、`resume_trigger` 和 `next_action`。等待用户时可用 `waiting_on=["user"]`，并记录下一步。当前任务失败仍未消费时，应先处理该事件。
 
 操作摘要、错误和 Inbox 事件包含适用的 `project_id`、`task_id`、`operation_id`。Operator 或项目 Leader 可用 `metrics.read` 在显式作用域读取本次 daemon 运行的近期 IPC 耗时和结果，也可按任务或操作筛选。Runner 在记录输出前按行遮盖已知连接凭据、有名称的敏感值和 URL 鉴权信息，省略超长行并保留日志字节上限。
+
+## 资源信号采集
+
+在状态目录的私有 `resource-probes.json` 中使用 `schema_version: 1`，以 `options` 对象的键绑定当前 `resources.diagnose` 返回的 `option_id`。每项填写精确的 OpenAI-compatible `models_url`（如 `http://127.0.0.1:8080/v1/models`）或 `credential_file`，也可同时填写。凭据文件为 owner-only 的纯文本 Bearer 密钥文件，路径可相对于状态目录，并与正整数 `credential_revision` 一起设置。轮换时更新文件和版本。Bearer 只发往配置的 HTTPS 地址或本机回环 HTTP 地址。私有配置及凭据文件不进入 orchestrator 或交接包。
+
+daemon 自动观察已配置且启用的选项，启动时复用新鲜记录，绑定变化或缓存将到期时安排后台作业。候选读取不等待网络。`/models` 查询失败只产生诊断，仍可凭适用的凭据或 Host 信号预计可用。已确认的资源失败及有效冷却保持优先。没有探测配置时继续使用 Host 或 operator 登记的信号。
 
 ## GitHub 与交接
 

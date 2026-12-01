@@ -26,6 +26,7 @@ from .storage import digest
 from .jobs import BRANCH_COMMANDS, Jobs
 from .merge_queue import COMMANDS as QUEUE_COMMANDS, validate_queue_payload
 from .release_flow import COMMANDS as RELEASE_COMMANDS
+from .resource_probes import AUTO_PROBE, CONFIG_CHECK_SECONDS, PROBE, ProbeAdapter, due_probe, read_bindings, validate_request as validate_probe
 from .serial_integration import COMMANDS as SERIAL_COMMANDS
 from .verification import COMMANDS as VERIFICATION_COMMANDS, validate_verification_payload
 
@@ -53,6 +54,7 @@ class Daemon:
         self.credentials = credentials
         self.core = Controller(home, resources)
         self.jobs = Jobs(self.core)
+        self.resource_probes = ProbeAdapter(self.home, resources)
         self.children = set()
         self.samples = deque(maxlen=1024)
 
@@ -250,6 +252,11 @@ class Daemon:
                 from adapters.github_auth import setup_github_apps
                 result = setup_github_apps(names=payload["names"], homepage=payload["homepage"], redirect_url=payload["redirect_url"],
                     organization=payload.get("organization"), app_slugs=payload.get("app_slugs"))
+            elif command == PROBE:
+                require(caller.role == "operator" and not caller.delegated and scope == "authority",
+                        "PERMISSION_REQUIRED", "Resource probes require operator authority")
+                validate_probe(payload)
+                result = self.submit_resource_probe(command, payload, caller, [payload["option_id"]])
             elif command == "resources.migrate":
                 self.core.authorize(caller, payload["scope_id"], command)
                 require(caller.role == "operator" and payload["scope_id"] == "authority", "PERMISSION_REQUIRED", "Only operator may explicitly migrate resources")
@@ -314,6 +321,30 @@ class Daemon:
         project = self.core.project(scope)
         assert_authority(project)
         require_supported_permission(project)
+
+    def submit_resource_probe(self, command, payload, caller, option_ids):
+        status = self.core.resource_status or {}
+        return self.jobs.submit(command, payload, caller, lambda: self.resource_probes.collect(
+            payload["configuration_revision"], status.get("snapshot"), option_ids, payload.get("binding_revision")))
+
+    async def maintain_resource_probes(self):
+        caller = Caller("controller-resource-probes", "system")
+        last_error = None
+        while True:
+            try:
+                bindings = await asyncio.to_thread(read_bindings, self.home)
+            except DeliveryError as error:
+                if error.code != last_error:
+                    operation_log("resources.probe.config_invalid", {"project_id": "authority", "task_id": None,
+                                  "operation_id": PROBE}, error_code=error.code)
+                last_error = error.code
+            else:
+                last_error = None
+                snapshot = (self.core.resource_status or {}).get("snapshot")
+                if bindings and snapshot is not None:
+                    if payload := due_probe(self.core.store, snapshot, bindings, time.time()):
+                        self.submit_resource_probe(AUTO_PROBE, payload, caller, payload["option_ids"])
+            await asyncio.sleep(CONFIG_CHECK_SECONDS)
 
     def run_policy_command(self, command, payload, caller):
         controller = Controller(self.home)
@@ -482,17 +513,18 @@ class Daemon:
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(sig, stop.set)
-        reconcile = asyncio.create_task(self.reconcile())
-        stopper = asyncio.create_task(stop.wait())
+        tasks = [asyncio.create_task(self.reconcile()), asyncio.create_task(stop.wait())]
+        if self.core.resources is not None:
+            tasks.append(asyncio.create_task(self.maintain_resource_probes()))
         try:
             async with server:
-                done, _ = await asyncio.wait({reconcile, stopper}, return_when=asyncio.FIRST_COMPLETED)
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
                     task.result()
         finally:
-            reconcile.cancel()
-            stopper.cancel()
-            await asyncio.gather(reconcile, stopper, return_exceptions=True)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
             if self.jobs.running:
                 await asyncio.gather(*self.jobs.running)
             self.core.close()

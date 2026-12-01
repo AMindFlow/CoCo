@@ -1,6 +1,7 @@
 """Durable job intents; external work is never performed in a DB transaction."""
 import asyncio
 import json
+from time import time
 import uuid
 
 from .errors import DeliveryError, require
@@ -8,6 +9,7 @@ from .github_flow import GITHUB_RECONCILIATIONS, LOCAL_COMMIT_COMMANDS, PR_RECON
 from .observability import correlation, identifier, public_error
 from .planned_handoff import assert_authority
 from .release_flow import LOCAL_RELEASE_COMMIT_COMMANDS, release_operation_receipt
+from .resource_probes import AUTO_PROBE, PROBE_COMMANDS, ProbeSample, adopt_probe, register_schedule
 from .stages import CREATE as CREATE_STAGE, INITIAL_RUN_ID, RECEIPT as STAGE_RECEIPT, require_caller_run, require_current_run, run_id, worker_credential
 from .storage import canonical, digest
 from .workspaces import registered_checkout_digest, workspace_intent, workspace_receipt
@@ -29,7 +31,7 @@ _LEGACY_PREDISPATCH = {_WORKSPACE_PREPARE, "pr.open", "review.request"}
 _GIT_PUSH_DIAGNOSTIC_ERRORS = {"branch.push", "branch.push.reconcile", _VERIFICATION_RECONCILE}
 _LOCAL_COMMIT_COMMANDS = LOCAL_COMMIT_COMMANDS | LOCAL_RELEASE_COMMIT_COMMANDS
 _OBSERVATION_COMMANDS = {"doctor", "release.smoke.observe", "specs.validate", "specs.snapshot",
-                         "verification.observe", _VERIFICATION_RECONCILE, _QUEUE_RECONCILE} | _RECONCILIATIONS.keys()
+                         "verification.observe", _VERIFICATION_RECONCILE, _QUEUE_RECONCILE} | _RECONCILIATIONS.keys() | PROBE_COMMANDS
 
 
 def _record_git_push_diagnostic(job, evidence):
@@ -155,6 +157,11 @@ class Jobs:
                 record["task_id"] = operation.get("task_id")
             fields = correlation(scope, payload, record=record, store=store)
             job = {"job_id": job_id, "command": command, "status": "RUNNING", **fields}
+            if command in PROBE_COMMANDS:
+                job["configuration_revision"] = payload["configuration_revision"]
+                job["origin"] = "automatic" if command == AUTO_PROBE else "operator"
+            if command == AUTO_PROBE:
+                register_schedule(store, payload, job_id)
             if selected_run is not None:
                 job["run_id"] = selected_run
             if spec_workspace_binding is not None:
@@ -416,6 +423,7 @@ class Jobs:
 
     async def perform(self, scope, job_id, work):
         error = None
+        publish_observations = []
         try:
             result = await asyncio.to_thread(work)
             status, value = "SUCCEEDED", {"result": result}
@@ -425,6 +433,8 @@ class Jobs:
             error = getattr(exc, "details", {})
             status, value = "UNKNOWN", {"error": public_error(exc, {}, default_code="JOB_OUTCOME_UNKNOWN")}
         store = self.core.store
+        if status == "SUCCEEDED" and isinstance(result, ProbeSample):
+            self.core.refresh_resources()
         store.db.execute("BEGIN IMMEDIATE")
         try:
             job = store.get(scope, "job", job_id)
@@ -437,6 +447,15 @@ class Jobs:
                     or (job["command"] in _REMOTE_WRITE_IDENTITIES.keys() - {"pr.open"} | {_WORKSPACE_PREPARE})
                     and error.get("operation_status") == "REJECTED"):
                 status = "FAILED"
+            if job["command"] in PROBE_COMMANDS and status == "SUCCEEDED":
+                try:
+                    result, publish_observations = adopt_probe(store, self.core.resources, job_id, value["result"])
+                except DeliveryError as exc:
+                    if exc.code != "EVIDENCE_STALE":
+                        raise
+                    status, value = "FAILED", {"error": public_error(exc, {})}
+                else:
+                    value = {"result": result}
             if job["command"] in _RECONCILIATIONS:
                 original = store.get(scope, "job", job["original_job_id"])
                 evidence = value["result"]["result"] if status == "SUCCEEDED" else error
@@ -491,6 +510,8 @@ class Jobs:
         except BaseException:
             store.db.execute("ROLLBACK")
             raise
+        for observation in publish_observations:
+            self.core.resources.observe(**observation)
 
     def finish(self, scope, job, status, value):
         store = self.core.store
@@ -504,6 +525,8 @@ class Jobs:
                 value["error"]["verification_id"] = job["verification_id"]
         job.pop("error", None)
         job.pop("result", None)
+        if job["command"] in PROBE_COMMANDS:
+            job["finished_at"] = time()
         store.put(scope, "job", job_id, {**job, "status": status, **value}, job["revision"])
         outbox_status = {"SUCCEEDED": "CONFIRMED", "FAILED": "REJECTED", "UNKNOWN": "UNKNOWN"}[status]
         store.db.execute("UPDATE outbox SET status=? WHERE id=?", (outbox_status, job_id))
