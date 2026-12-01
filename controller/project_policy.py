@@ -2,7 +2,7 @@
 
 import json
 
-from adapters.codex_review import valid_review_trust
+from adapters.codex_review import REPORT_PROMPT_SHA256, valid_review_trust
 
 from .changes import dependent_tasks
 from .context import (
@@ -24,7 +24,8 @@ _STALE_CANDIDATE = "candidate_policy_stale"
 _FIELDS = {"resources", "allow_cross_group", "context_budget_bytes", "log_limit_bytes", "permissions",
            "permission_mode", "github", "release"}
 _GITHUB_FIELDS = {
-    "pre_review_checks", "pre_review_checkout", "pre_review_context", "review_actor", "review_evidence", "review_policy_revision",
+    "pre_review_checks", "pre_review_checkout", "pre_review_context", "review_actor", "review_evidence",
+    "review_policy_revision", "review_prompt_sha256",
     "read_role", "contract_ref", "integration_checks", "integration_checkout", "promotion_checks",
     "merge_queue", "combined_verification_required", "verification_checks", "verification_checkout", "pr_pairs",
     "required_platforms", "release_workflow_id", "installation_checks", "release_smoke_workflow",
@@ -68,6 +69,14 @@ def release_approval_mode(policy, *, error_code="GITHUB_POLICY_MISSING"):
     return mode
 
 
+def validate_review_prompt_policy(github):
+    if isinstance(github, dict) and "review_prompt_sha256" in github:
+        revision = github.get("review_policy_revision")
+        require(github["review_prompt_sha256"] == REPORT_PROMPT_SHA256
+                and isinstance(revision, str) and bool(revision.strip()),
+                "INPUT_INVALID", "Pin the bundled Review prompt digest and local policy revision")
+
+
 def _configuration(store, project, changes):
     require(isinstance(changes, dict) and changes and changes.keys() <= {"policy", "spec_profile"},
             "INPUT_INVALID", "Provide the complete replacement policy, Profile, or both")
@@ -88,6 +97,7 @@ def _configuration(store, project, changes):
     github_changes = _changed_fields(old_github, github)
     require(github_changes <= _GITHUB_FIELDS, "INPUT_INVALID", "Use supported GitHub policy fields")
     review_revision = github.get("review_policy_revision")
+    validate_review_prompt_policy(github)
     if "review_evidence" in github:
         actor = github.get("review_actor")
         require(valid_review_trust(github["review_evidence"])
@@ -96,6 +106,10 @@ def _configuration(store, project, changes):
     if github_changes & {"review_actor", "review_evidence"}:
         require(review_revision != old_github.get("review_policy_revision"),
                 "INPUT_INVALID", "A changed Review trust policy requires a distinct Review policy revision")
+    if "review_prompt_sha256" in github_changes:
+        require(isinstance(review_revision, str) and bool(review_revision.strip())
+                and review_revision != old_github.get("review_policy_revision"),
+                "INPUT_INVALID", "A changed Review prompt requires a distinct Review policy revision")
     if "review_policy_revision" in github_changes and "review_policy_revision" in github:
         require(isinstance(review_revision, str) and bool(review_revision.strip()),
                 "INPUT_INVALID", "Provide a nonempty Review policy revision")

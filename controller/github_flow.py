@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 import json
 import re
 
+from adapters.github import _structured_review_comment
+
 from . import delivery
 from .ci_checkout import checkout_binding, checkout_selection, evaluate_checkout
 from .errors import DeliveryError, require
@@ -125,6 +127,12 @@ def _review_fact_key(provider):
     return digest({key: provider[key] for key in (
         "format", "repository_id", "pr_number", "comment_id", "user_id", "app_id", "state",
     )})
+
+
+def _structured_review_trigger(trigger, number, prompt_sha256):
+    require(trigger is not None, "GITHUB_REVIEW_TRIGGER_UNAVAILABLE",
+            "The fixed Review prompt requires the approved repository-scoped trigger user")
+    return {**trigger, "pr_number": number, "comment": _structured_review_comment(trigger["marker"], prompt_sha256)}
 
 
 def _requires_pr(task):
@@ -473,6 +481,8 @@ class GitHubFlow:
                 "tested_sha": ci["tested_sha"], "review_policy_revision": policy_revision,
                 "checks": checks, "attempt": review_attempt, "checkout_proof": checkout,
             }
+            if "review_prompt_sha256" in policy:
+                intent["review_prompt_sha256"] = policy["review_prompt_sha256"]
             key = {"number": pr["number"], "head_sha": pr["head_sha"], "policy": policy_revision, "attempt": review_attempt}
         operation_id = delivery.operation_marker(command.replace(".", "-"), scope=scope, **key)
         operation = self._load_operation(operation_id)
@@ -489,8 +499,10 @@ class GitHubFlow:
             pending = self.store.db.execute(
                 "SELECT id,status,data FROM outbox WHERE kind='review' AND id<>?"
                 " AND json_extract(data,'$.repository_id')=? AND json_extract(data,'$.intent.number')=?"
-                " AND json_extract(data,'$.intent.head_sha')=? AND json_extract(data,'$.intent.review_policy_revision')=?",
-                (operation_id, project["repository_id"], intent["number"], intent["head_sha"], intent["review_policy_revision"]),
+                " AND json_extract(data,'$.intent.head_sha')=?"
+                " AND (json_extract(data,'$.intent.review_policy_revision')=? OR (? AND status IN ('PREPARED','DISPATCHED','UNKNOWN')))",
+                (operation_id, project["repository_id"], intent["number"], intent["head_sha"], intent["review_policy_revision"],
+                 "review_prompt_sha256" in intent),
             )
             for row in pending:
                 others = json.loads(row["data"])
@@ -509,6 +521,8 @@ class GitHubFlow:
                         "head_ref": pr["head_ref"], "base_ref": pr["base_ref"]}
             else:
                 trigger = None
+            if "review_prompt_sha256" in intent and operation is None:
+                trigger = _structured_review_trigger(trigger, intent["number"], intent["review_prompt_sha256"])
             require(review_attempt == 1 or trigger is not None, "GITHUB_REVIEW_TRIGGER_UNAVAILABLE",
                     "Configure the approved user trigger for additional Review attempts")
             if trigger is not None:
@@ -536,7 +550,8 @@ class GitHubFlow:
                 "run_id": run_id(project), "authority_epoch": project["epoch"],
                 "base_ref": main, "head_ref": phase, "base_sha": base, "head_sha": head,
                 "review_policy_revision": _required_text(policy, "review_policy_revision"),
-                "review_policy_digest": digest([policy["review_actor"], policy["review_evidence"]])}
+                "review_policy_digest": digest([policy["review_actor"], policy["review_evidence"]]),
+                **({"review_prompt_sha256": policy["review_prompt_sha256"]} if "review_prompt_sha256" in policy else {})}
 
     def _candidate_review_record(self, scope, project, candidate_id):
         record = self._find_record(scope, "candidate_review", candidate_id)
@@ -575,8 +590,10 @@ class GitHubFlow:
             marker = delivery.operation_marker("review", repository_id=record["repository_id"], pr_number=record["number"],
                                                head_sha=record["head_sha"], policy_revision=record["review_policy_revision"],
                                                attempt=attempt)
-            intent = {**record, "attempt": attempt, "checkout_selection": payload["checkout_evidence"],
-                      "review_trigger": {**trigger, "marker": marker, "head_ref": record["head_ref"], "base_ref": record["base_ref"]}}
+            trigger = {**trigger, "marker": marker, "head_ref": record["head_ref"], "base_ref": record["base_ref"]}
+            if "review_prompt_sha256" in record:
+                trigger = _structured_review_trigger(trigger, record["number"], record["review_prompt_sha256"])
+            intent = {**record, "attempt": attempt, "checkout_selection": payload["checkout_evidence"], "review_trigger": trigger}
             kind = "review.candidate"
             collision = self.store.db.execute(
                 "SELECT 1 FROM outbox WHERE kind=? AND status IN ('PREPARED','DISPATCHED','UNKNOWN')"
@@ -719,7 +736,9 @@ class GitHubFlow:
                     "GITHUB_OPERATION_CONFLICT",
                 } or error.code == "GITHUB_HTTP_ERROR" and error.details.get("status") in {401, 403, 404, 410, 422})
             else:
-                known = not reconcile_only and error.code in _DEFINITE_NO_WRITE
+                known = not reconcile_only and (error.code in _DEFINITE_NO_WRITE
+                                                or command == "review.request" and "review_prompt_sha256" in intent
+                                                and error.code == "GITHUB_OPERATION_CONFLICT")
             if not reconcile_only:
                 self._write_outcome(scope, operation_id, caller, request_id, fingerprint, error, rejected=known)
             if known:
@@ -938,6 +957,11 @@ class GitHubFlow:
             require(remote.get("trigger_actor") == trigger["actor"] and remote["operation_marker"] == trigger["marker"],
                     "OPERATION_UNKNOWN", "Review trigger actor and marker are unconfirmed")
             request.update(trigger_actor=remote["trigger_actor"], review_attempt=intent["attempt"])
+            if snapshot := trigger.get("comment"):
+                hashes = {key: snapshot[key] for key in ("body_sha256", "prompt_sha256", "schema_sha256")}
+                require(all(remote.get(key) == value for key, value in hashes.items()),
+                        "OPERATION_UNKNOWN", "The original fixed Review comment is unconfirmed")
+                request.update(hashes)
         return request
 
     def _reconcile_write(self, scope, command, payload, caller):
@@ -1198,6 +1222,9 @@ class GitHubFlow:
                                       or raw.get("pr_number") != remote["number"]):
                 raise delivery.DeliveryError("REVIEW_UNCONFIRMED", "Review evidence scope differs from the PR",
                                              reason="review_scope_mismatch")
+            if "review_prompt_sha256" in policy:
+                raise delivery.DeliveryError("REVIEW_UNCONFIRMED", "Structured Review provenance is still unconfirmed",
+                                             reason="structured_review_provenance_unconfirmed")
             evidence = (verifier(task["role"], pr["number"], request=request, raw_facts=raw, actor=actor, trust=trust)
                         if verifier and (trust is not None or request and current_ci) else None)
             provider = evidence.get("provider_evidence") if evidence else None
@@ -1493,6 +1520,8 @@ class GitHubFlow:
         integration, runs = self._candidate_integration_ci(
             project, base=base, source=source, branch=phase_branch, selection=lookup["checkout_selection"], role=role,
         )
+        require(base_tree == source_tree or "review_prompt_sha256" not in policy, "REVIEW_UNCONFIRMED",
+                "Structured Review provenance is still unconfirmed")
         integration_ref = digest(integration)
         revision = _required_text(policy, "review_policy_revision")
         pairs = self._phase_pairs(scope, project, tasks, prs, policy, source, role, revision)
