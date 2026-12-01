@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import unittest
 
 from controller import delivery
+from controller.ci_checkout import checkout_binding
 from controller.errors import DeliveryError
 from controller.jobs import Jobs
 from controller.release_flow import ReleaseFlow
@@ -154,14 +155,29 @@ def with_frozen_candidate_review(store, manifest, *, base_tree, pr_number=3):
     github.setdefault("review_actor", "fixture-codex[bot]")
     github.setdefault("review_policy_revision", "fixture-review-v1")
     github.setdefault("review_evidence", {"format": "codex-review-state:v1", "user_id": 701, "app_id": 97})
+    github.setdefault("integration_checks", ["fixture-phase-ci"])
+    github.setdefault("integration_checkout", {
+        "workflow_id": 87, "workflow_path": ".github/workflows/phase.yml", "workflow_blob": "b" * 40,
+        "producer_job": "checkout-evidence", "untrusted_step": "Install dependencies",
+    })
     store.put(scope, "project", scope, project, project["revision"])
     base, source, tree = manifest["main_base_sha"], manifest["source_commit"], manifest["source_tree"]
     assert base_tree != tree
+    repository = int(project["repository_id"])
+    checks = [{"id": index, "name": required["name"], "app_id": required["app_id"]}
+              if isinstance(required, dict) else {"id": index, "name": required, "app_id": 92}
+              for index, required in enumerate(github["integration_checks"], start=101)]
+    checkout = checkout_binding(github["integration_checkout"], repository_id=repository, head_sha=source,
+                                base_sha=base, tested_sha=source, workflow_commits=[base, source],
+                                phase_ref=manifest["phase_id"])
     integration = store.object_put(scope, canonical({
-        "status": "PASS", "target_sha": source, "reported_sha": source, "tested_sha": source,
+        "status": "PASS", "target_sha": source, "reported_sha": source, "tested_sha": source, "checks": checks,
+        "checkout_evidence": {"binding": checkout, "reported_sha": source,
+                              "workflow_run_id": 50, "run_attempt": 1, "artifact_id": 66,
+                              "checks": {str(check["id"]): {"name": check["name"], "checked_out_sha": source}
+                                         for check in checks}},
     }))
     comment_id = 802
-    repository = int(project["repository_id"])
     binding = {"candidate_id": manifest["candidate_id"], "role": "integrate", "repository_id": repository,
                "run_id": project.get("run_id", "initial"), "authority_epoch": project["epoch"],
                "base_ref": "main", "head_ref": manifest["phase_id"], "base_sha": base, "head_sha": source,
@@ -192,6 +208,7 @@ def bind_open_promotion_fixture(store, candidate, *, pr_number):
 class ReleaseFlowTests(unittest.TestCase):
     legacy_candidate = False
     phase = "phase/current"
+    integration_checks = ["fixture-phase-ci"]
 
     def setUp(self):
         temp = TemporaryDirectory()
@@ -207,7 +224,7 @@ class ReleaseFlowTests(unittest.TestCase):
             "target_branch": self.phase,
             "control_status": "RUNNING", "state": "AWAITING_ACCEPTANCE",
             "policy": {"github": {"promotion_checks": [{"name": "promote", "app_id": 92}],
-                                  "release_smoke_checks": ["smoke"]}},
+                                  "integration_checks": self.integration_checks, "release_smoke_checks": ["smoke"]}},
         }, None)
         files = []
         for name, source in INSTALLERS.items():

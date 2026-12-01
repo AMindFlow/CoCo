@@ -352,6 +352,7 @@ def test_released_assets_and_prior_approval_remain_readable_only_as_old_stage_hi
 
     released = release_fixtures.ReleaseFlowTests()
     released.phase = "phase/first"
+    released.integration_checks = STAGE_POLICY["github"]["integration_checks"]
     released.setUp()
     try:
         policy = {"github": {**released.project["policy"]["github"], **STAGE_POLICY["github"]}}
