@@ -21,8 +21,8 @@ DSH Develop PR #1 已按用户的精确批准通过原生 Merge Queue 合入 `ph
 
 三仓单仓用户凭据已补齐；受限用户触发沿用已批准的兼容方案。独立保护读取 App 已核验，Integrate 的 Checks 与 Merge queues 写权限及逐仓缩小的令牌已核验。Codex Develop PR #1 已按批准通过原生队列合入 `phase/delivery`，实际提交为 `005e6fface542463dc669beaa0db3eb044d56337`。该提交的[合并组 CI](https://github.com/AMindFlow/CoCo-demo-codex/actions/runs/46582540894)和 Integrate App 门禁通过，Controller 已对账为 `MERGED`；独立只读核验确认 PR、父提交、tree、检查来源和 phase 指向一致，main 仍为原基线。稳定 Bot 身份映射及队列合同集成验证 19 项通过。Test PR、main 晋升和发布不在该批准范围。
 
-CoCo 当前本地集成 `679be6f` 的 Candidate 完整比较门禁相关回归通过 65 项测试及 2 个子用例；覆盖专用 PR、只读恢复、完整 B→C 比较和旧 Candidate 缺证明时阻止新增晋升/发布。独立验证来自 `/root/promotion_oracle` 的隔离会话与旧版失败对照。真实 Candidate Review 尚待验收。
+CoCo 的集成提交 `679be6f` 的 Candidate 完整比较门禁相关回归通过 65 项测试及 2 个子用例；覆盖专用 PR、只读恢复、完整 B→C 比较和旧 Candidate 缺证明时阻止新增晋升/发布。独立验证来自 `/root/promotion_oracle` 的隔离会话与旧版失败对照。真实 Candidate Review 尚待验收。
 
-远端 `585291c` 的[CI](https://github.com/AMindFlow/CoCo/actions/runs/46595736835)在 macOS 和证据汇总通过，Linux 的两项 DSH 回退测试失败：bubblewrap 私有 `/tmp` 隐藏了原上下文路径。专用交换目录修复与真实 bubblewrap 验证正在进行；修复后的完整 CI 和当前提交 Review 尚未完成。AC-010 的结构化 findings 和单轮裁定已获批准，独立验证合同已制定，实现与真实格式探针待完成。整体不得以无发现 Review、受控 Provider 或本地测试代替真实端到端验收。
+旧版 `585291c` 的[CI](https://github.com/AMindFlow/CoCo/actions/runs/46595736835)在 macOS 和证据汇总通过，Linux 的两项 DSH 回退测试失败：bubblewrap 私有 `/tmp` 隐藏了原上下文路径。专用交换目录修复与真实 bubblewrap 验证正在进行；修复后的完整 CI 和当前提交 Review 尚未完成。AC-010 的结构化 findings 和单轮裁定已获批准。固定格式解析、权威 Schema 与随包提示词已实现；独立会话从固定 `ce2c56b` 构建并安装 wheel 后 33 项合同通过，根集成相关回归 48 项通过。真实来源关联、单轮裁定和格式探针仍待完成。整体不得以无发现 Review、受控 Provider 或本地测试代替真实端到端验收。
 
 [策略修订与阶段切换](design.md#策略修订与阶段切换)已获用户批准并实现，独立 Test 的本地合同通过。验证使用实际 CLI、daemon、Git 和加密交接；GitHub 保护、发布及 Native Worker 事实使用受控替身，真实远端阶段切换待验收。固定版本的完整 CI 见 [CoCo PR #1](https://github.com/AMindFlow/CoCo/pull/1)。整体仍为 `approved / in_progress`。
