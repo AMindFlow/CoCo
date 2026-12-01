@@ -17,6 +17,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .context import RULES_SNAPSHOT_KIND, rules_snapshot_binding, rules_snapshot_metadata
 from .errors import DeliveryError
+from .permissions import permission_view
 from . import stages
 from .storage import canonical, digest
 
@@ -965,5 +966,5 @@ def plan_recovery(store, project_id, *, remote_facts=(), remote_checkpoints=()):
             "remote_operations": list(operations.values()), "remote_operations_to_reconcile": blockers,
             "required_reauth": ["RECONCILE_REMOTE_AUTHORITY", "BIND_LOCAL_WORKSPACE", "REBUILD_RESOURCE_OBSERVATIONS"],
             "authority_status": "RECOVERY_READ_ONLY", "estimated_rework": None if github_only and not selected else len(rebuild),
-            "next_actions": actions,
+            "next_actions": actions, "permission_boundary": permission_view(project)["permission_boundary"],
         }

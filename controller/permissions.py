@@ -31,7 +31,11 @@ def permission_view(project):
     if any(mode != "identity" for mode in modes):
         return {"permission_mode": None, "permission_status": "CAPABILITY_UNSUPPORTED",
                 "permission_boundary": _BLOCKED_BOUNDARY}
-    return {"permission_mode": "identity", "permission_status": "SUPPORTED", "permission_boundary": _IDENTITY_BOUNDARY}
+    boundary = _IDENTITY_BOUNDARY
+    if (project.get("authority_status") in {"RECOVERY_READ_ONLY", "RELINQUISHED"}
+            or project.get("control_status") == "RECOVERY_READ_ONLY"):
+        boundary += " " + _BLOCKED_BOUNDARY
+    return {"permission_mode": "identity", "permission_status": "SUPPORTED", "permission_boundary": boundary}
 
 
 def require_supported_permission(project):
