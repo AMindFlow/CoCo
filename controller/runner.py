@@ -8,8 +8,11 @@ import os
 from pathlib import Path
 import re
 import select
+import shutil
 import signal
+import stat
 import sys
+from tempfile import mkdtemp
 import time
 
 
@@ -120,6 +123,43 @@ def request_cancel(folder, *, confirm_not_started=False):
 def observes_dsh_headless(harness, argv):
     return (harness is not None and harness["family"] == "dsh" and harness["version"] == DSH_HEADLESS_VERSION
             and Path(argv[0]).name == "dsh" and argv[1:4] == ["--profile", "headless", "--json"])
+
+
+def _prepare_dsh_exchange(folder, context):
+    # Only the exchange leaf is passed to DSH, never its Controller-owned parent.
+    path = Path(mkdtemp(prefix="dsh-exchange-", dir=folder)).resolve()
+    try:
+        with (path / "context.json").open("xb") as file:
+            file.write(context)
+        return path, os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        shutil.rmtree(path)
+        raise
+
+
+def _harvest_dsh_result(folder, descriptor):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open("result.json", flags, dir_fd=descriptor), "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError("Expected an ordinary result file owned by this exchange")
+        with (folder / "result.json").open("xb") as target:
+            shutil.copyfileobj(source, target)
+            target.flush()
+            os.fsync(target.fileno())
+
+
+def _cleanup_dsh_exchange(exchange, outcome, sensitive):
+    path, descriptor = exchange
+    try:
+        if os.path.samestat(path.lstat(), os.fstat(descriptor)):
+            shutil.rmtree(path)
+        else:
+            outcome["exchange_cleanup_error"] = "Exchange directory identity changed"
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        outcome["exchange_cleanup_error"] = redact_text(error, sensitive)
 
 
 class DshTerminal:
@@ -292,7 +332,7 @@ async def _supervise_linux(process, folder, wall_seconds):
     return None, 0
 
 
-async def _run_linux_process(process, folder, plan, sensitive):
+async def _run_linux_process(process, folder, plan, sensitive, exchange):
     terminal = DshTerminal() if plan.get("terminal_protocol") == DSH_HEADLESS_PROTOCOL else None
     stdout = asyncio.create_task(drain(process.stdout, folder / "stdout.log", plan["log_limit"], sensitive,
                                        terminal=terminal))
@@ -319,6 +359,14 @@ async def _run_linux_process(process, folder, plan, sensitive):
     if (ended and not failure and process.returncode > 0 and stdout in done and terminal is not None
             and terminal.valid and terminal.failure and not (folder / "cancel").exists()):
         outcome["failure_class"] = terminal.failure
+    if exchange and ended:
+        if not failure and process.returncode == 0 and not (folder / "cancel").exists():
+            try:
+                _harvest_dsh_result(folder, exchange[1])
+            except OSError as error:
+                outcome["result_harvest_failed"] = True
+                outcome["result_harvest_error"] = redact_text(error, sensitive)
+        _cleanup_dsh_exchange(exchange, outcome, sensitive)
     write_json(folder / "exit.json", {"exit_code": process.returncode, "terminal_confirmed": ended,
                                      "finished_at": time.time(), **outcome}, sync_directory=True)
 
@@ -337,6 +385,7 @@ async def _run_locked(folder):
     plan = json.loads((folder / "plan.json").read_text())
     argv = plan["argv"]
     sensitive = (os.environ.get("COCO_TOKEN", "").encode(),)
+    raw_context = None
     if plan.get("context_ref"):
         try:
             raw_context = (folder / "context.json").read_bytes()
@@ -360,7 +409,23 @@ async def _run_locked(folder):
                 "exit_code": 1, "failure_class": "CAPABILITY_UNSUPPORTED",
                 "error": redact_text(exc, sensitive), "terminal_confirmed": True}, sync_directory=True)
             return
-    env = {**os.environ, "COCO_RESULT_PATH": str(folder / "result.json"), "COCO_CONTEXT_PATH": str(folder / "context.json")}
+    exchange = None
+    io_folder = folder
+    if linux and plan.get("terminal_protocol") == DSH_HEADLESS_PROTOCOL:
+        try:
+            if raw_context is None:
+                raise OSError("The DSH exchange requires a frozen context")
+            exchange = _prepare_dsh_exchange(folder, raw_context)
+        except OSError as error:
+            write_json(folder / "exit.json", {"attempt_id": plan["attempt_id"], "terminal_proof": PROOF_NOT_STARTED,
+                "exit_code": 1, "failure_class": "CONTEXT_INPUT_INVALID",
+                "error": redact_text(error, sensitive), "terminal_confirmed": True}, sync_directory=True)
+            return
+        io_folder = exchange[0]
+        # The pinned headless parser takes directory grants before the task text.
+        argv = [*argv[:4], "--add-dir", str(io_folder), *argv[4:]]
+    env = {**os.environ, "COCO_RESULT_PATH": str(io_folder / "result.json"),
+           "COCO_CONTEXT_PATH": str(io_folder / "context.json")}
     try:
         process = await asyncio.create_subprocess_exec(*argv, cwd=plan["cwd"], env=env,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True)
@@ -368,13 +433,21 @@ async def _run_locked(folder):
         ended = not linux or await _end_linux_tree()
         outcome = {"attempt_id": plan["attempt_id"], "exit_code": 127, "failure_class": "START_NOT_CREATED",
                    "error": redact_text(exc, sensitive), "terminal_confirmed": ended}
+        if exchange:
+            if ended:
+                _cleanup_dsh_exchange(exchange, outcome, sensitive)
+            os.close(exchange[1])
         if ended:
             outcome["terminal_proof"] = PROOF_LINUX_TREE_ENDED if linux else PROOF_NOT_STARTED
         write_json(folder / "exit.json", outcome, sync_directory=True)
         return
     write_json(folder / "child.json", {"attempt_id": plan["attempt_id"], "child_pid": process.pid, "started_at": time.time()})
     if linux:
-        return await _run_linux_process(process, folder, plan, sensitive)
+        try:
+            return await _run_linux_process(process, folder, plan, sensitive, exchange)
+        finally:
+            if exchange:
+                os.close(exchange[1])
     outcome = {}
     async def supervise():
         deadline = time.monotonic() + plan["wall_seconds"]
