@@ -2,6 +2,8 @@
 
 import json
 
+from adapters.codex_review import valid_review_trust
+
 from .changes import dependent_tasks
 from .context import (
     _task_instruction_tree, context_budget, legacy_adopted_rules_ref, rules_snapshot_binding,
@@ -22,7 +24,7 @@ _STALE_CANDIDATE = "candidate_policy_stale"
 _FIELDS = {"resources", "allow_cross_group", "context_budget_bytes", "log_limit_bytes", "permissions",
            "permission_mode", "github", "release"}
 _GITHUB_FIELDS = {
-    "pre_review_checks", "pre_review_checkout", "pre_review_context", "review_actor", "review_policy_revision",
+    "pre_review_checks", "pre_review_checkout", "pre_review_context", "review_actor", "review_evidence", "review_policy_revision",
     "read_role", "contract_ref", "integration_checks", "integration_checkout", "promotion_checks",
     "merge_queue", "combined_verification_required", "verification_checks", "verification_checkout", "pr_pairs",
     "required_platforms", "release_workflow_id", "installation_checks", "release_smoke_workflow",
@@ -85,9 +87,15 @@ def _configuration(project, changes):
     require(isinstance(old_github, dict), "INPUT_INVALID", "Current GitHub policy is not an object")
     github_changes = _changed_fields(old_github, github)
     require(github_changes <= _GITHUB_FIELDS, "INPUT_INVALID", "Use supported GitHub policy fields")
-    if "review_actor" in github_changes:
+    if "review_evidence" in github:
+        actor = github.get("review_actor")
+        revision = github.get("review_policy_revision")
+        require(valid_review_trust(github["review_evidence"])
+                and all(isinstance(value, str) and bool(value.strip()) for value in (actor, revision)),
+                "INPUT_INVALID", "Pin the Codex Review format, actor, user ID, App ID, and local policy revision")
+    if github_changes & {"review_actor", "review_evidence"}:
         require(github.get("review_policy_revision") != old_github.get("review_policy_revision"),
-                "INPUT_INVALID", "A changed Review actor requires a distinct Review policy revision")
+                "INPUT_INVALID", "A changed Review trust policy requires a distinct Review policy revision")
     resources = policy.get("resources", {})
     require(isinstance(resources, dict) and resources.keys() <= {"config_groups", "constraints"},
             "INPUT_INVALID", "Use the supported project resource policy fields")
