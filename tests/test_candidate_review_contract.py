@@ -2,9 +2,9 @@
 
 import asyncio
 from contextlib import contextmanager
-from copy import deepcopy
 import json
 from pathlib import Path
+from time import monotonic, sleep
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
@@ -18,7 +18,7 @@ from test_execution_contract import git
 import test_github_flow_dev as fixtures
 from test_handoff_contract import handoff_job
 from test_review_trigger_contract import PAT, REPOSITORY, USER, user_config
-from test_transport_contract import LocalDelivery, issue_leader_credential
+from test_transport_contract import LocalDelivery
 from test_verification_contract import listen
 
 
@@ -40,7 +40,7 @@ def reviewed_sources(tmp_path, monkeypatch):
     develop = git(tmp_path, "rev-parse", "HEAD")
     integrated = git(tmp_path, "commit-tree", git(tmp_path, "rev-parse", "HEAD^{tree}"),
                      "-p", base, "-p", develop, "-m", "Integrated develop task")
-    git(tmp_path, "reset", "--keep", integrated)
+    git(tmp_path, "switch", "--detach", integrated)
     (tmp_path / "src/extra.py").write_text("UNREVIEWED = True\n")
     git(tmp_path, "add", "src/extra.py")
     git(tmp_path, "commit", "-m", "A change outside both task reviews")
@@ -146,7 +146,7 @@ def test_a_task_review_at_c_does_not_cover_new_changes_outside_its_comparison(mo
                 rejected = await job(client, "candidate.freeze", request_id="without-complete-review",
                                      report_id="report", expected_revision=project["revision"], checkout_evidence=SELECTION)
                 assert rejected["status"] == "FAILED", rejected
-                assert rejected["error"]["code"] == "CANDIDATE_REVIEW_UNCONFIRMED"
+                assert rejected["error"]["code"] == "REVIEW_UNCONFIRMED"
                 assert case.store.find(SCOPE, "candidate") == []
 
         asyncio.run(exercise())
@@ -302,7 +302,7 @@ class CandidateHTTP:
         return respond(self.pull, 201)
 
 
-def configure_review_client(monkeypatch, case, client, *, exact_checkout=False):
+def configure_review_client(monkeypatch, case, client, *, exact_checkout=False, actions=None):
     wire = CandidateHTTP(case)
     install_policy(case, wire.summary)
     user_config(client)
@@ -310,7 +310,7 @@ def configure_review_client(monkeypatch, case, client, *, exact_checkout=False):
     token.parent.mkdir(mode=0o700, exist_ok=True)
     token.write_text(PAT + "\n", encoding="utf-8")
     token.chmod(0o600)
-    action = None
+    action = actions
     if exact_checkout:
         from test_candidate_checkout_contract import PhaseActions
         integration = next(check for check in case.github.by_commit[fixtures.T] if check["name"] == "integration")
@@ -387,7 +387,6 @@ async def denied(client, command, **payload):
 
 
 def await_job(client, job_id):
-    from time import monotonic, sleep
     end = monotonic() + 10
     while True:
         record = client.cli("job.status", scope_id=SCOPE, job_id=job_id)
@@ -429,6 +428,15 @@ def test_complete_review_binds_real_final_checkout_and_preserves_promotion_autho
                 await denied(client, "candidate.review.request", **(args | {"request_id": "test-merge-is-not-candidate-ci"}))
                 assert wire.comment_posts == []
                 actions.event = "push"
+                binding_job, = actions.report["jobs"].values()
+                binding_job["checked_out_sha"] = wire.test_merge
+                await denied(client, "candidate.review.request", **(args | {"request_id": "actual-checkout-is-not-c"}))
+                binding_job["checked_out_sha"] = fixtures.T
+                workflow_attempt = actions.workflow_attempt
+                actions.workflow_attempt = lambda *args: {**workflow_attempt(*args), "repository": {"id": 91}}
+                await denied(client, "candidate.review.request", **(args | {"request_id": "other-repository-ci"}))
+                actions.workflow_attempt = workflow_attempt
+                assert wire.comment_posts == []
                 wire.pages = {1: [timeline_event("labeled", id) for id in range(100)],
                               2: [timeline_event("commented", 100)]}
                 await succeeded(client, "candidate.review.request", **args)
@@ -473,18 +481,25 @@ def test_current_candidate_scope_rejects_drift_and_untrusted_review(monkeypatch,
                 await submit_report(client, report, current)
                 await denied(client, "candidate.review.open", **open_args(current - 1, request_id="stale-project"))
                 await denied(client, "candidate.review.open", **open_args(current, request_id="old-run", run_id="obsolete"))
+                wire.allow_force = True
+                await denied(client, "candidate.review.open", **open_args(current, request_id="unprotected-comparison"))
                 assert wire.pull_posts == []
+                wire.allow_force = False
                 opened = await succeeded(client, "candidate.review.open", **open_args(current))
                 args = request_args(opened["revision"])
                 await denied(client, "candidate.review.request", **(args | {
                     "request_id": "stale-review", "expected_revision": opened["revision"] + 1,
                 }))
-                original = await cli(client, "credential.issue", request_id="candidate-worker-role",
-                                     role="test", task_id="test", identity="candidate-test-worker")
+                attempt = case.store.get(SCOPE, "attempt", "attempt-test")
+                active = case.store.put(SCOPE, "attempt", "attempt-test",
+                                        {**attempt, "state": "RUNNING", "invocation": {"mode": "native"}}, attempt["revision"])
+                worker = await cli(client, "credential.issue", request_id="candidate-worker-role",
+                                     role="test", task_id="test", attempt_id="attempt-test", identity="candidate-test-worker")
                 with pytest.raises(DeliveryError) as rejected:
                     await ipc_request("candidate.review.request", {"scope_id": SCOPE, **args}, home=client.home,
-                                      token=original["result"]["token"])
+                                      token=worker["result"]["token"])
                 assert rejected.value.code == "PERMISSION_REQUIRED"
+                case.store.put(SCOPE, "attempt", "attempt-test", attempt, active["revision"])
 
                 for ref, target in (("main", fixtures.D), (PHASE, fixtures.D)):
                     old = wire.fixture.branch_heads[ref]
@@ -500,16 +515,18 @@ def test_current_candidate_scope_rejects_drift_and_untrusted_review(monkeypatch,
 
                 timeline_first = [timeline_event("labeled", id) for id in range(100)]
                 for kind in ("base_ref_changed", "automatic_base_change_succeeded", "base_ref_force_pushed",
-                             "head_ref_force_pushed", "head_ref_deleted", "head_ref_restored"):
+                             "base_ref_deleted", "head_ref_force_pushed", "head_ref_deleted", "head_ref_restored"):
+                    first_call = len(wire.calls)
                     wire.pages = {1: timeline_first, 2: [timeline_event(kind, 100)]}
                     await denied(client, "candidate.freeze", **freeze_args(current, kind))
                     assert any(path.endswith("/timeline") and query.get("page") == ["2"]
-                               for _, path, query in wire.calls)
+                               for _, path, query in wire.calls[first_call:])
                 wire.pages = {}
                 summary = wire.summary
                 for label, change in (("other-repo", {"issue_url": ISSUE_URL.replace(REPOSITORY, "owner/elsewhere")}),
                                       ("other-pr", {"issue_url": ISSUE_URL.rsplit("/", 1)[0] + "/1"}),
-                                      ("wrong-author", {"user": {**summary["user"], "id": 999}})):
+                                      ("wrong-author", {"user": {**summary["user"], "id": 999}}),
+                                      ("wrong-app", {"performed_via_github_app": {"id": 999}})):
                     wire.summary = {**summary, **change}
                     await denied(client, "candidate.freeze", **freeze_args(current, label))
                 wire.summary = summary
@@ -538,9 +555,20 @@ def test_review_pull_and_comment_reconcile_after_lost_responses_without_repostin
                 async with listen(client.home):
                     replay = await cli(client, "candidate.review.open", **args)
                     assert replay["job_id"] == uncertain["job_id"]
-                    opened = await succeeded(client, "candidate.review.open.reconcile",
-                                             run_id="initial", candidate_id=CANDIDATE, request_id="reconcile-open",
-                                             original_request_id=args["request_id"])
+                    leader = await cli(client, "credential.issue", request_id="unrelated-leader",
+                                       role="leader", identity="another-leader")
+                    reconcile = {"run_id": "initial", "candidate_id": CANDIDATE, "request_id": "reconcile-open",
+                                 "original_request_id": args["request_id"]}
+                    try:
+                        other = await ipc_request("candidate.review.open.reconcile", {"scope_id": SCOPE, **reconcile},
+                                                  home=client.home, token=leader["result"]["token"])
+                    except DeliveryError as denied_caller:
+                        assert denied_caller.code in {"NOT_FOUND", "PERMISSION_REQUIRED"}
+                    else:
+                        other_job = await asyncio.to_thread(await_job, client, other["job_id"])
+                        assert other_job["status"] == "FAILED"
+                    assert case.store.find(SCOPE, "candidate_review") == []
+                    opened = await succeeded(client, "candidate.review.open.reconcile", **reconcile)
                     assert opened["number"] == REVIEW_PR and len(wire.pull_posts) == 1
                     old = await cli(client, "job.status", job_id=uncertain["job_id"])
                     assert old["status"] == "SUCCEEDED"
@@ -557,5 +585,58 @@ def test_review_pull_and_comment_reconcile_after_lost_responses_without_repostin
                     old = await cli(client, "job.status", job_id=pending["job_id"])
                     assert old["status"] == "SUCCEEDED"
                     assert len(wire.comment_posts) == len(wire.pull_posts) == 1
+
+        asyncio.run(exercise())
+
+
+async def prepare_complete_review(client, project_revision, candidate_id, checkout_evidence):
+    opened = await succeeded(client, "candidate.review.open", **open_args(project_revision, candidate_id))
+    await succeeded(client, "candidate.review.request",
+                    **request_args(opened["revision"], candidate_id, checkout_evidence=checkout_evidence))
+
+
+def prepare_review_fixture(case, candidate_id, checkout_evidence):
+    # Direct-domain tests still obtain their final-review record through the public commands.
+    client = LocalDelivery(case.store.root, case.store.root, None)
+    with pytest.MonkeyPatch.context() as patch:
+        _, adapter, _ = configure_review_client(patch, case, client)
+
+        async def exercise():
+            async with asyncio.timeout(10), listen(client.home):
+                await prepare_complete_review(client, await revision(client), candidate_id, checkout_evidence)
+
+        asyncio.run(exercise())
+        case.flow.adapter = adapter
+
+
+@pytest.mark.parametrize("same_commit", [True, False], ids=["same-commit", "same-tree"])
+def test_empty_candidate_difference_needs_no_review_but_still_needs_final_ci(monkeypatch, reviewed_sources, same_commit):
+    workspace, _ = reviewed_sources
+    tree = git(workspace, "rev-parse", f"{fixtures.T}^{{tree}}")
+    base = git(workspace, "commit-tree", tree, "-p", fixtures.B, "-m", "Main already has the final tree")
+    source = base if same_commit else git(workspace, "commit-tree", tree, "-p", base, "-m", "Unchanged phase tree")
+    monkeypatch.setattr(fixtures, "B", base)
+    monkeypatch.setattr(fixtures, "T", source)
+    with candidate_case(monkeypatch, (workspace, base)) as (case, report, client):
+        install_adapter(monkeypatch, case.github)
+
+        async def exercise():
+            async with asyncio.timeout(12), listen(client.home):
+                current = await revision(client)
+                await submit_report(client, report, current)
+                args = freeze_args(current)
+                without_checkout = {key: value for key, value in args.items() if key != "checkout_evidence"}
+                error = await denied(client, "candidate.freeze", **(without_checkout | {"request_id": "empty-still-needs-ci"}))
+                assert error["code"] == "CI_CHECKOUT_UNVERIFIED"
+                frozen = await succeeded(client, "candidate.freeze", **args)
+                assert frozen["source_tree"] == tree
+                assert frozen["main_base_sha"] == base and frozen["source_commit"] == source
+                assert case.store.find(SCOPE, "candidate_review") == []
+                facts = []
+                for ref in frozen["evidence_refs"]:
+                    if len(ref) == 64:
+                        obj = await cli(client, "object.get", object_ref=ref)
+                        facts.append(json.loads(obj["content"]))
+                assert any(fact.get("status") == "NOT_REQUIRED" for fact in facts if isinstance(fact, dict)), frozen
 
         asyncio.run(exercise())

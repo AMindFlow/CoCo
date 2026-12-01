@@ -3,11 +3,11 @@
 import asyncio
 import json
 
-from controller import github_runtime
-from controller.ci_checkout import observe_checkout
 from controller.jobs import Jobs
 from test_serial_integration_contract import read, wait
 from test_verification_contract import listen
+from test_transport_contract import LocalDelivery
+from test_candidate_review_contract import PHASE, configure_review_client, prepare_complete_review, prepare_review_fixture
 import test_ci_checkout_dev as checkout_fixtures
 import test_github_flow_dev as github_fixtures
 from test_controller_contract import ControllerFixture, task as controller_task
@@ -57,6 +57,7 @@ class PhaseActions(checkout_fixtures.Actions):
 
 def test_candidate_fails_until_approved_phase_ci_actually_checks_out_c(monkeypatch):
     fixture = github_fixtures.GitHubFlowTests()
+    fixture.phase = PHASE
     fixture.setUp()
     try:
         build = fixture.ready_for_candidate()
@@ -65,25 +66,16 @@ def test_candidate_fails_until_approved_phase_ci_actually_checks_out_c(monkeypat
         required = next(check for check in remote.by_commit[source] if check["name"] == "integration")
         assert required["head_sha"] == source and required["conclusion"] == "success"
         actions = PhaseActions(required)
+        actions.ref = fixture.phase
 
-        class Provider:
-            def __init__(self, path):
-                assert path == home / "github-apps.json"
-
-            def identities(self, repository_id, *, permissions_by_role=None):
-                assert repository_id == 90
-                return {"leader": {}}
-
-        def checkout(role, binding, identity):
-            return observe_checkout(actions, role, binding, identity)
+        client = LocalDelivery(home, home, None)
 
         def observe(kind, **fields):
             remote.calls.append((kind, fields))
 
-        monkeypatch.setattr(remote, "checkout_evidence", checkout)
         monkeypatch.setattr(remote, "observe", observe)
-        monkeypatch.setattr(github_runtime, "InstallationTokenProvider", Provider)
-        monkeypatch.setattr(github_runtime.GitHubAdapter, "for_repository_id", lambda *args, **kwargs: remote)
+        configure_review_client(monkeypatch, fixture, client, actions=actions)
+        project_revision = fixture.store.get("project", "project", "project")["revision"]
 
         async def invoke(command, **payload):
             return await read(home, command, scope="project", **payload)
@@ -117,14 +109,14 @@ def test_candidate_fails_until_approved_phase_ci_actually_checks_out_c(monkeypat
                               "file_name": "app.dmg", "platform": "macos-arm64"}],
                               "build_input_file": {"artifact_ref": build["artifact_ref"], "file_name": "inputs.json"}}
                     obj = await invoke("object.put", request_id="author-report", content=json.dumps(report))
-                    report_request = {"request_id": "pin-report", "report_id": "release-report", "expected_revision": 1,
-                                      "report_ref": obj["result"]["object_ref"]}
+                    report_request = {"request_id": "pin-report", "report_id": "release-report",
+                                      "report_ref": obj["result"]["object_ref"], "expected_revision": project_revision}
                     pinned = await invoke("report.submit", **report_request)
                     await reached["report.submit"].wait()
                     assert (await invoke("job.status", job_id=pinned["job_id"]))["status"] == "RUNNING"
 
                     async def freeze(label, **payload):
-                        return await complete("candidate.freeze", label, report_id="release-report", expected_revision=1, **payload)
+                        return await complete("candidate.freeze", label, report_id="release-report", expected_revision=project_revision, **payload)
 
                     absent = await freeze("missing-proof")
                     assert (absent["status"], absent["error"]["code"]) == ("FAILED", "CI_CHECKOUT_UNVERIFIED")
@@ -137,8 +129,10 @@ def test_candidate_fails_until_approved_phase_ci_actually_checks_out_c(monkeypat
                     assert (unrelated["status"], unrelated["error"]["code"]) == ("FAILED", "CI_CHECKOUT_UNVERIFIED")
                     assert fixture.store.find("project", "candidate") == []
 
-                    actions.ref = "phase"
-                    freeze_request = {"request_id": "green-and-actually-tested-c", "report_id": "release-report", "expected_revision": 1, **selection}
+                    actions.ref = fixture.phase
+                    await prepare_complete_review(client, project_revision, "rc-final-checkout", checkout_fixtures.EVIDENCE)
+                    freeze_request = {"request_id": "green-and-actually-tested-c", "report_id": "release-report",
+                                      "expected_revision": project_revision, **selection}
                     frozen = await invoke("candidate.freeze", **freeze_request)
                     await reached["candidate.freeze"].wait()
                     assert (await invoke("job.status", job_id=frozen["job_id"]))["status"] == "RUNNING"
@@ -163,7 +157,7 @@ def test_candidate_fails_until_approved_phase_ci_actually_checks_out_c(monkeypat
                     assert evidence_ref in candidate["evidence_refs"]
                     assert (evidence["reported_sha"], evidence["tested_sha"]) == (source, source)
                     proof = evidence["checkout_evidence"]
-                    assert proof["binding"]["phase_ref"] == "phase"
+                    assert proof["binding"]["phase_ref"] == fixture.phase
                     assert proof["checks"][str(required["id"])]["checked_out_sha"] == source
                     assert {key: proof[key] for key in checkout_fixtures.EVIDENCE} == checkout_fixtures.EVIDENCE
 
@@ -210,6 +204,7 @@ def retired_task_from_approved_change(root):
 
 def candidate_fixture(retired_task, *, historical_pr=False):
     fixture = github_fixtures.GitHubFlowTests()
+    fixture.phase = PHASE
     fixture.setUp()
     receipt = fixture.ready_for_candidate()
     retired = {key: value for key, value in retired_task.items() if key != "revision"}
@@ -240,15 +235,20 @@ def candidate_fixture(retired_task, *, historical_pr=False):
     return fixture
 
 
+RETIREMENT_SELECTION = {"workflow_run_id": 61, "run_attempt": 2, "artifact_id": 70}
+
+
 def freeze_candidate(fixture):
-    return fixture.command("candidate.freeze", report_id="report", expected_revision=1,
-                           checkout_evidence={"workflow_run_id": 61, "run_attempt": 2, "artifact_id": 70})
+    return fixture.command("candidate.freeze", report_id="report",
+                           expected_revision=fixture.store.get("project", "project", "project")["revision"],
+                           checkout_evidence=RETIREMENT_SELECTION)
 
 
 def test_retired_task_without_pr_does_not_block_complete_candidate(tmp_path):
     retired = retired_task_from_approved_change(tmp_path)
     fixture = candidate_fixture(retired)
     try:
+        prepare_review_fixture(fixture, "rc-retirement", RETIREMENT_SELECTION)
         frozen = freeze_candidate(fixture)
         assert frozen["candidate_id"] == "rc-retirement"
         assert fixture.store.get("project", "task", "retired-extra")["state"] == "SUPERSEDED"
@@ -262,6 +262,7 @@ def test_retired_task_with_historical_pr_does_not_block_or_replace_active_pr_evi
     fixture = candidate_fixture(retired, historical_pr=True)
     try:
         historical = fixture.store.get("project", "github_pr", "retired-extra")
+        prepare_review_fixture(fixture, "rc-retirement", RETIREMENT_SELECTION)
         frozen = freeze_candidate(fixture)
         assert frozen["candidate_id"] == "rc-retirement"
         assert fixture.store.get("project", "github_pr", "retired-extra") == historical
