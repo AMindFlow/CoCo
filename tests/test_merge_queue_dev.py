@@ -46,22 +46,24 @@ class NativeRemote(serial_fixture.Remote):
                 "queue_id": "queue/" + pr["base_ref"], "first_entry_id": entry["id"] if entry else None,
                 "entry": deepcopy(entry)}
 
-    def enqueue_native_pull(self, number, head_sha, operation):
-        self.outside()
+    def make_entry(self, number, head_sha):
         pr = self.pulls[number]
-        assert pr["head_sha"] == head_sha
+        return {"id": f"entry{number}", "enqueuer": {"login": APP}, "enqueuedAt": "2026-11-30T08:00:00Z",
+                "baseCommit": {"oid": self.group_base}, "headCommit": {"oid": self.group_sha},
+                "jump": False, "mergeQueue": {"id": "queue/" + pr["base_ref"], "repository": {"fullDatabaseId": "34"}},
+                "pullRequest": {"id": f"pr{number}", "number": number,
+                                "headRefOid": head_sha, "baseRefName": pr["base_ref"]}}
+
+    def enqueue_native_pull(self, pull_request_id, head_sha, operation):
+        self.outside()
+        number = int(pull_request_id.removeprefix("pr"))
+        assert self.pulls[number]["head_sha"] == head_sha
         self.writes.append(("enqueue", head_sha))
-        entry = {"id": f"entry{number}", "enqueuer": {"login": APP}, "enqueuedAt": "2026-11-30T08:00:00Z",
-                 "baseCommit": {"oid": self.group_base},
-                 "headCommit": {"oid": self.group_sha}, "pullRequest": {"id": f"pr{number}", "number": number,
-                  "headRefOid": head_sha, "baseRefName": pr["base_ref"]}}
-        if self.async_result:
-            self.delayed_entry = entry
-            return {"status": "pending", "request_uuid": REQUEST_UUID}
+        entry = self.make_entry(number, head_sha)
         self.entries[number] = entry
         if self.lost_step == "enqueue":
             raise delivery.DeliveryError("GITHUB_WRITE_UNKNOWN", "Controlled lost queue response")
-        return {"status": "enqueued", "request_uuid": None}
+        return entry
 
     def native_enqueue_status(self, number, request_uuid, head_sha):
         self.outside()
@@ -173,17 +175,25 @@ class MergeQueueTests(TestCase):
         self.assertEqual(result["entry_id"], "entry1")
         self.assertEqual(self.remote.writes, [("check", self.fixture.head), ("enqueue", self.fixture.head)])
 
+    def legacy_enqueue_pending(self):
+        operation = self.start()
+        key = operation["operation_id"]
+        op = self.store.get("p", "merge_queue", key)
+        self.remote.delayed_entry = self.remote.make_entry(1, self.fixture.head)
+        return self.store.put("p", "merge_queue", key, {
+            **op, "pending": {"step": "enqueue", "marker": "legacy-enqueue", "proof": None},
+            "enqueue_request": {"status": "pending", "request_uuid": REQUEST_UUID},
+        }, op["revision"])
+
     def test_async_enqueue_uuid_survives_until_its_native_result_is_observed(self):
         self.remote.async_result = "enqueued"
-        waiting = self.advance(self.start(), "async-start")
-        self.assertEqual(waiting["pending_step"], "enqueue")
-        self.assertEqual(waiting["enqueue_request"], {"status": "pending", "request_uuid": REQUEST_UUID})
+        waiting = self.legacy_enqueue_pending()
         self.assertEqual(self.reconcile(waiting)["state"], "QUEUED")
-        self.assertEqual(self.remote.writes.count(("enqueue", self.fixture.head)), 1)
+        self.assertEqual(self.remote.writes, [("check", self.fixture.head)])
 
     def test_async_backend_rejection_records_terminal_no_enqueue(self):
         self.remote.async_result = "failed"
-        waiting = self.advance(self.start(), "async-rejected")
+        waiting = self.legacy_enqueue_pending()
         rejected = self.reconcile(waiting)
         self.assertEqual((rejected["state"], rejected["enqueue_request"]["status"]), ("REMOVED", "failed"))
         self.assertEqual(self.remote.entries, {})
@@ -285,33 +295,30 @@ class MergeQueueTests(TestCase):
         self.assertTrue(protection["protection"]["enforce_admins"]["enabled"])
         self.assertEqual(calls[-1][2]["variables"]["ref"], "refs/heads/main")
 
-    def test_documented_async_queue_receipt_and_poll_never_request_direct_merge(self):
+    def test_graphql_enqueue_and_legacy_receipt_never_request_direct_merge(self):
         head = "a" * 40
         calls = []
-
-        submit_status = 202
+        mutation_id = "stable-intent"
 
         def transport(method, url, headers, body):
             calls.append((method, url, json.loads(body) if body else None))
-            if method == "PUT":
-                return submit_status, {}, json.dumps({"status": "pending", "details": {"uuid": REQUEST_UUID,
-                    "expected_head_sha": head, "merge_action": "merge_queue", "bypass_rules": False}}).encode()
+            if method == "POST":
+                return 200, {}, json.dumps({"data": {"enqueuePullRequest": {
+                    "clientMutationId": mutation_id, "mergeQueueEntry": {"id": "entry"}}}}).encode()
             return 200, {}, b'{"status":"enqueued"}'
 
         adapter = GitHubAdapter("owner", "repo", transport=transport,
                                identities={"integrate": {"app_id": 42, "installation_id": 122, "token_ref": "testing"}},
                                token_provider=lambda ref: "synthetic-token")
-        accepted = adapter.enqueue_native_pull(5, head, "stable-intent")
-        self.assertEqual(accepted, {"status": "pending", "request_uuid": REQUEST_UUID})
+        self.assertEqual(adapter.enqueue_native_pull("PR_node", head, "stable-intent"), {"id": "entry"})
         self.assertEqual(adapter.native_enqueue_status(5, REQUEST_UUID, head),
                          {"status": "enqueued", "request_uuid": REQUEST_UUID})
-        self.assertEqual(calls, [
-            ("PUT", "https://api.github.com/repos/owner/repo/pulls/5/merge-async",
-             {"sha": head, "merge_action": "merge_queue", "bypass_rules": False}),
-            ("GET", f"https://api.github.com/repos/owner/repo/pulls/5/merge-async/{REQUEST_UUID}", None),
-        ])
-        submit_status = 409
-        self.assertEqual(adapter.enqueue_native_pull(5, head, "same-intent"), accepted)
+        self.assertEqual(calls[0][:2], ("POST", "https://api.github.com/graphql"))
+        self.assertIn("enqueuePullRequest(input:", calls[0][2]["query"])
+        self.assertEqual(calls[0][2]["variables"], {"input": {"pullRequestId": "PR_node", "expectedHeadOid": head,
+                                                             "clientMutationId": "stable-intent", "jump": False}})
+        self.assertEqual(calls[1:], [("GET", f"https://api.github.com/repos/owner/repo/pulls/5/merge-async/{REQUEST_UUID}", None)])
+        mutation_id = "different-marker"
         with self.assertRaises(delivery.DeliveryError) as wrong:
-            adapter.enqueue_native_pull(5, "b" * 40, "different-intent")
+            adapter.enqueue_native_pull("PR_node", head, "stable-intent")
         self.assertEqual(wrong.exception.code, "GITHUB_WRITE_UNKNOWN")

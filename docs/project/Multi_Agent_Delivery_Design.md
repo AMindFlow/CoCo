@@ -1519,7 +1519,7 @@ merge_queue:
     workflow_blob: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 ```
 
-Integrate App 的单仓队列令牌需要 Contents、Pull requests、Checks 和 Merge queues 写权限，以及 Actions 读权限，并配置实际 bot 登录名。Controller 通过生效 rules 和精确 ref 的分支保护字段读取部署证据。入队通过 GitHub 异步 merge API 的 `merge_queue` 动作，绑定 PR head 并记录返回的请求 UUID；是否真实入队以可核验的队列条目为准。M0 需确认实际授权安装能读取保护字段、入队及发布 Check，并验证远端重组后旧组的绿色结果无法放行新组。[GitHub 分支保护](https://docs.github.com/en/graphql/reference/branches) [GitHub PR REST API](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request-asynchronously) [安装令牌权限](https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app)
+Integrate App 的单仓队列令牌需要 Contents、Pull requests、Checks 和 Merge queues 写权限，以及 Actions 读权限。队列配置固定实际 bot 登录名。Controller 通过生效 rules 和精确 ref 的分支保护字段读取部署证据。入队使用 GitHub GraphQL 的 `enqueuePullRequest`，绑定已验证的 PR node 和完整 head，传递持久请求标记并禁止插队。响应未确认时只读对账；已有 REST 请求 UUID 继续用原查询。是否真实入队以匹配原仓库、队列、PR、head 和 App 作者的条目为准。M0 需确认实际授权安装能读取保护字段、入队及发布 Check，并验证远端重组后旧组的绿色结果无法放行新组。[GitHub 分支保护](https://docs.github.com/en/graphql/reference/branches) [GitHub 入队接口](https://docs.github.com/en/graphql/reference/pulls#enqueuepullrequest) [安装令牌权限](https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app)
 
 不可用时首版用 Controller 串行集成：持有目标分支集成租约 → 获取最新 target → 为候选 PR 形成集成提交并执行检查 → 再次确认 target 没变 → 按保护规则合并 → 对账真实 merge commit。target 已改变就重新构建验证组合；不能只把老 PR 的绿灯直接合入。
 
