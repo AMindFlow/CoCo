@@ -79,9 +79,12 @@ def test_adopted_historical_rules_require_a_frozen_source(harness):
 
 
 def test_native_begin_returns_frozen_role_context_and_only_loads_applicable_markdown(harness, monkeypatch):
-    harness.register("alpha")
-    repo = Path(harness.controller.project("alpha")["workspace"])
-    git(repo, "init", "--initial-branch=main")
+    phase = "phase/example"
+    repo = harness.root / "alpha"
+    repo.mkdir()
+    harness.write("project.register", "alpha", caller=harness.operator, expected_absent=True, name="context-fixture",
+                  repository_id="repo-alpha", target_branch=phase, workspace=str(repo), policy={})
+    git(repo, "init", f"--initial-branch={phase}")
     (repo / "AGENTS.md").write_text("Project rules.\n")
     (repo / "src").mkdir()
     (repo / "src" / "AGENTS.md").write_text("Source rules.\n")
@@ -95,7 +98,7 @@ def test_native_begin_returns_frozen_role_context_and_only_loads_applicable_mark
         "role": "develop", "protected_inputs": ["contracts/approved.json"],
         "acceptance_criteria": ["Keep the approved contract."],
         "inputs": {"contracts": [{"ref": "contracts/approved.json", "revision": "contract-abc"}]},
-        "target_branch": "phase/example",
+        "target_branch": phase,
     }
     _plan(harness, supplied, register=False)
     prepared = prepare_workspace(harness.controller.store, "alpha", "work", expected_revision=1,
