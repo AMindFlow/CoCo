@@ -48,6 +48,8 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 
 `authority` 保留给 Controller 的全局操作，不能用于新项目注册。旧版本已登记的同名项目记录保留，同一历史成功请求的重放仍返回原回执。
 
+任务的目标分支由项目登记的 `target_branch` 决定。提交计划、提议或应用变更时，任务显式填写的 `target_branch` 必须指向同一 Git 分支。省略时 Task Brief 使用项目值。
+
 | 命令 | 预期版本与关键输入 |
 | --- | --- |
 | `project.register` | operator；`expected_absent=true`、稳定 scope_id、repository_id、name、workspace、target_branch |
