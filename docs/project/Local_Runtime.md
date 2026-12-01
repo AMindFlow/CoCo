@@ -174,6 +174,10 @@ CLI 的 `branch.push` 与 MCP 的 `delivery_command` 调用同一异步作业。
 2. `deliveryctl verification.observe --payload '{"scope_id":"project","request_id":"observe-1","verification_id":"<verification_id>","expected_revision":2,"workflow_run_id":123,"run_attempt":1,"artifact_id":456}'`。填写当前组合记录版本和该临时分支的实际工作流、尝试及汇总证据归档。`job.status` 的结果包含组合 `PASS`、`FAIL` 或 `BLOCKED`。
 3. 如果 prepare 作业为 `UNKNOWN`，先用 `verification.reconcile` 提交同一 `scope_id`、作业记录中的 `verification_id` 和新的 `request_id`。确认远端引用后，原作业也会收敛。远端引用尚未确认时，继续用新的对账请求观察。
 
+只有获得具体的人工续接批准，operator 才可对原操作执行一次 `verification.retry`。先用同作用域的 `object.put` 保存 JSON 证据，字段为 `original_job_id`、`completed_event_seq`、原完整 `source_commit`。再调用 `decision.submit`，填写 `kind=verification_retry`、`scope_id`、当前 `run_id`、`request_id`、`decision_id`、`verification_id`、验证集当前 `expected_revision`、`exit_evidence_ref`、`actor_id` 和实际批准原文 `raw_message`。调用 `verification.retry` 时提交相同项目、run、验证集和版本，以及新的 `request_id` 和 `decision_ref`。
+
+续接作业从持久记录读取目标。已指向原提交的 ref 只做对账。缺失的 ref 仅在原进程结束、当前组合输入与重建结果一致且决定未消费时才尝试创建。其他提交不会被覆盖，仍未知时继续用 `verification.reconcile`。已消费的决定和相同请求都不能再派发。
+
 MCP 经 `delivery_command` 提交相同命令和参数。单独的 Test、Develop PR 仍需各自的 CI、Review 和实际集成。任一来源 head、基线或策略变化后重新 prepare 并观察对应版本；Develop 已合入当前 phase 时可保留其来源 PR 并针对新基线重新验证 Test。
 
 ### 私有交接

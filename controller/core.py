@@ -20,6 +20,7 @@ from .schemas import DEFAULT_CLI_WALL_SECONDS, RESULT, execution_wall_limit, tas
 from .workspaces import registered_checkout_digest
 from . import changes, project_policy, stages
 from .planned_handoff import assert_authority, authority_identity
+from .verification import RETRY_DECISION, retry_decision_binding, retry_exit_evidence
 
 ACTIVE = {"RESERVED", "STARTING", "RUNNING", "WAITING_INPUT", "CANCEL_REQUESTED", "SUSPECT", "LOST"}
 RESOURCE_FAILURES = {"RESOURCE_AUTH", "RESOURCE_UNSUPPORTED", "RESOURCE_TRANSIENT", "START_NOT_CREATED"}
@@ -159,10 +160,17 @@ class Controller:
         workspace_version = None
         resolved_outputs, output_error, output_version = None, None, None
         prepared_context = None
-        prepared_policy = None
+        prepared = None
         if command == "project.policy.apply" or command == "decision.submit" and payload.get("kind") == "project_policy":
-            prepared_policy = project_policy.prepare(self.store, scope, command,
+            prepared = project_policy.prepare(self.store, scope, command,
                 {key: value for key, value in payload.items() if key != "run_id"})
+        elif command == "decision.submit" and payload.get("kind") == RETRY_DECISION:
+            require(caller.role == "operator" and not caller.delegated,
+                    "PERMISSION_REQUIRED", "An operator must record the approved verification retry")
+            require(payload.keys() == {"scope_id", "run_id", "request_id", "decision_id", "kind", "expected_revision",
+                                      "verification_id", "exit_evidence_ref", "raw_message", "actor_id"},
+                    "INPUT_INVALID", "Use the exact verification retry decision fields")
+            prepared = retry_exit_evidence(self.store, scope, payload["exit_evidence_ref"])
         if command == "subagent.reserve":
             from .context import PLACEHOLDER, task_context
             task, project = self.task(scope, payload["task_id"]), self.project(scope)
@@ -246,8 +254,8 @@ class Controller:
                 result = self.task_submit_result(scope, payload, caller, resolved_outputs=resolved_outputs, output_error=output_error)
             elif command == "subagent.resume":
                 result = self.subagent_resume(scope, payload, caller, host_event=host_event)
-            elif prepared_policy is not None:
-                result = self.handlers[command](scope, payload, caller, prepared=prepared_policy)
+            elif prepared is not None:
+                result = self.handlers[command](scope, payload, caller, prepared=prepared)
             else:
                 result = self.handlers[command](scope, payload, caller)
             fields = correlation(scope, payload, record=result, store=self.store)
@@ -289,9 +297,10 @@ class Controller:
     def decision_submit(self, scope, p, caller, *, prepared=None):
         project = self.project(scope)
         kind = p.get("kind")
-        if prepared is None and kind != "stage_create":
+        if prepared is None and kind not in {"stage_create", RETRY_DECISION}:
             require(p.get("expected_revision") == project["baseline_revision"], "STATE_CONFLICT", "Decision baseline changed")
-        require(kind in {"spec_change", "change_plan", "project_policy", "stage_create"}, "INPUT_INVALID", "Expected a scoped change decision")
+        require(kind in {"spec_change", "change_plan", "project_policy", "stage_create", RETRY_DECISION},
+                "INPUT_INVALID", "Expected a scoped change decision")
         require(isinstance(p.get("raw_message"), str) and p["raw_message"].strip()
                 and isinstance(p.get("actor_id"), str) and p["actor_id"].strip(),
                 "INPUT_INVALID", "Actual user expression and actor are required")
@@ -301,6 +310,12 @@ class Controller:
             binding = project_policy.decision_binding(self.store, scope, prepared)
         elif kind == "change_plan":
             binding = changes.approval_binding(self, scope, p)
+        elif kind == RETRY_DECISION:
+            require(isinstance(p.get("decision_id"), str) and p["decision_id"].strip()
+                    and p.get("run_id") == stages.run_id(project), "INPUT_INVALID",
+                    "Provide a decision ID and the current run ID")
+            binding = {RETRY_DECISION: retry_decision_binding(self.store, scope, project, p["verification_id"],
+                p["expected_revision"], p["exit_evidence_ref"], prepared)}
         else:
             from .specs import change_set_digest
             change = p["change_set"]

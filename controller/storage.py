@@ -144,6 +144,31 @@ class Store:
         return self.db.execute("INSERT INTO events(scope,kind,data) VALUES(?,?,?)",
                                (scope, kind, canonical(value))).lastrowid
 
+    def original_job_input(self, scope, job):
+        from .stages import INITIAL_RUN_ID
+
+        rows = self.db.execute(
+            "SELECT o.data,c.caller,c.request_id,c.digest FROM outbox o"
+            " JOIN commands c ON json_extract(c.response,'$.job_id')=o.id"
+            " WHERE o.scope=? AND o.id=? AND o.kind=?",
+            (scope, job["job_id"], job["command"]),
+        ).fetchall()
+        if len(rows) != 1:
+            return None
+        row = rows[0]
+        payload = json.loads(row["data"])
+        selected_run = payload.get("run_id")
+        if selected_run is None:
+            selected_run = INITIAL_RUN_ID
+        if (payload.get("scope_id") != scope or payload.get("request_id") != row["request_id"]
+                or job.get("caller_identity", row["caller"]) != row["caller"]
+                or job.get("request_id", row["request_id"]) != row["request_id"]
+                or job.get("task_id") is not None and job["task_id"] != payload.get("task_id")
+                or job.get("run_id", INITIAL_RUN_ID) != selected_run
+                or row["digest"] != digest({"command": job["command"], "payload": payload})):
+            return None
+        return row["caller"], payload
+
     def object_put(self, scope, data):
         raw = data.encode() if isinstance(data, str) else data
         key = hashlib.sha256(raw).hexdigest()

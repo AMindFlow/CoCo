@@ -57,7 +57,7 @@ _OBJECT_FIELDS = {
     "candidate_report_ref": "report", "download_evidence_ref": "evidence",
     "verification_evidence_ref": "evidence", "integration_checkout_ref": "evidence",
     "smoke_evidence_ref": "evidence", "smoke_observation_ref": "evidence", "workflow_smoke_ref": "evidence",
-    "stage_protection_ref": "evidence",
+    "stage_protection_ref": "evidence", "exit_evidence_ref": "evidence",
 }
 _CHECKPOINT_REFS = (
     "object_refs", "required_private_inputs", "source_commits", "evidence_refs", "acceptance_refs",
@@ -356,7 +356,7 @@ def _typed_output_refs(data, kind):
 
 
 def _delivery_objects(kind, value):
-    if kind == "project_policy" or kind == "decision" and value.get("kind") in {"project_policy", "stage_create"}:
+    if kind == "project_policy" or kind == "decision" and value.get("kind") in {"project_policy", "stage_create", "verification_retry"}:
         for field in ("configuration_input_ref", "source_ref"):
             if _sha(value.get(field)):
                 yield value[field], "evidence"
