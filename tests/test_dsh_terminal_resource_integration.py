@@ -168,9 +168,6 @@ def dsh_delivery(tmp_path, dsh_provider, dsh_cli_trace):
     dsh_home.mkdir(exist_ok=True)
     assert not (dsh_home / ".credentials.yaml").exists(), "The isolated DSH home already has managed credentials"
     env_path = dsh_home / ".env"
-    (tmp_path / ".env").write_text(
-        f"DEEPSEEK_API_KEY={DSH_KEY}\n", encoding="utf-8",
-    )
     resources = tmp_path / "orchestrator.json"
     resources.write_text(json.dumps({"g": {"maxConcurrent": 1, "pool": {"test": [
         {"model": "deepseek-chat", "effort": "high", "harness": "dsh"},
@@ -182,7 +179,8 @@ def dsh_delivery(tmp_path, dsh_provider, dsh_cli_trace):
     subprocess.run(["git", "-C", str(workspace), "config", "user.name", "CoCo fixture"], check=True)
     subprocess.run(["git", "-C", str(workspace), "config", "user.email", "coco-fixture@example.invalid"], check=True)
     (workspace / "tracked.txt").write_text("baseline\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(workspace), "add", "tracked.txt"], check=True)
+    (workspace / ".env").write_text(f"DEEPSEEK_API_KEY={DSH_KEY}\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(workspace), "add", "tracked.txt", ".env"], check=True)
     subprocess.run(["git", "-C", str(workspace), "commit", "--quiet", "-m", "fixture workspace"], check=True)
     with TemporaryDirectory(prefix="coco-dsh-terminal-") as directory:
         daemon = LocalDelivery(Path(directory), workspace, resources)
