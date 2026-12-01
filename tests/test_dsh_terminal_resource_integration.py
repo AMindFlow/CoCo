@@ -40,7 +40,7 @@ def dsh_provider():
     calls = []
     statuses = []
     tool_commands = []
-    tool_sent = False
+    tool_results = []
 
     def event_response(events):
         return [(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n").encode() for event in events]
@@ -51,8 +51,17 @@ def dsh_provider():
 
         def do_POST(self):
             body = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
+            request = json.loads(body)
+            has_tool_result = False
+            for message in request.get("messages", []):
+                for block in message.get("content", []) if isinstance(message.get("content"), list) else []:
+                    if block.get("type") == "tool_result":
+                        has_tool_result = True
+                        text = " ".join(item.get("text", "") for item in block.get("content", [])
+                                        if isinstance(item, dict) and item.get("type") == "text")
+                        tool_results.append({"is_error": block.get("is_error", False),
+                                             "text": text.replace(DSH_KEY, "<fixture-key>")[:240]})
             fallback = "COCO_FIXTURE_RUN_FALLBACK" in body
-            nonlocal tool_sent
             status = 200 if fallback else (statuses[0] if statuses else 401)
             calls.append({"path": self.path,
                           "authorized": self.headers.get("x-api-key") == DSH_KEY
@@ -62,8 +71,7 @@ def dsh_provider():
             if status == 200:
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
-                if fallback and not tool_sent:
-                    tool_sent = True
+                if fallback and not has_tool_result:
                     events = (
                         {"type": "message_start", "message": {"id": "msg_tool", "model": "deepseek-chat",
                                                                  "usage": {"input_tokens": 1, "output_tokens": 0}}},
@@ -96,7 +104,7 @@ def dsh_provider():
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            yield f"http://127.0.0.1:{server.server_port}/anthropic", calls, statuses, tool_commands
+            yield f"http://127.0.0.1:{server.server_port}/anthropic", calls, statuses, tool_commands, tool_results
         finally:
             server.shutdown()
             thread.join(timeout=5)
@@ -109,7 +117,7 @@ def dsh_delivery(tmp_path, dsh_provider):
     version = subprocess.run([dsh, "--version"], capture_output=True, text=True, timeout=10, check=True)
     assert version.stdout.strip() == DSH_VERSION
 
-    origin, calls, statuses, tool_commands = dsh_provider
+    origin, calls, statuses, tool_commands, tool_results = dsh_provider
     dsh_home = Path.home() / ".dsh"
     dsh_home.mkdir(exist_ok=True)
     assert not (dsh_home / ".credentials.yaml").exists(), "The isolated DSH home already has managed credentials"
@@ -141,7 +149,7 @@ def dsh_delivery(tmp_path, dsh_provider):
             daemon.cli("plan.commit", scope_id="alpha", request_id="plan", expected_revision=0,
                        baseline_ref=baseline["baseline_ref"], tasks=[task("work")])
             daemon.cli("run.start", scope_id="alpha", request_id="run", expected_revision=0)
-            yield daemon, dsh, calls, statuses, tool_commands
+            yield daemon, dsh, calls, statuses, tool_commands, tool_results
         finally:
             daemon.close()
             if created_env:
@@ -224,7 +232,7 @@ def start_fixture_dsh(project, chain_id, path, request_id):
 @pytest.mark.skipif(os.environ.get("COCO_DSH_CLI_ACCEPTANCE") != "1",
                     reason="Set COCO_DSH_CLI_ACCEPTANCE=1 in an isolated Linux test environment")
 def test_real_dsh_terminal_failure_uses_the_approved_fallback(dsh_delivery, status, code, failure_class):
-    daemon, dsh, calls, provider_statuses, tool_commands = dsh_delivery
+    daemon, dsh, calls, provider_statuses, tool_commands, tool_results = dsh_delivery
     candidates = daemon.cli("resources.candidates", scope_id="alpha", role="test", config_groups=["g"])
     assert [item["entry"]["model"] for item in candidates["candidates"]] == [
         "deepseek-chat", "deepseek-reasoner",
@@ -270,12 +278,30 @@ def test_real_dsh_terminal_failure_uses_the_approved_fallback(dsh_delivery, stat
     tool_commands.append("python3 -c " + shlex.quote(manifest_script))
     successful = run_dsh_attempt(daemon, dsh, chain["chain_id"], "deepseek-reasoner", "fallback")
     success_spool = daemon.home / "spool" / successful["attempt_id"]
-    assert successful["state"] == "SUCCEEDED", (successful, (success_spool / "stdout.log").read_text(),
-                                                   (success_spool / "stderr.log").read_text())
+    if successful["state"] != "SUCCEEDED":
+        result_path = success_spool / "result.json"
+        manifest = json.loads(result_path.read_text()) if result_path.exists() else None
+        exit_info = json.loads((success_spool / "exit.json").read_text())
+        events = [json.loads(line) for line in (success_spool / "stdout.log").read_text().splitlines()]
+        diagnostic = {
+            "attempt": {key: successful.get(key) for key in
+                        ("state", "failure_class", "exit_code", "terminal_confirmed", "result_error")},
+            "exit": {key: exit_info.get(key) for key in
+                     ("exit_code", "failure_class", "terminal_confirmed", "terminal_proof")},
+            "result_present": result_path.exists(),
+            "manifest": {key: manifest.get(key) for key in
+                         ("schema_version", "project_id", "task_id", "attempt_id", "task_revision",
+                          "task_brief_digest", "authority_epoch", "outcome", "outputs")}
+            if isinstance(manifest, dict) else None,
+            "stdout_event_types": [event.get("type") for event in events],
+            "tool_results": tool_results,
+        }
+        pytest.fail(f"fallback output acceptance failed: {json.dumps(diagnostic, sort_keys=True)}")
     success_events = [json.loads(line) for line in (success_spool / "stdout.log").read_text().splitlines()]
     success_final = [event for event in success_events if event["type"] == "final"][-1]
     assert success_final["reason"] == {"kind": "completed"}
     assert success_final["text"] == "fixture success"
+    assert tool_results and not any(result["is_error"] for result in tool_results), tool_results
     assert len(calls) > len(first_calls)
     assert all(call == {"path": "/anthropic/v1/messages", "authorized": True,
                         "fallback": True, "status": 200} for call in calls[len(first_calls):])
