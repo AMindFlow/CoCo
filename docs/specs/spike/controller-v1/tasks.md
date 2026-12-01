@@ -13,10 +13,10 @@
 
 [Codex 演示仓](https://github.com/AMindFlow/CoCo-demo-codex/pulls)和 [DSH 演示仓](https://github.com/AMindFlow/CoCo-demo-dsh/pulls)已独立核验保护，均由 Develop/Test 角色 App 推送独立分支并创建 PR。启用 Actions 后，角色 App 分别重开原 PR 并触发原生 `pull_request` CI。两仓 Develop PR 均在 Linux 和 macOS 通过，Test PR 均在两平台因尚缺实现而按预期失败。
 
-Codex 验收运行时已通过独立 venv 升级至 `ee2bc08`，旧运行时和作业记录均保留。Controller 已采纳 Develop PR 的 `PASS` 与 Test PR 的 `FAIL / EXPECTED_PENDING_IMPLEMENTATION`。Codex 的 VerificationSet 已取得 `b888789` 运行时的实际观察 `PASS`。[Develop 的 Review 请求](https://github.com/AMindFlow/CoCo-demo-codex/pull/1#issuecomment-7297042509)已发出，等待服务完成证据。
+Codex 的 VerificationSet 已取得实际观察 `PASS`。Controller 经暂停、配置采用和恢复流程启用获准的用户触发，在当前提交的 CI 通过后由 `secretpot` [发表 Review 请求](https://github.com/AMindFlow/CoCo-demo-codex/pull/1#issuecomment-7299625419)，观察到服务由运行中进入完成，并自动采纳[同一完整提交的无发现摘要](https://github.com/AMindFlow/CoCo-demo-codex/pull/1#issuecomment-7297161630)。Develop 的 CI 与 Review 均为 `PASS`；Test 保留 `FAIL / EXPECTED_PENDING_IMPLEMENTATION`。历史记录和升级前快照保留，尚未合并或发布。
 
 DSH 验收运行时已升级至 `ee2bc08`，Controller 已采纳 Develop PR 的 `PASS` 和 Test PR 的 `FAIL`。[Develop App 的 Review 请求](https://github.com/AMindFlow/CoCo-demo-dsh/pull/1#issuecomment-7297150689)已发出，等待服务完成证据。其 VerificationSet 只读对账未确认远端 ref，原推送结果仍为 `UNKNOWN`，未重推。Integrate 安装仍缺 Checks 写权限，待用户调整。真实合并与发布待分别授权和验证。
 
-普通账号对照在固定 PR head 上获得机器完成摘要。两个角色 App 请求均未观察到服务接收或完成，App Review 门禁仍阻塞。
+角色 App 触发未取得服务完成证据，受限用户触发沿用已批准的兼容方案。CoCo 与 DSH 演示仓的单仓用户凭据待补齐。含发现的结果解析、最终 Candidate 的 Review 覆盖和真实发布仍未完成；不得以无发现切片通过代替整体验收。
 
 [策略修订与阶段切换](design.md#策略修订与阶段切换)已获用户批准并实现，独立 Test 的本地合同通过。验证使用实际 CLI、daemon、Git 和加密交接；GitHub 保护、发布及 Native Worker 事实使用受控替身，真实远端阶段切换待验收。固定版本的完整 CI 见 [CoCo PR #1](https://github.com/AMindFlow/CoCo/pull/1)。整体仍为 `approved / in_progress`。
