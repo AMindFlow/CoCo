@@ -21,6 +21,7 @@ from .planned_handoff import assert_authority
 from .runner import PROOF_LINUX_TREE_ENDED, PROOF_NOT_STARTED, request_cancel, write_json
 from .runner import __file__ as runner_file
 from .schemas import DEFAULT_CLI_WALL_SECONDS, execution_wall_limit
+from . import stages
 from .storage import digest
 from .jobs import BRANCH_COMMANDS, Jobs
 from .merge_queue import COMMANDS as QUEUE_COMMANDS, validate_queue_payload
@@ -58,12 +59,19 @@ class Daemon:
     def caller(self, token):
         bindings = json.loads(self.credentials.read_text())
         if token in bindings:
-            return Caller(**bindings[token])
+            caller = Caller(**bindings[token])
+            if caller.role != "operator" and (caller.role != "leader" or caller.delegated):
+                require(stages.run_id(self.core.project(caller.project_id)) == stages.INITIAL_RUN_ID,
+                        "PERMISSION_REQUIRED", "Credential belongs to an old stage run")
+            return caller
         matches = [entry for entry in self.core.store.find("authority", "credential") if entry["token_digest"] == digest(token)]
         require(len(matches) == 1, "AUTH_REQUIRED", "Unknown connection credential")
         entry = matches[0]
-        require(self.core.project(entry["project_id"])["epoch"] == entry["epoch"], "AUTHORITY_LOST", "Credential belongs to an old authority")
+        project = self.core.project(entry["project_id"])
+        require(project["epoch"] == entry["epoch"], "AUTHORITY_LOST", "Credential belongs to an old authority")
         if entry.get("delegated") or entry["role"] != "leader":
+            require(entry.get("run_id", stages.INITIAL_RUN_ID) == stages.run_id(project),
+                    "PERMISSION_REQUIRED", "Credential belongs to an old stage run")
             require(self.core.task(entry["project_id"], entry["task_id"]).get("current_attempt_id") == entry["attempt_id"],
                     "PERMISSION_REQUIRED", "Credential belongs to an old attempt")
         return Caller(entry["identity"], entry["role"], entry["project_id"], entry["task_id"], entry.get("delegated", False))
@@ -90,6 +98,7 @@ class Daemon:
             command, payload = request["command"], request["payload"]
             require(isinstance(command, str) and isinstance(payload, dict), "INPUT_INVALID",
                     "A command and object payload are required")
+            business = {key: value for key, value in payload.items() if key != "run_id"}
             scope = payload.get("scope_id")
             if isinstance(scope, str) and (caller.role == "operator" or caller.project_id == scope):
                 observed_scope = scope
@@ -111,7 +120,7 @@ class Daemon:
                 result = {"scope_id": scope, "samples": samples[-limit:]}
             elif command == "doctor":
                 from .doctor import run_doctor
-                require(isinstance(payload, dict) and not payload.keys() - {"scope_id", "request_id", "verify_github"},
+                require(not business.keys() - {"scope_id", "request_id", "verify_github"},
                         "INPUT_INVALID", "Unexpected doctor input")
                 scope = payload.get("scope_id")
                 require(isinstance(scope, str) and bool(scope.strip()), "INPUT_INVALID", "Explicit scope_id is required")
@@ -142,6 +151,12 @@ class Daemon:
                 from .recovery_github import recover_from_github, validate_github_recovery
                 validate_github_recovery(payload)
                 result = self.jobs.submit(command, payload, caller, lambda: recover_from_github(self.home, payload, caller))
+            elif command == stages.CREATE:
+                stages.validate_create(payload)
+                self.core.authorize(caller, scope, command)
+                require(scope != "authority" and caller.role in {"operator", "leader"} and not caller.delegated,
+                        "PERMISSION_REQUIRED", "Stage creation requires a project coordinator")
+                result = self.jobs.submit(command, payload, caller, lambda job_id: stages.create(self.home, payload, caller, job_id))
             elif command == "workspace.prepare":
                 self.core.authorize(caller, payload["scope_id"], command)
                 assert_authority(self.core.project(payload["scope_id"]))
@@ -151,14 +166,15 @@ class Daemon:
                     store = Store(self.home)
                     try:
                         return prepare_workspace(store, payload["scope_id"], payload["task_id"],
-                            expected_revision=payload["expected_revision"], branch=payload["branch"], base_commit=payload["base_commit"])
+                            expected_revision=payload["expected_revision"], branch=payload["branch"],
+                            base_commit=payload["base_commit"], expected_run_id=payload.get("run_id"))
                     finally:
                         store.close()
                 result = self.jobs.submit(command, payload, caller, prepare)
             elif command in BRANCH_COMMANDS:
                 from .git_push import run_branch_push, run_branch_push_reconcile, validate_branch_payload
                 reconcile = command == "branch.push.reconcile"
-                validate_branch_payload(payload, reconcile=reconcile)
+                validate_branch_payload(business, reconcile=reconcile)
                 scope = payload["scope_id"]
                 self.core.authorize(caller, scope, command)
                 require(scope != "authority", "PERMISSION_REQUIRED", "Branch operations require a project scope")
@@ -168,47 +184,47 @@ class Daemon:
                     require(caller.task_id == task["task_id"] and caller.role == task["role"],
                             "PERMISSION_REQUIRED", "Worker can operate only on its own task branch")
                 work = run_branch_push_reconcile if reconcile else run_branch_push
-                result = self.jobs.submit(command, payload, caller, lambda: work(self.home, payload, caller))
+                result = self.jobs.submit(command, payload, caller, lambda: work(self.home, business, caller))
             elif command in SERIAL_COMMANDS | {"promotion.open", "promotion.open.reconcile"}:
                 from .github_runtime import run_github
                 if command in SERIAL_COMMANDS:
                     from .serial_integration import validate_serial_payload
-                    validate_serial_payload(command, payload)
+                    validate_serial_payload(command, business)
                 else:
                     from .release_flow import validate_release_payload
-                    validate_release_payload(command, payload)
+                    validate_release_payload(command, business)
                 scope = payload["scope_id"]
                 self.core.authorize(caller, scope, command)
                 require(scope != "authority", "PERMISSION_REQUIRED", "Protected integration requires a project scope")
                 self.require_github_authority(scope)
-                result = self.jobs.submit(command, payload, caller, lambda: run_github(self.home, command, payload, caller))
+                result = self.jobs.submit(command, payload, caller, lambda: run_github(self.home, command, business, caller))
             elif command in QUEUE_COMMANDS:
                 from .github_runtime import run_github
-                validate_queue_payload(command, payload)
+                validate_queue_payload(command, business)
                 scope = payload["scope_id"]
                 self.core.authorize(caller, scope, command)
                 require(scope != "authority", "PERMISSION_REQUIRED", "Native merge queue requires a project scope")
                 self.require_github_authority(scope)
-                result = self.jobs.submit(command, payload, caller, lambda: run_github(self.home, command, payload, caller))
+                result = self.jobs.submit(command, payload, caller, lambda: run_github(self.home, command, business, caller))
             elif command in VERIFICATION_COMMANDS:
                 from .github_runtime import run_github
-                validate_verification_payload(command, payload)
+                validate_verification_payload(command, business)
                 scope = payload["scope_id"]
                 self.core.authorize(caller, scope, command)
                 require(scope != "authority", "PERMISSION_REQUIRED", "Combined verification requires a project scope")
                 self.require_github_authority(scope)
-                result = self.jobs.submit(command, payload, caller, lambda: run_github(self.home, command, payload, caller))
+                result = self.jobs.submit(command, payload, caller, lambda: run_github(self.home, command, business, caller))
             elif command in {"pr.open", "pr.refresh", "review.request", "artifacts.fetch", "report.submit", "report.validate", "candidate.freeze"} | RELEASE_COMMANDS:
                 from .github_runtime import run_github
                 if command == "release.smoke.observe":
                     from .release_flow import validate_release_payload
-                    validate_release_payload(command, payload)
+                    validate_release_payload(command, business)
                 self.core.authorize(caller, payload["scope_id"], command)
                 if command not in {"report.validate", "release.status"}:
                     self.require_github_authority(payload["scope_id"])
                 if caller.delegated or caller.role not in {"operator", "leader"}:
                     require(payload.get("task_id") == caller.task_id, "PERMISSION_REQUIRED", "Worker may open only its own PR")
-                work = lambda: run_github(self.home, command, payload, caller)
+                work = lambda: run_github(self.home, command, business, caller)
                 result = (await asyncio.to_thread(work) if command in {"report.validate", "release.status"}
                           else self.jobs.submit(command, payload, caller, work))
             elif command in {"handoff.authority", "handoff.prepare", "recover.apply",
@@ -316,6 +332,8 @@ class Daemon:
 
     async def start(self, payload, caller):
         response = self.core.execute("subagent.start", payload, caller)
+        if response["result"].get("run_id", stages.INITIAL_RUN_ID) != stages.run_id(self.core.project(payload["scope_id"])):
+            return response  # An exact historical replay has no launch authority.
         attempt = self.core.attempt(payload["scope_id"], payload["attempt_id"])
         if attempt["state"] == "STARTING":
             await self.launch_attempt(attempt)
@@ -329,6 +347,7 @@ class Daemon:
             return {"attempt_id": attempt["attempt_id"], "state": attempt["state"]}
         project = self.core.project(scope)
         assert_authority(project)
+        stages.require_current_run(project, attempt.get("run_id", stages.INITIAL_RUN_ID))
         task = self.core.task(scope, attempt["task_id"])
         require(attempt.get("context_ref"), "CONTEXT_REQUIRED", "Attempt has no frozen context")
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -339,7 +358,8 @@ class Daemon:
             "context_placeholder": PLACEHOLDER if attempt["context_transport"] == "argv_inline" else None,
             "cwd": attempt["workspace"], "wall_seconds": wall_seconds,
             "log_limit": project["policy"].get("log_limit_bytes", 1024 * 1024)})
-        credential = self.core.execute("credential.issue", {"scope_id": scope, "request_id": "worker-token:" + attempt["attempt_id"],
+        stage = {"run_id": attempt["run_id"]} if "run_id" in attempt else {}
+        credential = self.core.execute("credential.issue", {"scope_id": scope, **stage, "request_id": "worker-token:" + attempt["attempt_id"],
             "role": task["role"], "identity": "worker:" + attempt["attempt_id"], "task_id": task["task_id"],
             "attempt_id": attempt["attempt_id"]}, Caller("controller-runner", "operator"))["result"]["token"]
         env = {key: value for key, value in os.environ.items() if key in {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT"}}
@@ -371,7 +391,8 @@ class Daemon:
                 try:
                     await self.reconcile_attempt(scope, attempt)
                 except (ValueError, OSError, KeyError, TypeError) as exc:
-                    if getattr(exc, "code", None) == "STATE_CONFLICT":
+                    if (getattr(exc, "code", None) == "STATE_CONFLICT"
+                            or attempt.get("run_id", stages.INITIAL_RUN_ID) != stages.run_id(self.core.project(scope))):
                         continue
                     self.quarantine(scope, self.core.attempt(scope, attempt["attempt_id"]), public_error(exc, {})["message"])
             try:
@@ -404,8 +425,9 @@ class Daemon:
         if not folder.exists():
             return
         caller = Caller("controller-runner", "operator")
+        stage = {"run_id": attempt["run_id"]} if "run_id" in attempt else {}
         if attempt["state"] == "STARTING" and (folder / "child.json").exists():
-            attempt = self.core.execute("subagent.bind", {"scope_id": scope, "request_id": "bind-" + attempt["attempt_id"],
+            attempt = self.core.execute("subagent.bind", {"scope_id": scope, **stage, "request_id": "bind-" + attempt["attempt_id"],
                 "attempt_id": attempt["attempt_id"], "expected_revision": attempt["revision"], "handle": {"spool": attempt["attempt_id"]}}, caller)["result"]
         if not (folder / "exit.json").exists():
             if (folder / "receipt.json").exists():
@@ -437,11 +459,11 @@ class Daemon:
                 except (ValueError, UnicodeError):
                     manifest = {}
             task = self.core.task(scope, attempt["task_id"])
-            self.core.execute("task.submit_result", {"scope_id": scope, "request_id": "result-" + attempt["attempt_id"],
+            self.core.execute("task.submit_result", {"scope_id": scope, **stage, "request_id": "result-" + attempt["attempt_id"],
                 "attempt_id": attempt["attempt_id"], "expected_revision": task["task_revision"], "manifest": manifest,
                 "execution_ended": True, "exit_code": exit_info["exit_code"]}, caller)
         else:
-            self.core.execute("subagent.confirm_exit", {"scope_id": scope, "request_id": "exit-" + attempt["attempt_id"],
+            self.core.execute("subagent.confirm_exit", {"scope_id": scope, **stage, "request_id": "exit-" + attempt["attempt_id"],
                 "attempt_id": attempt["attempt_id"], "expected_revision": attempt["revision"], "exit_code": exit_info["exit_code"],
                 "evidence_ref": str(folder / "exit.json"), "failure_class": exit_info.get("failure_class", "EXECUTION_FAILED")}, caller)
 

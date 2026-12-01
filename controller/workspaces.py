@@ -38,8 +38,11 @@ def _git_value(path, *arguments):
 
 
 def registered_checkout_digest(project):
-    return digest([project["project_id"], project["epoch"], project["repository_id"],
-                   project["workspace"], project.get("workspace_binding_revision", 0)])
+    identity = [project["project_id"], project["epoch"], project["repository_id"],
+                project["workspace"], project.get("workspace_binding_revision", 0)]
+    if "previous_run_id" in project:
+        identity.append(project["run_id"])
+    return digest(identity)
 
 
 def _repo(path):
@@ -157,6 +160,9 @@ def _before_dispatch(store, project_id, task, expected_revision):
 
 
 def _project_matches(project, request):
+    from .stages import INITIAL_RUN_ID, require_current_run
+
+    require_current_run(project, request.get("run_id", INITIAL_RUN_ID))
     require(project.get("control_status") != "RECOVERY_READ_ONLY"
             and project.get("authority_status") != "RECOVERY_READ_ONLY",
             "AUTHORITY_LOST", "Restore local project authority before preparing its worktree")
@@ -178,8 +184,10 @@ def _create_checkout(project_root, target, branch, base):
         )
 
 
-def prepare_workspace(store, project_id, task_id, *, expected_revision, branch, base_commit):
+def prepare_workspace(store, project_id, task_id, *, expected_revision, branch, base_commit, expected_run_id=None):
     """Record intent, reconcile Git, and atomically bind the independent checkout."""
+    from .stages import require_current_run, run_id
+
     require(not store.db.in_transaction, "STATE_CONFLICT", "Workspace preparation owns its short transactions")
     require(type(expected_revision) is int and expected_revision > 0, "INPUT_INVALID",
             "Expected a positive task input revision")
@@ -188,7 +196,12 @@ def prepare_workspace(store, project_id, task_id, *, expected_revision, branch, 
     require(all(isinstance(value, str) and value for value in (project_id, task_id)),
             "INPUT_INVALID", "Project and task identifiers are required")
     branch = _branch_ref(branch)
+    project = store.get(project_id, "project", project_id)
+    require_current_run(project, expected_run_id)
+    selected_run = run_id(project)
     parent = store.root.resolve() / "projects" / digest(project_id) / "worktrees"
+    if "previous_run_id" in project:
+        parent /= digest(selected_run)
     generation = digest(task_id if expected_revision == 1 else [task_id, expected_revision])
     target = parent / generation
     intent_id = task_id if expected_revision == 1 else generation
@@ -198,11 +211,14 @@ def prepare_workspace(store, project_id, task_id, *, expected_revision, branch, 
     descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return _prepare_locked(store, project_id, task_id, expected_revision, branch, base_commit, target, intent_id)
+        return _prepare_locked(store, project_id, task_id, expected_revision, branch, base_commit, target, intent_id, selected_run)
 
 
-def _prepare_locked(store, project_id, task_id, expected_revision, branch, base_commit, target, intent_id):
+def _prepare_locked(store, project_id, task_id, expected_revision, branch, base_commit, target, intent_id, selected_run):
+    from .stages import require_current_run
+
     project = store.get(project_id, "project", project_id)
+    require_current_run(project, selected_run)
     original = store.get(project_id, "task", task_id)
     intent = _intent(store, project_id, intent_id)
     request = {
@@ -210,6 +226,8 @@ def _prepare_locked(store, project_id, task_id, expected_revision, branch, base_
         "workspace": str(target), "worktree_branch": branch, "worktree_base_commit": base_commit,
         "expected_task_revision": expected_revision,
     }
+    if "previous_run_id" in project:
+        request["run_id"] = selected_run
     _project_matches(project, request)
     if intent:
         require(all(intent.get(field) == value for field, value in request.items()), "WORKSPACE_CONFLICT",

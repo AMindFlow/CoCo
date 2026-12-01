@@ -3,11 +3,12 @@ import asyncio
 import json
 import uuid
 
-from .errors import require
+from .errors import DeliveryError, require
 from .github_flow import LOCAL_COMMIT_COMMANDS
 from .observability import correlation, identifier, public_error
 from .planned_handoff import assert_authority
 from .release_flow import release_operation_receipt
+from .stages import CREATE as CREATE_STAGE, RECEIPT as STAGE_RECEIPT, require_current_run, run_id
 from .storage import canonical, digest
 from .workspaces import registered_checkout_digest
 from .verification import verification_operation
@@ -40,7 +41,15 @@ class Jobs:
         self.running = set()
         # In-process jobs cannot be presumed finished after an authority restart.
         for scope, job in self.core.store.all("job"):
-            if job["command"] == "release.advance" and job["status"] in {"RUNNING", "UNKNOWN"}:
+            if job["command"] == CREATE_STAGE and job["status"] in {"RUNNING", "UNKNOWN"}:
+                store = self.core.store
+                with store.db:
+                    store.db.execute("BEGIN IMMEDIATE")
+                    status, value = self._stage_outcome(scope, job, {"error": {
+                        "code": "JOB_INTERRUPTED", "message": "Stage creation did not commit",
+                    }})
+                    self.finish(scope, job, status, value)
+            elif job["command"] == "release.advance" and job["status"] in {"RUNNING", "UNKNOWN"}:
                 store = self.core.store
                 with store.db:
                     store.db.execute("BEGIN IMMEDIATE")
@@ -97,12 +106,20 @@ class Jobs:
                 require(old["digest"] == fingerprint, "STATE_CONFLICT", "Request ID reused with different job input")
                 store.db.execute("COMMIT")
                 return json.loads(old["response"])
-            if scope != "authority" and command != "handoff.export":
+            selected_run = None
+            if scope != "authority":
                 project = self.core.project(scope)
-                assert_authority(project)
+                if command != "handoff.export":
+                    assert_authority(project)
+                require_current_run(project, payload.get("run_id"))
+                selected_run = run_id(project)
                 if spec_workspace_binding is not None:
                     require(spec_workspace_binding == registered_checkout_digest(project), "EVIDENCE_STALE",
                             "The project checkout changed before snapshot preparation")
+            if command == CREATE_STAGE:
+                require(not any(job["command"] == CREATE_STAGE and job["status"] == "RUNNING"
+                                for job in store.find(scope, "job")),
+                        "STATE_CONFLICT", "Another stage creation job is already running")
             if command == "recover.github":
                 from .recovery import require_unused_namespace
                 require_unused_namespace(store, payload["target_project_id"])
@@ -113,6 +130,8 @@ class Jobs:
                 record["task_id"] = operation.get("task_id")
             fields = correlation(scope, payload, record=record, store=store)
             job = {"job_id": job_id, "command": command, "status": "RUNNING", **fields}
+            if selected_run is not None:
+                job["run_id"] = selected_run
             if spec_workspace_binding is not None:
                 job["spec_workspace_binding"] = spec_workspace_binding
             if command in _QUEUE_WRITES or command == _VERIFICATION_WRITE:
@@ -140,7 +159,10 @@ class Jobs:
             if store.db.in_transaction:
                 store.db.execute("ROLLBACK")
             raise
-        future = asyncio.create_task(self.perform(scope, job_id, work))
+        if command == CREATE_STAGE:
+            future = asyncio.create_task(self.perform(scope, job_id, lambda: work(job_id)))
+        else:
+            future = asyncio.create_task(self.perform(scope, job_id, work))
         self.running.add(future)
         future.add_done_callback(self.running.discard)
         return response
@@ -235,6 +257,7 @@ class Jobs:
         if row is None:
             return None
         payload = json.loads(row["data"])
+        payload.pop("run_id", None)
         payload["request_id"] = "github-flow:" + row["request_id"]
         matches = row["digest"] == digest({"command": job["command"], "payload": payload})
         return payload, json.loads(row["response"]) if matches else None
@@ -275,6 +298,17 @@ class Jobs:
                 if status == "SUCCEEDED" and original.get("remote_operation_id") == operation_id:
                     self.finish(scope, original, status, value)
 
+    def _stage_outcome(self, scope, job, value):
+        try:
+            receipt = self.core.store.get(scope, STAGE_RECEIPT, job["job_id"])
+        except DeliveryError as error:
+            if error.code != "NOT_FOUND":
+                raise
+            return "FAILED", {"error": value.get("error") or {
+                "code": "JOB_RECEIPT_MISSING", "message": "Stage creation did not commit",
+            }}
+        return "SUCCEEDED", {"result": {key: receipt[key] for key in ("accepted", "result", "events_cursor")}}
+
     async def perform(self, scope, job_id, work):
         error = None
         try:
@@ -289,6 +323,8 @@ class Jobs:
         store.db.execute("BEGIN IMMEDIATE")
         try:
             job = store.get(scope, "job", job_id)
+            if job["command"] != CREATE_STAGE and job.get("run_id") is not None:
+                require_current_run(self.core.project(scope), job["run_id"])
             if job["command"] in _GIT_PUSH_DIAGNOSTIC_ERRORS and error and error.get("git_push_diagnostic"):
                 _record_git_push_diagnostic(job, error)
                 job["remote_operation_id"] = error["operation_id"]
@@ -309,7 +345,9 @@ class Jobs:
                             or value["error"]["code"] == not_dispatched)
                 if original["status"] == "UNKNOWN" and (status == "SUCCEEDED" and confirmed_origin or rejected):
                     self.finish(scope, original, status, value)
-            if job["command"] in _QUEUE_WRITES:
+            if job["command"] == CREATE_STAGE:
+                status, value = self._stage_outcome(scope, job, value)
+            elif job["command"] in _QUEUE_WRITES:
                 status, value = self._queue_write_outcome(scope, job, status, value)
             elif job["command"] == _QUEUE_RECONCILE and status == "SUCCEEDED":
                 self._close_observed_queue_writes(scope, job)
