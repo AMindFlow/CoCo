@@ -149,20 +149,27 @@ def _intent_id(task_id, input_revision):
     return task_id if input_revision == 1 else digest([task_id, input_revision])
 
 
-def workspace_receipt(store, scope, payload, selected_run):
-    """Return only the committed binding for this exact worktree input."""
+def workspace_intent(store, scope, payload, selected_run):
+    """Find the intent for exactly this job's worktree input."""
     from .stages import INITIAL_RUN_ID
 
     task_id, revision = payload.get("task_id"), payload.get("expected_revision")
     if not isinstance(task_id, str) or type(revision) is not int or revision < 1:
         return None
     intent = _intent(store, scope, _intent_id(task_id, revision))
-    if (intent is None or intent["state"] != "BOUND" or intent["task_id"] != task_id
+    if (intent is None or intent["task_id"] != task_id
             or intent["expected_task_revision"] != revision or intent.get("run_id", INITIAL_RUN_ID) != selected_run
             or intent["worktree_base_commit"] != payload.get("base_commit")):
         return None
     branch = intent["worktree_branch"]
     if payload.get("branch") in (branch, branch.removeprefix("refs/heads/")):
+        return intent
+    return None
+
+
+def workspace_receipt(store, scope, payload, selected_run):
+    intent = workspace_intent(store, scope, payload, selected_run)
+    if intent is not None and intent["state"] == "BOUND":
         return intent["result"]
     return None
 

@@ -4,13 +4,13 @@ import json
 import uuid
 
 from .errors import DeliveryError, require
-from .github_flow import LOCAL_COMMIT_COMMANDS, REVIEW_RECONCILE
+from .github_flow import LOCAL_COMMIT_COMMANDS, REVIEW_RECONCILE, _sha
 from .observability import correlation, identifier, public_error
 from .planned_handoff import assert_authority
 from .release_flow import LOCAL_RELEASE_COMMIT_COMMANDS, release_operation_receipt
 from .stages import CREATE as CREATE_STAGE, INITIAL_RUN_ID, RECEIPT as STAGE_RECEIPT, require_caller_run, require_current_run, run_id, worker_credential
 from .storage import canonical, digest
-from .workspaces import registered_checkout_digest, workspace_receipt
+from .workspaces import registered_checkout_digest, workspace_intent, workspace_receipt
 from .verification import verification_operation
 
 
@@ -25,6 +25,7 @@ _QUEUE_RECONCILE = "merge_queue.reconcile"
 _VERIFICATION_WRITE = "verification.prepare"
 _VERIFICATION_RECONCILE = "verification.reconcile"
 _WORKSPACE_PREPARE = "workspace.prepare"
+_LEGACY_PREDISPATCH = {_WORKSPACE_PREPARE, "pr.open", "review.request"}
 _GIT_PUSH_DIAGNOSTIC_ERRORS = {"branch.push", "branch.push.reconcile", _VERIFICATION_RECONCILE}
 _LOCAL_COMMIT_COMMANDS = LOCAL_COMMIT_COMMANDS | LOCAL_RELEASE_COMMIT_COMMANDS
 _OBSERVATION_COMMANDS = {"doctor", "release.smoke.observe", "specs.validate", "specs.snapshot",
@@ -44,12 +45,16 @@ class Jobs:
         self.running = set()
         # In-process jobs cannot be presumed finished after an authority restart.
         for scope, job in self.core.store.all("job"):
-            if job["command"] == _WORKSPACE_PREPARE and job["status"] in {"RUNNING", "UNKNOWN"}:
+            if job["command"] in _LEGACY_PREDISPATCH and job["status"] in {"RUNNING", "UNKNOWN"}:
                 store = self.core.store
                 with store.db:
                     store.db.execute("BEGIN IMMEDIATE")
-                    if (receipt := self._workspace_receipt(scope, job)) is not None:
-                        self.finish(scope, job, "SUCCEEDED", {"result": receipt})
+                    if job["command"] == _WORKSPACE_PREPARE:
+                        if (receipt := self._workspace_receipt(scope, job)) is not None:
+                            self.finish(scope, job, "SUCCEEDED", {"result": receipt})
+                            continue
+                    if job["status"] == "UNKNOWN" and self._legacy_predispatch_rejected(scope, job):
+                        self.finish(scope, job, "FAILED", {"error": job["error"]})
                         continue
             if job["command"] == CREATE_STAGE and job["status"] in {"RUNNING", "UNKNOWN"}:
                 store = self.core.store
@@ -277,9 +282,14 @@ class Jobs:
             return None
         row = rows[0]
         payload = json.loads(row["data"])
+        selected_run = payload.get("run_id")
+        if selected_run is None:
+            selected_run = INITIAL_RUN_ID
         if (payload.get("scope_id") != scope or payload.get("request_id") != row["request_id"]
                 or job.get("caller_identity", row["caller"]) != row["caller"]
                 or job.get("request_id", row["request_id"]) != row["request_id"]
+                or job.get("task_id") is not None and job["task_id"] != payload.get("task_id")
+                or job.get("run_id", INITIAL_RUN_ID) != selected_run
                 or row["digest"] != digest({"command": job["command"], "payload": payload})):
             return None
         return row["caller"], payload
@@ -298,6 +308,33 @@ class Jobs:
         if row["digest"] != digest({"command": job["command"], "payload": payload}):
             return None
         return payload, json.loads(row["response"])
+
+    def _legacy_predispatch_rejected(self, scope, job):
+        error = job.get("error", {})
+        failure = error.get("code"), error.get("message")
+        command = job["command"]
+        # These older errors identify checks that ran before an inner intent was saved.
+        if command == _WORKSPACE_PREPARE:
+            if failure != ("WORKSPACE_BRANCH_CONFLICT", "Task branch already exists"):
+                return False
+            original = self._original_job_input(scope, job)
+            if original is None:
+                return False
+            _, payload = original
+            if (not isinstance(payload.get("task_id"), str) or not payload["task_id"]
+                    or not isinstance(payload.get("branch"), str) or not payload["branch"]
+                    or not _sha(payload.get("base_commit")) or type(payload.get("expected_revision")) is not int
+                    or payload["expected_revision"] < 1):
+                return False
+            return workspace_intent(self.core.store, scope, payload, job.get("run_id", INITIAL_RUN_ID)) is None
+        original = self._github_job_command(scope, job)
+        if original is None or original[1] is not None:
+            return False
+        payload, _ = original
+        if failure == ("INPUT_INVALID", "expected_revision must identify an existing record"):
+            return "expected_revision" not in payload
+        return (command == "review.request" and failure == ("STATE_CONFLICT", "PR revision changed")
+                and type(payload.get("expected_revision")) is int and payload["expected_revision"] > 0)
 
     def _local_github_write_outcome(self, scope, job, value):
         command = self._github_job_command(scope, job)
