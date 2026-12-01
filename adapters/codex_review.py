@@ -1,0 +1,105 @@
+"""Read the observed Codex Code Review completion format."""
+
+import json
+import re
+
+from controller.delivery import DeliveryError
+
+
+FORMAT = "codex-review-state:v1"
+_SUMMARY = "<!-- codex-pull-request-review-summary -->"
+_STATE = re.compile(r"<!-- codex-review-state:v1 (\{.+\}) -->")
+_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_CODE_REVIEW = {"commit_sha", "has_any_findings", "has_unresolved_findings", "status"}
+
+
+def valid_review_trust(trust):
+    return (isinstance(trust, dict) and trust.keys() == {"format", "user_id", "app_id"}
+            and trust["format"] == FORMAT
+            and all(type(trust[key]) is int and trust[key] > 0 for key in ("user_id", "app_id")))
+
+
+def _unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate Codex Review state field")
+    return result
+
+
+def _unconfirmed(reason):
+    return DeliveryError("REVIEW_UNCONFIRMED", "The Codex Review completion could not be verified", reason=reason)
+
+
+def _by_reviewer(entry, actor, user_id):
+    author = entry.get("user")
+    return (isinstance(author, dict) and author.get("login") == actor and author.get("type") == "Bot"
+            and type(author.get("id")) is int and author["id"] == user_id)
+
+
+def _findings_unverified(raw, actor, user_id, head_sha):
+    for collection in ("reviews", "review_comments"):
+        for entry in raw[collection]:
+            if not _by_reviewer(entry, actor, user_id):
+                continue
+            commit = entry.get("commit_id")
+            if isinstance(commit, str) and _SHA.fullmatch(commit) and commit != head_sha:
+                continue
+            if (collection == "review_comments" or entry.get("state") == "CHANGES_REQUESTED"
+                    or entry.get("state") == "COMMENTED" and entry.get("body")):
+                return True
+    return False
+
+
+def completed_review(raw, *, issue_url, head_sha, actor, trust):
+    """Return exact, empty-finding Code Review evidence from the scoped PR."""
+    if not valid_review_trust(trust) or not actor:
+        raise _unconfirmed("review_service_unconfigured")
+    if not all(isinstance(entry, dict) for key in ("issue_comments", "reviews", "review_comments") for entry in raw[key]):
+        raise _unconfirmed("review_format_unsupported")
+    summaries = []
+    for comment in raw["issue_comments"]:
+        app = comment.get("performed_via_github_app")
+        body = comment.get("body")
+        if (_by_reviewer(comment, actor, trust["user_id"]) and isinstance(app, dict)
+                and type(app.get("id")) is int and app["id"] == trust["app_id"] and isinstance(body, str)
+                and (_SUMMARY in body or "<!-- codex-review-state:" in body)):
+            summaries.append(comment)
+    if len(summaries) != 1:
+        raise _unconfirmed("review_summary_missing" if not summaries else "review_summary_ambiguous")
+    comment, = summaries
+    url = comment.get("issue_url")
+    if not isinstance(url, str) or url.casefold() != issue_url.casefold():
+        raise _unconfirmed("review_scope_mismatch")
+    if (type(comment.get("id")) is not int or comment["id"] <= 0
+            or not all(isinstance(comment.get(key), str) and comment[key] for key in ("created_at", "updated_at"))):
+        raise _unconfirmed("review_summary_incomplete")
+
+    states = [line for line in comment["body"].splitlines() if "<!-- codex-review-state:" in line]
+    state = _STATE.fullmatch(states[0]) if len(states) == 1 else None
+    if state is None:
+        raise _unconfirmed("review_format_unsupported")
+    try:
+        data = json.loads(state[1], object_pairs_hook=_unique_fields)
+    except ValueError:
+        raise _unconfirmed("review_format_unsupported") from None
+    code = data.get("code_review") if isinstance(data, dict) else None
+    if (not isinstance(code, dict) or code.keys() != _CODE_REVIEW or data.keys() - {"code_review", "security_review"}
+            or type(code["has_any_findings"]) is not bool or type(code["has_unresolved_findings"]) is not bool):
+        raise _unconfirmed("review_format_unsupported")
+    commit = code["commit_sha"]
+    if not isinstance(commit, str) or not _SHA.fullmatch(commit) or commit != head_sha:
+        raise _unconfirmed("review_head_mismatch")
+    if code["status"] != "completed":
+        raise _unconfirmed("review_not_completed")
+    if (code["has_any_findings"] or code["has_unresolved_findings"]
+            or _findings_unverified(raw, actor, trust["user_id"], head_sha)):
+        raise _unconfirmed("review_findings_unverified")
+    return {
+        "actor": actor, "head_sha": commit, "completed": True, "parsed": True,
+        "review_id": comment["id"], "findings": [],
+        "provider_evidence": {
+            "format": FORMAT, "repository_id": raw["repository_id"], "pr_number": raw["pr_number"],
+            "comment_id": comment["id"], "user_id": trust["user_id"], "app_id": trust["app_id"],
+            "state": code, "created_at": comment["created_at"], "updated_at": comment["updated_at"],
+        },
+    }

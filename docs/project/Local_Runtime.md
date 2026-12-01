@@ -133,6 +133,8 @@ Linux 受托 CLI 需要本机 `/proc`、child subreaper 和 pidfd 支持。Runne
 
 `pr.open/refresh`、`review.request`、`artifacts.fetch`、`report.submit` 和 `candidate.freeze` 返回异步作业。`report.validate` 和 `release.status` 直接读取本地记录。`candidate.freeze` 需要 `report_id`、当前项目记录版本及 `checkout_evidence`（`workflow_run_id`、`run_attempt`、`artifact_id`）。`policy.github.integration_checkout` 固定工作流 ID、路径、blob、汇总作业和首个受审步骤。通过的证明绑定实际 phase push 或 dispatch、最终 C 和构建时 main B。PR 与工程门禁以远端事实为准，缺少可信 Review 完成信号会阻塞。`policy.github` 声明当前项目检查集合、Review 身份、平台和发布工作流。外部写入结果不确定时先对账。
 
+在 `policy.github.review_evidence` 中固定 `format="codex-review-state:v1"`、Codex 服务的数字 `user_id` 和 `app_id`，并用 `review_actor` 固定服务登录名。`pr.refresh` 分别核验当前 CI 通过、已确认的 CI 后请求，以及同仓库、PR、完整 head 的可信完成摘要。首版只采纳可验证的无发现格式。未知格式、矛盾结果或不能完整解析的发现保留为 `BLOCKED`。本地 `review_policy_revision` 记录 Controller 的判断版本。原始服务证据与已确认请求分别记录，观察到的 base 用于检查比较范围有无变化。结果范围为 Codex 服务审阅的 PR diff。最终 C 和合并组 G 各自使用对应门禁。
+
 GitHub REST 固定使用 `2022-11-28` 版本，PR 门禁通过该版本的 `merge_commit_sha` 核对测试合并和实际合并提交。GitHub 公布的支持期限为 2028 年 3 月 10 日。升级前需迁移这两类提交的远端证据读取。[GitHub API 版本](https://docs.github.com/en/rest/about-the-rest-api/api-versions)
 
 接入新仓库时，在 GitHub 的 Actions 页面确认已启用，并用真实 `pull_request` 工作流运行验证事件触发。REST `actions/permissions` 描述配置许可，`workflow_dispatch` 只验证手动执行。

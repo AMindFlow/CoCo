@@ -1,7 +1,7 @@
 """Durable engineering gates around trusted GitHub observations and operations."""
 
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import re
 
@@ -784,23 +784,46 @@ class GitHubFlow:
                 })
         return {**result, "checks_policy_digest": digest(checks)}, runs
 
-    def _review_facts(self, task, pr, remote, policy, policy_revision, raw):
+    def _review_facts(self, task, pr, remote, policy, policy_revision, ci, raw, comparison):
+        head = remote["head_sha"]
+        actor, trust = policy.get("review_actor"), policy.get("review_evidence")
         request = next((item for item in reversed(pr["review_requests"])
-                        if item["head_sha"] == remote["head_sha"] and item["policy_revision"] == policy_revision), None)
+                        if item["head_sha"] == head and item["policy_revision"] == policy_revision
+                        and _positive(item.get("remote_id"))), None)
         verifier = getattr(self.adapter, "review_evidence", None)
-        # REST comments and reactions by themselves do not establish Codex review completion.
-        evidence = (
-            verifier(task["role"], pr["number"], request=request, raw_facts=raw)
-            if request is not None and verifier else None
-        )
-        if evidence and evidence.get("request_id") != request["remote_id"]:
-            evidence = None
         try:
+            if not request:
+                raise delivery.DeliveryError("REVIEW_UNCONFIRMED", "The current Review request has not been confirmed",
+                                             reason="review_request_unconfirmed")
+            if ci["status"] != "PASS" or ci["target_sha"] != head:
+                raise delivery.DeliveryError("REVIEW_UNCONFIRMED", "Current required CI has not passed",
+                                             reason="review_ci_unconfirmed")
+            if trust is not None and (raw.get("repository_id") != remote["repository_id"]
+                                      or raw.get("pr_number") != remote["number"]):
+                raise delivery.DeliveryError("REVIEW_UNCONFIRMED", "Review evidence scope differs from the PR",
+                                             reason="review_scope_mismatch")
+            evidence = (verifier(task["role"], pr["number"], request=request, raw_facts=raw, actor=actor, trust=trust)
+                        if verifier else None)
+            provider = evidence.get("provider_evidence") if evidence else None
+            if provider:
+                base = ci["checkout_evidence"]["binding"]["base_sha"]
+                previous_base = comparison["base_sha"]
+                if base != previous_base:
+                    previous = self.adapter.compare_diff(task["role"], previous_base, head)["base_sha"]
+                    current = self.adapter.compare_diff(task["role"], base, head)["base_sha"]
+                    if not _sha(previous) or previous != current:
+                        raise delivery.DeliveryError("REVIEW_UNCONFIRMED", "The observed PR comparison changed",
+                                                     reason="review_comparison_changed")
+            if evidence:
+                evidence = {**evidence, "request_id": request["remote_id"], "policy_revision": policy_revision}
             result = delivery.check_review(
-                remote["head_sha"], evidence, actor=policy.get("review_actor"), policy_revision=policy_revision,
+                head, evidence, actor=actor, policy_revision=policy_revision,
             )
         except delivery.DeliveryError as error:
             return {"status": "BLOCKED", "code": error.code, "details": error.details}
+        if provider:
+            result.update(provider_evidence=provider, scope="provider_pr_diff", request_binding="independent",
+                          observed_base_sha=remote["base_sha"], observed_at=datetime.now(timezone.utc).isoformat())
         return result
 
     def _observe_pr(self, project, lookup):
@@ -815,7 +838,15 @@ class GitHubFlow:
         raw_review = self.adapter.review_facts(task["role"], pr["number"])
         require(raw_review["head_sha"] == remote["head_sha"] and raw_review["base_sha"] == remote["base_sha"],
                 "EVIDENCE_STALE", "PR refs changed while reading review facts")
-        review = self._review_facts(task, pr, remote, policy, policy_revision, raw_review)
+        comparison = pr.get("review_comparison") or {}
+        if policy.get("review_evidence") is not None and comparison.get("head_sha") != remote["head_sha"]:
+            proof = (ci.get("checkout_evidence") or {}).get("binding") or {}
+            prior_base = pr.get("base_sha") if pr.get("head_sha") == remote["head_sha"] else None
+            if remote["merged"] and proof.get("base_sha"):
+                prior_base = proof["base_sha"]
+            comparison = {"head_sha": remote["head_sha"],
+                          "base_sha": prior_base or proof.get("base_sha") or remote["base_sha"]}
+        review = self._review_facts(task, pr, remote, policy, policy_revision, ci, raw_review, comparison)
         included = (
             bool(remote["merged"] and remote["merge_commit_sha"])
             and self.adapter.is_ancestor(task["role"], remote["merge_commit_sha"],
@@ -831,8 +862,8 @@ class GitHubFlow:
             "head_sha": remote["head_sha"], "base_sha": remote["base_sha"], "remote_state": remote["state"],
             "actual_merged": remote["merged"], "merge_commit": remote["merge_commit_sha"] if remote["merged"] else None,
             "included_in_phase": included, "paths_valid": path_violation is None, "path_violation": path_violation,
-            "ci": ci, "review": review, "raw": {"pull_request": remote, "files": files, "ci_runs": runs,
-                                                "review": raw_review},
+            "ci": ci, "review": review, **({"review_comparison": comparison} if comparison else {}),
+            "raw": {"pull_request": remote, "files": files, "ci_runs": runs, "review": raw_review},
         }
 
     def _fetch_artifact(self, scope, project, identity):

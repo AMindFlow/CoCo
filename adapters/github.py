@@ -438,11 +438,18 @@ class GitHubAdapter:
         number = int(pr_number)
         pull = self._pr(role, number)
         return {
+            "repository_id": pull["base"]["repo"]["id"], "pr_number": pull["number"],
             "head_sha": pull["head"]["sha"], "base_sha": pull["base"]["sha"],
             "reviews": list(self._pages(role, f"/pulls/{number}/reviews")),
             "review_comments": list(self._pages(role, f"/pulls/{number}/comments")),
             "issue_comments": list(self._pages(role, f"/issues/{number}/comments")),
         }
+
+    def review_evidence(self, role, pr_number, *, request, raw_facts, actor, trust):
+        from .codex_review import completed_review
+
+        return completed_review(raw_facts, issue_url=f"{self._api}{self._path}/issues/{pr_number}",
+                                head_sha=request["head_sha"], actor=actor, trust=trust)
 
     def _review_comment(self, item, role, number, marker, trigger):
         if not isinstance(item, dict) or type(item.get("id")) is not int or item["id"] <= 0:
