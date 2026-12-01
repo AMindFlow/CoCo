@@ -17,4 +17,6 @@ Codex 验收运行时已通过独立 venv 升级至 `ee2bc08`，旧运行时和�
 
 DSH 验收运行时已升级至 `ee2bc08`，Controller 已采纳 Develop PR 的 `PASS` 和 Test PR 的 `FAIL`。[Develop App 的 Review 请求](https://github.com/AMindFlow/CoCo-demo-dsh/pull/1#issuecomment-7297150689)已发出，等待服务完成证据。其 VerificationSet 只读对账未确认远端 ref，原推送结果仍为 `UNKNOWN`，未重推。Integrate 安装仍缺 Checks 写权限，待用户调整。真实合并与发布待分别授权和验证。
 
-CoCo `ee2bc08` 的[独立 CI](https://github.com/AMindFlow/CoCo/actions/runs/46549326077/attempts/1)通过。Linux 298 项通过，macOS 294 项通过、4 项跳过，两端各 48 个子测试，wheel 检查通过。[策略修订与阶段切换的合同草案](design.md#待人工核准的合同补充)仍待用户核准。
+普通账号对照在固定 PR head 上获得机器完成摘要。两个角色 App 请求均未观察到服务接收或完成，App Review 门禁仍阻塞。
+
+CoCo `ee2bc08` 的[独立 CI](https://github.com/AMindFlow/CoCo/actions/runs/46549326077/attempts/1)通过。Linux 298 项通过，macOS 294 项通过、4 项跳过，两端各 48 个子测试，wheel 检查通过。[策略修订与阶段切换](design.md#策略修订与阶段切换)已获用户批准，待独立 Tester 细化 Oracle 和 Leader 复核。
