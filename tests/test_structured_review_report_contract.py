@@ -1,8 +1,10 @@
 """AC-010 fixed-format parser contract, independent of GitHub Review provenance."""
 
 import json
+from importlib.resources import files
 
 import pytest
+from jsonschema.validators import validator_for
 
 from adapters import codex_review
 from controller.delivery import DeliveryError
@@ -63,6 +65,19 @@ def test_valid_report_preserves_exact_subject_findings_and_normal_prose(complete
 def test_completed_empty_review_remains_a_report_without_a_gate_decision(complete_report):
     complete_report["findings"] = []
     assert codex_review.parse_structured_report(report_block(complete_report)) == complete_report
+
+
+def test_packaged_prompt_example_conforms_to_the_review_schema():
+    resources = files("adapters")
+    prompt = resources.joinpath("codex-review-v1.prompt.md").read_text(encoding="utf-8")
+    schema = json.loads(resources.joinpath("codex-review-v1.schema.json").read_text(encoding="utf-8"))
+    lines = prompt.splitlines()
+    example = json.loads("\n".join(lines[lines.index(BEGIN) + 1:lines.index(END)]))
+
+    validator = validator_for(schema)
+    validator.check_schema(schema)
+    validator(schema).validate(example)
+    assert codex_review.parse_structured_report(prompt) == example
 
 
 @pytest.mark.parametrize("status", ["completed", "incomplete"])
