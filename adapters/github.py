@@ -94,11 +94,11 @@ def _with_marker(body, marker):
 
 
 def _structured_review_comment(marker, prompt_sha256):
-    from .codex_review import REPORT_PROMPT, REPORT_PROMPT_SHA256, REPORT_SCHEMA_SHA256
+    from .codex_review import REPORT_PROMPT_SHA256, REPORT_SCHEMA_SHA256
 
     if prompt_sha256 != REPORT_PROMPT_SHA256:
-        raise DeliveryError("GITHUB_REVIEW_TRIGGER_UNAVAILABLE", "The Review prompt digest does not match the bundled prompt")
-    body = _with_marker("@codex review\n\n" + REPORT_PROMPT, marker)
+        raise DeliveryError("GITHUB_REVIEW_TRIGGER_UNAVAILABLE", "The expected Review prompt digest does not match the bundled reference")
+    body = _review_request_body(marker, None)
     return {"body": body, "body_sha256": sha256(body.encode("utf-8")).hexdigest(),
             "prompt_sha256": REPORT_PROMPT_SHA256, "schema_sha256": REPORT_SCHEMA_SHA256}
 
