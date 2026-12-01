@@ -8,9 +8,9 @@ from .github_flow import LOCAL_COMMIT_COMMANDS
 from .observability import correlation, identifier, public_error
 from .planned_handoff import assert_authority
 from .release_flow import LOCAL_RELEASE_COMMIT_COMMANDS, release_operation_receipt
-from .stages import CREATE as CREATE_STAGE, RECEIPT as STAGE_RECEIPT, require_caller_run, require_current_run, run_id, worker_credential
+from .stages import CREATE as CREATE_STAGE, INITIAL_RUN_ID, RECEIPT as STAGE_RECEIPT, require_caller_run, require_current_run, run_id, worker_credential
 from .storage import canonical, digest
-from .workspaces import registered_checkout_digest
+from .workspaces import registered_checkout_digest, workspace_receipt
 from .verification import verification_operation
 
 
@@ -23,6 +23,7 @@ _QUEUE_WRITES = {"merge_queue.start", "merge_queue.advance"}
 _QUEUE_RECONCILE = "merge_queue.reconcile"
 _VERIFICATION_WRITE = "verification.prepare"
 _VERIFICATION_RECONCILE = "verification.reconcile"
+_WORKSPACE_PREPARE = "workspace.prepare"
 _GIT_PUSH_DIAGNOSTIC_ERRORS = {"branch.push", "branch.push.reconcile", _VERIFICATION_RECONCILE}
 _LOCAL_COMMIT_COMMANDS = LOCAL_COMMIT_COMMANDS | LOCAL_RELEASE_COMMIT_COMMANDS
 _OBSERVATION_COMMANDS = {"doctor", "release.smoke.observe", "specs.validate", "specs.snapshot",
@@ -42,6 +43,13 @@ class Jobs:
         self.running = set()
         # In-process jobs cannot be presumed finished after an authority restart.
         for scope, job in self.core.store.all("job"):
+            if job["command"] == _WORKSPACE_PREPARE and job["status"] in {"RUNNING", "UNKNOWN"}:
+                store = self.core.store
+                with store.db:
+                    store.db.execute("BEGIN IMMEDIATE")
+                    if (receipt := self._workspace_receipt(scope, job)) is not None:
+                        self.finish(scope, job, "SUCCEEDED", {"result": receipt})
+                        continue
             if job["command"] == CREATE_STAGE and job["status"] in {"RUNNING", "UNKNOWN"}:
                 store = self.core.store
                 with store.db:
@@ -315,6 +323,14 @@ class Jobs:
             }}
         return "SUCCEEDED", {"result": {key: receipt[key] for key in ("accepted", "result", "events_cursor")}}
 
+    def _workspace_receipt(self, scope, job):
+        store = self.core.store
+        row = store.db.execute("SELECT data FROM outbox WHERE id=? AND scope=? AND kind=?",
+                               (job["job_id"], scope, _WORKSPACE_PREPARE)).fetchone()
+        if row is None:
+            return None
+        return workspace_receipt(store, scope, json.loads(row["data"]), job.get("run_id", INITIAL_RUN_ID))
+
     async def perform(self, scope, job_id, work):
         error = None
         try:
@@ -335,7 +351,7 @@ class Jobs:
                 _record_git_push_diagnostic(job, error)
                 job["remote_operation_id"] = error["operation_id"]
             if error is not None and (job["command"] in _OBSERVATION_COMMANDS
-                    or (job["command"] in _REMOTE_WRITE_IDENTITIES or job["command"] == "workspace.prepare")
+                    or (job["command"] in _REMOTE_WRITE_IDENTITIES or job["command"] == _WORKSPACE_PREPARE)
                     and error.get("operation_status") == "REJECTED"):
                 status = "FAILED"
             if job["command"] in _RECONCILIATIONS:
@@ -354,6 +370,14 @@ class Jobs:
                     self.finish(scope, original, status, value)
             if job["command"] == CREATE_STAGE:
                 status, value = self._stage_outcome(scope, job, value)
+            elif job["command"] == _WORKSPACE_PREPARE:
+                if status == "UNKNOWN" and (receipt := self._workspace_receipt(scope, job)) is not None:
+                    status, value = "SUCCEEDED", {"result": receipt}
+                if status == "SUCCEEDED":
+                    for original in store.find(scope, "job"):
+                        if (original["command"] == _WORKSPACE_PREPARE and original["status"] == "UNKNOWN"
+                                and self._workspace_receipt(scope, original) == value["result"]):
+                            self.finish(scope, original, status, value)
             elif job["command"] in _QUEUE_WRITES:
                 status, value = self._queue_write_outcome(scope, job, status, value)
             elif job["command"] == _QUEUE_RECONCILE and status == "SUCCEEDED":

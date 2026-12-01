@@ -87,6 +87,8 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 
 普通写响应含 `accepted/result/events_cursor`；异步作业返回 `job_id`，以 `job.status` 查询。`resources.migrate_plan` 只读，`resources.migrate` 要求 operator、源摘要和显式请求，先保存意图，再备份/CAS/原子替换。未知结果先对账，不重放写入。
 
+`workspace.prepare` 回执未知时，用新的 `request_id` 提交原工作树输入以对账。已核验并绑定的工作树回执会结清同一项目、运行、任务输入版本、分支和基准提交的旧作业。
+
 新阶段由 `decision.submit` 的 `stage_create` 决定记录批准原文、主体和相同阶段参数，使用 `decision_id` 作为 `stage.create` 的 `decision_ref`。上一 run 已发布或取消且执行和写入都已收束后，Controller 只读核对目标 `phase/<version>` 的准确完整 SHA 和适用保护，再另起 `DRAFT`。新阶段仍需确认需求基线，独立工作树的基准提交须包含已批准的 Git 基线。传统分支保护读回仅证明保护事实。
 
 旧数据的首个 run 标识为 `initial`。首次切换后，项目写请求显式传入当前 `run_id`，可从 `project.status` 或 `stage.list` 取得。原项目级 Leader 可继续协调，Worker 凭据只适用于签发时的 run。历史 `stage.get` 提供记录目录，可按原 ID 读取结果和发布事实。阶段切换作业回执继续通过 `job.status` 查阅。
