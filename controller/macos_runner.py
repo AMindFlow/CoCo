@@ -1,12 +1,15 @@
 """Attempt-scoped macOS launchd registration and resource coalition evidence."""
 
-from ctypes import CDLL, c_int, c_size_t, c_uint64, c_void_p, get_errno, sizeof
-from errno import ENXIO, ESRCH
+from ctypes import CDLL, c_int, c_size_t, c_uint32, c_uint64, c_void_p, get_errno, set_errno, sizeof
+from errno import ENXIO, EPERM, ESRCH
 from functools import lru_cache
 import json
+from math import isfinite
 import os
 import plistlib
+import signal
 from stat import S_ISFIFO
+from struct import unpack_from
 import subprocess
 import time
 
@@ -17,6 +20,7 @@ PIPE = "macos-environment.pipe"
 PROOF = "darwin_coalition_empty"
 WRAPPER_ACTIVE = object()
 _HANDOFF_SECONDS = 5
+_TERMINATION_GRACE_SECONDS = 2
 
 
 @lru_cache(maxsize=1)
@@ -58,6 +62,117 @@ def _counts(coalition_id):
     if _native().coalition_info_resource_usage(coalition_id, info, sizeof(info)) != 0:
         raise OSError(get_errno(), "macOS resource coalition counts are unavailable")
     return tuple(info)
+
+
+@lru_cache(maxsize=1)
+def _termination_api():
+    native = _native()
+    try:
+        native.proc_listpids.argtypes = [c_uint32, c_uint32, c_void_p, c_int]
+        native.proc_listpids.restype = c_int
+        native.proc_signal_with_audittoken.argtypes = [c_void_p, c_int]
+        native.proc_signal_with_audittoken.restype = c_int
+    except AttributeError as error:
+        raise OSError("macOS scoped process termination API is unavailable") from error
+    return native
+
+
+def _process_info(pid, flavor, words):
+    info = (c_uint64 * words)()
+    set_errno(0)
+    if _native().proc_pidinfo(pid, flavor, 0, info, sizeof(info)) != sizeof(info):
+        raise OSError(get_errno(), "macOS process identity is unavailable for termination")
+    return bytes(info)
+
+
+def _pid_identity(pid):
+    # PROC_PIDUNIQIDENTIFIERINFO stores a UUID, unique ID, parent unique ID, then PID version.
+    unique_id, _, version = unpack_from("=QQI", _process_info(pid, 17, 7), 16)
+    return unique_id, version
+
+
+def _members(coalition_id):
+    native = _termination_api()
+    uid = os.geteuid()
+    # PROC_UID_ONLY limits discovery. Check effective UID again within the identity fence.
+    size = native.proc_listpids(4, uid, None, 0)
+    if size <= 0 or size % sizeof(c_int):
+        raise OSError("macOS process list is unavailable for termination")
+    pids = (c_int * (size // sizeof(c_int) + 64))()
+    size = native.proc_listpids(4, uid, pids, sizeof(pids))
+    if not 0 < size < sizeof(pids) or size % sizeof(c_int):
+        raise OSError("macOS process list is incomplete for termination")
+
+    members = {}
+    for pid in pids[:size // sizeof(c_int)]:
+        if pid <= 1:
+            continue
+        try:
+            identity = _pid_identity(pid)
+            if _resource_coalition(pid) != coalition_id:
+                continue
+            # PROC_PIDTBSDINFO's pbi_uid is its sixth uint32 field.
+            effective_uid, = unpack_from("=I", _process_info(pid, 3, 17), 20)
+            if effective_uid == uid and _pid_identity(pid) == identity:
+                members[pid] = identity
+        except OSError as error:
+            if error.errno not in {ESRCH, EPERM}:
+                raise
+    return members
+
+
+def _signal(pid, version, signum):
+    # XNU verifies the PID version again when acquiring the target process reference.
+    token = (c_uint32 * 8)()
+    token[5], token[7] = pid, version
+    return _termination_api().proc_signal_with_audittoken(token, signum)
+
+
+def _signal_members(coalition_id, wrapper_pid, signum):
+    members = _members(coalition_id)
+    members.pop(wrapper_pid, None)
+    if not members:
+        raise OSError("macOS resource coalition members are unavailable for termination")
+    for pid, (_, version) in members.items():
+        error = _signal(pid, version, signum)
+        if error == ESRCH:
+            raise OSError(error, "macOS process identity changed before termination")
+        if error:
+            raise OSError(error, "macOS scoped termination signal was rejected")
+
+
+def _wall_expired(folder, scope, now):
+    path = folder / "child.json"
+    if not path.exists():
+        return False
+    child = json.loads(path.read_text())
+    if (not isinstance(child, dict) or child.get("attempt_id") != scope["attempt_id"]
+            or child.get("boot_session") != scope["boot_session"]):
+        return False
+    deadline = child.get("wall_deadline_monotonic")
+    return type(deadline) in {int, float} and isfinite(deadline) and 0 < deadline <= now
+
+
+def _stop_remaining(folder, exit_info, scope, cancelled, write_json):
+    now = time.monotonic()
+    timed_out = exit_info.get("failure_class") == "EXECUTION_TIMEOUT"
+    if not (cancelled or timed_out or _wall_expired(folder, scope, now)):
+        return
+    if not cancelled and not timed_out:
+        # An observed nonempty coalition at the frozen deadline is a timeout even if the parent exited 0.
+        exit_info = {**exit_info, "failure_class": "EXECUTION_TIMEOUT"}
+        write_json(folder / "exit.json", exit_info, sync_directory=True)
+
+    coalition, wrapper = scope["resource_coalition_id"], scope["wrapper_pid"]
+    began = exit_info.get("termination_started_monotonic")
+    if began is None:
+        _signal_members(coalition, wrapper, signal.SIGTERM)
+        write_json(folder / "exit.json", {**exit_info, "termination_started_monotonic": time.monotonic()},
+                   sync_directory=True)
+    elif type(began) not in {int, float} or not isfinite(began) or not 0 < began <= now:
+        raise OSError("macOS scoped termination grace evidence is invalid")
+    elif now - began >= _TERMINATION_GRACE_SECONDS:
+        _signal_members(coalition, wrapper, signal.SIGKILL)
 
 
 def _identity(folder):
@@ -145,7 +260,7 @@ def read_environment(folder):
     raise OSError("macOS Runner did not receive its launch environment")
 
 
-def confirm_exit(folder, exit_info, write_json):
+def confirm_exit(folder, exit_info, write_json, *, cancelled=False):
     intent_path, scope_path = folder / INTENT, folder / SCOPE
     if not intent_path.exists() or not scope_path.exists():
         return None
@@ -179,7 +294,10 @@ def confirm_exit(folder, exit_info, write_json):
             if error.errno != ESRCH:
                 raise
         started, exited = _counts(coalition)
-        if started <= 0 or started != exited:
+        if started <= 0 or started < exited:
+            return None
+        if started > exited:
+            _stop_remaining(folder, exit_info, scope, cancelled, write_json)
             return None
         exit_info = {**exit_info, "terminal_confirmed": True, "terminal_proof": PROOF,
                      "tasks_started": started, "tasks_exited": exited}

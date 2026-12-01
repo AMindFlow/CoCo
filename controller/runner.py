@@ -473,7 +473,10 @@ async def _run_locked(folder, *, launchd):
             outcome["terminal_proof"] = PROOF_LINUX_TREE_ENDED if linux else PROOF_NOT_STARTED
         record_exit(outcome)
         return
-    write_json(folder / "child.json", {"attempt_id": plan["attempt_id"], "child_pid": process.pid, "started_at": time.time()})
+    child = {"attempt_id": plan["attempt_id"], "child_pid": process.pid, "started_at": time.time()}
+    if scope:
+        child.update(boot_session=scope["boot_session"], wall_deadline_monotonic=time.monotonic() + plan["wall_seconds"])
+    write_json(folder / "child.json", child, sync_directory=scope is not None)
     if linux:
         try:
             return await _run_linux_process(process, folder, plan, sensitive, exchange)
@@ -482,7 +485,7 @@ async def _run_locked(folder, *, launchd):
                 os.close(exchange[1])
     outcome = {}
     async def supervise():
-        deadline = time.monotonic() + plan["wall_seconds"]
+        deadline = child["wall_deadline_monotonic"] if scope else time.monotonic() + plan["wall_seconds"]
         while process.returncode is None:
             write_json(folder / "heartbeat.json", {"at": time.time(), "child_pid": process.pid})
             cancelled = (folder / "cancel").exists()

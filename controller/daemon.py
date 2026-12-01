@@ -530,7 +530,8 @@ class Daemon:
                          and (no_process or proof in {PROOF_LINUX_TREE_ENDED, PROOF_NOT_STARTED}))
         elif sys.platform == "darwin":
             if (folder / macos_runner.INTENT).exists():
-                exit_info = await asyncio.to_thread(macos_runner.confirm_exit, folder, exit_info, write_json)
+                exit_info = await asyncio.to_thread(macos_runner.confirm_exit, folder, exit_info, write_json,
+                                                     cancelled=attempt.get("cancel_requested") is True)
                 if exit_info is macos_runner.WRAPPER_ACTIVE:
                     return
                 attempt = self.core.attempt(scope, attempt["attempt_id"])
