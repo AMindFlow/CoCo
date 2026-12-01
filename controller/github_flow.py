@@ -713,12 +713,6 @@ class GitHubFlow:
                 prior_base = proof["base_sha"]
             comparison = {"head_sha": remote["head_sha"],
                           "base_sha": prior_base or proof.get("base_sha") or remote["base_sha"]}
-        if "adopted" in comparison and "observations" not in comparison:
-            adopted = comparison["adopted"]
-            prior = json.loads(self.store.object_get(project["project_id"], adopted["evidence_ref"]))["review"]
-            comparison = {"head_sha": comparison["head_sha"], "base_sha": comparison["base_sha"], "observations": {
-                _review_fact_key(prior["provider_evidence"]): {**adopted, "adopted": {"evidence_ref": adopted["evidence_ref"]}},
-            }}
         review = self._review_facts(task, pr, remote, policy, policy_revision, ci, raw_review, comparison)
         included = (
             bool(remote["merged"] and remote["merge_commit_sha"])
