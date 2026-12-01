@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 import pytest
 
 from test_execution_contract import ExecutionProject, checkout, git, start_daemon_with_fault
-from test_handoff_contract import handoff_job
+from test_handoff_contract import assert_read_only_writer_boundary, handoff_job
 from test_transport_contract import LocalDelivery, local_delivery
 
 
@@ -52,6 +52,9 @@ def prepare_input(project, target_id):
 
 def test_paired_handoff_fences_source_and_requires_verified_pairing_before_target_runs(paired):
     source, project, target, target_id, target_repo, checkpoint = paired
+    original_boundary = project.read("project.status")["project"]["permission_boundary"]
+    assert "may remain active" not in original_boundary.casefold()
+    assert "blocks new project credentials and github writes" not in original_boundary.casefold()
     prepare = prepare_input(project, target_id) | {"request_id": "prepare-paired-handoff"}
     receipt = source.cli("handoff.prepare", **prepare)
     assert receipt["authority_status"] == "RELINQUISHED"
@@ -60,6 +63,7 @@ def test_paired_handoff_fences_source_and_requires_verified_pairing_before_targe
     fenced = project.read("project.status")["project"]
     assert fenced["authority_status"] == "RELINQUISHED"
     assert fenced["control_status"] == "RECOVERY_READ_ONLY"
+    assert_read_only_writer_boundary(fenced)
 
     for command, details in (
         ("run.resume", {"expected_revision": fenced["control_revision"]}),
@@ -89,6 +93,7 @@ def test_paired_handoff_fences_source_and_requires_verified_pairing_before_targe
     assert imported["status"] == "SUCCEEDED", imported
     restored = target.cli("project.status", scope_id="restored")["project"]
     assert restored["control_status"] == "RECOVERY_READ_ONLY"
+    assert_read_only_writer_boundary(restored)
     attached = target.cli(
         "project.attach", scope_id="restored", request_id="attach-target", expected_revision=restored["revision"],
         workspace=str(target_repo),
@@ -117,6 +122,7 @@ def test_paired_handoff_fences_source_and_requires_verified_pairing_before_targe
     assert target.cli("recover.apply", **apply) == active
     usable = target.cli("project.status", scope_id="restored")
     assert usable["project"]["control_status"] == "RUNNING"
+    assert usable["project"]["permission_boundary"] == original_boundary
     assert usable["project"]["epoch"] > fenced["epoch"]
     assert usable["tasks"][0]["state"] == "READY"
     rejected(source, "run.resume", "AUTHORITY_LOST", scope_id="alpha", request_id="fenced-after-claim",
