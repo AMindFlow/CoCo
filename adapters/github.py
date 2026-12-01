@@ -228,12 +228,16 @@ class GitHubAdapter:
                 break
         raise DeliveryError("GITHUB_DOWNLOAD_FAILED", "GitHub did not return downloadable bytes", status=status)
 
-    def _is_actor(self, role, remote):
-        identity = self._identities[role]
+    def _is_actor(self, role, remote, *, identity=None):
+        if identity is None:
+            identity = self._identities[role]
         app = remote.get("performed_via_github_app") or {}
+        user = remote.get("user") or {}
+        if not isinstance(app, dict) or not isinstance(user, dict):
+            return False
         if app.get("id") is not None:
             return app["id"] == identity.get("app_id")
-        return bool(identity.get("actor_login")) and (remote.get("user") or {}).get("login") == identity["actor_login"]
+        return bool(identity.get("actor_login")) and user.get("login") == identity["actor_login"]
 
     def _pr(self, role, pr_number):
         return self._get(role, f"/pulls/{int(pr_number)}")
@@ -551,36 +555,68 @@ class GitHubAdapter:
     def _matching_pulls(self, role, head, base):
         return self._pages(role, "/pulls", head=f"{self.owner}:{head}", base=base, state="all")
 
-    def reconcile_pull_request(self, role, *, head, base, marker):
+    def pull_request_actor(self, role):
+        identity = self._identity(role)
+        return {"app_id": identity["app_id"], "actor_login": identity.get("actor_login")}
+
+    @staticmethod
+    def _pull_matches_binding(pull, head, base, binding):
+        source, target = pull.get("head"), pull.get("base")
+        if not isinstance(source, dict) or not isinstance(target, dict):
+            return False
+        source_repo, target_repo = source.get("repo"), target.get("repo")
+        if not isinstance(source_repo, dict) or not isinstance(target_repo, dict):
+            return False
+        repository = binding["repository_id"]
+        return (source.get("sha") == binding["head_sha"] and source.get("ref") == head and target.get("ref") == base
+                and source_repo.get("id") == repository and target_repo.get("id") == repository
+                and type(pull.get("id")) is int and pull["id"] > 0
+                and type(pull.get("number")) is int and pull["number"] > 0)
+
+    def reconcile_pull_request(self, role, *, head, base, marker, binding=None):
         matches = list(self._matching_pulls(role, head, base))
-        found = [item for item in matches if (item.get("body") or "").endswith(_comment(marker))
-                 and self._is_actor(role, item)]
+        if any(not isinstance(item, dict) for item in matches):
+            raise DeliveryError("OPERATION_UNKNOWN", "GitHub returned invalid pull request evidence",
+                                operation_marker=marker)
+        actor = binding["actor"] if binding is not None else None
+        found = [item for item in matches if isinstance(item.get("body"), str) and item["body"].endswith(_comment(marker))
+                 and self._is_actor(role, item, identity=actor)]
         if len(found) > 1 or (not found and any(item.get("state") == "open" for item in matches)):
             raise DeliveryError("GITHUB_OPERATION_CONFLICT", "PR branch pair already has another operation",
                                 operation_marker=marker)
-        return {**_result(found[0], marker), "number": found[0]["number"]} if found else None
+        if not found:
+            return None
+        pull = found[0]
+        if binding is not None and not self._pull_matches_binding(pull, head, base, binding):
+            raise DeliveryError("OPERATION_UNKNOWN", "The original pull request head or repository is unconfirmed",
+                                operation_marker=marker)
+        return {**_result(pull, marker), "number": pull["number"]}
 
     def create_pull_request(self, role, *, task_id, agent_instance_id, attempt, head, base,
-                            title, body, draft=False, reconcile_only=False):
+                            title, body, draft=False, reconcile_only=False, binding=None):
         marker = operation_marker(
             "pull", repository_id=self._repo_id(role), role=role, task_id=task_id,
             agent_instance_id=agent_instance_id, attempt=attempt, head=head, base=base,
         )
-        previous = self.reconcile_pull_request(role, head=head, base=base, marker=marker)
+        previous = self.reconcile_pull_request(role, head=head, base=base, marker=marker, binding=binding)
         if previous or reconcile_only:
             return previous
         metadata = f"CoCo {role} task {task_id}, agent {agent_instance_id}, attempt {attempt}."
-        return self._post_pull(role, head, base, title, f"{body}\n\n{metadata}", draft, marker)
+        return self._post_pull(role, head, base, title, f"{body}\n\n{metadata}", draft, marker, binding=binding)
 
-    def _post_pull(self, role, head, base, title, body, draft, marker):
+    def _post_pull(self, role, head, base, title, body, draft, marker, *, binding=None):
         pull = self._request(
             role, "POST", self._path + "/pulls",
             payload={"head": head, "base": base, "title": title, "draft": draft,
                      "body": _with_marker(body, marker)},
             allowed=(201,), operation=marker,
         )
-        if not self._is_actor(role, pull):
+        actor = binding["actor"] if binding is not None else None
+        if not isinstance(pull, dict) or not self._is_actor(role, pull, identity=actor):
             raise DeliveryError("GITHUB_WRITE_UNKNOWN", "PR actor could not be verified",
+                                operation_marker=marker)
+        if binding is not None and not self._pull_matches_binding(pull, head, base, binding):
+            raise DeliveryError("GITHUB_WRITE_UNKNOWN", "PR head or repository could not be verified",
                                 operation_marker=marker)
         return {**_result(pull, marker), "number": pull["number"]}
 

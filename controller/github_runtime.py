@@ -7,7 +7,7 @@ from adapters.github_review_trigger import ReviewUserTrigger
 
 from . import delivery
 from .errors import DeliveryError, require
-from .github_flow import GitHubFlow
+from .github_flow import GitHubFlow, PR_RECONCILE
 from .merge_queue import MergeQueueFlow, COMMANDS as QUEUE_COMMANDS, validate_queue_payload
 from .permissions import require_supported_permission
 from .release_flow import ReleaseFlow, COMMANDS as RELEASE_COMMANDS
@@ -48,7 +48,7 @@ def run_github(home, command, payload, caller):
                     grants.update(actions="read", checks="read")
                 permissions = {"integrate": grants}
             identities = provider.identities(repository_id, permissions_by_role=permissions)
-            role = (store.get(payload["scope_id"], "task", payload["task_id"])["role"] if command == "pr.open"
+            role = (store.get(payload["scope_id"], "task", payload["task_id"])["role"] if command in {"pr.open", PR_RECONCILE}
                     else "integrate" if command in RELEASE_COMMANDS | SERIAL_COMMANDS | QUEUE_COMMANDS | VERIFICATION_COMMANDS else "leader")
             require(role in identities, "GITHUB_ROLE_UNCONFIGURED", "The project role App is not configured")
             reader = (branch_protection_reader(store.root / "github-protection-app.json", repository_id)

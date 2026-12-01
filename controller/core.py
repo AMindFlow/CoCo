@@ -10,7 +10,7 @@ import uuid
 from .context import RULES_SNAPSHOT_KIND, capture_rules_ref, legacy_adopted_rules_ref, task_profile
 from .errors import DeliveryError, require
 from .github_flow import _branch
-from .jobs import BRANCH_COMMANDS, PHASE_INTEGRATION_COMMANDS, TASK_WRITE_COMMANDS
+from .jobs import PHASE_INTEGRATION_COMMANDS, TASK_WRITE_COMMANDS
 from .observability import correlation, identifier
 from .permissions import permission_view, require_supported_permission
 from .resources import resource_selection
@@ -98,7 +98,7 @@ class Controller:
             return
         if caller.delegated or caller.role not in {"operator", "leader"}:
             require(command in {"task.submit_result", "object.put", "object.get", "task.get", "task.context",
-                                "subagent.status", "subagent.waiting", "pr.open", "job.status"} | BRANCH_COMMANDS,
+                                "subagent.status", "subagent.waiting", "job.status"} | TASK_WRITE_COMMANDS,
                     "PERMISSION_REQUIRED", "Worker cannot change orchestration state")
             stages.require_caller_run(self.project(scope), caller)
 
@@ -1256,7 +1256,8 @@ class Controller:
         if command == "job.status":
             job = self.store.get(scope, "job", p["job_id"])
             if caller.delegated or caller.role not in {"operator", "leader"}:
-                own_task_write = job["command"] in TASK_WRITE_COMMANDS and job.get("task_id") == caller.task_id
+                own_task_write = (job["command"] in TASK_WRITE_COMMANDS and job.get("task_id") == caller.task_id
+                                  and job.get("run_id", stages.INITIAL_RUN_ID) == (caller.run_id or stages.INITIAL_RUN_ID))
                 own_integration = (caller.role == "integrate" and not caller.delegated
                                    and job["command"] in PHASE_INTEGRATION_COMMANDS)
                 require((own_task_write or own_integration) and job.get("caller_identity") == caller.identity,

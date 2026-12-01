@@ -15,9 +15,11 @@ from .path_scope import changed_paths
 
 _READ = {"report.validate"}
 _REMOTE_WRITES = {"pr.open", "review.request"}
+PR_RECONCILE = "pr.open.reconcile"
 REVIEW_RECONCILE = "review.request.reconcile"
+GITHUB_RECONCILIATIONS = {PR_RECONCILE: "pr.open", REVIEW_RECONCILE: "review.request"}
 LOCAL_COMMIT_COMMANDS = {"pr.refresh", "artifacts.fetch", "report.submit", "candidate.freeze"}
-_ROUTES = _READ | _REMOTE_WRITES | LOCAL_COMMIT_COMMANDS | {REVIEW_RECONCILE}
+_ROUTES = _READ | _REMOTE_WRITES | LOCAL_COMMIT_COMMANDS | GITHUB_RECONCILIATIONS.keys()
 _DEFINITE_NO_WRITE = {
     "CI_CHECKS_NOT_PASSED", "CI_SHA_RELATIONSHIP_UNVERIFIED", "CI_CHECKOUT_UNVERIFIED", "GITHUB_PR_HEAD_CHANGED",
     "GITHUB_ROLE_UNCONFIGURED", "GITHUB_APP_AUTH_REJECTED", "GITHUB_TOKEN_UNAVAILABLE",
@@ -32,6 +34,7 @@ _PLAIN_FIELDS = {
     "pr.open": {"task_id", "title", "body", "draft", "expected_failure"},
     "pr.refresh": {"task_id", "checkout_evidence"},
     "review.request": {"task_id", "review_attempt"},
+    PR_RECONCILE: {"task_id", "original_request_id"},
     REVIEW_RECONCILE: {"task_id", "original_request_id"},
     "artifacts.fetch": {"artifact_id", "workflow_run_id", "run_attempt", "source_commit"},
     "report.submit": {"report_id", "report_ref"},
@@ -48,11 +51,11 @@ def _positive(value):
     return type(value) is int and value > 0
 
 
-def validate_review_request(command, payload):
+def validate_pr_action(command, payload):
     fields = {"scope_id", "request_id", "task_id"}
-    if command == REVIEW_RECONCILE:
+    if command in GITHUB_RECONCILIATIONS:
         fields.add("original_request_id")
-        require(payload.keys() == fields, "INPUT_INVALID", "Use the exact Review reconciliation fields")
+        require(payload.keys() == fields, "INPUT_INVALID", "Use the exact reconciliation fields")
     else:
         require(payload.keys() in (fields | {"expected_revision"}, fields | {"expected_revision", "review_attempt"}),
                 "INPUT_INVALID", "Use the exact Review request fields")
@@ -175,7 +178,7 @@ class GitHubFlow:
         require(caller.role == "operator" or caller.project_id == scope,
                 "PERMISSION_REQUIRED", "Authenticated caller belongs to another project")
         coordinator = caller.role in {"operator", "leader"} and not getattr(caller, "delegated", False)
-        own_pr = (command == "pr.open" and caller.role in {"test", "develop", "integrate"}
+        own_pr = (command in {"pr.open", PR_RECONCILE} and caller.role in {"test", "develop", "integrate"}
                   and caller.task_id == payload.get("task_id"))
         require(coordinator or own_pr, "PERMISSION_REQUIRED", "This caller cannot operate the GitHub flow")
 
@@ -217,13 +220,13 @@ class GitHubFlow:
         require(command in _ROUTES and isinstance(payload, dict), "INPUT_INVALID", "Unsupported GitHub flow command")
         scope = _required_text(payload, "scope_id")
         common = {"scope_id"} if command in _READ else {"scope_id", "request_id", "expected_revision"}
-        if command == REVIEW_RECONCILE:
+        if command in GITHUB_RECONCILIATIONS:
             common = {"scope_id", "request_id"}
         require(not payload.keys() - common - _PLAIN_FIELDS[command], "INPUT_INVALID",
                 "Request contains fields outside this GitHub command contract")
         self._authorize(scope, caller, command, payload)
-        if command == REVIEW_RECONCILE:
-            return self._reconcile_review(scope, payload, caller)
+        if command in GITHUB_RECONCILIATIONS:
+            return self._reconcile_write(scope, command, payload, caller)
         if command in _READ:
             self._context(scope, caller, command, payload)
             return self._validate_saved_report(scope, _required_text(payload, "report_id"))
@@ -453,13 +456,18 @@ class GitHubFlow:
                 remote = operation["remote"]
             elif command == "pr.open":
                 if not reconcile_only:
-                    self._check_open_diff(intent)
-                remote = self.adapter.create_pull_request(
-                    intent["role"], task_id=intent["task_id"], agent_instance_id=intent["agent_instance_id"],
-                    attempt=intent["attempt_id"], head=intent["head_ref"], base=intent["base_ref"],
-                    title=intent["title"], body=intent["body"], draft=intent["draft"],
-                    reconcile_only=reconcile_only,
-                )
+                    head = self._check_open_diff(intent)
+                    binding = {"head_sha": head, "repository_id": int(operation["repository_id"]),
+                               "actor": self.adapter.pull_request_actor(intent["role"])}
+                    with _write_transaction(self.store):
+                        saved = self._load_operation(operation_id)
+                        require(saved["status"] == "PREPARED" and "dispatch_binding" not in saved,
+                                "OPERATION_UNKNOWN", "Pull request dispatch already has a pinned input")
+                        self._update_operation(scope, saved, "PREPARED", dispatch_binding=binding)
+                else:
+                    binding = operation.get("dispatch_binding")
+                    require(binding is not None, "OPERATION_UNKNOWN", "The original pull request head was not recorded")
+                remote = self._send_or_read_pr(intent, binding, reconcile_only=reconcile_only)
             else:
                 checkout = {"checkout_proof": intent["checkout_proof"]} if intent.get("checkout_proof") else {}
                 trigger = intent.get("review_trigger")
@@ -484,7 +492,7 @@ class GitHubFlow:
             error = (_gate_error(exc) if isinstance(exc, delivery.DeliveryError) else exc if isinstance(exc, DeliveryError)
                      else _error("OPERATION_UNKNOWN", "Remote outcome could not be determined"))
             known = not reconcile_only and error.code in _DEFINITE_NO_WRITE
-            if not reconcile_only or command != "review.request":
+            if not reconcile_only:
                 self._write_outcome(scope, operation_id, caller, request_id, fingerprint, error, rejected=known)
             if known:
                 if command == "review.request":
@@ -494,7 +502,7 @@ class GitHubFlow:
                          operation_id=operation_id, cause=error.code) from None
         if remote is None:
             error = _error("OPERATION_UNKNOWN", "Remote operation has not been located", operation_id=operation_id)
-            if not reconcile_only or command != "review.request":
+            if not reconcile_only:
                 self._write_outcome(scope, operation_id, caller, request_id, fingerprint, error)
             raise error
         with _write_transaction(self.store):
@@ -515,6 +523,14 @@ class GitHubFlow:
             self._save_response(caller, request_id, fingerprint, response, already_saved=True)
             return response
 
+    def _send_or_read_pr(self, intent, binding, *, reconcile_only):
+        return self.adapter.create_pull_request(
+            intent["role"], task_id=intent["task_id"], agent_instance_id=intent["agent_instance_id"],
+            attempt=intent["attempt_id"], head=intent["head_ref"], base=intent["base_ref"],
+            title=intent["title"], body=intent["body"], draft=intent["draft"],
+            reconcile_only=reconcile_only, binding=binding,
+        )
+
     def _check_open_diff(self, intent):
         role = intent["role"]
         base = self.adapter.branch_sha(role, intent["base_ref"])
@@ -530,6 +546,8 @@ class GitHubFlow:
         if (self.adapter.branch_sha(role, intent["head_ref"]) != head
                 or self.adapter.branch_sha(role, intent["base_ref"]) != base):
             raise delivery.DeliveryError("GITHUB_PR_HEAD_CHANGED", "A branch moved during the PR scope check")
+        require(_sha(head), "GITHUB_PR_HEAD_CHANGED", "The task branch head is not a full Git commit")
+        return head
 
     def _update_operation(self, scope, operation, state, **fields):
         data = {key: val for key, val in operation.items() if key != "status"}
@@ -559,14 +577,7 @@ class GitHubFlow:
                     "PR_SCOPE_MISMATCH", "Created PR does not match the project's current target")
             require(not any(pr["number"] == remote["number"] for pr in self.store.find(scope, "github_pr")),
                     "PR_INDEPENDENCE_REQUIRED", "The same PR cannot complete multiple independent tasks")
-            record = {key: intent[key] for key in (
-                "role", "task_id", "task_revision", "task_brief_digest", "attempt_id", "head_ref", "base_ref",
-                "expected_failure",
-            )}
-            record.update({
-                "number": remote["number"], "remote_id": remote["remote_id"], "url": remote.get("url"),
-                "operation_id": operation_id, "operation_marker": remote["operation_marker"], "review_requests": [],
-            })
+            record = {**self._pr_open_receipt(operation_id, intent, remote), "review_requests": []}
             saved = self.store.put(scope, "github_pr", task_id, record, None)
             self.store.put(scope, "task", task_id, {**task, "github_pr_number": remote["number"]}, task["revision"])
             return saved
@@ -575,6 +586,15 @@ class GitHubFlow:
         saved = {**pr, "review_requests": [*pr["review_requests"], request]}
         self.store.put(scope, "github_pr", task_id, saved, pr["revision"])
         return {**request, "task_id": task_id, "pr_revision": pr["revision"] + 1}
+
+    @staticmethod
+    def _pr_open_receipt(operation_id, intent, remote):
+        return {key: intent[key] for key in (
+            "role", "task_id", "task_revision", "task_brief_digest", "attempt_id", "head_ref", "base_ref", "expected_failure",
+        )} | {
+            "number": remote["number"], "remote_id": remote["remote_id"], "url": remote.get("url"),
+            "operation_id": operation_id, "operation_marker": remote["operation_marker"],
+        }
 
     @staticmethod
     def _review_request_receipt(operation_id, intent, remote):
@@ -589,8 +609,8 @@ class GitHubFlow:
             request.update(trigger_actor=remote["trigger_actor"], review_attempt=intent["attempt"])
         return request
 
-    def _reconcile_review(self, scope, payload, caller):
-        command = REVIEW_RECONCILE
+    def _reconcile_write(self, scope, command, payload, caller):
+        original_command = GITHUB_RECONCILIATIONS[command]
         task_id = _required_text(payload, "task_id")
         request = _required_text(payload, "request_id")
         original = _required_text(payload, "original_request_id")
@@ -599,62 +619,84 @@ class GitHubFlow:
         prior = self._command(caller, request, fingerprint)
         if prior is not None:
             return prior
-        row = self.store.db.execute("SELECT response FROM commands WHERE caller=? AND request_id=?",
+        row = self.store.db.execute("SELECT digest,response FROM commands WHERE caller=? AND request_id=?",
                                     (caller.identity, inner)).fetchone()
         origin = {"original_request_id": original, "original_caller_identity": caller.identity}
-        require(row is not None, "OPERATION_UNKNOWN", "No confirmed original Review dispatch intent")
+        require(row is not None, "OPERATION_UNKNOWN", "No confirmed original dispatch intent")
         saved = json.loads(row["response"])
         if rejected := saved.get("flow_rejected"):
             raise _error(rejected["code"], rejected["message"], **rejected["details"], **origin,
                          operation_status="REJECTED")
         operation_id = saved.get("flow_pending") or saved.get("result", {}).get("operation_id")
         operation = self._load_operation(operation_id)
-        require(operation and operation["scope"] == scope and operation["command"] == "review.request"
-                and operation["intent"]["task_id"] == task_id, "OPERATION_UNKNOWN", "No matching original Review dispatch intent")
+        require(operation and operation["scope"] == scope and operation["command"] == original_command
+                and operation["intent"]["task_id"] == task_id, "OPERATION_UNKNOWN", "No matching original dispatch intent")
         intent = operation["intent"]
-        if operation["status"] == "CONFIRMED":
-            remote = operation["remote"]
-        else:
-            try:
-                role, number = intent["role"], intent["number"]
-                repository_id = int(operation["repository_id"])
-                require(self.adapter._repo_id(role) == repository_id, "OPERATION_UNKNOWN",
-                        "Repository identity differs from the original Review trigger")
-                trigger = intent.get("review_trigger")
-                marker = (trigger["marker"] if trigger else delivery.operation_marker(
-                    "review", repository_id=repository_id, pr_number=number, head_sha=intent["head_sha"],
-                    policy_revision=intent["review_policy_revision"], attempt=intent["attempt"]))
-                extra = {"trigger": trigger} if trigger else {}
-                remote = self.adapter.reconcile_review_request(role, number, marker, **extra)
-            except (DeliveryError, delivery.DeliveryError, OSError) as error:
-                raise _error("OPERATION_UNKNOWN", "Original Review trigger requires reconciliation",
-                             cause=getattr(error, "code", "GITHUB_READ_UNAVAILABLE"), operation_id=operation_id) from None
-            require(remote is not None, "OPERATION_UNKNOWN", "The original Review trigger comment has not been verified")
+        remote = operation["remote"] if operation["status"] == "CONFIRMED" else self._observe_original_write(operation)
         with _write_transaction(self.store):
             prior = self._command(caller, request, fingerprint)
             if prior is not None:
                 return prior
             project = self._context(scope, caller, command, payload)
             require(project["epoch"] == operation["authority_epoch"] and project["repository_id"] == operation["repository_id"],
-                    "AUTHORITY_LOST", "The original Review operation belongs to another authority")
+                    "AUTHORITY_LOST", "The original operation belongs to another authority")
             persisted = self._load_operation(operation_id)
+            require(persisted is not None and persisted["intent"] == intent
+                    and persisted.get("dispatch_binding") == operation.get("dispatch_binding"),
+                    "OPERATION_UNKNOWN", "The original dispatch input changed during reconciliation")
+            current = self._command(caller, inner, row["digest"])
+            require(current and (current.get("flow_pending") or current.get("result", {}).get("operation_id")) == operation_id,
+                    "OPERATION_UNKNOWN", "The original write changed during reconciliation")
             if persisted["status"] == "CONFIRMED":
                 result = persisted["result"]
             else:
                 task = self._find_record(scope, "task", task_id)
                 pr = self._find_record(scope, "github_pr", task_id)
-                if (task and pr and not task.get("policy_revalidation") and task["task_revision"] == intent["task_revision"]
-                        and task["brief_digest"] == intent["task_brief_digest"] and task.get("current_attempt_id") == intent["attempt_id"]
-                        and pr["number"] == intent["number"] and pr["attempt_id"] == intent["attempt_id"]):
-                    result = self._adopt_write(scope, "review.request", project, operation_id, intent, remote)
+                current_task = (task and not task.get("policy_revalidation") and task["task_revision"] == intent["task_revision"]
+                                and task["brief_digest"] == intent["task_brief_digest"]
+                                and task.get("current_attempt_id") == intent["attempt_id"])
+                if original_command == "pr.open":
+                    if current_task and pr is None and _branch(project["target_branch"]) == intent["base_ref"]:
+                        result = self._adopt_write(scope, original_command, project, operation_id, intent, remote)
+                    else:
+                        result = self._pr_open_receipt(operation_id, intent, remote)
+                elif current_task and pr and pr["number"] == intent["number"] and pr["attempt_id"] == intent["attempt_id"]:
+                    result = self._adopt_write(scope, original_command, project, operation_id, intent, remote)
                 else:
                     result = {**self._review_request_receipt(operation_id, intent, remote), "task_id": task_id}
                 self._update_operation(scope, persisted, "CONFIRMED", remote=remote, result=result)
-                self.store.db.execute("UPDATE commands SET response=? WHERE caller=? AND request_id=?",
-                                      (canonical(self._accepted(scope, "review.request", result)), caller.identity, inner))
+            if current.get("accepted") is not True:
+                self._save_response(caller, inner, row["digest"], self._accepted(scope, original_command, result),
+                                    already_saved=True)
             response = self._accepted(scope, command, {**result, **origin})
             self._save_response(caller, request, fingerprint, response)
             return response
+
+    def _observe_original_write(self, operation):
+        intent = operation["intent"]
+        role = intent["role"]
+        repo = int(operation["repository_id"])
+        try:
+            require(self.adapter._repo_id(role) == repo, "OPERATION_UNKNOWN",
+                    "Repository identity differs from the original operation")
+            if operation["command"] == "pr.open":
+                binding = operation.get("dispatch_binding")
+                require(binding is not None, "OPERATION_UNKNOWN", "The original pull request head was not recorded")
+                remote = self._send_or_read_pr(intent, binding, reconcile_only=True)
+            else:
+                trigger = intent.get("review_trigger")
+                number = intent["number"]
+                marker = (trigger["marker"] if trigger else delivery.operation_marker(
+                    "review", repository_id=repo, pr_number=number, head_sha=intent["head_sha"],
+                    policy_revision=intent["review_policy_revision"], attempt=intent["attempt"]))
+                extra = {"trigger": trigger} if trigger else {}
+                remote = self.adapter.reconcile_review_request(role, number, marker, **extra)
+        except (DeliveryError, delivery.DeliveryError, OSError) as error:
+            raise _error("OPERATION_UNKNOWN", "The original GitHub operation requires reconciliation",
+                         cause=getattr(error, "code", "GITHUB_READ_UNAVAILABLE"),
+                         operation_id=operation["operation_id"]) from None
+        require(remote is not None, "OPERATION_UNKNOWN", "The original GitHub operation has not been verified")
+        return remote
 
     def _prepare_read(self, scope, command, payload, project, expected):
         if command == "pr.refresh":
