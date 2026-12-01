@@ -68,13 +68,15 @@ def _summary_state(comment, lines, issue_url):
         raise _unconfirmed("review_format_unsupported") from None
     code = data.get("code_review") if isinstance(data, dict) else None
     if (not isinstance(code, dict) or code.keys() != _CODE_REVIEW or data.keys() - {"code_review", "security_review"}
-            or type(code["has_any_findings"]) is not bool or type(code["has_unresolved_findings"]) is not bool):
+            or not isinstance(code["status"], str) or not code["status"]):
+        raise _unconfirmed("review_format_unsupported")
+    flags = (code["has_any_findings"], code["has_unresolved_findings"])
+    if (any(flag is not None and type(flag) is not bool for flag in flags)
+            or code["status"] == "completed" and None in flags):
         raise _unconfirmed("review_format_unsupported")
     commit = code["commit_sha"]
     if not isinstance(commit, str) or not _SHA.fullmatch(commit):
         raise _unconfirmed("review_head_mismatch")
-    if code["status"] != "completed":
-        raise _unconfirmed("review_not_completed")
     return code
 
 
@@ -106,6 +108,8 @@ def completed_review(raw, *, issue_url, head_sha, actor, trust):
     if len(summaries) != 1:
         raise _unconfirmed("review_summary_ambiguous")
     (comment, code), = summaries
+    if code["status"] != "completed":
+        raise _unconfirmed("review_not_completed")
     if (code["has_any_findings"] or code["has_unresolved_findings"]
             or _findings_unverified(raw, actor, trust["user_id"], head_sha)):
         raise _unconfirmed("review_findings_unverified")

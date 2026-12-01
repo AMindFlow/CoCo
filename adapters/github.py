@@ -449,7 +449,7 @@ class GitHubAdapter:
         from .codex_review import completed_review
 
         return completed_review(raw_facts, issue_url=f"{self._api}{self._path}/issues/{pr_number}",
-                                head_sha=request["head_sha"], actor=actor, trust=trust)
+                                head_sha=raw_facts["head_sha"], actor=actor, trust=trust)
 
     def reconcile_review_request(self, role, pr_number, marker):
         """Find a previously sent command from the actual configured role actor."""

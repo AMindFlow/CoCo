@@ -55,6 +55,12 @@ def _sha(value):
     return isinstance(value, str) and bool(re.fullmatch("[0-9a-f]{40}|[0-9a-f]{64}", value))
 
 
+def _review_fact_key(provider):
+    return digest({key: provider[key] for key in (
+        "format", "repository_id", "pr_number", "comment_id", "user_id", "app_id", "state",
+    )})
+
+
 def _requires_pr(task):
     return task["kind"] == "change" or task["role"] == "test" and task["kind"] == "verification"
 
@@ -643,24 +649,26 @@ class GitHubFlow:
                         if item["head_sha"] == head and item["policy_revision"] == policy_revision
                         and _positive(item.get("remote_id"))), None)
         verifier = getattr(self.adapter, "review_evidence", None)
+        current_ci = ci["status"] == "PASS" and ci["target_sha"] == head
+        provider = None
         try:
-            if not request:
-                raise delivery.DeliveryError("REVIEW_UNCONFIRMED", "The current Review request has not been confirmed",
-                                             reason="review_request_unconfirmed")
-            if ci["status"] != "PASS" or ci["target_sha"] != head:
-                raise delivery.DeliveryError("REVIEW_UNCONFIRMED", "Current required CI has not passed",
-                                             reason="review_ci_unconfirmed")
             if trust is not None and (raw.get("repository_id") != remote["repository_id"]
                                       or raw.get("pr_number") != remote["number"]):
                 raise delivery.DeliveryError("REVIEW_UNCONFIRMED", "Review evidence scope differs from the PR",
                                              reason="review_scope_mismatch")
             evidence = (verifier(task["role"], pr["number"], request=request, raw_facts=raw, actor=actor, trust=trust)
-                        if verifier else None)
+                        if verifier and (trust is not None or request and current_ci) else None)
             provider = evidence.get("provider_evidence") if evidence else None
+            if not request:
+                raise delivery.DeliveryError("REVIEW_UNCONFIRMED", "The current Review request has not been confirmed",
+                                             reason="review_request_unconfirmed")
+            if not current_ci:
+                raise delivery.DeliveryError("REVIEW_UNCONFIRMED", "Current required CI has not passed",
+                                             reason="review_ci_unconfirmed")
             if provider:
-                adopted = comparison.get("adopted")
-                if adopted and adopted["policy_revision"] != policy_revision:
-                    raise delivery.DeliveryError("REVIEW_UNCONFIRMED", "Review evidence does not establish the changed rules",
+                observed = comparison.get("observations", {}).get(_review_fact_key(provider))
+                if observed and observed["policy_revision"] != policy_revision:
+                    raise delivery.DeliveryError("REVIEW_UNCONFIRMED", "The existing Review result does not establish the changed rules",
                                                  reason="review_policy_changed")
                 base = ci["checkout_evidence"]["binding"]["base_sha"]
                 previous_base = comparison["base_sha"]
@@ -677,10 +685,12 @@ class GitHubFlow:
                 head, evidence, actor=actor, policy_revision=policy_revision,
             )
         except delivery.DeliveryError as error:
-            return {"status": "BLOCKED", "code": error.code, "details": error.details}
+            result = {"status": "BLOCKED", "code": error.code, "details": error.details}
         if provider:
-            result.update(provider_evidence=provider, scope="provider_pr_diff", request_binding="independent",
+            result.update(provider_evidence=provider, scope="provider_pr_diff", policy_revision=policy_revision,
                           observed_base_sha=remote["base_sha"], observed_at=datetime.now(timezone.utc).isoformat())
+            if request:
+                result["request_binding"] = "independent"
         return result
 
     def _observe_pr(self, project, lookup):
@@ -703,6 +713,12 @@ class GitHubFlow:
                 prior_base = proof["base_sha"]
             comparison = {"head_sha": remote["head_sha"],
                           "base_sha": prior_base or proof.get("base_sha") or remote["base_sha"]}
+        if "adopted" in comparison and "observations" not in comparison:
+            adopted = comparison["adopted"]
+            prior = json.loads(self.store.object_get(project["project_id"], adopted["evidence_ref"]))["review"]
+            comparison = {"head_sha": comparison["head_sha"], "base_sha": comparison["base_sha"], "observations": {
+                _review_fact_key(prior["provider_evidence"]): {**adopted, "adopted": {"evidence_ref": adopted["evidence_ref"]}},
+            }}
         review = self._review_facts(task, pr, remote, policy, policy_revision, ci, raw_review, comparison)
         included = (
             bool(remote["merged"] and remote["merge_commit_sha"])
@@ -1054,10 +1070,14 @@ class GitHubFlow:
         facts["output_matches_head"] = facts["head_sha"] in task.get("verified_git_commits", [])
         evidence = self.store.object_put(scope, canonical(facts))
         if (comparison := facts.get("review_comparison")) is not None:
-            if facts["review"].get("provider_evidence") and "adopted" not in comparison:
-                comparison = {**comparison, "adopted": {
-                    "policy_revision": facts["review"]["policy_revision"], "evidence_ref": evidence,
-                }}
+            review = facts["review"]
+            if provider := review.get("provider_evidence"):
+                key = _review_fact_key(provider)
+                observations = comparison.get("observations", {})
+                first = observations.get(key, {"policy_revision": review["policy_revision"], "evidence_ref": evidence})
+                if review["status"] == "PASS" and "adopted" not in first:
+                    first = {**first, "adopted": {"evidence_ref": evidence}}
+                comparison = {**comparison, "observations": {**observations, key: first}}
             facts["review_history"] = {**pr.get("review_history", {}), facts["head_sha"]: comparison}
         saved = self.store.put(scope, "github_pr", task["task_id"], {
             **{key: val for key, val in pr.items() if key != "integration"},
