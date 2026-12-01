@@ -170,6 +170,10 @@ CLI 的 `branch.push` 与 MCP 的 `delivery_command` 调用同一异步作业。
 
 `branch.push` 和 `verification.prepare` 的未知结果可在作业中附带 `git_push_diagnostic`，记录超时、启动错误编号或进程退出码及目标 ref 的回执情况。作业状态仍由远端对账确认。
 
+Develop 合入 phase 后，先把精确的新 phase 提交取回本地 Git，再用 `pr.sync.prepare` 提交 `scope_id`、`run_id`、`request_id`、`task_id`、Test 任务记录的 `expected_revision`、`expected_pr_revision` 和完整 `phase_commit`。Controller 保留原任务、分支和 PR，冻结新的任务输入。新 Test attempt 从原 head 把固定 phase 合入自身分支，提交仅含 Test 授权路径差异的合并结果。首版只支持可重建的无冲突两父合并，冲突需停止并回工程处理。
+
+执行 `branch.push` 后，原 PR 仅在同分支的新 head 确认时改绑到新 attempt。回执未知时先用 `branch.push.reconcile`。成功回执包含 `pr_revision`，用于对新 head 调用 `pr.refresh`。`pr.ready` 用相同作用域和任务、当前 PR 的 `expected_revision`、完整 `head_sha` 和新 `request_id` 将原 draft 转为 ready。`pr.ready.reconcile` 提交同一任务、原 `original_request_id` 和新 `request_id` 进行只读对账。CI、Review 和必要组合验证仍按新 head 重新验证，合并队列独立执行全部门禁。
+
 `pr.integrate`、`promotion.open` 和 `promotion.apply` 同样返回异步 `job_id`。不确定结果用对应的 `.reconcile` 命令核对远端，提交同一任务或 Candidate、原 `original_request_id` 和新的 `request_id`。仅 `promotion.open.reconcile` 同时需要当前 Candidate 的 `expected_revision`。
 
 原生队列命令返回本地 `job_id`。通过 `job.status` 读取队列操作状态和版本。队列使用的 Integrate App 单仓令牌需要 Contents、Pull requests、Checks 和 Merge queues 写权限，以及 Actions 读权限。验证合并组时，`merge_queue.advance` 还需要 `workflow_run_id`、`run_attempt` 和 `artifact_id`。不确定的写入附带持久的 `remote_operation_id`；用 `merge_queue.reconcile` 提交该值及新的 `request_id`。只有内层待确认步骤已经对账才关闭相关未知作业，队列等待期间仍保留实际远端状态。

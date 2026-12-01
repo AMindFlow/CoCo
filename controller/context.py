@@ -99,6 +99,8 @@ def task_context(store, project, task, attempt):
         inputs["oracle_object_ref"] = oracle["oracle_content_ref"]
     dependencies = context_dependencies(store, project["project_id"], task["dependencies"])
     brief = {key: task[key] for key in _BRIEF_FIELDS if key in task}
+    if sync := task.get("phase_sync"):
+        brief["phase_sync"] = {key: sync[key] for key in ("head_sha", "phase_commit", "tree", "pr_number")}
     brief.setdefault("target_branch", project["target_branch"])
     context = {"schema_version": 1, "project_id": project["project_id"], "run_id": run_id(project), "task_id": task["task_id"],
         "task_revision": task["task_revision"], "task_brief_digest": task["brief_digest"],

@@ -18,6 +18,7 @@ from .errors import DeliveryError, require
 from .observability import correlation, identifier, operation_log, public_error, request_secrets
 from .permissions import require_supported_permission
 from .planned_handoff import assert_authority
+from .pr_sync import READY, READY_RECONCILE, SYNC
 from .runner import (DSH_HEADLESS_PROTOCOL, DSH_RESOURCE_FAILURES, PROOF_LINUX_TREE_ENDED, PROOF_NOT_STARTED,
                      observes_dsh_headless, request_cancel, write_json)
 from .runner import __file__ as runner_file
@@ -222,10 +223,11 @@ class Daemon:
                             "INPUT_INVALID", "Provide the current run ID for verification retry")
                 self.require_github_authority(scope)
                 result = self.jobs.submit(command, payload, caller, lambda: run_github(self.home, command, business, caller))
-            elif command in {"pr.open", "pr.open.reconcile", "pr.refresh", "review.request", "review.request.reconcile",
+            elif command in {"pr.open", "pr.open.reconcile", "pr.refresh", SYNC, READY, READY_RECONCILE,
+                             "review.request", "review.request.reconcile",
                              "artifacts.fetch", "report.submit", "report.validate", "candidate.freeze"} | RELEASE_COMMANDS:
                 from .github_runtime import run_github
-                if command in {"pr.open.reconcile", "review.request", "review.request.reconcile"}:
+                if command in {"pr.open.reconcile", "review.request", "review.request.reconcile", SYNC, READY, READY_RECONCILE}:
                     from .github_flow import validate_pr_action
                     validate_pr_action(command, business)
                 if command == "release.smoke.observe":
@@ -236,6 +238,8 @@ class Daemon:
                     self.require_github_authority(payload["scope_id"])
                 if caller.delegated or caller.role not in {"operator", "leader"}:
                     require(payload.get("task_id") == caller.task_id, "PERMISSION_REQUIRED", "Worker may open only its own PR")
+                    if command in {READY, READY_RECONCILE}:
+                        require(caller.role == "test", "PERMISSION_REQUIRED", "Only the bound Test role can mark its PR ready")
                 work = lambda: run_github(self.home, command, business, caller)
                 result = (await asyncio.to_thread(work) if command in {"report.validate", "release.status"}
                           else self.jobs.submit(command, payload, caller, work))

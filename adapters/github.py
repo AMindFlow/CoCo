@@ -617,6 +617,42 @@ class GitHubAdapter:
                                 operation_marker=marker)
         return {**_result(pull, marker), "number": pull["number"]}
 
+    def mark_pull_request_ready(self, intent, marker, *, reconcile_only):
+        role = "test"
+        pull = self._pr(role, intent["number"])
+        node = pull.get("node_id")
+        actor = self.pull_request_actor(role)
+        if (actor != intent["actor"] or self._identity(role)["installation_id"] != intent["installation_id"]
+                or not self._is_actor(role, pull, identity=actor)
+                or not self._pull_matches_binding(pull, intent["head_ref"], intent["base_ref"], intent)
+                or pull.get("id") != intent["remote_id"] or pull.get("number") != intent["number"]
+                or not isinstance(node, str) or not node or pull.get("state") != "open" or pull.get("merged") is not False
+                or type(pull.get("draft")) is not bool):
+            raise DeliveryError("GITHUB_PR_HEAD_CHANGED", "Require the bound open Test App pull request and exact head")
+        result = {"remote_id": pull["id"], "operation_marker": marker, "number": pull["number"],
+                  "head_sha": intent["head_sha"], "draft": False}
+        if pull["draft"] is False:
+            return {**result, "evidence": "observed_ready"}
+        if reconcile_only:
+            return None
+        query = """mutation Ready($input: MarkPullRequestReadyForReviewInput!) {
+          markPullRequestReadyForReview(input: $input) {
+            clientMutationId pullRequest { id number headRefOid baseRefName isDraft }
+          }
+        }"""
+        response = self._request(role, "POST", "/graphql", payload={"query": query, "variables": {"input": {
+            "pullRequestId": node, "clientMutationId": marker,
+        }}}, operation=marker)
+        data = response.get("data") if isinstance(response, dict) else None
+        ready = data.get("markPullRequestReadyForReview") if isinstance(data, dict) else None
+        expected = {"id": node, "number": intent["number"], "headRefOid": intent["head_sha"],
+                    "baseRefName": intent["base_ref"], "isDraft": False}
+        observed = ready.get("pullRequest") if isinstance(ready, dict) else None
+        if (not isinstance(observed, dict) or response.get("errors") or ready.get("clientMutationId") != marker
+                or observed.get("isDraft") is not False or type(observed.get("number")) is not int or observed != expected):
+            raise DeliveryError("GITHUB_WRITE_UNKNOWN", "GitHub did not confirm readiness for the exact Test head")
+        return {**result, "evidence": "test_app_ready_receipt"}
+
     def create_pull_request(self, role, *, task_id, agent_instance_id, attempt, head, base,
                             title, body, draft=False, reconcile_only=False, binding=None):
         marker = operation_marker(

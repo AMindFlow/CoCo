@@ -12,6 +12,7 @@ from .git_push import _push_git
 from .github_flow import GitHubFlow, PR_RECONCILE
 from .merge_queue import MergeQueueFlow, COMMANDS as QUEUE_COMMANDS, validate_queue_payload
 from .permissions import require_supported_permission
+from .pr_sync import READY, READY_RECONCILE, SYNC
 from .release_flow import ReleaseFlow, COMMANDS as RELEASE_COMMANDS
 from .serial_integration import SerialIntegration, COMMANDS as SERIAL_COMMANDS
 from .storage import Store
@@ -40,6 +41,8 @@ def run_github(home, command, payload, caller):
             permissions = None
             if command == "release.smoke.observe":
                 permissions = {"integrate": {"contents": "read", "actions": "read"}}
+            elif command in {SYNC, READY, READY_RECONCILE}:
+                permissions = {"test": {"contents": "read", "pull_requests": "write" if command == READY else "read"}}
             elif command in QUEUE_COMMANDS:
                 permissions = {"integrate": {"contents": "write", "pull_requests": "write", "actions": "read",
                                             "checks": "write", "merge_queues": "write"}}
@@ -52,6 +55,7 @@ def run_github(home, command, payload, caller):
                 permissions = {"integrate": grants}
             identities = provider.identities(repository_id, permissions_by_role=permissions)
             role = (store.get(payload["scope_id"], "task", payload["task_id"])["role"] if command in {"pr.open", PR_RECONCILE}
+                    else "test" if command in {SYNC, READY, READY_RECONCILE}
                     else "integrate" if command in RELEASE_COMMANDS | SERIAL_COMMANDS | QUEUE_COMMANDS | VERIFICATION_COMMANDS else "leader")
             require(role in identities, "GITHUB_ROLE_UNCONFIGURED", "The project role App is not configured")
             reader = (branch_protection_reader(store.root / "github-protection-app.json", repository_id)
@@ -75,7 +79,7 @@ def run_github(home, command, payload, caller):
         flow = ReleaseFlow(store, adapter) if command in RELEASE_COMMANDS else GitHubFlow(store, adapter, review_trigger=trigger)
         return flow.execute(command, inner, caller)
     except (DeliveryError, delivery.DeliveryError) as exc:
-        if (not dispatched_to_flow and command in SERIAL_COMMANDS | {"promotion.open", "promotion.open.reconcile", "review.request"}
+        if (not dispatched_to_flow and command in SERIAL_COMMANDS | {"promotion.open", "promotion.open.reconcile", "review.request", READY}
                 and "operation_status" not in exc.details and exc.code != "OPERATION_UNKNOWN"):
             raise DeliveryError(exc.code, str(exc), details={**exc.details, "operation_status": "REJECTED"}) from None
         raise

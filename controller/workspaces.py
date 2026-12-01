@@ -98,7 +98,7 @@ def _check_owned_paths(root, owned_paths):
         require(actual.is_relative_to(root), "WORKSPACE_SCOPE_VIOLATION", f"Owned path escapes checkout: {item}")
 
 
-def validate_workspace(project, task, *, allow_advanced=False):
+def validate_workspace(project, task, *, allow_advanced=False, initial_head=None):
     """Verify the bound checkout, branch, base, and actual paths before dispatch."""
     project_root, project_common = _repo(project.get("workspace"))
     workspace = task.get("workspace")
@@ -118,7 +118,9 @@ def validate_workspace(project, task, *, allow_advanced=False):
     head = _git_value(target, "rev-parse", "--verify", "HEAD^{commit}")
     require(registration.get(b"HEAD") == head.encode("ascii"), "WORKSPACE_CONFLICT",
             "Worktree HEAD changed during verification")
-    if head != base:
+    if initial_head is not None:
+        require(head == initial_head, "WORKSPACE_HEAD_CHANGED", "Test sync must start at its pinned prior head")
+    elif head != base:
         require(allow_advanced and _git(target, "merge-base", "--is-ancestor", base, head, check=False).returncode == 0,
                 "WORKSPACE_HEAD_CHANGED", "Worktree HEAD differs from its pinned base")
     _check_owned_paths(target, task["owned_paths"])

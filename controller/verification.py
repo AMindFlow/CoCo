@@ -9,7 +9,7 @@ from adapters.github_auth import InstallationTokenProvider
 from . import delivery
 from .ci_checkout import checkout_binding, checkout_selection, evaluate_checkout
 from .errors import DeliveryError, require
-from .git_push import _GitPushUnconfirmed, _git_push_diagnostic, _local_git, _mark_git_push_unknown, _push_git, _task_lock
+from .git_push import _GitPushUnconfirmed, _git_push_diagnostic, _local_git, _mark_git_push_unknown, _push_git, _scratch_commits, _task_lock
 from .github_flow import GitHubFlow, _gate_error, _require_branch, _required_text, _requires_pr, _sha, _write_transaction
 from .observability import correlation
 from .permissions import require_supported_permission
@@ -204,15 +204,10 @@ def _policy(project):
 
 def _compose(source, folder, basis):
     commits = [basis["base_sha"], basis["develop"]["head_sha"], basis["test"]["head_sha"]]
-    algorithm = "sha1" if len(commits[0]) == 40 else "sha256"
     require(all(len(commit) == len(commits[0]) for commit in commits), "VERIFICATION_SOURCE_UNAVAILABLE",
             "Verification commits must be from the same Git object format")
     bare = folder / "verification.git"
-    _local_git(folder, "init", "--bare", "--template=", f"--object-format={algorithm}", str(bare))
-    _local_git(source, "pack-objects", str(bare / "objects" / "pack" / "verified"), "--revs",
-               input_bytes=("\n".join(commits) + "\n").encode("ascii"))
-    for commit in commits:
-        _local_git(bare, "cat-file", "-e", commit + "^{commit}")
+    _scratch_commits(source, bare, commits)
     stamp = max(map(int, _local_git(bare, "show", "-s", "--format=%ct", *commits).stdout.split()))
     current = commits[0]
     stages = []

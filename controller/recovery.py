@@ -43,7 +43,7 @@ _REMOTE_OPERATION_KINDS = {
 _OBJECT_KINDS = frozenset({
     "artifact", "baseline", "candidate_manifest", "code", "context_summary", "contract",
     "document", "evidence", "input_manifest", "oracle", "patch", "release_manifest",
-    "report", "requirements", "spec", "output_manifest", "git_output_receipt", RULES_SNAPSHOT_KIND,
+    "report", "requirements", "spec", "output_manifest", "git_output_receipt", "pr_sync_history", RULES_SNAPSHOT_KIND,
 })
 _OBJECT_FIELDS = {
     "baseline_ref": "baseline", "completion_review_ref": "evidence",
@@ -51,7 +51,7 @@ _OBJECT_FIELDS = {
     "review_ref": "evidence", "verified_output_ref": "output_manifest",
     "output_manifest_ref": "output_manifest",
     "git_output_receipt_ref": "git_output_receipt",
-    "previous_task_ref": "evidence", "evidence_ref": "evidence", "report_ref": "report",
+    "previous_task_ref": "evidence", "previous_pr_ref": "pr_sync_history", "evidence_ref": "evidence", "report_ref": "report",
     "authored_report_ref": "report", "release_report_ref": "report",
     "rules_snapshot_ref": RULES_SNAPSHOT_KIND,
     "candidate_report_ref": "report", "download_evidence_ref": "evidence",
@@ -310,7 +310,7 @@ def _portable_object(project_ids, data, kind):
     try:
         content = json.loads(data)
     except (UnicodeError, ValueError, RecursionError):
-        return kind != RULES_SNAPSHOT_KIND
+        return kind not in {RULES_SNAPSHOT_KIND, "pr_sync_history"}
     if kind == RULES_SNAPSHOT_KIND:
         try:
             metadata = rules_snapshot_metadata(content)
@@ -319,6 +319,8 @@ def _portable_object(project_ids, data, kind):
                                 for rule in content["role_rules"] + content["applicable_instructions"]))
         except UnicodeError:
             return False
+    if kind == "pr_sync_history" and not isinstance(content, dict):
+        return False
     # Content-addressed objects cannot be rewritten with their original hash.
     return _portable(content, project_ids) == content
 
@@ -481,7 +483,7 @@ def _export_snapshot(store, project_id):
         delivery_kind, delivery_data = ((cleaned["record_kind"], cleaned["record_data"])
                                         if kind == stages.ARCHIVE else (kind, cleaned))
         for ref, ref_kind in (*_record_object_refs(cleaned), *_delivery_objects(delivery_kind, delivery_data)):
-            if ref not in refs or ref_kind in {"output_manifest", "git_output_receipt", RULES_SNAPSHOT_KIND}:
+            if ref not in refs or ref_kind in {"output_manifest", "git_output_receipt", "pr_sync_history", RULES_SNAPSHOT_KIND}:
                 refs[ref] = ref_kind
     pending = deque(refs)
     while pending:
@@ -496,7 +498,12 @@ def _export_snapshot(store, project_id):
             missing.append({"ref": ref, "kind": ref_kind, "reason": "NONPORTABLE_OBJECT"})
             continue
         objects[ref] = {"kind": ref_kind, "data": b64encode(raw).decode("ascii")}
-        if ref_kind in {"output_manifest", "git_output_receipt"}:
+        if ref_kind == "pr_sync_history":
+            for evidence_ref, evidence_kind in _record_object_refs(json.loads(raw)):
+                if evidence_ref not in refs or (evidence_kind == "pr_sync_history" and refs[evidence_ref] != evidence_kind):
+                    refs[evidence_ref] = evidence_kind
+                    pending.append(evidence_ref)
+        elif ref_kind in {"output_manifest", "git_output_receipt"}:
             for output_ref, output_kind in _typed_output_refs(raw, ref_kind) or []:
                 if output_ref not in refs or (output_kind == "git_output_receipt" and refs[output_ref] != output_kind):
                     refs[output_ref] = output_kind

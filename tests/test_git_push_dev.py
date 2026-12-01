@@ -14,6 +14,7 @@ from controller.core import Caller
 from controller.delivery import DeliveryError as RuntimeDeliveryError
 from controller.errors import DeliveryError
 from controller.git_push import GitBranchPush
+from controller.github_flow import GitHubFlow
 from controller.outputs import resolve_git_output
 from controller.recovery import export_project, import_project, plan_recovery
 from controller.storage import Store, canonical
@@ -45,6 +46,7 @@ class _Remote:
         self.path = path
         self.provider = provider
         self.observations = []
+        self.role = "develop"
 
     def branch_head(self, role, short):
         self.observations.append((role, short))
@@ -52,7 +54,7 @@ class _Remote:
         return result.stdout.strip() if result.returncode == 0 else None
 
     def lease_token(self, role):
-        assert role == "develop"
+        assert role == self.role
         return self.provider.token
 
 
@@ -112,7 +114,7 @@ class BranchPushTest(TestCase):
                                   "output_manifest_ref": manifest, "verified_git_commits": [sha]}, self.task["revision"])
 
     def adapter(self, repository, *, role, identities, token_provider):
-        self.assertEqual((repository, role, set(identities)), (42, "develop", {"develop"}))
+        self.assertEqual((repository, role, set(identities)), (42, self.remote.role, {self.remote.role}))
         self.assertIs(token_provider, self.provider)
         return self.remote
 
@@ -160,6 +162,78 @@ class BranchPushTest(TestCase):
 
     def payload(self, request="push"):
         return {"scope_id": "p", "task_id": "t", "expected_revision": self.task["revision"], "request_id": request}
+
+    def test_phase_sync_only_rebinds_the_same_test_pr_after_confirmed_fast_forward(self):
+        self.remote.role = "test"
+        phase_ref = "phase/delivery"
+        base = self.base
+        git(self.repo, "switch", "-c", "feature/develop")
+        development = self.commit(self.repo, "implementation.py", "protected phase implementation")
+        git(self.repo, "switch", "-c", phase_ref, base)
+        git(self.repo, "merge", "--no-ff", "--no-edit", development)
+        phase = git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        git(self.repo, "push", str(self.remote_path), phase_ref)
+        self.project = self.store.put("p", "project", "p", {**self.project, "target_branch": phase_ref,
+                                     "policy": {"github": {"pr_pairs": [{"test_task_id": "t", "develop_task_id": "d"}]}}},
+                                     self.project["revision"])
+        self.task = self.store.put("p", "task", "t", {**self.task, "role": "test"}, self.task["revision"])
+        self.flow.execute(self.payload(), self.caller)
+        original_output = self.task["output_manifest_ref"]
+        old_pr = self.store.put("p", "github_pr", "t", {
+            "number": 2, "remote_id": 22, "role": "test", "task_id": "t", "head_ref": self.short, "base_ref": phase_ref,
+            "task_revision": self.task["task_revision"], "task_brief_digest": self.task["brief_digest"], "attempt_id": "attempt",
+            "head_sha": self.head, "base_sha": base, "ci": {"status": "FAIL"}, "review_requests": [],
+        }, None)
+        self.store.put("p", "task", "d", {"task_id": "d", "role": "develop", "state": "DONE", "task_revision": 1,
+                       "brief_digest": "dev-brief", "current_attempt_id": "dev-attempt"}, None)
+        self.store.put("p", "github_pr", "d", {"number": 1, "task_revision": 1, "task_brief_digest": "dev-brief",
+                       "attempt_id": "dev-attempt", "head_ref": "feature/develop", "base_ref": phase_ref,
+                       "actual_merged": True, "merge_commit": phase, "integration": {"write_mode": "native_merge_queue",
+                           "repository_id": 42, "number": 1, "head_ref": "feature/develop", "base_ref": phase_ref,
+                           "head_sha": development, "merge_commit": phase}}, None)
+
+        def pull_request(role, number):
+            test = number == 2
+            return {"number": number, "head_ref": self.short if test else "feature/develop", "base_ref": phase_ref,
+                    "head_sha": self.remote.branch_head(role, self.short) if test else development, "base_sha": base,
+                    "repository_id": 42, "head_repository_id": 42, "merged": not test,
+                    "state": "open" if test else "closed", "merge_commit_sha": None if test else phase}
+
+        self.remote.pull_request = pull_request
+        self.remote.branch_sha = self.remote.branch_head
+        self.remote.is_ancestor = lambda role, before, after: git(
+            self.remote_path, "merge-base", "--is-ancestor", before, after, check=False).returncode == 0
+        sync = GitHubFlow(self.store, self.remote).execute("pr.sync.prepare", {
+            **self.payload("sync"), "expected_pr_revision": old_pr["revision"], "phase_commit": phase,
+        }, self.caller)["result"]
+        self.assertEqual(sync["state"], "READY")
+        self.assertEqual(sync["worktree_base_commit"], phase)
+        self.assertEqual(sync["workspace"], str(self.worktree))
+        self.assertEqual(self.store.get("p", "github_pr", "t"), old_pr)
+        git(self.worktree, "merge", "--no-ff", "--no-edit", phase)
+        head = git(self.worktree, "rev-parse", "HEAD").stdout.strip()
+        selected = resolve_git_output(self.store, self.project, sync, head)
+        self.assertEqual(selected["commit"], head)
+        self.store.put("p", "attempt", "second", {"attempt_id": "second", "task_id": "t", "state": "SUCCEEDED",
+                       "task_revision": sync["task_revision"], "terminal_confirmed": True}, None)
+        self.task = self.store.put("p", "task", "t", {**sync, "state": "OUTPUT_READY", "current_attempt_id": "second",
+                                   "verified_git_commits": [head],
+                                   "output_manifest_ref": self.store.object_put("p", canonical({"outputs": [selected]}))}, sync["revision"])
+        self.ambiguous = True
+        with self.assertRaises(DeliveryError) as error:
+            self.flow.execute(self.payload("branch-push:push-sync"), self.caller)
+        self.assertEqual(error.exception.code, "OPERATION_UNKNOWN")
+        self.assertEqual(self.store.get("p", "github_pr", "t"), old_pr)
+        response = self.flow.reconcile({"scope_id": "p", "task_id": "t", "request_id": "observe-sync",
+                                        "original_request_id": "push-sync"}, self.caller)["result"]
+        current = self.store.get("p", "github_pr", "t")
+        self.assertEqual((current["number"], current["head_ref"], current["head_sha"], current["attempt_id"]),
+                         (old_pr["number"], self.short, head, "second"))
+        self.assertEqual(response["pr_revision"], current["revision"])
+        self.assertNotIn("ci", current)
+        self.assertEqual(json.loads(self.store.object_get("p", current["previous_pr_ref"])), old_pr)
+        self.assertEqual(json.loads(self.store.object_get("p", sync["previous_task_ref"]))["output_manifest_ref"], original_output)
+        self.assertEqual(len(self.calls), 2)
 
     def test_app_push_only_updates_bound_ref_with_compare_and_swap(self):
         git(self.repo, "config", "url.file:///unexpected.insteadOf", "https://github.com/")
