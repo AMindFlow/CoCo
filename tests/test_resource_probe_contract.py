@@ -374,16 +374,14 @@ def test_localhost_models_with_bearer_uses_numeric_loopback_without_hostname_loo
     origin, calls, _, release, _ = models_server
     option, = configure(daemon, [LISTED]).values()
     daemon.close()
-    # A real IPv4 loopback socket is used with a localhost-only DNS fault in the daemon.
-    start_daemon_with_fault(daemon, PROBE_BOUNDARY_DAEMON, str(daemon.workspace), "localhost")
     path = daemon.home / "localhost-only.key"
     put_private(path, KEY + "\n")
     local = origin.replace("127.0.0.1", "localhost")
     bindings(daemon, {option: {"models_url": f"{local}/v1/models", "credential_file": path.name, "credential_revision": 1}})
     release.set()
-    completed = handoff_job(daemon, "resources.probe", scope_id="authority", request_id="localhost-http-model-list",
-                            configuration_revision=diagnostics(daemon)["configuration_revision"], option_id=option)
-    assert completed["status"] == "SUCCEEDED", completed
+    # A real IPv4 loopback socket is used with a localhost-only DNS fault in the daemon.
+    start_daemon_with_fault(daemon, PROBE_BOUNDARY_DAEMON, str(daemon.workspace), "localhost")
+    await_models(daemon, [LISTED])
     report = diagnostics(daemon)
     assert by_model(report)[LISTED]["availability"] == "EXPECTED_AVAILABLE"
     assert {item["signal"] for item in report["observations"].values()} == {"MODEL_LISTED", "CREDENTIAL_PRESENT"}
