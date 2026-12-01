@@ -9,7 +9,7 @@ from .github_flow import LOCAL_COMMIT_COMMANDS, REVIEW_RECONCILE
 from .observability import correlation, identifier, public_error
 from .planned_handoff import assert_authority
 from .release_flow import LOCAL_RELEASE_COMMIT_COMMANDS, release_operation_receipt
-from .resource_probes import AUTO_PROBE, PROBE_COMMANDS, ProbeSample, adopt_probe, register_schedule
+from .resource_probes import AUTO_PROBE, PROBE_COMMANDS, ProbeSample, adopt_probe, register_schedule, verify_binding
 from .stages import CREATE as CREATE_STAGE, INITIAL_RUN_ID, RECEIPT as STAGE_RECEIPT, require_caller_run, require_current_run, run_id, worker_credential
 from .storage import canonical, digest
 from .workspaces import registered_checkout_digest, workspace_receipt
@@ -347,6 +347,11 @@ class Jobs:
         publish_observations = []
         try:
             result = await asyncio.to_thread(work)
+            if isinstance(result, ProbeSample):
+                self.core.refresh_resources()
+                # This is the final private file read before entering the write transaction.
+                await asyncio.to_thread(verify_binding, self.core.store.root,
+                                        [item["option_id"] for item in result.results], result.binding_revision)
             status, value = "SUCCEEDED", {"result": result}
         except (ValueError, OSError) as exc:
             # A failed response to a mutating job can follow a successful filesystem
@@ -354,8 +359,6 @@ class Jobs:
             error = getattr(exc, "details", {})
             status, value = "UNKNOWN", {"error": public_error(exc, {}, default_code="JOB_OUTCOME_UNKNOWN")}
         store = self.core.store
-        if status == "SUCCEEDED" and isinstance(result, ProbeSample):
-            self.core.refresh_resources()
         store.db.execute("BEGIN IMMEDIATE")
         try:
             job = store.get(scope, "job", job_id)
