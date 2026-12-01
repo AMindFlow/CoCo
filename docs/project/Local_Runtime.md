@@ -130,7 +130,7 @@ Review 信任规则变更须使用本项目未采用过的 `review_policy_revisi
 
 Linux 受托 CLI 需要本机 `/proc`、child subreaper 和 pidfd 支持。Runner 在 Harness 退出、取消或超时时终止该次执行的后代，待内核确认没有剩余子进程才释放名额。缺少整树终止回执的活动 attempt 进入 `SUSPECT` 并保留名额。
 
-macOS 受托 CLI 使用当前用户 GUI launchd 域中的临时一次性 job。Runner 负责原进程组及原始回执。取消或同一启动会话内的执行时限届满后，Controller 依原 attempt 的专属资源 coalition 和内核进程身份终止脱组后代。没有取消且时限未届满时，仍活跃的后代继续占用额度。只有零成员证明持久化并清理 job 后才释放名额。主动收束依赖可核验的原始退出回执；wrapper 自身崩溃缺回执时仍保持 `SUSPECT`，后代终止恢复尚未覆盖。登记、计数、归属或信号无法核验时，原 attempt 保持 `SUSPECT`，重启按原意图对账。连接凭据只通过本次执行的内存管道交给 Runner。
+macOS 受托 CLI 使用当前用户 GUI launchd 域中的临时一次性 job。Runner 负责原进程组及原始回执。取消或同一启动会话内的执行时限届满后，Controller 依原 attempt 的专属资源 coalition 和内核进程身份终止脱组后代。没有取消且时限未届满时，仍活跃的后代继续占用额度。只有零成员证明持久化并清理 job 后才释放名额。同启动会话内，wrapper 已退出但缺原始回执时，Controller 使用独立的零成员证据恢复。确认退出后记录可证的取消或超时，其余记为 `LOST`，均不采纳业务结果或填写退出码。`LOST` 可由 Leader 在原预算内显式重试。登记、计数、归属或信号无法核验时，原 attempt 保持 `SUSPECT`，重启按原意图对账。连接凭据只通过本次执行的内存管道交给 Runner。
 
 Operator 通过 `harness.observe` 核实 Harness 对应 `family=dsh`、`version=0.2.2-rc.5` 后，Linux Runner 可识别直接运行 `dsh --profile headless --json` 的结构化资源失败。正常非零退出且内核已确认整树终止时，只采用同一 session 的完整 `final.reason`，将 `AUTH` 记为 `RESOURCE_AUTH`、`RATE_LIMIT` 记为 `RESOURCE_TRANSIENT`。Leader 可按原批准链回退。取消、超时、业务工具错误、Codex 消息、缺失或不匹配的终态继续走各自原处理路径。退出 0 仍校验结果 manifest。[DSH 固定版本事件协议](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/packages/bundle/headless/README.md#machine-readable-output)
 

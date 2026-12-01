@@ -25,7 +25,6 @@ from .verification import (
     RETRY_DECISION, read_retry_proxy, retry_decision_binding, retry_exit_evidence, retry_transport_digest,
 )
 
-ACTIVE = {"RESERVED", "STARTING", "RUNNING", "WAITING_INPUT", "CANCEL_REQUESTED", "SUSPECT", "LOST"}
 RESOURCE_FAILURES = {"RESOURCE_AUTH", "RESOURCE_UNSUPPORTED", "RESOURCE_TRANSIENT", "START_NOT_CREATED"}
 ROLES = {"leader", "test", "develop", "integrate"}
 _INPUT_WAIT_REASONS = {"auth", "approval", "clarification"}
@@ -339,7 +338,7 @@ class Controller:
         return changes.propose_change(self, scope, p, caller)
 
     def change_apply(self, scope, p, caller):
-        return changes.apply_change(self, scope, p, caller, active_states=ACTIVE)
+        return changes.apply_change(self, scope, p, caller)
 
     def feedback_record(self, scope, p, caller):
         return changes.record_feedback(self, scope, p, caller)
@@ -352,7 +351,7 @@ class Controller:
             task = self.task(scope, p["task_id"])
             require(task["role"] == p["role"], "PERMISSION_REQUIRED", "Credential role must match task")
             attempt = self.attempt(scope, p["attempt_id"])
-            require(attempt["task_id"] == task["task_id"] and task.get("current_attempt_id") == attempt["attempt_id"] and attempt["state"] in ACTIVE,
+            require(attempt["task_id"] == task["task_id"] and task.get("current_attempt_id") == attempt["attempt_id"] and stages.attempt_active(attempt),
                     "PERMISSION_REQUIRED", "Worker credential requires the current active attempt")
         token = secrets.token_urlsafe(32)
         self.store.put("authority", "credential", digest(token), {"identity": p["identity"], "role": p["role"],
@@ -576,7 +575,7 @@ class Controller:
         project.update(cancellation_requested=True, control_status="PAUSED", control_revision=project["control_revision"] + 1)
         self.save(scope, "project", scope, project)
         for attempt in self.store.find(scope, "attempt"):
-            if attempt["state"] in ACTIVE | {"QUEUED"}:
+            if stages.attempt_open(attempt):
                 self.subagent_cancel(scope, {"attempt_id": attempt["attempt_id"], "expected_revision": attempt["revision"]}, caller)
         for task in self.store.find(scope, "task"):
             if task["state"] not in {"DONE", "SUPERSEDED"}:
@@ -587,7 +586,7 @@ class Controller:
 
     def _finish_cancel(self, scope):
         project = self.project(scope)
-        if project.get("cancellation_requested") and not any(a["state"] in ACTIVE | {"QUEUED"} for a in self.store.find(scope, "attempt")):
+        if project.get("cancellation_requested") and not any(stages.attempt_open(a) for a in self.store.find(scope, "attempt")):
             project["state"] = "CANCELLED"
             self.save(scope, "project", scope, project)
             for task in self.store.find(scope, "task"):
@@ -640,7 +639,7 @@ class Controller:
             attempts = [a for _, a in all_attempts if a["config_group"] == group]
             counts = {"reserved": sum(a["state"] == "RESERVED" for a in attempts),
                       "confirmed_active": sum(a["state"] in {"RUNNING", "WAITING_INPUT", "CANCEL_REQUESTED"} for a in attempts),
-                      "unknown_active": sum(a["state"] in {"STARTING", "SUSPECT", "LOST"} for a in attempts),
+                      "unknown_active": sum(a["state"] in {"STARTING", "SUSPECT", "LOST"} and stages.attempt_active(a) for a in attempts),
                       "queued": sum(a["state"] == "QUEUED" for a in attempts)}
             info.update(counts)
             info["available_for_admission"] = max(0, info["maxConcurrent"] - sum(counts[k] for k in ("reserved", "confirmed_active", "unknown_active")))
@@ -749,7 +748,7 @@ class Controller:
             require(task.get("current_chain_id") == chain["chain_id"], "STATE_CONFLICT", "Retry must follow the current approved chain")
         attempt_id = prepared_context["attempt_id"]
         current = self._eligibility(scope, task, chain, option, attempt_id, invocation)
-        active = [a for _, a in self.store.all("attempt") if a["state"] in ACTIVE | {"QUEUED"}]
+        active = [a for _, a in self.store.all("attempt") if stages.attempt_open(a)]
         require(not any(a["project_id"] == scope and a["task_id"] == task["task_id"] for a in active), "STATE_CONFLICT", "Task already has an unresolved attempt")
         capacity = current["capacity_by_group"][option["config_group"]]["available_for_admission"]
         waiting = self._eligible_waiters(option["config_group"])
@@ -800,7 +799,7 @@ class Controller:
         if not waiters:
             return waiters, set()
         limit = self.resource_status["snapshot"]["groups"][group]["maxConcurrent"]
-        active = sum(a["config_group"] == group and a["state"] in ACTIVE - {"RESERVED"}
+        active = sum(a["config_group"] == group and a["state"] != "RESERVED" and stages.attempt_active(a)
                      for _, a in self.store.all("attempt"))
         return waiters, {a["attempt_id"] for _, a in waiters[:max(0, limit - active)]}
 
@@ -886,7 +885,7 @@ class Controller:
     def subagent_cancel(self, scope, p, caller):
         attempt = self.attempt(scope, p["attempt_id"])
         self.current(attempt, p)
-        require(attempt["state"] in ACTIVE | {"QUEUED"}, "STATE_CONFLICT", "Attempt is terminal")
+        require(stages.attempt_open(attempt), "STATE_CONFLICT", "Attempt is terminal")
         if attempt["state"] in {"QUEUED", "RESERVED"}:
             attempt.update(state="CANCELLED", terminal_confirmed=True)
             task = self.task(scope, attempt["task_id"])
@@ -936,14 +935,30 @@ class Controller:
     def subagent_confirm_exit(self, scope, p, caller):
         attempt = self.attempt(scope, p["attempt_id"])
         self.current(attempt, p)
-        require(attempt["state"] in ACTIVE, "STATE_CONFLICT", "Attempt is not active")
+        require(stages.attempt_active(attempt), "STATE_CONFLICT", "Attempt is not active")
         require(attempt["invocation"]["mode"] != "cli" or caller.identity == "controller-runner", "PERMISSION_REQUIRED", "CLI termination is confirmed by the Runner receipt")
         require(bool(p.get("evidence_ref")), "INPUT_INVALID", "Termination evidence required")
         task = self.task(scope, attempt["task_id"])
-        succeeded = p["exit_code"] == 0 and task["state"] == "OUTPUT_READY" and bool(attempt.get("result_ref"))
         cancelled = attempt["state"] == "CANCEL_REQUESTED" or attempt.get("cancel_requested") is True
-        attempt.update(state="CANCELLED" if cancelled else ("SUCCEEDED" if succeeded else "FAILED"), terminal_confirmed=True,
-                       exit_code=p["exit_code"], failure_class=p.get("failure_class", "EXECUTION_FAILED"), exit_evidence=p["evidence_ref"])
+        if p.get("receipt_missing") is True:
+            require(caller.identity == "controller-runner" and attempt["invocation"]["mode"] == "cli",
+                    "PERMISSION_REQUIRED", "Only the Runner can attest termination without an exit receipt")
+            failure = p.get("failure_class")
+            require("exit_code" not in p and failure in (None, "EXECUTION_TIMEOUT"), "INPUT_INVALID",
+                    "Missing receipt evidence cannot report an exit code or unverified failure class")
+            succeeded = False
+            state = "FAILED" if failure else "LOST"
+            for field in ("exit_code", "result_ref", "result_error", "failure_class"):
+                attempt.pop(field, None)
+            if cancelled or failure:
+                attempt["failure_class"] = "CANCELLED" if cancelled else failure
+            for field in ("output_manifest_ref", "required_object_refs", "verified_git_commits", "rules_snapshot_ref"):
+                task.pop(field, None)
+        else:
+            succeeded = p["exit_code"] == 0 and task["state"] == "OUTPUT_READY" and bool(attempt.get("result_ref"))
+            state = "SUCCEEDED" if succeeded else "FAILED"
+            attempt.update(exit_code=p["exit_code"], failure_class=p.get("failure_class", "EXECUTION_FAILED"))
+        attempt.update(state="CANCELLED" if cancelled else state, terminal_confirmed=True, exit_evidence=p["evidence_ref"])
         if attempt["state"] == "FAILED" and attempt["failure_class"] in RESOURCE_FAILURES:
             negative = {"option_id": attempt["option_id"], "failure": attempt["failure_class"], "source": "execution:" + attempt["attempt_id"]}
             observed = self.resources.negative(**negative)
@@ -1036,10 +1051,10 @@ class Controller:
         self.current(task, p)
         require(bool(task.get("current_attempt_id")), "STATE_CONFLICT", "No previous attempt to retry")
         attempt = self.attempt(scope, task["current_attempt_id"])
-        require(attempt["state"] in {"FAILED", "CANCELLED"} and attempt.get("terminal_confirmed"), "OPERATION_UNKNOWN", "Previous execution remains unresolved")
+        require(attempt["state"] in {"FAILED", "CANCELLED", "LOST"} and attempt.get("terminal_confirmed") is True, "OPERATION_UNKNOWN", "Previous execution remains unresolved")
         require((task["state"] == "BLOCKED" or (task["state"] == "READY" and attempt["state"] == "CANCELLED")) and bool(p.get("reason")),
-                "STATE_CONFLICT", "Retry requires a failed or pre-launch-cancelled task and disposition")
-        require(attempt.get("failure_class") in {"RESULT_INVALID", "EXECUTION_FAILED", "EXECUTION_TIMEOUT"} or attempt["state"] == "CANCELLED",
+                "STATE_CONFLICT", "Retry requires a blocked or pre-launch-cancelled task and disposition")
+        require(attempt.get("failure_class") in {"RESULT_INVALID", "EXECUTION_FAILED", "EXECUTION_TIMEOUT"} or attempt["state"] in {"CANCELLED", "LOST"},
                 "FALLBACK_NOT_ALLOWED", "Resource failures follow the approved fallback protocol")
         chain = self.store.get(scope, "chain", task["current_chain_id"])
         prior = self._require_attempt_budget(scope, task, chain)
@@ -1053,7 +1068,7 @@ class Controller:
         require(task["kind"] in {"analysis", "document"}, "DEPENDENCY_UNSATISFIED", "This task kind requires independent execution/integration evidence")
         require(task["state"] == "OUTPUT_READY" and bool(p.get("review_ref")), "DEPENDENCY_UNSATISFIED", "Reviewed output required")
         self.store.object_get(scope, p["review_ref"])
-        require(not any(a["task_id"] == task["task_id"] and a["state"] in ACTIVE for a in self.store.find(scope, "attempt")), "OPERATION_UNKNOWN", "Execution remains active")
+        require(not any(a["task_id"] == task["task_id"] and stages.attempt_active(a) for a in self.store.find(scope, "attempt")), "OPERATION_UNKNOWN", "Execution remains active")
         task.update(state="DONE", completion_review_ref=p["review_ref"], verified_output_ref=task["output_manifest_ref"])
         result = self.save(scope, "task", task["task_id"], task)
         for other in self.store.find(scope, "task"):
@@ -1141,7 +1156,8 @@ class Controller:
             _, admitted = self._admission_window(group)
             require(queued_ids.isdisjoint(admitted), "ACTIONABLE_WORK", "A pending ticket can still be started")
 
-        current_failures = {a["attempt_id"] for a in attempts if a["state"] == "FAILED"
+        current_failures = {a["attempt_id"] for a in attempts if (a["state"] == "FAILED"
+                            or a["state"] == "LOST" and a.get("terminal_confirmed") is True)
                             and tasks[a["task_id"]]["state"] == "BLOCKED"
                             and tasks[a["task_id"]].get("current_attempt_id") == a["attempt_id"]}
         if current_failures:
@@ -1157,7 +1173,7 @@ class Controller:
         require(isinstance(waiting_on, list) and bool(waiting_on) and all(isinstance(key, str) for key in waiting_on)
                 and all(isinstance(value, str) and bool(value.strip()) for value in (trigger, next_action)),
                 "DEPENDENCY_UNSATISFIED", "Record the pending work, resume trigger and next action")
-        live = [a for a in attempts if a["state"] in ACTIVE]
+        live = [a for a in attempts if stages.attempt_active(a)]
         pending_ids = {key for key, task in tasks.items() if task["state"] not in {"DONE", "SUPERSEDED"}}
         pending_ids.update(a["attempt_id"] for a in live + pending)
         pending_ids.update(job["job_id"] for job in self.store.find(scope, "job") if job["status"] == "RUNNING")

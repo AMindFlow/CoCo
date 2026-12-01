@@ -21,7 +21,7 @@ _RECEIPT_FIELDS = {
     "target_authority_id", "target_project_id", "checkpoint_id", "workspace_head",
     "credential_delivery",
 }
-_TERMINAL = {"SUCCEEDED", "FAILED", "CANCELLED"}
+_TERMINAL = {"SUCCEEDED", "FAILED", "CANCELLED", "LOST"}
 _RUNTIME_TASK_FIELDS = {
     "current_attempt_id", "current_chain_id", "workspace", "worktree_branch", "worktree_base_commit",
     "worktree_common_dir", "worktree_ref", "oracle_ref", "github_pr_number", "waiting_on",

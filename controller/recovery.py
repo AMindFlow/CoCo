@@ -85,10 +85,6 @@ _SECRET_TEXT = re.compile(
     rb"\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|"
     rb"sk-(?:proj-)?[A-Za-z0-9_-]{16,}|AKIA[A-Z0-9]{16})\b"
 )
-_OPEN_ATTEMPTS = {
-    "RESERVED", "STARTING", "RUNNING", "WAITING_INPUT", "CANCEL_REQUESTED",
-    "SUSPECT", "LOST", "QUEUED",
-}
 _CHECKPOINT_RANK = {
     "integration": 3, "candidate": 3, "release": 3, "baseline": 2, "task_wip": 1,
 }
@@ -447,7 +443,7 @@ def _validate_stage_history(records):
         if record_kind == "checkpoint" and (not isinstance(record.get("manifest"), dict)
                 or digest(record["manifest"]) != record.get("portable_manifest_digest")):
             _fail("RECOVERY_BUNDLE_CORRUPT", "An archived checkpoint manifest digest differs", checkpoint_id=key)
-        if record_kind == "attempt" and (record.get("terminal_confirmed") is not True or record.get("state") in _OPEN_ATTEMPTS):
+        if record_kind == "attempt" and (record.get("terminal_confirmed") is not True or stages.attempt_open(record)):
             _fail("RECOVERY_BUNDLE_INVALID", "An archived stage cannot carry an open attempt")
 
 
@@ -467,7 +463,7 @@ def _export_snapshot(store, project_id):
         if not _name(identifier):
             continue
         if kind == "attempt":
-            if value.get("state") in _OPEN_ATTEMPTS:
+            if stages.attempt_open(value):
                 quarantine[identifier] = {"attempt_id": identifier, "task_id": value.get("task_id"),
                                           "reason": "OLD_EXECUTION_UNVERIFIED"}
                 continue
@@ -946,7 +942,8 @@ def plan_recovery(store, project_id, *, remote_facts=(), remote_checkpoints=()):
         )
         missing.extend(missing_task_inputs)
         quarantine = {
-            row["id"] for row in rows if row["kind"] == "attempt" and row["data"].get("state") in _OPEN_ATTEMPTS
+            row["id"] for row in rows if row["kind"] == "attempt"
+            and stages.attempt_open(row["data"])
         }
         quarantine.update(item["attempt_id"] for item in handoff.get("quarantined_attempts", []))
         operations = {

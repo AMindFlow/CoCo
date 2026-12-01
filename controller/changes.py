@@ -2,6 +2,7 @@
 
 import json
 
+from . import stages
 from .errors import DeliveryError, require
 from .storage import canonical, digest
 
@@ -214,7 +215,7 @@ def approval_binding(core, scope, p):
     return {"change_id": proposal["change_id"], "proposal_digest": proposal["proposal_digest"], "task_ids": affected}
 
 
-def apply_change(core, scope, p, caller, *, active_states):
+def apply_change(core, scope, p, caller):
     proposal = core.store.get(scope, "change", _text(p, "change_id"))
     core.current(proposal, p)
     decision = core.store.get(scope, "decision", _text(p, "decision_ref"))
@@ -254,7 +255,7 @@ def apply_change(core, scope, p, caller, *, active_states):
 
     waiting = []
     for attempt in core.store.find(scope, "attempt"):
-        if attempt["task_id"] not in affected or attempt["state"] not in active_states | {"QUEUED"}:
+        if attempt["task_id"] not in affected or not stages.attempt_open(attempt):
             continue
         if not attempt.get("cancel_requested"):
             attempt = core.subagent_cancel(scope, {"attempt_id": attempt["attempt_id"],
