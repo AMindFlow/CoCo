@@ -520,7 +520,7 @@ class Daemon:
                 failure = "EXECUTION_FAILED"
         if exit_info["exit_code"] == 0 and not exit_info.get("failure_class") and not cancelled:
             manifest = {}
-            if (folder / "result.json").exists():
+            if not exit_info.get("result_harvest_failed") and (folder / "result.json").exists():
                 try:
                     manifest = json.loads((folder / "result.json").read_text())
                 except (ValueError, UnicodeError):

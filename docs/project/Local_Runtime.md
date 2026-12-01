@@ -132,6 +132,8 @@ Linux 受托 CLI 需要本机 `/proc`、child subreaper 和 pidfd 支持。Runne
 
 Operator 通过 `harness.observe` 核实 Harness 对应 `family=dsh`、`version=0.2.2-rc.5` 后，Linux Runner 可识别直接运行 `dsh --profile headless --json` 的结构化资源失败。正常非零退出且内核已确认整树终止时，只采用同一 session 的完整 `final.reason`，将 `AUTH` 记为 `RESOURCE_AUTH`、`RATE_LIMIT` 记为 `RESOURCE_TRANSIENT`。Leader 可按原批准链回退。取消、超时、业务工具错误、Codex 消息、缺失或不匹配的终态继续走各自原处理路径。退出 0 仍校验结果 manifest。macOS 的前台进程组回执不触发此分类。[DSH 固定版本事件协议](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/packages/bundle/headless/README.md#machine-readable-output)
 
+同一 Linux DSH CLI 路径使用每次 attempt 的临时交换目录。Runner 以 DSH `--add-dir` 仅授该目录，并通过 `COCO_CONTEXT_PATH` 与 `COCO_RESULT_PATH` 传递冻结上下文副本和结果写入位置。内核确认整树终止后，Runner 收取普通结果文件并清理该目录。Controller 按现有 manifest、任务版本和产物验证接收结果。原控制文件、凭据及工作树不进入交换目录。[DSH 固定版本目录授权](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/packages/bundle/headless/README.md#supervising-implementation-tasks)
+
 `budget.max_attempts` 与顶层 `max_attempts` 表达同一任务修订的尝试上限。Controller 取任务上限与已批准回退链上限的较小值，供预留、重试和回退共同使用。
 
 读 Inbox 不改变游标。`events.ack` 默认只确认展示，提交 `consumed=true` 才确认业务消费。`session.yield` 保存 `waiting_on`、`resume_trigger` 和 `next_action`。等待用户时可用 `waiting_on=["user"]`，并记录下一步。当前任务失败仍未消费时，应先处理该事件。
