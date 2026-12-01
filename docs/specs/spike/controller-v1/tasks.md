@@ -23,7 +23,7 @@ DSH Develop PR #1 已按用户的精确批准通过原生 Merge Queue 合入 `ph
 
 CoCo 的集成提交 `679be6f` 的 Candidate 完整比较门禁相关回归通过 65 项测试及 2 个子用例；覆盖专用 PR、只读恢复、完整 B→C 比较和旧 Candidate 缺证明时阻止新增晋升/发布。独立验证来自 `/root/promotion_oracle` 的隔离会话与旧版失败对照。真实 Candidate Review 尚待验收。
 
-DSH Linux Runner 已采用每次 attempt 的专用交换目录。独立测试使用实际 bubblewrap 和固定 DSH CLI，覆盖资源失败、fallback、私有临时目录及结果采纳与清理。固定提交 `82b882c` 的[完整 CI](https://github.com/AMindFlow/CoCo/actions/runs/46621187018/attempts/2)通过：Linux 456 项、macOS 443 项及 13 项跳过，两侧各 52 个子用例。旧版同测试对照按预期失败。macOS CLI 的 coalition 退出证明修复已集成；独立安装包验证 7 项通过，旧版同测试 7 项失败。普通 pytest 入口的打包夹具仍在修正，脱组后代主动终止尚未覆盖完整 FR-016。
+DSH Linux Runner 已采用每次 attempt 的专用交换目录。独立测试使用实际 bubblewrap 和固定 DSH CLI，覆盖资源失败、fallback、私有临时目录及结果采纳与清理。固定提交 `82b882c` 的[完整 CI](https://github.com/AMindFlow/CoCo/actions/runs/46621187018/attempts/2)通过：Linux 456 项、macOS 443 项及 13 项跳过，两侧各 52 个子用例。旧版同测试对照按预期失败。macOS CLI 的 coalition 退出证明修复已集成；独立安装包验证 7 项通过，旧版同测试 7 项失败。普通 editable pytest 入口会自行构建并安装当前 wheel，集成后 7 项通过；脱组后代主动终止尚未覆盖完整 FR-016。
 
 AC-010 固定格式解析、Schema 与平台配置参考已实现。按用户纠正，今后任务和 Candidate 都只发送 `@codex review` 与操作标记，固定 Prompt 由用户在 Codex Desktop 配置；历史长正文只读对账，不能再次发送。该纠正独立回归 59 项、根集成相关回归 71 项通过。`82b882c` 的[真实服务回执](https://github.com/AMindFlow/CoCo/pull/1#issuecomment-7308780208)给出无重大问题的人类可读结论，但未产生约定机器块，摘要发现标志为 null；格式、来源关联和单轮裁定仍未完成，结构化模式继续阻断放行。该现象不证明平台 Prompt 配置是否生效，后续不在评论附加 Prompt。整体不得以人类可读结论、受控 Provider 或局部测试代替真实端到端验收。
 
