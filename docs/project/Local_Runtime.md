@@ -116,6 +116,8 @@ Linux 受托 CLI 需要本机 `/proc`、child subreaper 和 pidfd 支持。Runne
 
 CLI 的 `branch.push` 与 MCP 的 `delivery_command` 调用同一异步作业。用 `job.status` 查询；Worker 只能对自己的任务发起推送，并查询自己提交的分支作业。推送结果为 `UNKNOWN` 时，用 `branch.push.reconcile` 查询原请求。对账只读取远端引用，可确认结果同时更新原作业。远端仍无法确认时，原作业保留 `UNKNOWN`，后续观察使用新的对账请求 ID。
 
+`branch.push` 和 `verification.prepare` 的未知结果可在作业中附带 `git_push_diagnostic`，记录超时、启动错误编号或进程退出码及目标 ref 的回执情况。作业状态仍由远端对账确认。
+
 `pr.integrate`、`promotion.open` 和 `promotion.apply` 同样返回异步 `job_id`。不确定结果用对应的 `.reconcile` 命令核对远端，提交同一任务或 Candidate、原 `original_request_id` 和新的 `request_id`。仅 `promotion.open.reconcile` 同时需要当前 Candidate 的 `expected_revision`。
 
 原生队列命令返回本地 `job_id`。通过 `job.status` 读取队列操作状态和版本。验证合并组时，`merge_queue.advance` 还需要 `workflow_run_id`、`run_attempt` 和 `artifact_id`。不确定的写入附带持久的 `remote_operation_id`；用 `merge_queue.reconcile` 提交该值及新的 `request_id`。只有内层待确认步骤已经对账才关闭相关未知作业，队列等待期间仍保留实际远端状态。

@@ -28,6 +28,27 @@ _RECONCILE_FIELDS = {"scope_id", "task_id", "request_id", "original_request_id"}
 _AUTH_ENV = "COCO_GIT_PUSH_AUTH_HEADER"
 
 
+class _GitPushUnconfirmed(DeliveryError):
+    def __init__(self, reason, **facts):
+        super().__init__("OPERATION_UNKNOWN", "Git did not confirm the exact push")
+        self.diagnostic = {"reason": reason, **facts}
+
+
+def _git_push_diagnostic(store, scope, operation):
+    row = store.db.execute("SELECT json_extract(data,'$.git_push_diagnostic') FROM outbox WHERE scope=? AND id=?",
+                           (scope, operation)).fetchone()
+    return json.loads(row[0]) if row and row[0] is not None else None
+
+
+def _mark_git_push_unknown(store, scope, operation, diagnostic):
+    if diagnostic is not None:
+        store.db.execute("UPDATE outbox SET data=json_set(data,'$.git_push_diagnostic',json(?)) WHERE scope=? AND id=?",
+                         (canonical(diagnostic), scope, operation))
+    store.db.execute("UPDATE outbox SET status='UNKNOWN' WHERE scope=? AND id=? AND status='DISPATCHED'",
+                     (scope, operation))
+    return diagnostic if diagnostic is not None else _git_push_diagnostic(store, scope, operation)
+
+
 def validate_branch_payload(payload, *, reconcile=False):
     require(isinstance(payload, dict), "INPUT_INVALID", "Supply a branch command input object")
     if reconcile:
@@ -84,8 +105,11 @@ def _push_git(root, url, token, pin):
     try:
         result = subprocess.run(command, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, timeout=120, check=False)
-    except (OSError, subprocess.TimeoutExpired):
-        return "UNKNOWN"
+    except subprocess.TimeoutExpired:
+        raise _GitPushUnconfirmed("timeout") from None
+    except OSError as exc:
+        facts = {"errno": exc.errno} if type(exc.errno) is int else {}
+        raise _GitPushUnconfirmed("spawn_error", **facts) from None
     # Porcelain reports an already up-to-date ref as '='. In particular, a concurrent
     # creation at our desired SHA must never be treated as an App-created ref.
     fields = [line.split(b"\t") for line in result.stdout.splitlines()]
@@ -94,7 +118,9 @@ def _push_git(root, url, token, pin):
     if any(flag == b"=" or (flag == b"!" and status.startswith((b"[rejected]", b"[remote rejected]")))
            for flag, status in updates):
         return "REJECTED"
-    return "UPDATED" if result.returncode == 0 and {flag for flag, _ in updates} in ({b"*"}, {b" "}) else "UNKNOWN"
+    if result.returncode == 0 and {flag for flag, _ in updates} in ({b"*"}, {b" "}):
+        return "UPDATED"
+    raise _GitPushUnconfirmed("process_exit", exit_code=result.returncode, target_porcelain=bool(updates))
 
 
 @contextmanager
@@ -246,11 +272,13 @@ class GitBranchPush:
                                   (caller.identity, request, fingerprint, canonical({"operation_id": operation})))
         return operation
 
-    def _finish(self, operation, pin, caller, request, *, evidence=None, error=None, unknown=False):
+    def _finish(self, operation, pin, caller, request, *, evidence=None, error=None, unknown=False, diagnostic=None):
         scope = pin["scope_id"]
         with _write_transaction(self.store):
             if unknown:
-                self.store.db.execute("UPDATE outbox SET status='UNKNOWN' WHERE id=?", (operation,))
+                saved = _mark_git_push_unknown(self.store, scope, operation, diagnostic)
+                if saved is not None:
+                    error.details["git_push_diagnostic"] = saved
             else:
                 result = {**pin, "operation_id": operation, "evidence": evidence}
                 if error:
@@ -312,7 +340,8 @@ class GitBranchPush:
                                       details={"operation_id": operation})
             else:
                 error = DeliveryError(exc.code, str(exc), details={"operation_id": operation})
-            return self._finish(operation, pin, caller, request, error=error, unknown=dispatched)
+            diagnostic = exc.diagnostic if isinstance(exc, _GitPushUnconfirmed) else None
+            return self._finish(operation, pin, caller, request, error=error, unknown=dispatched, diagnostic=diagnostic)
 
     def _resume(self, prior, caller, request):
         if "error" in prior:
@@ -323,6 +352,7 @@ class GitBranchPush:
         operation = prior["operation_id"]
         row = self.store.db.execute("SELECT status,data FROM outbox WHERE id=?", (operation,)).fetchone()
         pin = json.loads(row["data"])
+        pin.pop("git_push_diagnostic", None)
         if row["status"] == "PREPARED":
             error = DeliveryError("BRANCH_PUSH_NOT_DISPATCHED", "The prior invocation ended before dispatch",
                                   details={"operation_id": operation})

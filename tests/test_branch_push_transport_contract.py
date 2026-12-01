@@ -112,7 +112,8 @@ def exchange(argv, *args, **kwargs):
     local = ['git', '-C', argv[3], 'push', '--porcelain', '--no-tags', lease, '--', str(remote), argv[-1]]
     result = run(local, *args, **{**kwargs, 'env': {**env, 'GIT_ALLOW_PROTOCOL': 'file'}})
     if lose_reply.exists() and result.returncode == 0:
-        raise subprocess.TimeoutExpired(argv, 1)
+        private = f'{token} {expected} https://storage.invalid/artifact?sig=fixture-timeout-canary'.encode()
+        raise subprocess.TimeoutExpired(argv, 1, output=private, stderr=private)
     return result
 
 git_push.GitBranchPush = flow
@@ -194,6 +195,7 @@ def test_branch_push_lost_reply_reconciles_both_jobs_and_handoff_objects(branch_
     uncertain = handoff_job(daemon, "branch.push", **original)
     assert uncertain["status"] == "UNKNOWN"
     assert uncertain["error"]["code"] == "OPERATION_UNKNOWN"
+    assert uncertain["git_push_diagnostic"] == {"reason": "timeout"}
     assert git(remote, "rev-parse", REF) == head
     initial_rows = outbox_statuses(daemon)
     assert initial_rows[uncertain["job_id"]] == "UNKNOWN"
@@ -218,6 +220,7 @@ def test_branch_push_lost_reply_reconciles_both_jobs_and_handoff_objects(branch_
     assert reconciled["status"] == "SUCCEEDED", reconciled
     original_job = daemon.cli("job.status", scope_id="alpha", job_id=uncertain["job_id"])
     assert original_job["status"] == "SUCCEEDED"
+    assert original_job["git_push_diagnostic"] == uncertain["git_push_diagnostic"]
     receipt = reconciled["result"]["result"]
     assert original_job["result"]["result"]["operation_id"] == receipt["operation_id"]
     states = outbox_statuses(daemon)
@@ -241,10 +244,14 @@ def test_branch_push_lost_reply_reconciles_both_jobs_and_handoff_objects(branch_
     assert len(trace(journal, "push")) == 1
 
     with closing(sqlite3.connect((daemon.home / "state.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+        (diagnostic,) = db.execute("SELECT json_extract(data,'$.git_push_diagnostic') FROM outbox WHERE id=?",
+                                   (receipt["operation_id"],)).fetchone()
+        assert json.loads(diagnostic) == {"reason": "timeout"}
         persisted = "\n".join(db.iterdump()) + daemon.log.read_text() + journal.read_text()
     token = "coco-test-installation-token-branch-transport"
     basic = b64encode(("x-access-token:" + token).encode()).decode()
     assert token not in persisted and basic not in persisted
+    assert "fixture-timeout-canary" not in persisted
     verify_portability(daemon, project, receipt)
 
 
