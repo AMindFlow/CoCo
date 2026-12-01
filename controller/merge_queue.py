@@ -221,11 +221,19 @@ class MergeQueueFlow:
         return snapshot
 
     def _verify_entry(self, op, entry):
-        pr = entry.get("pullRequest") or {}
-        require(entry.get("id") and entry.get("enqueuer", {}).get("login") == op["protection"]["actor_login"]
-                and pr.get("id") == op["pull_request_id"] and pr.get("number") == op["number"]
+        require(isinstance(entry, dict), "GITHUB_QUEUE_ENTRY_UNCONFIRMED", "Require the exact native queue entry")
+        pr, actor = entry.get("pullRequest"), entry.get("enqueuer")
+        require(isinstance(entry.get("id"), str) and bool(entry["id"]) and isinstance(pr, dict)
+                and isinstance(actor, dict) and actor.get("login") == op["protection"]["actor_login"]
+                and pr.get("id") == op["pull_request_id"] and type(pr.get("number")) is int and pr["number"] == op["number"]
                 and pr.get("headRefOid") == op["head_sha"] and pr.get("baseRefName") == op["target"],
                 "GITHUB_QUEUE_ENTRY_UNCONFIRMED", "Require the exact entry enqueued by the Integrate App")
+        if (op.get("pending") or {}).get("transport") == "graphql":
+            queue = entry.get("mergeQueue")
+            repository = queue.get("repository") if isinstance(queue, dict) else None
+            require(entry.get("jump") is False and isinstance(repository, dict) and queue.get("id") == op["queue_id"]
+                    and str(repository.get("fullDatabaseId")) == str(op["repository_id"]),
+                    "GITHUB_QUEUE_ENTRY_UNCONFIRMED", "Require the bound native queue without jumping")
         return entry["id"]
 
     def _group(self, scope, op, inputs, payload):
@@ -330,6 +338,8 @@ class MergeQueueFlow:
     def _pending(self, scope, op, step, *, proof=None):
         marker = delivery.operation_marker("native-queue-" + step, operation_id=op["operation_id"], proof=proof)
         pending = {"step": step, "marker": marker, "proof": proof}
+        if step == "enqueue":
+            pending["transport"] = "graphql"
         return self._save(scope, op, pending=pending)
 
     def _record(self, scope, op, result):
@@ -363,21 +373,17 @@ class MergeQueueFlow:
         step = pending["step"]
         try:
             if step == "enqueue":
-                receipt = op.get("enqueue_request")
-                request_uuid = receipt.get("request_uuid") if receipt else None
                 if not reconcile:
-                    receipt = self.adapter.enqueue_native_pull(op["number"], op["head_sha"], pending["marker"])
-                    op = self._record_enqueue_request(scope, op, receipt)
-                elif request_uuid and receipt["status"] == "pending":
-                    observed = self.adapter.native_enqueue_status(op["number"], request_uuid, op["head_sha"])
-                    if observed:
-                        receipt = observed
-                        op = self._record_enqueue_request(scope, op, receipt)
-                if not op.get("pending"):
-                    return op
-                entry = self._entry(op)["entry"]
-                if not entry and not reconcile and receipt["status"] in {"pending", "enqueued"}:
-                    return op
+                    entry = self.adapter.enqueue_native_pull(op["pull_request_id"], op["head_sha"], pending["marker"])
+                else:
+                    receipt = op.get("enqueue_request") or {}
+                    if pending.get("transport") != "graphql" and receipt.get("request_uuid") and receipt["status"] == "pending":
+                        observed = self.adapter.native_enqueue_status(op["number"], receipt["request_uuid"], op["head_sha"])
+                        if observed:
+                            op = self._record_enqueue_request(scope, op, observed)
+                    if not op.get("pending"):
+                        return op
+                    entry = self._entry(op)["entry"]
                 require(entry, _PENDING, "Native enqueue is not observed yet")
                 result = self._verify_entry(op, entry)
             else:

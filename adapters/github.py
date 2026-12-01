@@ -23,13 +23,20 @@ ROLE_PERMISSIONS = {
 }
 GITHUB_API_VERSION = "2022-11-28"
 _QUEUE_ENTRY_FIELDS = """id position state enqueuedAt enqueuer { login }
-  baseCommit { oid } headCommit { oid } pullRequest { id number headRefOid baseRefName }"""
+  baseCommit { oid } headCommit { oid } pullRequest { id number headRefOid baseRefName }
+  jump mergeQueue { id repository { fullDatabaseId } }"""
 _QUEUE_QUERY = """query Queue($owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) { fullDatabaseId pullRequest(number: $number) {
     id number headRefOid headRefName baseRefName merged closed isInMergeQueue isMergeQueueEnabled
     mergeQueueEntry { ...QueueEntry }
     mergeQueue { id entries(first: 1) { nodes { id } } }
   } }
+} fragment QueueEntry on MergeQueueEntry { """ + _QUEUE_ENTRY_FIELDS + " }"
+_QUEUE_ENQUEUE = """mutation EnqueuePull($input: EnqueuePullRequestInput!) {
+  enqueuePullRequest(input: $input) {
+    clientMutationId
+    mergeQueueEntry { ...QueueEntry }
+  }
 } fragment QueueEntry on MergeQueueEntry { """ + _QUEUE_ENTRY_FIELDS + " }"
 _QUEUE_PROTECTION = """query QueueProtection($owner: String!, $repo: String!, $ref: String!) {
   repository(owner: $owner, name: $repo) { ref(qualifiedName: $ref) {
@@ -297,9 +304,12 @@ class GitHubAdapter:
             raise DeliveryError("GITHUB_QUEUE_PROTECTION_UNVERIFIED", "GitHub did not expose the target's effective required checks")
         return {**facts, "actor_login": identity["actor_login"], "active_rules": rules}
 
-    def _queue_graphql(self, query, variables):
-        response = self._request("integrate", "POST", "/graphql", payload={"query": query, "variables": variables})
+    def _queue_graphql(self, query, variables, *, operation=None):
+        response = self._request("integrate", "POST", "/graphql",
+                                 payload={"query": query, "variables": variables}, operation=operation)
         if not isinstance(response, dict) or response.get("errors") or not isinstance(response.get("data"), dict):
+            if operation is not None:
+                raise DeliveryError("GITHUB_WRITE_UNKNOWN", "GitHub did not return a complete native enqueue response")
             raise DeliveryError("GITHUB_QUEUE_READ_UNAVAILABLE", "GitHub did not expose the requested merge queue facts")
         return response["data"]
 
@@ -318,23 +328,21 @@ class GitHubAdapter:
                 "in_queue": pr.get("isInMergeQueue"), "enabled": pr.get("isMergeQueueEnabled"), "queue_id": queue.get("id"),
                 "first_entry_id": entries[0].get("id") if entries else None, "entry": pr.get("mergeQueueEntry")}
 
-    def enqueue_native_pull(self, number, head_sha, operation):
-        status, _, data = self._request("integrate", "PUT", self._path + f"/pulls/{int(number)}/merge-async",
-                                       payload={"sha": head_sha, "merge_action": "merge_queue", "bypass_rules": False},
-                                       allowed=(200, 202, 409), operation=operation, raw=True)
-        try:
-            response = json.loads(data)
-        except (ValueError, UnicodeError):
-            raise DeliveryError("GITHUB_WRITE_UNKNOWN", "GitHub did not return an asynchronous enqueue receipt", status=status) from None
-        if status == 409 and (not isinstance(response, dict) or response.get("status") != "pending"):
-            raise DeliveryError("GITHUB_WRITE_UNKNOWN", "An existing asynchronous enqueue request could not be identified", status=status)
-        return self._native_enqueue_receipt(response, head_sha)
+    def enqueue_native_pull(self, pull_request_id, head_sha, operation):
+        response = self._queue_graphql(_QUEUE_ENQUEUE, {"input": {
+            "pullRequestId": pull_request_id, "expectedHeadOid": head_sha, "clientMutationId": operation, "jump": False,
+        }}, operation=operation)
+        enqueue = response.get("enqueuePullRequest")
+        if (not isinstance(enqueue, dict) or enqueue.get("clientMutationId") != operation
+                or not isinstance(enqueue.get("mergeQueueEntry"), dict)):
+            raise DeliveryError("GITHUB_WRITE_UNKNOWN", "GitHub did not confirm the bound native enqueue request")
+        return enqueue["mergeQueueEntry"]
 
     def native_enqueue_status(self, number, request_uuid, head_sha):
         response = self._get("integrate", f"/pulls/{int(number)}/merge-async/{quote(request_uuid, safe='')}", missing=True)
         return self._native_enqueue_receipt(response, head_sha, request_uuid) if response else None
 
-    def _native_enqueue_receipt(self, response, head_sha, request_uuid=None):
+    def _native_enqueue_receipt(self, response, head_sha, request_uuid):
         status = response.get("status") if isinstance(response, dict) else None
         if status not in {"pending", "enqueued", "failed", "merged"}:
             raise DeliveryError("GITHUB_WRITE_UNKNOWN", "GitHub did not return an asynchronous enqueue receipt")
@@ -345,7 +353,7 @@ class GitHubAdapter:
             except (ValueError, AttributeError, TypeError):
                 raise DeliveryError("GITHUB_WRITE_UNKNOWN", "GitHub enqueue request UUID is missing or invalid") from None
             if (details.get("expected_head_sha") != head_sha or details.get("merge_action") != "merge_queue"
-                    or details.get("bypass_rules", False) is not False or request_uuid not in {None, returned}):
+                    or details.get("bypass_rules", False) is not False or request_uuid != returned):
                 raise DeliveryError("GITHUB_WRITE_UNKNOWN", "GitHub enqueue receipt does not match the prepared request")
             request_uuid = returned
         return {"status": status, "request_uuid": request_uuid}
