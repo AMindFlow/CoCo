@@ -148,6 +148,8 @@ daemon 自动观察已配置且启用的选项，启动时复用新鲜记录，�
 
 Worker 可用 `job.status` 查询自己为当前任务提交的 `pr.open` 作业。请求在写入派发意图前被拒，或有已持久化的明确拒绝回执时，作业返回 `FAILED`。已派发且结果未确认的作业保持 `UNKNOWN`。
 
+`candidate.freeze` 使用当前计划的阶段任务。经批准变更退役的 `SUPERSEDED` 任务及其 PR 仍保留历史，不再计入当前 Candidate 的任务或 PR 要求。
+
 `pr.open.reconcile` 与 Review 对账使用同一组定位字段。由原调用身份提供 `scope_id`、新 `request_id`、`task_id`、`original_request_id`，阶段要求时另传当前 `run_id`。对账仅查询原仓库、原分支、角色 App 作者和操作标记，核对派发前固定的完整提交，确认后更新原作业。早期未记录该提交的未知作业不能用现有分支提交补证。
 
 在 `policy.github.review_evidence` 中固定 `format="codex-review-state:v1"`、Codex 服务的数字 `user_id` 和 `app_id`，并用 `review_actor` 固定服务登录名。`pr.refresh` 分别核验当前 CI 通过、已确认的 CI 后请求，以及同仓库、PR、完整 head 的可信完成摘要。首版只采纳可验证的无发现格式。未知格式、矛盾结果或不能完整解析的发现保留为 `BLOCKED`。每个 head 保留比较基准，以及每份可核验摘要首次观察时的本地 `review_policy_revision` 和证据引用。比较范围或审阅规则改变后，旧摘要缺少适用证据时保持阻塞。可按当前规则判断独立的新摘要。同一评论 ID 和机器状态仅更新时间变化，不能证明新一轮审阅。结果范围为 Codex 服务审阅的 PR diff。最终 C 和合并组 G 各自使用对应门禁。
