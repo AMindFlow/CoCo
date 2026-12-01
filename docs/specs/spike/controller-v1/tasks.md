@@ -19,4 +19,4 @@ DSH 验收运行时已升级至 `ee2bc08`，Controller 已采纳 Develop PR 的 
 
 普通账号对照在固定 PR head 上获得机器完成摘要。两个角色 App 请求均未观察到服务接收或完成，App Review 门禁仍阻塞。
 
-CoCo `ee2bc08` 的[独立 CI](https://github.com/AMindFlow/CoCo/actions/runs/46549326077/attempts/1)通过。Linux 298 项通过，macOS 294 项通过、4 项跳过，两端各 48 个子测试，wheel 检查通过。[策略修订与阶段切换](design.md#策略修订与阶段切换)已获用户批准，待独立 Tester 细化 Oracle 和 Leader 复核。
+[策略修订与阶段切换](design.md#策略修订与阶段切换)已获用户批准并实现，独立 Test 的本地合同通过。验证使用实际 CLI、daemon、Git 和加密交接；GitHub 保护、发布及 Native Worker 事实使用受控替身，真实远端阶段切换待验收。固定版本的完整 CI 见 [CoCo PR #1](https://github.com/AMindFlow/CoCo/pull/1)。整体仍为 `approved / in_progress`。
