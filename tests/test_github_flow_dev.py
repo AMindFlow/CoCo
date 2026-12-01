@@ -137,7 +137,7 @@ class GitHubFixture:
             raise delivery.DeliveryError("GITHUB_WRITE_UNKNOWN", "Response was lost")
         return self.comments[pr_number]
 
-    def review_evidence(self, role, pr_number, *, request, raw_facts):
+    def review_evidence(self, role, pr_number, *, request, raw_facts, actor=None, trust=None):
         self.observe("review-evidence", number=pr_number)
         if self.verified_review:
             return {"request_id": request["remote_id"], "head_sha": self.pulls[pr_number]["head_sha"],

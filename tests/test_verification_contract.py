@@ -80,7 +80,7 @@ class ProtectedFixture(Repository):
     def review_facts(self, role, number):
         return {key: self.pulls[number][key] for key in ("head_sha", "base_sha")}
 
-    def review_evidence(self, role, number, *, request, raw_facts):
+    def review_evidence(self, role, number, *, request, raw_facts, actor=None, trust=None):
         if self.review_completed:
             return {"head_sha": self.pulls[number]["head_sha"], "actor": "fixture-reviewer[bot]",
                     "policy_revision": "approved-review", "completed": True, "parsed": True,
