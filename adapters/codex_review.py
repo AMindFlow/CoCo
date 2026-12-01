@@ -44,29 +44,13 @@ def _findings_unverified(raw, actor, user_id, head_sha):
             commit = entry.get("commit_id")
             if isinstance(commit, str) and _SHA.fullmatch(commit) and commit != head_sha:
                 continue
-            if (collection == "review_comments" or entry.get("state") == "CHANGES_REQUESTED"
-                    or entry.get("state") == "COMMENTED" and entry.get("body")):
+            if (collection == "review_comments" or entry.get("state") not in ("APPROVED", "COMMENTED")
+                    or entry.get("body") not in (None, "")):
                 return True
     return False
 
 
-def completed_review(raw, *, issue_url, head_sha, actor, trust):
-    """Return exact, empty-finding Code Review evidence from the scoped PR."""
-    if not valid_review_trust(trust) or not actor:
-        raise _unconfirmed("review_service_unconfigured")
-    if not all(isinstance(entry, dict) for key in ("issue_comments", "reviews", "review_comments") for entry in raw[key]):
-        raise _unconfirmed("review_format_unsupported")
-    summaries = []
-    for comment in raw["issue_comments"]:
-        app = comment.get("performed_via_github_app")
-        body = comment.get("body")
-        if (_by_reviewer(comment, actor, trust["user_id"]) and isinstance(app, dict)
-                and type(app.get("id")) is int and app["id"] == trust["app_id"] and isinstance(body, str)
-                and (_SUMMARY in body or "<!-- codex-review-state:" in body)):
-            summaries.append(comment)
-    if len(summaries) != 1:
-        raise _unconfirmed("review_summary_missing" if not summaries else "review_summary_ambiguous")
-    comment, = summaries
+def _summary_state(comment, lines, issue_url):
     url = comment.get("issue_url")
     if not isinstance(url, str) or url.casefold() != issue_url.casefold():
         raise _unconfirmed("review_scope_mismatch")
@@ -74,11 +58,8 @@ def completed_review(raw, *, issue_url, head_sha, actor, trust):
             or not all(isinstance(comment.get(key), str) and comment[key] for key in ("created_at", "updated_at"))):
         raise _unconfirmed("review_summary_incomplete")
 
-    lines = comment["body"].splitlines()
-    offset = int(lines[0] == _SUMMARY)
-    # A quoted marker in a conversational bot reply is not a machine summary.
     states = [index for index, line in enumerate(lines) if "<!-- codex-review-state:" in line]
-    state = _STATE.fullmatch(lines[offset]) if states == [offset] else None
+    state = _STATE.fullmatch(lines[1]) if states == [1] else None
     if state is None:
         raise _unconfirmed("review_format_unsupported")
     try:
@@ -90,15 +71,46 @@ def completed_review(raw, *, issue_url, head_sha, actor, trust):
             or type(code["has_any_findings"]) is not bool or type(code["has_unresolved_findings"]) is not bool):
         raise _unconfirmed("review_format_unsupported")
     commit = code["commit_sha"]
-    if not isinstance(commit, str) or not _SHA.fullmatch(commit) or commit != head_sha:
+    if not isinstance(commit, str) or not _SHA.fullmatch(commit):
         raise _unconfirmed("review_head_mismatch")
     if code["status"] != "completed":
         raise _unconfirmed("review_not_completed")
+    return code
+
+
+def completed_review(raw, *, issue_url, head_sha, actor, trust):
+    """Return exact, empty-finding Code Review evidence from the scoped PR."""
+    if not valid_review_trust(trust) or not actor:
+        raise _unconfirmed("review_service_unconfigured")
+    if not all(isinstance(entry, dict) for key in ("issue_comments", "reviews", "review_comments") for entry in raw[key]):
+        raise _unconfirmed("review_format_unsupported")
+    summaries = []
+    has_other_head = False
+    for comment in raw["issue_comments"]:
+        app = comment.get("performed_via_github_app")
+        body = comment.get("body")
+        if (not _by_reviewer(comment, actor, trust["user_id"]) or not isinstance(app, dict)
+                or type(app.get("id")) is not int or app["id"] != trust["app_id"] or not isinstance(body, str)):
+            continue
+        # A bare or quoted state marker does not identify a machine summary.
+        lines = body.splitlines()
+        if not lines or lines[0] != _SUMMARY:
+            continue
+        code = _summary_state(comment, lines, issue_url)
+        if code["commit_sha"] == head_sha:
+            summaries.append((comment, code))
+        else:
+            has_other_head = True
+    if not summaries:
+        raise _unconfirmed("review_head_mismatch" if has_other_head else "review_summary_missing")
+    if len(summaries) != 1:
+        raise _unconfirmed("review_summary_ambiguous")
+    (comment, code), = summaries
     if (code["has_any_findings"] or code["has_unresolved_findings"]
             or _findings_unverified(raw, actor, trust["user_id"], head_sha)):
         raise _unconfirmed("review_findings_unverified")
     return {
-        "actor": actor, "head_sha": commit, "completed": True, "parsed": True,
+        "actor": actor, "head_sha": head_sha, "completed": True, "parsed": True,
         "review_id": comment["id"], "findings": [],
         "provider_evidence": {
             "format": FORMAT, "repository_id": raw["repository_id"], "pr_number": raw["pr_number"],
