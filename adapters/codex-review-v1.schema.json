@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CoCo structured review report v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "contract_version", "repository", "pr_number", "head_sha",
+    "base_sha", "scope", "status", "incomplete_reason", "findings"
+  ],
+  "properties": {
+    "schema_version": {"type": "integer", "const": 1},
+    "contract_version": {"const": "coco-review-v1"},
+    "repository": {
+      "type": ["string", "null"],
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+(?![\\s\\S])"
+    },
+    "pr_number": {"type": ["integer", "null"], "minimum": 1},
+    "head_sha": {"$ref": "#/$defs/nullable_sha"},
+    "base_sha": {
+      "$ref": "#/$defs/nullable_sha",
+      "description": "The merge base of the reviewed target commit and head, where the three-dot PR diff starts."
+    },
+    "scope": {"const": "pr_diff"},
+    "status": {"enum": ["completed", "incomplete"]},
+    "incomplete_reason": {"type": ["string", "null"]},
+    "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}}
+  },
+  "if": {"properties": {"status": {"const": "completed"}}},
+  "then": {
+    "properties": {
+      "repository": {"type": "string"},
+      "pr_number": {"type": "integer"},
+      "head_sha": {"type": "string"},
+      "base_sha": {"type": "string"},
+      "incomplete_reason": {"type": "null"}
+    }
+  },
+  "else": {"properties": {"incomplete_reason": {"$ref": "#/$defs/nonblank"}}},
+  "$defs": {
+    "nonblank": {"type": "string", "pattern": "\\S"},
+    "nullable_sha": {
+      "type": ["string", "null"],
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})(?![\\s\\S])"
+    },
+    "finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id", "priority", "title", "description", "location", "evidence",
+        "acceptance_impact", "acceptance_refs", "acceptance_reason"
+      ],
+      "properties": {
+        "id": {"type": "string", "pattern": "^F[0-9]{3,}(?![\\s\\S])"},
+        "priority": {"type": ["integer", "null"], "minimum": 0, "maximum": 3},
+        "title": {"$ref": "#/$defs/nonblank"},
+        "description": {"$ref": "#/$defs/nonblank"},
+        "location": {"$ref": "#/$defs/location"},
+        "evidence": {"$ref": "#/$defs/nonblank"},
+        "acceptance_impact": {"enum": ["violates", "no_violation_identified", "unknown"]},
+        "acceptance_refs": {"type": "array", "items": {"$ref": "#/$defs/nonblank"}},
+        "acceptance_reason": {"$ref": "#/$defs/nonblank"}
+      },
+      "if": {"properties": {"acceptance_impact": {"const": "violates"}}},
+      "then": {"properties": {"acceptance_refs": {"minItems": 1}}}
+    },
+    "location": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["path", "start_line", "end_line", "side"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "^(?![A-Za-z]:)(?!.*(?:^|/)\\.{1,2}(?:/|$))[^/\\\\\\u0000-\\u001F\\u007F]+(?:/[^/\\\\\\u0000-\\u001F\\u007F]+)*(?![\\s\\S])"
+        },
+        "start_line": {"type": "integer", "minimum": 1},
+        "end_line": {"type": "integer", "minimum": 1},
+        "side": {"enum": ["LEFT", "RIGHT"]}
+      }
+    }
+  }
+}
