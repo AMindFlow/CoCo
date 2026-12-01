@@ -539,16 +539,31 @@ def export_project(store, project_id, destination, *, key, prepare_id=None):
     _check_scope(project_id)
     cipher = _cipher(key)
     destination = Path(destination).expanduser()
+    from .planned_handoff import bind_export, export_fence, sign_export
+
     with _transaction(store.db):
-        payload = _export_snapshot(store, project_id)
-    if prepare_id is not None:
-        from .planned_handoff import bind_export
+        record = export_fence(store, project_id, prepare_id) if prepare_id is not None else None
+        receipt = record["receipt"] if record else {}
+        portable = "proof_version" in receipt
+        frozen_digest = record["snapshot_digest"] if portable else None
+        if frozen_digest:
+            payload = json.loads(store.object_get(project_id, frozen_digest))
+        else:
+            payload = _export_snapshot(store, project_id)
+            if record:
+                payload["prepared_handoff"] = receipt
+
+    snapshot_digest = digest(payload)
+    if portable and not frozen_digest:
+        store.object_put(project_id, canonical(payload))
+    if record:
         with _transaction(store.db, write=True):
-            payload, snapshot_digest = bind_export(store, project_id, prepare_id, payload)
-    else:
-        snapshot_digest = digest(payload)
+            bind_export(store, project_id, prepare_id, snapshot_digest)
+    envelope = {**payload, "snapshot_digest": snapshot_digest}
+    if portable:
+        envelope["prepared_handoff_signature"] = sign_export(store, receipt, snapshot_digest)
     nonce = os.urandom(_NONCE_BYTES)
-    cleartext = canonical({**payload, "snapshot_digest": snapshot_digest}).encode("utf-8")
+    cleartext = canonical(envelope).encode("utf-8")
     bundle = _MAGIC + nonce + cipher.encrypt(nonce, cleartext, _MAGIC)
     try:
         with TemporaryDirectory(prefix=".coco-handoff-", dir=destination.parent) as temp:
@@ -591,9 +606,10 @@ def _unseal(source, cipher):
     if payload["schema_version"] != _FORMAT_VERSION:
         _fail("RECOVERY_BUNDLE_UNSUPPORTED", "Unsupported handoff schema")
     declared_digest = payload.pop("snapshot_digest", None)
+    signature = payload.pop("prepared_handoff_signature", None)
     if digest(payload) != declared_digest:
         _fail("RECOVERY_BUNDLE_CORRUPT", "Handoff snapshot digest does not match")
-    return payload, declared_digest, sha256(bundle).hexdigest()
+    return payload, declared_digest, sha256(bundle).hexdigest(), signature
 
 
 def _validated_content(payload):
@@ -657,13 +673,19 @@ def _validated_content(payload):
 def import_project(store, source, project_id, *, key):
     """Restore a validated snapshot to an absent project namespace in read-only mode."""
     _check_scope(project_id)
-    payload, snapshot_digest, bundle_digest = _unseal(source, _cipher(key))
+    payload, snapshot_digest, bundle_digest, signature = _unseal(source, _cipher(key))
     records, objects, history, project_ids = _validated_content(payload)
     source_project = payload["source_project_id"]
     prepare = payload.get("prepared_handoff")
+    proof = {}
     if prepare is not None:
-        from .planned_handoff import validate_import_receipt
+        from .planned_handoff import validate_import_receipt, verify_portable_source
         validate_import_receipt(prepare, source_project, project_id)
+        if "proof_version" in prepare:
+            verify_portable_source(store, prepare, snapshot_digest, signature)
+            proof["prepared_handoff_signature"] = signature
+    if signature is not None and not proof:
+        _fail("RECOVERY_BUNDLE_INVALID", "A portable signature requires a portable handoff receipt")
     with _transaction(store.db, write=True):
         require_unused_namespace(store, project_id)
         if any(row["kind"] in {"project_policy", "project_profile", "candidate_policy_stale", stages.STAGE,
@@ -689,7 +711,7 @@ def import_project(store, source, project_id, *, key):
         store.put(
             project_id, "handoff", "import",
             {**history, "source_project_id": source_project, "project_lineage": project_ids,
-             "prepared_handoff": prepare,
+             "prepared_handoff": prepare, **proof,
              "bundle_digest": bundle_digest,
              "snapshot_digest": snapshot_digest, "authority_status": "RECOVERY_READ_ONLY"},
             None,

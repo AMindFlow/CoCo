@@ -210,7 +210,9 @@ MCP 经 `delivery_command` 提交相同命令和参数。单独的 Test、Develo
 
 ### 私有交接
 
-`handoff.keygen` 在 authority scope 创建私有 AES key_file。`handoff.export` 使用项目 revision、destination 和 key_file；`handoff.import` 使用 authority scope、source、target_project_id、expected_absent 和 key_file。密钥独立传递。导入后的新命名空间保持只读，`recover.plan` 选择输入闭合的检查点。已配对的源端通过 `handoff.prepare` 交出写权，目标端使用 `recover.apply` 验证可信源状态后接管。当前可信源验证直接访问已配对的本机源状态目录，已验证两个本机状态目录交接；跨物理设备仍缺可核验的源交权载体，不能用共享活动 SQLite 代替。只读导入及已交权源的状态、诊断和恢复计划明确提示：CoCo 阻止新凭据与远端写入，但旧设备已持有的 GitHub 凭据可能仍有效。
+`handoff.keygen` 在 authority scope 创建私有 AES key_file。`handoff.export` 使用项目 revision、destination 和 key_file；`handoff.import` 使用 authority scope、source、target_project_id、expected_absent 和 key_file。密钥独立传递。导入后的新命名空间保持只读，`recover.plan` 选择输入闭合的检查点。已配对的源端通过 `handoff.prepare` 交出写权，目标端使用 `recover.apply` 验证可信源状态后接管。省略 `transport` 时沿用本机配对，目标从 owner-only `recovery-sources.json` 的源 authority ID 对应绝对路径核验本机源状态。只读导入及已交权源的状态、诊断和恢复计划明确提示：CoCo 阻止新凭据与远端写入，但旧设备已持有的 GitHub 凭据可能仍有效。
+
+跨设备时，源 operator 用 `handoff.authority` 的 `signing_identity: true` 取得源 ID、Ed25519 公钥及指纹，目标用普通 `handoff.authority` 取得目标 ID。核对两端 ID 和源指纹后，目标在同一私有配置中将源 ID 映射到 `{"ed25519_public_key":"<源公钥>"}`。源以 `handoff.prepare` 的 `transport: "portable"` 固定目标、交出写权，并按原命令导出同一 prepare。目标导入后重绑干净工作树和本机资源。`recover.apply` 使用目标自己的 Leader App 只读凭据核验仓库及签名固定的目标分支提交。对账失败继续只读，可重跑原恢复检查。源已交权时可重导同一冻结快照。
 
 检查点通过 `rules_snapshot_ref` 保留已采用结果对应的冻结规则，包括公共及角色规则原文、适用的 `AGENTS.md` 路径和内容，以及已记录的 Git 提交。规则快照随私有包传递，原执行工作区留在源端。缺少可验证规则的历史任务及其依赖者进入重做计划。目标端接管时，保留的任务继续引用原规则快照。
 

@@ -16,8 +16,8 @@ def run_handoff(home, command, payload, *, caller=None, resource_manager=None):
                 "PERMISSION_REQUIRED", "Planned handoff requires an authenticated operator")
         common = {"scope_id", "request_id", "expected_revision", "run_id"}
         fields = {
-            "handoff.authority": {"scope_id", "request_id"},
-            "handoff.prepare": common | {"target_authority_id", "target_project_id"},
+            "handoff.authority": {"scope_id", "request_id", "signing_identity"},
+            "handoff.prepare": common | {"target_authority_id", "target_project_id", "transport"},
             "recover.apply": common | {"checkpoint_id"},
         }
         require(not payload.keys() - fields[command], "INPUT_INVALID",
@@ -26,13 +26,15 @@ def run_handoff(home, command, payload, *, caller=None, resource_manager=None):
         try:
             if command == "handoff.authority":
                 require(payload["scope_id"] == "authority", "PERMISSION_REQUIRED", "Pairing uses authority scope")
-                return authority_identity(store)
+                signing_identity = payload.get("signing_identity", False)
+                require(type(signing_identity) is bool, "INPUT_INVALID", "Use a boolean signing_identity")
+                return authority_identity(store, signing_identity=signing_identity)
             request = {field: payload[field] for field in ("expected_revision",)}
             request.update(request_id="handoff-flow:" + payload["request_id"], caller=caller, selected_run=payload.get("run_id"))
             if command == "handoff.prepare":
                 return prepare_handoff(
                     store, payload["scope_id"], target_authority_id=payload["target_authority_id"],
-                    target_project_id=payload["target_project_id"], **request,
+                    target_project_id=payload["target_project_id"], transport=payload.get("transport", "local"), **request,
                 )
             return apply_recovery(
                 store, payload["scope_id"], checkpoint_id=payload["checkpoint_id"],

@@ -73,6 +73,24 @@ def _pull_facts(adapter, repository_id, number):
             "merge_commit_sha": pull["merge_commit_sha"] if pull["merged"] else None}
 
 
+def _read_target(store, repository_id, branch, permissions):
+    provider = InstallationTokenProvider(store.root / "github-apps.json")
+    identities = provider.identities(repository_id, permissions_by_role={_ROLE: permissions})
+    adapter = GitHubAdapter.for_repository_id(repository_id, role=_ROLE, identities=identities, token_provider=provider)
+    head = adapter.branch_head(_ROLE, branch)
+    require(_sha(head), "GITHUB_RECOVERY_TARGET_UNAVAILABLE", "The bound repository target branch could not be read")
+    return adapter, head
+
+
+def observe_recovery_target(store, project):
+    repository = project["repository_id"]
+    require(isinstance(repository, str) and re.fullmatch(r"[1-9][0-9]{0,19}", repository),
+            "GITHUB_REPOSITORY_UNBOUND", "Portable handoff requires a numeric GitHub repository ID")
+    branch = _require_branch(project["target_branch"])
+    _, head = _read_target(store, int(repository), branch, {"contents": "read"})
+    return {"repository_id": repository, "target_branch": branch, "target_head_sha": head}
+
+
 def recover_from_github(home, payload, caller):
     require(caller.role == "operator" and not caller.delegated,
             "PERMISSION_REQUIRED", "GitHub-only recovery requires operator authority")
@@ -82,11 +100,7 @@ def recover_from_github(home, payload, caller):
     branch = _require_branch(payload["target_branch"])
     with closing(Store(home)) as store:
         require_unused_namespace(store, scope)
-        provider = InstallationTokenProvider(store.root / "github-apps.json")
-        identities = provider.identities(repository_id, permissions_by_role={_ROLE: _READ_PERMISSIONS})
-        adapter = GitHubAdapter.for_repository_id(repository_id, role=_ROLE, identities=identities, token_provider=provider)
-        head = adapter.branch_head(_ROLE, branch)
-        require(_sha(head), "GITHUB_RECOVERY_TARGET_UNAVAILABLE", "The bound repository target branch could not be read")
+        adapter, head = _read_target(store, repository_id, branch, _READ_PERMISSIONS)
 
         facts = []
         def observed(kind, identifier, data):
