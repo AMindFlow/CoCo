@@ -33,8 +33,9 @@ def run(sha, name, conclusion="success"):
 
 
 class GitHubFixture:
-    def __init__(self, store):
+    def __init__(self, store, phase="phase"):
         self.store = store
+        self.phase = phase
         self.calls = []
         self.pulls = {}
         self.comments = {}
@@ -47,7 +48,7 @@ class GitHubFixture:
         self.verified_review = False
         self.workflow_files = {}
         self.phase_checkout = None
-        self.branch_heads = {"main": B, "phase": T, "feature/dev": D, "feature/test": T}
+        self.branch_heads = {"main": B, phase: T, "feature/dev": D, "feature/test": T}
         self.by_commit = {
             D: [run(D, "develop")],
             T: [run(T, "test", "failure"), run(T, "integration"), run(T, "launch-macos")],
@@ -159,7 +160,7 @@ class GitHubFixture:
     def workflow_attempt(self, role, workflow_run_id, run_attempt):
         self.observe("workflow", role=role, attempt=run_attempt)
         return {"id": 50, "run_attempt": run_attempt, "head_sha": T, "status": "completed", "conclusion": "success",
-                "workflow_id": 87, "path": ".github/workflows/release.yml@phase", "repository": {"id": 90},
+                "workflow_id": 87, "path": f".github/workflows/release.yml@{self.phase}", "repository": {"id": 90},
                 "run_started_at": "2026-11-30T00:00:00Z", "updated_at": "2026-11-30T00:02:00Z"}
 
     def artifact_metadata(self, role, artifact_id):
@@ -173,18 +174,20 @@ class GitHubFixture:
 
 
 class GitHubFlowTests(unittest.TestCase):
+    phase = "phase"
+
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.store = Store(Path(temp.name) / "store")
         self.addCleanup(self.store.close)
-        self.github = GitHubFixture(self.store)
+        self.github = GitHubFixture(self.store, phase=self.phase)
         self.flow = GitHubFlow(self.store, self.github)
         self.caller = Caller("leader-user", "leader", "project")
         self.baseline = self.store.object_put("project", b"confirmed baseline")
         self.contract = self.store.object_put("project", b"verified contracts")
         self.store.put("project", "project", "project", {
-            "project_id": "project", "epoch": 1, "repository_id": "90", "target_branch": "phase",
+            "project_id": "project", "epoch": 1, "repository_id": "90", "target_branch": self.phase,
             "permission_mode": "identity", "control_status": "RUNNING", "baseline_ref": self.baseline,
             "plan_revision": 1,
             "policy": {"github": {
