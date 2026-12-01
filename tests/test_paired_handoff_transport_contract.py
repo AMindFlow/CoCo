@@ -101,8 +101,10 @@ def test_paired_handoff_fences_source_and_requires_verified_pairing_before_targe
         "scope_id": "restored", "request_id": "activate-target", "expected_revision": attached["revision"],
         "checkpoint_id": checkpoint,
     }
+    before_apply = target.cli("project.status", scope_id="restored")["project"]
+    assert before_apply["revision"] == attached["revision"]
     rejected(target, "recover.apply", "AUTHORITY_SOURCE_UNVERIFIED", **apply)
-    assert target.cli("project.status", scope_id="restored")["project"] == attached
+    assert target.cli("project.status", scope_id="restored")["project"] == before_apply
 
     config = target.home / "recovery-sources.json"
     config.write_text(json.dumps({receipt["source_authority_id"]: str(source.home.resolve())}), encoding="utf-8")
