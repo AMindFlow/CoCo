@@ -202,10 +202,10 @@ class GitHubAdapter:
                 break
             page += 1
 
-    def _download(self, role, suffix):
+    def _download(self, role, suffix, *, accept):
         path = self._path + suffix
         status, headers, data = self._request(
-            role, "GET", path, accept="application/octet-stream", allowed=(200, 301, 302, 303, 307, 308),
+            role, "GET", path, accept=accept, allowed=(200, 301, 302, 303, 307, 308),
             raw=True,
         )
         url = self._api + path
@@ -555,7 +555,7 @@ class GitHubAdapter:
         run = artifact.get("workflow_run") or {}
         if (artifact["expired"] or run.get("id") != workflow_run_id or run.get("head_sha") != source_commit):
             raise DeliveryError("GITHUB_ARTIFACT_UNVERIFIED", "Artifact is expired or is not from the frozen build")
-        archive = self._download(role, path + "/zip")
+        archive = self._download(role, path + "/zip", accept="application/vnd.github+json")
         expected = artifact.get("digest")
         if expected and expected != f"sha256:{sha256(archive).hexdigest()}":
             raise DeliveryError("ARTIFACT_BYTES_MISMATCH", "GitHub Actions archive digest differs")
@@ -637,7 +637,7 @@ class GitHubAdapter:
                                 asset_id=asset["id"])
         digest = asset.get("digest")
         if download or not digest:
-            data = self._download(role, f"/releases/assets/{int(asset['id'])}")
+            data = self._download(role, f"/releases/assets/{int(asset['id'])}", accept="application/octet-stream")
             computed = f"sha256:{sha256(data).hexdigest()}"
             if len(data) != asset["size"] or (digest and computed != digest):
                 raise DeliveryError("GITHUB_ASSET_CONFLICT", "Downloaded release asset failed verification",

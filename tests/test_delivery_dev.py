@@ -256,6 +256,7 @@ class FakeGitHub:
             self.assets.append(asset)
             return self.response(asset, 201)
         if path == "/releases/assets/12":
+            assert headers.get("Accept") == "application/octet-stream"
             return 302, {"Location": "https://release-assets.githubusercontent.com/original"}, b""
         if address.hostname == "release-assets.githubusercontent.com":
             assert "Authorization" not in headers
@@ -264,6 +265,11 @@ class FakeGitHub:
             return self.response({"expired": False, "workflow_run": {"id": 1, "head_sha": "C"},
                                   "digest": f"sha256:{sha256(self.archive).hexdigest()}"})
         if path == "/actions/artifacts/7/zip":
+            if headers.get("Accept") != "application/vnd.github+json":
+                return self.response({"message": "Unsupported Accept header"}, 415)
+            return 302, {"Location": "https://actions.githubusercontent.com/archive"}, b""
+        if address.hostname == "actions.githubusercontent.com":
+            assert "Authorization" not in headers
             return 200, {}, self.archive
         raise AssertionError(f"Unexpected test call: {method} {url}")
 
