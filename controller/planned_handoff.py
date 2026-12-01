@@ -1,11 +1,17 @@
-"""Cooperative same-device handoff using a verified source SQLite fence."""
+"""Cooperative handoff using a verified local or signed source fence."""
 
-from contextlib import closing
+from base64 import b64decode, b64encode
+from contextlib import closing, contextmanager
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import stat
+from tempfile import NamedTemporaryFile
 from uuid import UUID, uuid4
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 from .errors import DeliveryError, require
 from .recovery import (
@@ -21,6 +27,8 @@ _RECEIPT_FIELDS = {
     "target_authority_id", "target_project_id", "checkpoint_id", "workspace_head",
     "credential_delivery",
 }
+_PORTABLE_FIELDS = {"proof_version", "source_public_key_fingerprint", "repository_id", "target_branch", "target_head_sha"}
+_SIGNING_DOMAIN = b"CoCo/planned-handoff/v1\x00"
 _TERMINAL = {"SUCCEEDED", "FAILED", "CANCELLED", "LOST"}
 _RUNTIME_TASK_FIELDS = {
     "current_attempt_id", "current_chain_id", "workspace", "worktree_branch", "worktree_base_commit",
@@ -86,7 +94,46 @@ def _authority_record(store):
     return identity
 
 
-def authority_identity(store, *, register=True):
+@contextmanager
+def _private_stream(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o077,
+                "AUTHORITY_SOURCE_UNVERIFIED", "Handoff identity and pairing files must be owner-only")
+        yield stream
+
+
+def _fingerprint(raw):
+    return "sha256:" + sha256(raw).hexdigest()
+
+
+def _signing_key(store, identity, *, initialize=False):
+    path = store.root / "handoff-signing.key"
+    try:
+        if initialize and not path.exists():
+            with NamedTemporaryFile(dir=store.root) as staged:
+                staged.write(Ed25519PrivateKey.generate().private_bytes_raw())
+                staged.flush()
+                os.fsync(staged.fileno())
+                os.link(staged.name, path)
+                parent = os.open(store.root, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(parent)
+                finally:
+                    os.close(parent)
+        with _private_stream(path) as stream:
+            seed = stream.read(33)
+        key = Ed25519PrivateKey.from_private_bytes(seed)
+    except (OSError, ValueError):
+        raise DeliveryError("AUTHORITY_SOURCE_UNVERIFIED", "Initialize the source signing identity in its private home") from None
+    public = key.public_key().public_bytes_raw()
+    fingerprint = _fingerprint(public)
+    require(initialize or identity.get("public_key_fingerprint") == fingerprint,
+            "AUTHORITY_SOURCE_UNVERIFIED", "Source signing key does not match its registered authority")
+    return key, public, fingerprint
+
+
+def authority_identity(store, *, register=True, signing_identity=False):
     """Return a stable public pairing identifier bound to this physical local home."""
     if not register:
         if _record(store, "authority", "local_identity", "current") is None:
@@ -99,7 +146,15 @@ def authority_identity(store, *, register=True):
                                  {"authority_id": str(uuid4()), "home_identity": _home_identity(store)}, None)
         else:
             identity = _authority_record(store)
-    return {"authority_id": identity["authority_id"]}
+        result = {"authority_id": identity["authority_id"]}
+        if signing_identity:
+            initialize = "public_key_fingerprint" not in identity
+            _, public, fingerprint = _signing_key(store, identity, initialize=initialize)
+            if initialize:
+                store.put("authority", "local_identity", "current",
+                          {**identity, "public_key_fingerprint": fingerprint}, identity["revision"])
+            result.update(ed25519_public_key=b64encode(public).decode("ascii"), public_key_fingerprint=fingerprint)
+    return result
 
 
 def _request(store, caller, request_id, fingerprint):
@@ -160,18 +215,20 @@ def _workspace(project, *, clean=False):
 
 
 def prepare_handoff(store, project_id, *, expected_revision, request_id, target_authority_id,
-                    target_project_id, caller, selected_run=None):
+                    target_project_id, caller, selected_run=None, transport="local"):
     """Fence a paused, drained source and name its single intended recovery target."""
     _operator(caller)
     _check_scope(project_id)
     _check_scope(target_project_id)
     _positive_revision(expected_revision)
+    require(transport in ("local", "portable"), "INPUT_INVALID", "Use local or portable handoff transport")
     local_id = authority_identity(store)["authority_id"]
     require(_uuid(target_authority_id) and target_authority_id != local_id, "AUTHORITY_TARGET_INVALID",
             "Pair with a different initialized local authority")
     fingerprint = digest({
         "command": "handoff.prepare", "project_id": project_id, "expected_revision": expected_revision,
         "target_authority_id": target_authority_id, "target_project_id": target_project_id,
+        **({"transport": transport} if transport == "portable" else {}),
         **({"run_id": selected_run} if selected_run is not None else {}),
     })
     previous = _request(store, caller, request_id, fingerprint)
@@ -185,6 +242,16 @@ def prepare_handoff(store, project_id, *, expected_revision, request_id, target_
     head = _workspace(original)
     plan = plan_recovery(store, project_id)
     checkpoint = plan["selected_checkpoint"]
+    portable = {}
+    if transport == "portable":
+        from .recovery_github import observe_recovery_target
+        require(not any(project_activity(store, project_id).values()) and not plan["quarantined_attempts"]
+                and not plan["remote_operations_to_reconcile"],
+                "HANDOFF_SOURCE_NOT_QUIESCENT", "Resolve old execution and in-flight operations first")
+        require(bool(checkpoint), "RECOVERY_INCOMPLETE", "Record a dependency-closed checkpoint before handoff")
+        _, _, fingerprint_key = _signing_key(store, _authority_record(store))
+        portable = {"proof_version": 1, "source_public_key_fingerprint": fingerprint_key,
+                    **observe_recovery_target(store, original)}
     with _transaction(store.db, write=True):
         previous = _request(store, caller, request_id, fingerprint)
         if previous:
@@ -201,7 +268,7 @@ def prepare_handoff(store, project_id, *, expected_revision, request_id, target_
             "prepare_id": str(uuid4()), "source_authority_id": local_id, "source_project_id": project_id,
             "fenced_epoch": current["epoch"] + 1, "target_authority_id": target_authority_id,
             "target_project_id": target_project_id, "checkpoint_id": checkpoint, "workspace_head": head,
-            "credential_delivery": "controller_only",
+            "credential_delivery": "controller_only", **portable,
         }
         updated = store.put(project_id, "project", project_id, {
             **current, "epoch": receipt["fenced_epoch"], "control_status": "RECOVERY_READ_ONLY",
@@ -220,7 +287,7 @@ def prepare_handoff(store, project_id, *, expected_revision, request_id, target_
 
 def validate_import_receipt(receipt, source_project, target_project):
     require(
-        isinstance(receipt, dict) and receipt.keys() == _RECEIPT_FIELDS
+        isinstance(receipt, dict) and receipt.keys() in (_RECEIPT_FIELDS, _RECEIPT_FIELDS | _PORTABLE_FIELDS)
         and all(_uuid(receipt[key]) for key in ("prepare_id", "source_authority_id", "target_authority_id"))
         and receipt["source_authority_id"] != receipt["target_authority_id"]
         and receipt["source_project_id"] == source_project and receipt["target_project_id"] == target_project
@@ -230,6 +297,13 @@ def validate_import_receipt(receipt, source_project, target_project):
         and receipt["credential_delivery"] == "controller_only",
         "RECOVERY_BUNDLE_INVALID", "Prepared handoff receipt does not match the declared source and target",
     )
+    if "proof_version" in receipt:
+        fingerprint = receipt["source_public_key_fingerprint"]
+        require(type(receipt["proof_version"]) is int and receipt["proof_version"] == 1
+                and isinstance(fingerprint, str) and fingerprint.startswith("sha256:") and _sha(fingerprint[7:])
+                and isinstance(receipt["repository_id"], str) and isinstance(receipt["target_branch"], str)
+                and _git_sha(receipt["target_head_sha"]),
+                "RECOVERY_BUNDLE_INVALID", "Portable handoff proof is malformed or unsupported")
 
 
 def _verify_fence(store, receipt):
@@ -251,38 +325,64 @@ def _verify_fence(store, receipt):
     return record
 
 
-def bind_export(store, project_id, prepare_id, payload):
-    """Bind the exact outgoing manifest while the frozen source snapshot is held."""
+def export_fence(store, project_id, prepare_id):
     require(store.db.in_transaction and _uuid(prepare_id), "INPUT_INVALID", "A prepared handoff ID is required")
     receipt = store.get(project_id, "handoff_prepare", prepare_id)["receipt"]
     require(receipt["source_project_id"] == project_id and receipt["prepare_id"] == prepare_id,
             "AUTHORITY_SOURCE_UNVERIFIED", "Handoff prepare ID belongs to another project")
-    record = _verify_fence(store, receipt)
-    prepared = {**payload, "prepared_handoff": receipt}
-    snapshot_digest = digest(prepared)
+    return _verify_fence(store, receipt)
+
+
+def bind_export(store, project_id, prepare_id, snapshot_digest):
+    """Commit the single allowed snapshot digest before signing or publishing it."""
+    record = export_fence(store, project_id, prepare_id)
     require(record["snapshot_digest"] in (None, snapshot_digest), "STATE_CONFLICT",
             "Prepared handoff bytes changed after the original export was bound")
     if record["state"] == "PREPARED":
         store.put(project_id, "handoff_prepare", prepare_id, {
             **record, "state": "EXPORTED", "snapshot_digest": snapshot_digest,
         }, record["revision"])
-    return prepared, snapshot_digest
+
+
+def sign_export(store, receipt, snapshot_digest):
+    record = _verify_fence(store, receipt)
+    require(not store.db.in_transaction and record["state"] == "EXPORTED"
+            and record["snapshot_digest"] == snapshot_digest,
+            "AUTHORITY_SOURCE_UNVERIFIED", "Commit the source export before signing the snapshot")
+    key, _, fingerprint = _signing_key(store, _authority_record(store))
+    require(fingerprint == receipt["source_public_key_fingerprint"],
+            "AUTHORITY_SOURCE_UNVERIFIED", "Source signing identity changed after the fence")
+    return b64encode(key.sign(_SIGNING_DOMAIN + bytes.fromhex(snapshot_digest))).decode("ascii")
+
+
+def _pairing(store, source_authority_id):
+    try:
+        with _private_stream(store.root / "recovery-sources.json") as stream:
+            sources = json.load(stream)
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        raise DeliveryError("AUTHORITY_SOURCE_UNVERIFIED", "No trusted source authority is configured") from None
+    require(isinstance(sources, dict), "AUTHORITY_SOURCE_UNVERIFIED", "Recovery source mapping is invalid")
+    return sources.get(source_authority_id)
+
+
+def verify_portable_source(store, receipt, snapshot_digest, signature):
+    require(_authority_record(store)["authority_id"] == receipt["target_authority_id"],
+            "AUTHORITY_TARGET_CONFLICT", "Prepared handoff belongs to another target authority")
+    pairing = _pairing(store, receipt["source_authority_id"])
+    require(isinstance(pairing, dict) and pairing.keys() == {"ed25519_public_key"},
+            "AUTHORITY_SOURCE_UNVERIFIED", "Configure the paired source Ed25519 public key")
+    try:
+        public = b64decode(pairing["ed25519_public_key"], validate=True)
+        require(_fingerprint(public) == receipt["source_public_key_fingerprint"],
+                "AUTHORITY_SOURCE_UNVERIFIED", "Configured source signing key has a different fingerprint")
+        Ed25519PublicKey.from_public_bytes(public).verify(
+            b64decode(signature, validate=True), _SIGNING_DOMAIN + bytes.fromhex(snapshot_digest))
+    except (InvalidSignature, TypeError, ValueError):
+        raise DeliveryError("AUTHORITY_SOURCE_UNVERIFIED", "Portable handoff source signature is invalid") from None
 
 
 def _source_from_config(target_store, source_authority_id):
-    config = target_store.root / "recovery-sources.json"
-    try:
-        fd = os.open(config, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o077,
-                    "AUTHORITY_SOURCE_UNVERIFIED", "Recovery source mapping must be owner-only")
-            sources = json.load(stream)
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        raise DeliveryError("AUTHORITY_SOURCE_UNVERIFIED",
-                            "No trusted local source authority is configured") from None
-    require(isinstance(sources, dict), "AUTHORITY_SOURCE_UNVERIFIED", "Recovery source mapping is invalid")
-    source_home = sources.get(source_authority_id)
+    source_home = _pairing(target_store, source_authority_id)
     require(isinstance(source_home, str) and Path(source_home).is_absolute(),
             "AUTHORITY_SOURCE_UNVERIFIED", "Pair this authority with a verifiable local source home")
     home = Path(source_home)
@@ -358,7 +458,7 @@ def _restore_tasks(store, project_id, tasks, kept_rules, checkpoint_id):
 
 def apply_recovery(store, project_id, *, expected_revision, request_id, checkpoint_id, caller,
                    resource_manager, trusted_source_store=None, selected_run=None):
-    """Claim one locally verified fence and re-establish target authority."""
+    """Claim one verified fence and re-establish target authority."""
     _operator(caller)
     _check_scope(project_id)
     _positive_revision(expected_revision)
@@ -400,7 +500,20 @@ def apply_recovery(store, project_id, *, expected_revision, request_id, checkpoi
     frontier = _frontier(checkpoint.get("task_frontier"))
     kept_rules = {task_id: frontier[task_id]["rules_snapshot_ref"] for task_id in kept}
     resources = _observe_target_resources(resource_manager, [task for task in tasks if task["task_id"] not in kept])
-    if trusted_source_store is None:
+    portable = {}
+    if "proof_version" in receipt:
+        from .github_flow import _require_branch
+        from .recovery_github import observe_recovery_target
+        verify_portable_source(store, receipt, imported["snapshot_digest"], imported["prepared_handoff_signature"])
+        require(project["repository_id"] == receipt["repository_id"]
+                and _require_branch(project["target_branch"]) == receipt["target_branch"],
+                "AUTHORITY_TARGET_CONFLICT", "Target project no longer matches the signed repository and branch")
+        observed = observe_recovery_target(store, project)
+        require(observed["target_head_sha"] == receipt["target_head_sha"],
+                "EVIDENCE_STALE", "GitHub target branch changed after the source fence")
+        portable = {"transport": "portable", "prepare_id": receipt["prepare_id"],
+                    "snapshot_digest": imported["snapshot_digest"], "remote_target": observed}
+    elif trusted_source_store is None:
         with closing(_source_from_config(store, receipt["source_authority_id"])) as source:
             _claim_source(source, store, receipt, imported["snapshot_digest"])
     else:
@@ -412,8 +525,11 @@ def apply_recovery(store, project_id, *, expected_revision, request_id, checkpoi
         previous = _request(store, caller, request_id, fingerprint)
         if previous:
             return previous
-        require(store.get(project_id, "project", project_id) == project and store.find(project_id, "task") == tasks,
+        require(store.get(project_id, "project", project_id) == project and store.find(project_id, "task") == tasks
+                and _record(store, project_id, "handoff", "import") == imported,
                 "STATE_CONFLICT", "Target project changed during handoff validation")
+        if portable:
+            verify_portable_source(store, receipt, imported["snapshot_digest"], imported["prepared_handoff_signature"])
         rebuilt = _restore_tasks(store, project_id, tasks, kept_rules, checkpoint_id)
         restored = store.put(project_id, "project", project_id, {
             **project, "workspace_binding_required": False, "authority_status": "ACTIVE",
@@ -426,7 +542,7 @@ def apply_recovery(store, project_id, *, expected_revision, request_id, checkpoi
             "authority_status": "ACTIVE", "authority_boundary": "COOPERATIVE_LOCAL_AUTHORITY",
             "credential_delivery": receipt["credential_delivery"], "control_status": restored["control_status"],
             "checkpoint_id": checkpoint_id, "keep_tasks": sorted(kept), "rebuild_tasks": rebuilt,
-            "resource_observations": resources, "project_revision": restored["revision"],
+            "resource_observations": resources, "project_revision": restored["revision"], **portable,
         }
         store.put(project_id, "handoff", "applied", {**result, "applied_by": caller.identity}, None)
         store.event(project_id, "handoff.target_activated", result)
