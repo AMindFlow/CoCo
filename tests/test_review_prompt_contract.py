@@ -1,4 +1,4 @@
-"""AC-010 fixed Review Prompt through the public CLI and durable remote receipts."""
+"""AC-010 Review using platform-configured rules and durable request receipts."""
 
 import asyncio
 from hashlib import sha256
@@ -28,20 +28,22 @@ PROMPT = "codex-review-v1.prompt.md"
 SCHEMA = "codex-review-v1.schema.json"
 POLICY_KEY = "review_prompt_sha256"
 PLAIN_RUNTIME = "06c6f81e7a73bb23560e5f65fe439db6a8e86b39"
+LONG_PROMPT_RUNTIME = "82b882c3fe6ca32964ddb5b98721a7e23d2a71a8"
 
 
 def packaged(name):
     return files("adapters").joinpath(name).read_bytes()
 
 
-def pinned_policy(policy):
-    return {**policy, "github": {**policy["github"], POLICY_KEY: sha256(packaged(PROMPT)).hexdigest(),
+def pinned_policy(policy, prompt=None):
+    prompt = packaged(PROMPT) if prompt is None else prompt
+    return {**policy, "github": {**policy["github"], POLICY_KEY: sha256(prompt).hexdigest(),
                                  "review_policy_revision": "structured-probe-v1"}}
 
 
-def enable_structured_prompt(daemon):
+def enable_structured_prompt(daemon, prompt=None):
     plain = pause_for_policy(daemon, trigger.SCOPE)
-    structured = pinned_policy(plain)
+    structured = pinned_policy(plain, prompt)
     adopted = adopt_policy(daemon, trigger.SCOPE, "enable-structured-prompt", structured)
     assert adopted["policy"] == structured
     return plain
@@ -56,14 +58,17 @@ def reject_policy(daemon, label, policy):
     pytest.fail(f"Invalid Review Prompt policy adopted: {label}")
 
 
-def assert_exact_request(receipt, comment):
-    prompt = packaged(PROMPT)
+def assert_exact_request(receipt, comment, *, historical_resources=None):
+    prompt, schema = historical_resources or (packaged(PROMPT), packaged(SCHEMA))
     marker = receipt["operation_marker"]
-    expected = f"@codex review\n\n{prompt.decode('utf-8').strip()}\n\n<!-- {marker} -->"
+    command = "@codex review"
+    if historical_resources is not None:
+        command += "\n\n" + prompt.decode("utf-8").strip()
+    expected = f"{command}\n\n<!-- {marker} -->"
     assert comment["body"] == expected
     assert (receipt["remote_id"], receipt["trigger_actor"]["id"]) == (comment["id"], trigger.USER["id"])
     assert receipt["prompt_sha256"] == sha256(prompt).hexdigest()
-    assert receipt["schema_sha256"] == sha256(packaged(SCHEMA)).hexdigest()
+    assert receipt["schema_sha256"] == sha256(schema).hexdigest()
     assert receipt["body_sha256"] == sha256(expected.encode("utf-8")).hexdigest()
 
 
@@ -77,6 +82,17 @@ assert github.__file__.startswith(runtime + "/")
 """
     start_daemon_with_fault(daemon, prefix + trigger.DAEMON, str(runtime), str(daemon.workspace),
                             str(Path(trigger.__file__).parent))
+
+
+def archived_runtime(daemon, commit):
+    runtime = daemon.workspace / f"controller-{commit[:12]}"
+    runtime.mkdir()
+    repository = Path(__file__).resolve().parents[1]
+    archive = subprocess.run(["git", "-C", str(repository), "archive", commit], check=True,
+                             capture_output=True).stdout
+    with tarfile.open(fileobj=BytesIO(archive)) as old:
+        old.extractall(runtime, filter="data")
+    return runtime
 
 
 def test_only_packaged_prompt_digest_can_be_adopted_under_a_new_review_revision(result_daemon):
@@ -100,7 +116,7 @@ def test_only_packaged_prompt_digest_can_be_adopted_under_a_new_review_revision(
     assert trigger.comment_authors(daemon) == []
 
 
-def test_structured_review_posts_exactly_once_after_ci_and_keeps_unbound_review_raw(result_daemon):
+def test_structured_review_posts_only_the_command_and_marker_after_ci_and_keeps_raw(result_daemon):
     daemon, summary = result_daemon
     enable_structured_prompt(daemon)
     trigger.user_config(daemon)
@@ -132,9 +148,13 @@ def test_structured_review_posts_exactly_once_after_ci_and_keeps_unbound_review_
     assert trigger.comment_authors(daemon) == ["user"]
 
 
-def test_unknown_structured_request_reconciles_only_the_saved_body_and_actor(result_daemon):
+def test_unknown_long_request_reconciles_only_the_saved_body_and_actor_after_upgrade(result_daemon):
     daemon, _ = result_daemon
-    plain = enable_structured_prompt(daemon)
+    runtime = archived_runtime(daemon, LONG_PROMPT_RUNTIME)
+    historical = tuple((runtime / "adapters" / name).read_bytes() for name in (PROMPT, SCHEMA))
+    daemon.close()
+    start_with_runtime(daemon, runtime)
+    plain = enable_structured_prompt(daemon, historical[0])
     trigger.user_config(daemon)
     trigger.write_json(daemon.workspace / "remote.json", {"lose_reply": True})
     args = {"scope_id": trigger.SCOPE, "request_id": "lost-structured-request", "task_id": "dev",
@@ -170,26 +190,48 @@ def test_unknown_structured_request_reconciles_only_the_saved_body_and_actor(res
     assert recovered["status"] == "SUCCEEDED", recovered
     receipt = recovered["result"]["result"]
     assert receipt["head_sha"] == trigger.D and receipt["policy_revision"] == "structured-probe-v1"
-    assert_exact_request(receipt, original)
+    assert_exact_request(receipt, original, historical_resources=historical)
     assert not any(kind == "user" for _, _, kind in trigger.trace(daemon)[offset:])
 
     restored = {**plain, "github": {**plain["github"], "review_policy_revision": "plain-after-probe"}}
     adopt_policy(daemon, trigger.SCOPE, "later-plain-policy", restored)
     replay = handoff_job(daemon, "review.request", **args)
     assert replay["job_id"] == lost["job_id"] and replay["status"] == "SUCCEEDED"
-    assert_exact_request(replay["result"]["result"], original)
+    assert_exact_request(replay["result"]["result"], original, historical_resources=historical)
     assert trigger.comment_authors(daemon) == ["user"]
+
+
+def test_rejected_long_request_cannot_send_its_archived_body_after_upgrade(result_daemon):
+    daemon, _ = result_daemon
+    runtime = archived_runtime(daemon, LONG_PROMPT_RUNTIME)
+    daemon.close()
+    start_with_runtime(daemon, runtime)
+    enable_structured_prompt(daemon, (runtime / "adapters" / PROMPT).read_bytes())
+    trigger.user_config(daemon)
+    trigger.write_json(daemon.workspace / "remote.json", {"reject_comment": True})
+    rejected = trigger.review(daemon, "old-long-post-rejected")
+    assert (rejected["status"], rejected["error"]["code"]) == ("FAILED", "GITHUB_HTTP_ERROR"), rejected
+    assert trigger.comment_authors(daemon) == ["user"]
+    assert json.loads((daemon.workspace / "comments.json").read_text(encoding="utf-8")) == []
+
+    daemon.close()
+    trigger.write_json(daemon.workspace / "remote.json", {})
+    trigger.start(daemon)
+    offset = len(trigger.trace(daemon))
+    for label, token_file in (("retry-same-rejected-attempt", "secrets/review.pat"),
+                              ("retry-with-no-pat-file", "secrets/missing.pat")):
+        trigger.user_config(daemon, token_file=token_file)
+        replay = trigger.review(daemon, label, review_attempt=1)
+        assert replay["status"] == "FAILED", replay
+        assert replay["error"]["code"] == "GITHUB_REVIEW_TRIGGER_UNAVAILABLE", replay
+    assert not any(kind == "user" for _, _, kind in trigger.trace(daemon)[offset:])
+    assert trigger.comment_authors(daemon) == ["user"]
+    assert json.loads((daemon.workspace / "comments.json").read_text(encoding="utf-8")) == []
 
 
 def test_plain_unknown_from_previous_runtime_is_still_reconciled(review_daemon):
     daemon = review_daemon
-    runtime = daemon.workspace / "old-controller"
-    runtime.mkdir()
-    repository = Path(__file__).resolve().parents[1]
-    archive = subprocess.run(["git", "-C", str(repository), "archive", PLAIN_RUNTIME], check=True,
-                             capture_output=True).stdout
-    with tarfile.open(fileobj=BytesIO(archive)) as old:
-        old.extractall(runtime, filter="data")
+    runtime = archived_runtime(daemon, PLAIN_RUNTIME)
     daemon.close()
     trigger.user_config(daemon)
     trigger.write_json(daemon.workspace / "remote.json", {"lose_reply": True})

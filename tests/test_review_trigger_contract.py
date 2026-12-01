@@ -84,6 +84,8 @@ class ReviewHTTP:
             assert method == "POST"
             body = json.loads(data)["body"]
             assert body.startswith("@codex review\n") and PAT not in body
+            if settings.get("reject_comment"):
+                return reply({"message": "Fixture rejects this comment without creating it"}, 403)
             actor = settings.get("reply_actor", USER) if token_kind == "user" else BOT
             item = {"id": 701 + len(existing), "body": body, "issue_url": ISSUE, "user": actor,
                     "html_url": f"https://github.com/{REPOSITORY}/pull/{PR}#issuecomment-{701 + len(existing)}",
