@@ -1,5 +1,6 @@
 """FR-016 process lifetime checks for the native macOS Runner."""
 
+from contextlib import contextmanager
 import json
 import os
 import plistlib
@@ -9,6 +10,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
+from types import SimpleNamespace
 import uuid
 
 import pytest
@@ -106,10 +108,11 @@ def local_delivery(tmp_path, packaged_runtime):
             daemon.close()
 
 
-def restart_packaged_daemon(daemon):
+def restart_packaged_daemon(daemon, script=None, *arguments):
+    entry = ["-m", "controller.daemon"] if script is None else ["-c", script, *arguments]
     with daemon.log.open("ab") as log:
         daemon.daemon = subprocess.Popen(
-            [str(daemon.runner_python), "-m", "controller.daemon", "--home", str(daemon.home),
+            [str(daemon.runner_python), *entry, "--home", str(daemon.home),
              "--resources", str(daemon.resources)],
             cwd=daemon.home.parent, env=daemon.runner_env,
             stdout=subprocess.DEVNULL, stderr=log,
@@ -201,148 +204,272 @@ def stop_owned_process(pid, token, started):
     assert not owned_process_matches(pid, token, started), "Owned fixture process survived cleanup"
 
 
+DETACHED_WORKER = """
+import json, os, signal, subprocess, sys, time
+from pathlib import Path
+
+role, token, folder, result_ref = sys.argv[1:]
+folder = Path(folder)
+
+def record(name, **data):
+    temporary = folder / (name + '.tmp')
+    temporary.write_text(json.dumps(data), encoding='utf-8')
+    temporary.replace(folder / name)
+
+def launch_arguments(role):
+    return [sys.executable, __file__, role, token, str(folder), result_ref]
+
+if role == 'middle':
+    if os.fork():
+        os._exit(0)
+    os.execv(sys.executable, launch_arguments('leaf'))
+elif role == 'leaf':
+    term_seen = False
+    def observe_term(signum, frame):
+        global term_seen
+        term_seen = True
+    signal.signal(signal.SIGTERM, observe_term)
+    record('leaf.json', pid=os.getpid(), sid=os.getsid(0))
+    while not (folder / 'release-leaf').exists():
+        with (folder / 'writes').open('a', encoding='utf-8') as stream:
+            stream.write('writing after TERM\\n' if term_seen else 'writing\\n')
+        if term_seen:
+            (folder / 'term-observed').touch()
+        time.sleep(0.02)
+else:
+    started = time.monotonic()
+    with (folder / 'worker-starts').open('a', encoding='utf-8') as stream:
+        stream.write('started\\n')
+    middle = subprocess.Popen(launch_arguments('middle'), stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    assert middle.wait(timeout=5) == 0
+    record('parent.json', pid=os.getpid(), middle=middle.pid, started=started)
+    while not (folder / 'release-parent').exists():
+        time.sleep(0.02)
+    result = json.loads(Path(os.environ['COCO_CONTEXT_PATH']).read_text(encoding='utf-8'))
+    result.update(schema_version=1, outcome='OUTPUT_READY', outputs=[{'kind':'object', 'ref':result_ref}])
+    Path(os.environ['COCO_RESULT_PATH']).write_text(json.dumps(result), encoding='utf-8')
+"""
+
+
+@contextmanager
+def detached_attempt(daemon, folder, *, wall_seconds=None):
+    folder.mkdir()
+    worker = folder / "worker.py"
+    worker.write_text(DETACHED_WORKER, encoding="utf-8")
+    project = ExecutionProject(daemon, daemon.workspace, wall_seconds=wall_seconds)
+    output = project.write("object.put", content="Result issued before the descendant exits.")["object_ref"]
+    token = "coco-stop-fixture-" + uuid.uuid4().hex
+    invocation = {"mode": "cli", "argv": [sys.executable, str(worker), "parent", token, str(folder), output],
+                  "cwd": str(daemon.workspace), "harness_family": "fixture"}
+    held = project.write("subagent.reserve", **project.reservation(project.chain(), invocation))
+    attempt_id = held["attempt_id"]
+    start = project.payload(**start_arguments(held))
+    daemon.cli("subagent.start", **start)
+    identities = {}
+    try:
+        for label in ("leaf", "parent"):
+            identity_record = json.loads(wait_for_file(folder / f"{label}.json"))
+            pid = identity_record["pid"]
+            identity = process_identity(pid)
+            assert identity is not None and token in identity[1], (label, pid)
+            identities[label] = (identity_record, identity[0])
+        leaf, leaf_start = identities["leaf"]
+        parent, _ = identities["parent"]
+        assert leaf["sid"] == parent["middle"] and leaf["sid"] != os.getsid(parent["pid"])
+        project.wait_for_attempt(attempt_id, {"RUNNING"})
+        (folder / "release-parent").touch()
+        held = project.wait_for_attempt(attempt_id, {"SUSPECT", "SUCCEEDED", "FAILED"})
+        assert held["state"] == "SUSPECT" and held.get("terminal_confirmed") is not True, held
+        assert owned_process_matches(leaf["pid"], token, leaf_start)
+        assert not (folder / "term-observed").exists(), "Natural parent exit must not signal the detached writer"
+        assert available_capacity(project) == 0
+        yield SimpleNamespace(project=project, attempt_id=attempt_id, start=start, started=parent["started"],
+                              pid=leaf["pid"], identity=leaf_start, token=token, folder=folder)
+    finally:
+        (folder / "release-parent").touch()
+        (folder / "release-leaf").touch()
+        for record, started in identities.values():
+            stop_owned_process(record["pid"], token, started)
+        cleanup_launchd_attempt(daemon, attempt_id)
+
+
+def available_capacity(project):
+    return project.read("resources.candidates", role="test", config_groups=["g"])["capacity_by_group"]["g"]["available_for_admission"]
+
+
+def cancel_detached(attempt):
+    observed = attempt.project.read("subagent.status", attempt_id=attempt.attempt_id)
+    result = attempt.project.write("subagent.cancel", attempt_id=attempt.attempt_id, expected_revision=observed["revision"])
+    assert result["state"] == "CANCEL_REQUESTED" and result.get("terminal_confirmed") is not True
+
+
+def assert_detached_ended(attempt, state, failure=None):
+    wait_for_file(attempt.folder / "term-observed", timeout=14)
+    observed = attempt.project.wait_for_attempt(attempt.attempt_id, {"CANCELLED", "FAILED", "SUCCEEDED"})
+    assert observed["state"] == state and observed["terminal_confirmed"] is True, observed
+    if failure is not None:
+        assert observed["failure_class"] == failure, observed
+    assert not owned_process_matches(attempt.pid, attempt.token, attempt.identity)
+    spool = attempt.project.daemon.home / "spool" / attempt.attempt_id
+    proof = json.loads((spool / "exit.json").read_text(encoding="utf-8"))
+    assert proof["macos_scope"] == json.loads((spool / "macos-scope.json").read_text(encoding="utf-8"))
+    assert proof["terminal_proof"] == "darwin_coalition_empty"
+    assert 0 < proof["tasks_started"] == proof["tasks_exited"]
+    assert "writing after TERM" in (attempt.folder / "writes").read_text(encoding="utf-8")
+    assert (attempt.folder / "worker-starts").read_text(encoding="utf-8").splitlines() == ["started"]
+    assert available_capacity(attempt.project) == 1
+
+
+@pytest.mark.parametrize("ending", ["cancel", "timeout"])
+def test_cancel_or_wall_timeout_terminates_actual_detached_writer(local_delivery, tmp_path, ending):
+    daemon = local_delivery
+    wall_seconds = 8 if ending == "timeout" else None
+    with detached_attempt(daemon, tmp_path / "detached", wall_seconds=wall_seconds) as attempt:
+        if ending == "cancel":
+            cancel_detached(attempt)
+        else:
+            daemon.close()
+            remaining = attempt.started + wall_seconds + 0.2 - time.monotonic()
+            time.sleep(max(0, remaining))
+            assert owned_process_matches(attempt.pid, attempt.token, attempt.identity)
+            restart_packaged_daemon(daemon)
+            wait_for_file(attempt.folder / "term-observed", timeout=5)
+        assert_detached_ended(attempt, "CANCELLED" if ending == "cancel" else "FAILED",
+                              failure="EXECUTION_TIMEOUT" if ending == "timeout" else None)
+
+
+def test_cancellation_resumes_after_daemon_loss_and_preserves_another_same_uid_attempt(local_delivery, tmp_path):
+    daemon = local_delivery
+    prepare_beta_project(daemon, daemon.workspace)
+    beta_token = "coco-other-attempt-" + uuid.uuid4().hex
+    beta_marker = tmp_path / "other-writer"
+    beta_process_file = tmp_path / "other-pid"
+    other_worker = """
+import os, sys, time
+from pathlib import Path
+
+Path(sys.argv[2]).write_text(str(os.getpid()), encoding='utf-8')
+while True:
+    with Path(sys.argv[3]).open('a', encoding='utf-8') as stream:
+        stream.write('other attempt alive\\n')
+    time.sleep(0.02)
+"""
+    fault = """
+import os, signal, sys
+from controller import macos_runner
+
+leaf = int(sys.argv.pop(1))
+send = macos_runner._signal
+def lose_reply_after_term(pid, version, signum):
+    result = send(pid, version, signum)
+    if pid == leaf and signum == signal.SIGTERM and result == 0:
+        os._exit(73)
+    return result
+macos_runner._signal = lose_reply_after_term
+from controller.daemon import main
+main()
+"""
+    with detached_attempt(daemon, tmp_path / "detached") as attempt:
+        beta = reserve_beta_attempt(daemon, {"mode": "cli", "harness_family": "fixture",
+            "argv": [sys.executable, "-c", other_worker, beta_token, str(beta_process_file), str(beta_marker)]})
+        daemon.cli("subagent.start", scope_id="beta", request_id="start-other-attempt", **start_arguments(beta))
+        beta_pid = int(wait_for_file(beta_process_file))
+        beta_identity = process_identity(beta_pid)
+        assert beta_identity and beta_token in beta_identity[1]
+        try:
+            daemon.close()
+            restart_packaged_daemon(daemon, fault, str(attempt.pid))
+            cancel_detached(attempt)
+            assert daemon.daemon.wait(timeout=8) == 73
+            wait_for_file(attempt.folder / "term-observed")
+            assert owned_process_matches(attempt.pid, attempt.token, attempt.identity)
+            before = beta_marker.stat().st_size
+            restart_packaged_daemon(daemon)
+            assert daemon.cli("subagent.start", **attempt.start)["result"]["attempt_id"] == attempt.attempt_id
+            assert_detached_ended(attempt, "CANCELLED")
+            assert beta_marker.stat().st_size > before
+            assert owned_process_matches(beta_pid, beta_token, beta_identity[0])
+            assert daemon.cli("subagent.status", scope_id="beta", attempt_id=beta["attempt_id"])["state"] == "RUNNING"
+            capacity = daemon.cli("resources.candidates", scope_id="beta", role="test", config_groups=["g-beta"])
+            assert capacity["capacity_by_group"]["g-beta"]["available_for_admission"] == 0
+        finally:
+            stop_owned_process(beta_pid, beta_token, beta_identity[0])
+            cleanup_launchd_attempt(daemon, beta["attempt_id"])
+
+
+@pytest.mark.parametrize("fault_kind", ["changed-pid-version", "inspection-denied"])
+def test_detached_termination_retains_capacity_until_member_identity_is_proven(local_delivery, tmp_path, fault_kind):
+    daemon = local_delivery
+    fault = """
+import errno, sys
+from pathlib import Path
+from controller import macos_runner
+
+pid, mode, directory = sys.argv[1:4]
+sys.argv[1:4] = []
+pid, directory = int(pid), Path(directory)
+members = macos_runner._members
+send = macos_runner._signal
+def changed_observation(coalition):
+    current = members(coalition)
+    if pid not in current or (directory / 'allow-native').exists():
+        return current
+    if mode == 'inspection-denied':
+        (directory / 'fault-observed').touch()
+        raise OSError(errno.EPERM, 'fixture denies reading the current member identity')
+    unique_id, current_version = current[pid]
+    return {**current, pid: (unique_id, current_version + 1)}
+def observed_signal(target, version, signum):
+    result = send(target, version, signum)
+    if target == pid and not (directory / 'allow-native').exists():
+        (directory / 'fault-observed').write_text(str(result), encoding='utf-8')
+    return result
+macos_runner._members = changed_observation
+macos_runner._signal = observed_signal
+from controller.daemon import main
+main()
+"""
+    with detached_attempt(daemon, tmp_path / "detached") as attempt:
+        daemon.close()
+        restart_packaged_daemon(daemon, fault, str(attempt.pid), fault_kind, str(attempt.folder))
+        cancel_detached(attempt)
+        wait_for_file(attempt.folder / "fault-observed")
+        held = attempt.project.wait_for_attempt(attempt.attempt_id, {"SUSPECT"})
+        assert held.get("terminal_confirmed") is not True and available_capacity(attempt.project) == 0
+        assert owned_process_matches(attempt.pid, attempt.token, attempt.identity)
+        assert not (attempt.folder / "term-observed").exists()
+        (attempt.folder / "allow-native").touch()
+        assert_detached_ended(attempt, "CANCELLED")
+
+
 def test_detached_writer_keeps_attempt_and_capacity_unconfirmed(local_delivery, tmp_path):
     daemon = local_delivery
-    project = ExecutionProject(daemon, daemon.workspace)
-    output_ref = project.write("object.put", content="Detached writer fixture result.")["object_ref"]
-    parent_token = "coco-parent-" + uuid.uuid4().hex
-    child_token = "coco-detached-" + uuid.uuid4().hex
-    child_record_path = tmp_path / "detached-child.json"
-    release_parent = tmp_path / "release-parent"
-    marker = daemon.workspace / "detached-writer.log"
-    child_script = """
-import json, os, sys, time
-from pathlib import Path
+    wall_seconds = 8
+    with detached_attempt(daemon, tmp_path / "detached", wall_seconds=wall_seconds) as attempt:
+        prior_writes = (attempt.folder / "writes").stat().st_size
+        daemon.close()
+        restart_packaged_daemon(daemon)
+        observed = attempt.project.read("subagent.status", attempt_id=attempt.attempt_id)
+        assert observed["state"] == "SUSPECT" and observed.get("terminal_confirmed") is not True
+        assert available_capacity(attempt.project) == 0
+        assert (attempt.folder / "writes").stat().st_size > prior_writes
+        assert not (attempt.folder / "term-observed").exists()
 
-token, record_path, marker_path = sys.argv[1:]
-record = {"pid": os.getpid(), "token": token, "session_id": os.getsid(0)}
-Path(record_path).write_text(json.dumps(record), encoding="utf-8")
-counter = 0
-while True:
-    with Path(marker_path).open("a", encoding="utf-8") as stream:
-        stream.write(f"{counter}\\n")
-    counter += 1
-    time.sleep(0.05)
-"""
-    worker = """
-import json, os, subprocess, sys, time
-from pathlib import Path
-
-parent_token, child_token, child_script, record_path, marker_path, release_path, output_ref = sys.argv[1:]
-child = subprocess.Popen([sys.executable, "-c", child_script, child_token, record_path, marker_path],
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True, close_fds=True)
-deadline = time.monotonic() + 5
-while not Path(record_path).exists():
-    if time.monotonic() >= deadline:
-        raise TimeoutError("detached child did not start")
-    time.sleep(0.01)
-record = json.loads(Path(record_path).read_text(encoding="utf-8"))
-if record["pid"] != child.pid or record["session_id"] != child.pid:
-    raise RuntimeError("child did not enter its own process session")
-Path("parent-started.json").write_text(json.dumps({"pid": os.getpid(), "token": parent_token}),
-                                       encoding="utf-8")
-deadline = time.monotonic() + 10
-while not Path(release_path).exists():
-    if time.monotonic() >= deadline:
-        raise TimeoutError("test did not release the parent process")
-    time.sleep(0.01)
-context = json.loads(Path(os.environ["COCO_CONTEXT_PATH"]).read_text(encoding="utf-8"))
-context.update({"schema_version": 1, "outcome": "OUTPUT_READY",
-                "outputs": [{"kind": "object", "ref": output_ref}]})
-Path(os.environ["COCO_RESULT_PATH"]).write_text(json.dumps(context), encoding="utf-8")
-"""
-    invocation = {
-        "mode": "cli", "argv": [sys.executable, "-c", worker, parent_token, child_token, child_script,
-                                   str(child_record_path), str(marker), str(release_parent), output_ref],
-        "cwd": str(daemon.workspace), "harness_family": "fixture",
-    }
-    chain = project.chain()
-    held = project.write("subagent.reserve", **project.reservation(chain, invocation))
-    project.write("subagent.start", **start_arguments(held))
-    child_identity = None
-    parent_identity = None
-    parent_data = None
-    try:
-        child_data = json.loads(wait_for_file(child_record_path))
-        child_identity = process_identity(child_data["pid"])
-        assert child_identity is not None and child_token in child_identity[1]
-        assert child_data["session_id"] == child_data["pid"]
-        parent_data = json.loads(wait_for_file(daemon.workspace / "parent-started.json"))
-        parent_identity = process_identity(parent_data["pid"])
-        assert parent_identity is not None and parent_token in parent_identity[1]
-        assert child_identity[0] != "" and parent_identity[0] != ""
-        before = marker.read_bytes()
-        time.sleep(0.15)
-        assert marker.read_bytes() != before
-        running = project.read("subagent.status", attempt_id=held["attempt_id"])
-        assert running["state"] == "RUNNING"
-        capacity = project.read("resources.candidates", role="test", config_groups=["g"])
-        assert capacity["capacity_by_group"]["g"]["available_for_admission"] == 0
-
-        project.write("subagent.cancel", attempt_id=held["attempt_id"],
-                      expected_revision=running["revision"])
-        deadline = time.monotonic() + 5
-        while owned_process_matches(parent_data["pid"], parent_token, parent_identity[0]):
-            assert time.monotonic() < deadline, "host command did not exit after release"
-            time.sleep(0.02)
-
-        exit_path = daemon.home / "spool" / held["attempt_id"] / "exit.json"
-        deadline = time.monotonic() + 5
-        while not exit_path.exists() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        exit_record = json.loads(exit_path.read_text(encoding="utf-8")) if exit_path.exists() else None
-        observed = project.read("subagent.status", attempt_id=held["attempt_id"])
-        child_alive = owned_process_matches(child_data["pid"], child_token, child_identity[0])
-        if child_alive:
-            marker_before = marker.read_bytes()
-            time.sleep(0.15)
-            assert marker.read_bytes() != marker_before
-            capacity = project.read("resources.candidates", role="test", config_groups=["g"])
-            group = capacity["capacity_by_group"]["g"]
-            project.reject("subagent.reserve", "STATE_CONFLICT",
-                           **project.reservation(chain, invocation))
-            assert held["config_group"] == "g"
-            assert held["option_id"] == observed.get("option_id")
-            assert group["maxConcurrent"] == 1
-            assert (observed.get("terminal_confirmed") is not True
-                    and (exit_record is None or exit_record.get("terminal_confirmed") is not True)
-                    and group["available_for_admission"] == 0), json.dumps({
-                        "attempt": {key: observed.get(key) for key in
-                                    ("attempt_id", "task_id", "state", "revision", "terminal_confirmed",
-                                     "option_id", "config_group")},
-                        "runner_exit": exit_record,
-                        "reserved_option": {key: held.get(key) for key in ("option_id", "config_group", "state")},
-                        "group_capacity": group,
-                    }, sort_keys=True)
-            assert owned_process_matches(child_data["pid"], child_token, child_identity[0])
-            unresolved = project.wait_for_attempt(held["attempt_id"], {"SUSPECT"})
-            assert unresolved.get("terminal_confirmed") is not True, unresolved
-            daemon.close()
-            restart_packaged_daemon(daemon)
-            after_restart = project.read("subagent.status", attempt_id=held["attempt_id"])
-            assert after_restart["state"] == "SUSPECT"
-            assert after_restart.get("terminal_confirmed") is not True, after_restart
-            marker_before = marker.read_bytes()
-            time.sleep(0.15)
-            assert marker.read_bytes() != marker_before
-            capacity = project.read("resources.candidates", role="test", config_groups=["g"])
-            assert capacity["capacity_by_group"]["g"]["available_for_admission"] == 0
-        else:
-            capacity = project.read("resources.candidates", role="test", config_groups=["g"])
-            if observed.get("terminal_confirmed") is True:
-                assert exit_record is not None and exit_record.get("terminal_confirmed") is True, exit_record
-                assert capacity["capacity_by_group"]["g"]["available_for_admission"] == 1
-            else:
-                assert capacity["capacity_by_group"]["g"]["available_for_admission"] == 0
-                project.reject("subagent.reserve", "STATE_CONFLICT",
-                               **project.reservation(chain, invocation))
-    finally:
-        release_parent.touch()
-        if parent_data is not None and parent_identity is not None:
-            stop_owned_process(parent_data["pid"], parent_token, parent_identity[0])
-        if child_identity is not None:
-            stop_owned_process(child_data["pid"], child_token, child_identity[0])
+        daemon.close()
+        (attempt.folder / "release-leaf").touch()
+        deadline = time.monotonic() + 3
+        while owned_process_matches(attempt.pid, attempt.token, attempt.identity):
+            assert time.monotonic() < deadline, "Fixture descendant did not exit naturally"
+            time.sleep(0.025)
+        budget_deadline = attempt.started + wall_seconds
+        assert time.monotonic() < budget_deadline, "Fixture must exit before its execution deadline"
+        time.sleep(max(0, budget_deadline + 0.2 - time.monotonic()))
+        restart_packaged_daemon(daemon)
+        finished = attempt.project.wait_for_attempt(attempt.attempt_id, {"CANCELLED", "FAILED", "SUCCEEDED"})
+        assert finished["state"] == "SUCCEEDED" and finished["terminal_confirmed"] is True, finished
+        assert available_capacity(attempt.project) == 1
+        assert not (attempt.folder / "term-observed").exists()
 
 
 def test_normal_host_process_exit_releases_capacity_only_after_pid_is_gone(local_delivery, tmp_path):
