@@ -586,6 +586,9 @@ class GitHubFlow:
                    "policy": record["review_policy_revision"], "attempt": attempt}
         require(collision is None, "OPERATION_UNKNOWN", "Reconcile the original Candidate Review operation")
         operation_id = delivery.operation_marker(command, scope=scope, run_id=run_id(project), **key)
+        previous = self._load_operation(operation_id)
+        require(previous is None or previous["status"] == "REJECTED", "STATE_CONFLICT",
+                "Candidate Review operation already has a committed disposition")
         operation = {"operation_id": operation_id, "scope": scope, "command": command, "intent": intent,
                      "repository_id": project["repository_id"], "authority_epoch": project["epoch"]}
         self.store.db.execute(
@@ -774,8 +777,14 @@ class GitHubFlow:
             remote = self.adapter.open_candidate_review_pull(role, {**intent, "actor": binding["actor"]}, marker,
                                                              reconcile_only=True)
             if remote:
-                self._candidate_review_comparison({**intent, "actor": binding["actor"], "open_marker": marker,
-                                                   "remote_id": remote["remote_id"], "number": remote["number"]})
+                try:
+                    self._candidate_review_comparison({**intent, "actor": binding["actor"], "open_marker": marker,
+                                                       "remote_id": remote["remote_id"], "number": remote["number"]})
+                except (DeliveryError, delivery.DeliveryError) as error:
+                    if error.code not in {"CANDIDATE_SOURCE_STALE", "CANDIDATE_REVIEW_COMPARISON_CHANGED",
+                                          "CANDIDATE_REVIEW_PROTECTION_UNVERIFIED"}:
+                        raise
+                    remote = {**remote, "comparison_stale": error.code}
         else:
             trigger = intent["review_trigger"]
             require(self.adapter._repo_id(role) == intent["repository_id"], "PR_SCOPE_MISMATCH",
@@ -796,8 +805,10 @@ class GitHubFlow:
             record = {**intent, "number": remote["number"], "remote_id": remote["remote_id"], "url": remote.get("url"),
                       "open_marker": marker, "operation_id": marker, "actor": binding["actor"],
                       "opening_protection": binding["protection"], "review_requests": []}
-            return (self.store.put(scope, "candidate_review", ident, record, None) if current
-                    else {**record, "current_candidate_updated": False})
+            return (self.store.put(scope, "candidate_review", ident, record, None)
+                    if current and "comparison_stale" not in remote
+                    else {**record, "current_candidate_updated": False,
+                          **({"comparison_stale": remote["comparison_stale"]} if "comparison_stale" in remote else {})})
         request = {**self._review_request_receipt(marker, intent, remote), "integration_ref": binding["integration_ref"],
                    "comparison": binding["comparison"]}
         if current:
