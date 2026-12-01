@@ -25,7 +25,8 @@ LEGACY_RUNTIME = "54591d52415e01119080994e0c9da399682f4b9c"
 
 
 def git(folder, *args, check=True):
-    return subprocess.run(["git", "-C", str(folder), *args], check=check, text=True,
+    return subprocess.run(["git", "-C", str(folder), "-c", "user.name=CoCo Fixture",
+                           "-c", "user.email=fixture@example.test", *args], check=check, text=True,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.strip()
 
 
