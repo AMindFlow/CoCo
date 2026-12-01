@@ -5,6 +5,7 @@
 - 批准来源：2026-11-30 用户明确要求“阅读 docs/project 下的设计文档，根据设计实现项目”。范围为下列 v1.0 基线，不新增产品要求。
 - 追加批准：2026-12-01 用户通过侧会话通知主会话，将 Codex Desktop、DSH Desktop 的真实微型交付纳入验收；DSH 主会话使用核实后的 `qwen3.8flash`，Leader 只协调和管理，具体实现与测试委派给获准子 Agent。
 - 追加批准：2026-12-01 用户确认 `5e2c275` 所述两项合同边界。项目停妥工作后可修订规则，只重查受影响工作；上一阶段结束后可在同项目另开下一阶段，保留历史并重新验收。批准对应 AC-008、AC-009。实际合并、晋升和发布仍须按既有门禁取得各自授权。
+- 追加批准：2026-12-01 用户同意 [Review 兼容方案](design.md#review-兼容方案与批准边界)第 1 项。`secretpot` 可使用单仓受限凭据，仅在 `AMindFlow/CoCo`、`AMindFlow/CoCo-demo-codex`、`AMindFlow/CoCo-demo-dsh` 已登记 PR 的当前提交通过必需 CI 后发表 Review 请求。授权限于评论，不含合并、晋升或发布。第 2 项仅同意免除评论回链要求，仍要求 CI 通过后才审阅。采纳 CI 之前的审阅未获批准，时序证据待解决。
 - 需求权威：[需求规格](../../../project/Multi_Agent_Delivery_Requirements.md)。
 - 设计权威：[系统设计](../../../project/Multi_Agent_Delivery_Design.md)。
 
