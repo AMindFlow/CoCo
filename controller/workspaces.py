@@ -243,8 +243,9 @@ def _prepare_locked(store, project_id, task_id, expected_revision, branch, base_
     _checked_commit(project_root, base_commit)
     if "previous_run_id" in project:
         floor = _checked_commit(project_root, project["base_commit"])
-        require(_git(project_root, "merge-base", "--is-ancestor", floor, base_commit, check=False).returncode == 0,
-                "EVIDENCE_STALE", "Worktree base must include the approved stage base commit")
+        if _git(project_root, "merge-base", "--is-ancestor", floor, base_commit, check=False).returncode:
+            raise DeliveryError("EVIDENCE_STALE", "Worktree base must include the approved stage base commit",
+                                details={"operation_status": "REJECTED"} if intent is None else None)
     binding = {"workspace": str(target), "worktree_branch": branch, "worktree_base_commit": base_commit,
                "worktree_common_dir": str(common)}
     if intent is None:

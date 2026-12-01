@@ -335,7 +335,8 @@ class Jobs:
                 _record_git_push_diagnostic(job, error)
                 job["remote_operation_id"] = error["operation_id"]
             if error is not None and (job["command"] in _OBSERVATION_COMMANDS
-                    or job["command"] in _REMOTE_WRITE_IDENTITIES and error.get("operation_status") == "REJECTED"):
+                    or (job["command"] in _REMOTE_WRITE_IDENTITIES or job["command"] == "workspace.prepare")
+                    and error.get("operation_status") == "REJECTED"):
                 status = "FAILED"
             if job["command"] in _RECONCILIATIONS:
                 original = store.get(scope, "job", job["original_job_id"])
