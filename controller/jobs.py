@@ -254,7 +254,7 @@ class Jobs:
                 status, value = self._queue_write_outcome(scope, original, "UNKNOWN", {"error": original["error"]})
                 self.finish(scope, original, status, value)
 
-    def _verification_write_outcome(self, scope, job, status, value):
+    def _verification_write_outcome(self, scope, job, status, value, *, evidence=None):
         if status == "SUCCEEDED":
             result = value["result"]["result"]
             job.update(verification_id=result["verification_id"], remote_operation_id=result["operation_id"])
@@ -271,7 +271,9 @@ class Jobs:
         receipt = verification_operation(store, scope, row["id"])
         require(receipt is not None, "STATE_CONFLICT", "Verification request lost its durable outbox intent")
         job.update(verification_id=receipt["verification_id"], remote_operation_id=row["id"])
-        _record_git_push_diagnostic(job, receipt)
+        # Shared outbox diagnostics may belong to an earlier attempt.
+        if evidence and evidence.get("operation_id") == row["id"]:
+            _record_git_push_diagnostic(job, evidence)
         if receipt["status"] == "CONFIRMED":
             return "SUCCEEDED", {"result": receipt["response"]}
         if receipt["status"] == "REJECTED":
@@ -473,7 +475,7 @@ class Jobs:
             elif job["command"] == _QUEUE_RECONCILE and status == "SUCCEEDED":
                 self._close_observed_queue_writes(scope, job)
             elif job["command"] in _VERIFICATION_WRITES:
-                status, value = self._verification_write_outcome(scope, job, status, value)
+                status, value = self._verification_write_outcome(scope, job, status, value, evidence=error)
                 if job["command"] == VERIFICATION_RETRY and status == "SUCCEEDED":
                     self._close_observed_verifications(scope, job["remote_operation_id"])
             elif job["command"] == _VERIFICATION_RECONCILE and status == "SUCCEEDED":

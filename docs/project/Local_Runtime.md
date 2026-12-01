@@ -188,6 +188,8 @@ CLI 的 `branch.push` 与 MCP 的 `delivery_command` 调用同一异步作业。
 
 续接作业从持久记录读取目标。已指向原提交的 ref 只做对账。缺失的 ref 仅在原进程结束、当前组合输入与重建结果一致且决定未消费时才尝试创建。其他提交不会被覆盖，仍未知时继续用 `verification.reconcile`。已消费的决定和相同请求都不能再派发。
 
+若前次续接仍为 `UNKNOWN`，另行人工批准后沿用相同命令。新 `exit_evidence_ref` 指向同作用域的 JSON，填写前次续接的 `previous_job_id` 和其 `completed_event_seq`。Controller 核实最近一次续接的实际 Git 退出，绑定当前组合版本和私有 `github-apps.json` 中规范化的 `git_https_proxy` 摘要。代理或组合漂移时须重新核验。只读对账可一次结清关联的原作业和全部续接作业。
+
 MCP 经 `delivery_command` 提交相同命令和参数。单独的 Test、Develop PR 仍需各自的 CI、Review 和实际集成。任一来源 head、基线或策略变化后重新 prepare 并观察对应版本；Develop 已合入当前 phase 时可保留其来源 PR 并针对新基线重新验证 Test。
 
 ### 私有交接
