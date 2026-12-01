@@ -95,23 +95,32 @@ class ReviewHTTP:
             return reply(item, 201)
         assert method == "GET" and token_kind == "app"
         head = settings.get("head", D)
+        base = settings.get("base", B)
         check = run(head, "develop", settings.get("ci", "success"))
         check["completed_at"] = "2026-12-01T01:11:00Z"
-        tested = digest([B, D])[:40]
+        tested = digest([base, head])[:40]
         suffix = path.removeprefix(f"/repos/{REPOSITORY}")
+        files = [{"filename": "src/tool.py", "status": "modified"}]
+        if suffix.startswith("/compare/"):
+            comparison_base, comparison_head = suffix.removeprefix("/compare/").split("...")
+            assert comparison_head == head
+            return reply({"merge_base_commit": {"sha": comparison_base}, "files": files, "status": "ahead"})
+        if suffix in settings.get("routes", {}):
+            raw = settings["routes"][suffix]
+            return (200, {}, b64decode(raw, validate=True)) if suffix.endswith("/zip") else reply(raw)
         facts = {
             "": repo,
             f"/pulls/{PR}": {"number": PR, "state": "open", "draft": False, "merged": False,
                              "head": {"sha": head, "ref": "feature/dev", "repo": repo},
-                             "base": {"sha": B, "ref": settings.get("base_ref", "phase"), "repo": repo},
+                             "base": {"sha": base, "ref": settings.get("base_ref", "phase"), "repo": repo},
                              "merge_commit_sha": tested,
                              "url": f"https://api.github.com/repos/{REPOSITORY}/pulls/{PR}",
                              "html_url": f"https://github.com/{REPOSITORY}/pull/{PR}", "changed_files": 1},
-            f"/pulls/{PR}/reviews": [], f"/pulls/{PR}/comments": [],
-            f"/pulls/{PR}/files": [{"filename": "src/tool.py", "status": "modified"}],
+            f"/pulls/{PR}/reviews": settings.get("reviews", []), f"/pulls/{PR}/comments": [],
+            f"/pulls/{PR}/files": files,
             f"/commits/{head}/check-runs": {"check_runs": [{**check, "app": {"id": check["app_id"]}}]},
-            f"/git/commits/{tested}": {"parents": [{"sha": B}, {"sha": D}]},
-            f"/git/commits/{B}": {"tree": {"sha": "f" * 40}},
+            f"/git/commits/{tested}": {"parents": [{"sha": base}, {"sha": head}]},
+            f"/git/commits/{base}": {"tree": {"sha": "f" * 40}},
             f"/git/commits/{head}": {"tree": {"sha": "f" * 40}},
             f"/git/trees/{'f' * 40}": {"truncated": False, "tree": [{"path": "src/tool.py", "mode": "100644"}]},
         }
