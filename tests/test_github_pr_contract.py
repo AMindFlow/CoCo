@@ -1,14 +1,19 @@
-"""Regression from the standard GitHub REST response of an open draft PR."""
+"""Regression for GitHub REST pull request merge facts."""
 
 import json
+
+import pytest
 
 from adapters.github import GitHubAdapter
 
 
-def test_remote_draft_without_test_merge_sha_remains_observable():
+@pytest.mark.parametrize(("merged", "sha"), [(False, None), (False, "c" * 40), (True, "d" * 40)],
+                         ids=["pending-test-merge", "test-merge", "actual-merge"])
+def test_remote_pr_preserves_the_merge_commit_returned_by_the_supported_api(merged, sha):
     repository = {"id": 123, "full_name": "fixture/project"}
-    draft = {
-        "number": 1, "state": "open", "draft": True, "merged": False, "changed_files": 91,
+    pull = {
+        "number": 1, "state": "closed" if merged else "open", "draft": sha is None,
+        "merged": merged, "changed_files": 91,
         "head": {"ref": "feature/draft", "repo": repository, "sha": "a" * 40},
         "base": {"ref": "main", "repo": repository, "sha": "b" * 40},
         "html_url": "https://github.com/fixture/project/pull/1",
@@ -17,7 +22,10 @@ def test_remote_draft_without_test_merge_sha_remains_observable():
 
     def transport(method, url, headers, body):
         calls.append((method, url))
-        return 200, {}, json.dumps(draft).encode()
+        response = dict(pull)
+        if sha and headers["X-GitHub-Api-Version"] == "2022-11-28":
+            response["merge_commit_sha"] = sha
+        return 200, {}, json.dumps(response).encode()
 
     adapter = GitHubAdapter("fixture", "project", identities={"leader": {
         "app_id": 41, "installation_id": 17, "token_ref": "fixture-read",
@@ -26,5 +34,5 @@ def test_remote_draft_without_test_merge_sha_remains_observable():
     assert calls == [("GET", "https://api.github.com/repos/fixture/project/pulls/1")]
     assert fact["repository_id"] == 123 and fact["number"] == 1
     assert fact["head_sha"] == "a" * 40 and fact["base_sha"] == "b" * 40
-    assert fact["state"] == "open" and fact["draft"] and not fact["merged"]
-    assert fact["merge_commit_sha"] is None
+    assert (fact["state"], fact["draft"], fact["merged"]) == (pull["state"], pull["draft"], merged)
+    assert fact["merge_commit_sha"] == sha
