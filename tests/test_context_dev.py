@@ -110,6 +110,7 @@ def test_native_begin_returns_frozen_role_context_and_only_loads_applicable_mark
     assert attempt["plan_digest"] == digest(plan)
     context = json.loads(original)
     assert original == canonical(context).encode()
+    assert context["run_id"] == harness.query("project.status", "alpha")["project"]["run_id"] == "initial"
     assert [rule["source"] for rule in context["role_rules"]] == ["common.md", "roles/develop.md"]
     assert [rule["path"] for rule in context["applicable_instructions"]] == ["AGENTS.md", "src/AGENTS.md"]
     for field in ("inputs", "target_branch", "protected_inputs", "acceptance_criteria"):
