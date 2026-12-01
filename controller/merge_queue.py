@@ -222,18 +222,19 @@ class MergeQueueFlow:
 
     def _verify_entry(self, op, entry):
         require(isinstance(entry, dict), "GITHUB_QUEUE_ENTRY_UNCONFIRMED", "Require the exact native queue entry")
-        pr, actor = entry.get("pullRequest"), entry.get("enqueuer")
+        pr = entry.get("pullRequest")
         require(isinstance(entry.get("id"), str) and bool(entry["id"]) and isinstance(pr, dict)
-                and isinstance(actor, dict) and actor.get("login") == op["protection"]["actor_login"]
                 and pr.get("id") == op["pull_request_id"] and type(pr.get("number")) is int and pr["number"] == op["number"]
                 and pr.get("headRefOid") == op["head_sha"] and pr.get("baseRefName") == op["target"],
-                "GITHUB_QUEUE_ENTRY_UNCONFIRMED", "Require the exact entry enqueued by the Integrate App")
+                "GITHUB_QUEUE_ENTRY_UNCONFIRMED", "Require the native queue entry for the bound pull request and head")
         if (op.get("pending") or {}).get("transport") == "graphql":
             queue = entry.get("mergeQueue")
             repository = queue.get("repository") if isinstance(queue, dict) else None
             require(entry.get("jump") is False and isinstance(repository, dict) and queue.get("id") == op["queue_id"]
                     and str(repository.get("fullDatabaseId")) == str(op["repository_id"]),
                     "GITHUB_QUEUE_ENTRY_UNCONFIRMED", "Require the bound native queue without jumping")
+        require(self.adapter.native_queue_actor_matches(op["protection"], entry.get("enqueuer")),
+                "GITHUB_QUEUE_ENTRY_UNCONFIRMED", "Require the exact entry enqueued by the Integrate App")
         return entry["id"]
 
     def _group(self, scope, op, inputs, payload):
