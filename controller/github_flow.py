@@ -560,7 +560,7 @@ class GitHubFlow:
         if command == "pr.refresh":
             return self._observe_pr(project, lookup)
         if command == "artifacts.fetch":
-            return self._fetch_artifact(project, lookup)
+            return self._fetch_artifact(scope, project, lookup)
         return self._freeze_candidate(scope, project, lookup)
 
     def _matches_pr(self, project, pr, remote):
@@ -687,7 +687,7 @@ class GitHubFlow:
                                                 "review": raw_review},
         }
 
-    def _fetch_artifact(self, project, identity):
+    def _fetch_artifact(self, scope, project, identity):
         policy = self._policy(project)
         role = policy.get("read_role", "leader")
         run = self.adapter.workflow_attempt(role, identity["workflow_run_id"], identity["run_attempt"])
@@ -718,9 +718,15 @@ class GitHubFlow:
         require(isinstance(files, dict) and bool(files) and all(
             delivery._artifact_name(name) and isinstance(data, bytes) for name, data in files.items()
         ), "GITHUB_ARTIFACT_LAYOUT_INVALID", "Artifact has no verifiable files")
-        return {"identity": identity, "workflow_id": run["workflow_id"], "workflow_path": run["path"],
-                "workflow_url": run.get("html_url"), "repository_id": repository["id"],
-                "artifact_digest": item.get("digest"), "files": files}
+        # Verify all objects before the transaction that registers their references.
+        stored_files = {}
+        for name, content in files.items():
+            ref = self.store.object_put(scope, content)
+            self.store.object_get(scope, ref)
+            stored_files[name] = {"object_ref": ref, "sha256": ref, "size_bytes": len(content)}
+        return {"artifact_ref": digest(identity), **identity, "workflow_id": run["workflow_id"],
+                "workflow_path": run["path"], "workflow_url": run.get("html_url"),
+                "artifact_digest": item.get("digest"), "files": stored_files}
 
     def _report_body(self, scope, ref):
         require(_sha(ref), "REPORT_INVALID", "Report must reference a stored, immutable document")
@@ -987,22 +993,13 @@ class GitHubFlow:
 
     def _save_observation(self, scope, command, facts, lookup):
         if command == "artifacts.fetch":
-            identity = facts["identity"]
-            key = digest(identity)
-            files = {}
-            for name, content in facts["files"].items():
-                ref = self.store.object_put(scope, content)
-                self.store.object_get(scope, ref)
-                files[name] = {"object_ref": ref, "sha256": ref, "size_bytes": len(content)}
-            record = {"artifact_ref": key, **identity,
-                      **{k: facts[k] for k in ("workflow_id", "workflow_path", "workflow_url", "artifact_digest")},
-                      "files": files}
+            key = facts["artifact_ref"]
             previous = self._find_record(scope, "artifact", key)
             if previous is not None:
-                require({k: v for k, v in previous.items() if k != "revision"} == record,
+                require({k: v for k, v in previous.items() if k != "revision"} == facts,
                         "EVIDENCE_STALE", "Previously fetched bytes differ for the same GitHub artifact ID")
                 return previous
-            return self.store.put(scope, "artifact", key, record, None)
+            return self.store.put(scope, "artifact", key, facts, None)
         if command == "candidate.freeze":
             candidate, integration = facts
             self.store.object_put(scope, canonical(integration))
