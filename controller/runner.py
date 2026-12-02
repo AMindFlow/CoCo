@@ -18,7 +18,6 @@ import time
 if __package__:
     from . import macos_runner
     from .cli_protocol import terminal_protocol
-    from .dsh_headless import Terminal as DshTerminal, matches as observes_dsh_headless
 else:
     import macos_runner
     from cli_protocol import terminal_protocol

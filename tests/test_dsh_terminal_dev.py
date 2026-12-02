@@ -4,7 +4,8 @@ import json
 
 import pytest
 
-from controller.runner import DshTerminal, drain, observes_dsh_headless
+from controller.dsh_headless import Terminal as DshTerminal, matches as observes_dsh_headless
+from controller.runner import drain
 
 
 SESSION = {"type": "session", "sessionId": "session-fixture"}
