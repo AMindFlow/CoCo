@@ -365,15 +365,6 @@ class ResourceManager:
             if key is not None:
                 del self._failures[key]
 
-    def clear_negative(self, option_id, *, device_id=None):
-        """Clear option feedback in response to an explicit recheck or retry request."""
-        resolved_device = self.device_id if device_id is None else device_id
-        with self._lock:
-            keys = [key for key in self._failures if key[:2] == (resolved_device, option_id)]
-            for key in keys:
-                del self._failures[key]
-        return {"cleared": len(keys)}
-
     def _observation(self, source, device_id, credential_ref, credential_revision, checked_at, expires_at):
         device_id = self.device_id if device_id is None else device_id
         if not _name(source) or not _name(device_id):
