@@ -14,7 +14,7 @@ from .github_flow import _branch
 from .jobs import PHASE_INTEGRATION_COMMANDS, TASK_WRITE_COMMANDS
 from .observability import correlation, identifier
 from .permissions import permission_view, require_supported_permission
-from .resources import resource_selection
+from .resources import RESOURCE_FAILURES, resource_selection
 from .storage import Store, canonical, digest
 from .specs import ACTIVATION_OBSERVATION, validate_profile, validate_oracle
 from .schemas import DEFAULT_CLI_WALL_SECONDS, RESULT, execution_wall_limit, task_attempt_limit, validate_task
@@ -25,7 +25,6 @@ from .verification import (
     RETRY_DECISION, read_retry_proxy, retry_decision_binding, retry_exit_evidence, retry_transport_digest,
 )
 
-RESOURCE_FAILURES = {"RESOURCE_AUTH", "RESOURCE_UNSUPPORTED", "RESOURCE_TRANSIENT", "START_NOT_CREATED"}
 ROLES = {"leader", "test", "develop", "integrate"}
 _INPUT_WAIT_REASONS = {"auth", "approval", "clarification"}
 
@@ -58,7 +57,7 @@ class Controller:
             "subagent_plan_chain", "subagent_reserve", "subagent_begin", "subagent_start", "subagent_bind", "subagent_report_start_failure",
             "subagent_cancel", "subagent_confirm_exit", "subagent_waiting", "subagent_resume", "subagent_next_fallback",
             "task_submit_result", "task_complete", "task_retry", "events_ack", "checkpoint_create", "oracle_register", "object_put",
-            "resources_observe", "harness_observe", "session_bind", "session_yield",
+            "resources_observe", "resources_recheck_failure", "harness_observe", "session_bind", "session_yield",
             "change_propose", "change_apply", "feedback_record")}
         self.handlers["project.policy.apply"] = self.project_policy_apply
 
@@ -66,8 +65,16 @@ class Controller:
     def restore_resource_observations(store, resources):
         for record in store.find("authority", "observation"):
             resources.observe(**record["arguments"])
-        for record in store.find("authority", "resource_failure"):
-            resources.negative(**record["arguments"])
+        # A recheck must supersede only the failure that preceded it in the ledger.
+        for row in store.db.execute(
+            "SELECT kind,data FROM records WHERE scope='authority' "
+            "AND kind IN ('resource_failure','resource_failure_recheck') ORDER BY rowid"
+        ):
+            record = json.loads(row["data"])
+            if row["kind"] == "resource_failure":
+                resources.negative(**record["arguments"])
+            else:
+                resources.clear_failure(record["option_id"], record["observation_id"])
 
     def refresh_resources(self):
         status = self.resources.reload()
@@ -96,6 +103,9 @@ class Controller:
     def authorize(self, caller, scope, command):
         require(caller.role == "operator" or caller.role in ROLES, "PERMISSION_REQUIRED", "Unknown connection role")
         require(caller.role == "operator" or caller.project_id == scope, "PERMISSION_REQUIRED", "Connection is scoped to another project")
+        if command == "resources.recheck_failure":
+            require(caller.role == "operator" and scope == "authority" and not caller.delegated,
+                    "PERMISSION_REQUIRED", "Resource failure rechecks require operator authority")
         if caller.role == "integrate" and not caller.delegated and command in PHASE_INTEGRATION_COMMANDS:
             stages.require_caller_run(self.project(scope), caller)
             return
@@ -228,6 +238,7 @@ class Controller:
                 receipt = validate_workspace(project, task, allow_advanced=bool(prior), initial_head=sync_head)
                 require(attempt["workspace"] == receipt["workspace"], "WORKSPACE_CONFLICT", "Launch plan uses another workspace")
                 workspace_version = (project["workspace"], project["epoch"], task["task_id"], task["revision"])
+        resource_failure = None
         db.execute("BEGIN IMMEDIATE")
         try:
             self.require_mutation_authority(scope, command)
@@ -265,6 +276,14 @@ class Controller:
                 result = self.handlers[command](scope, payload, caller, prepared=prepared)
             else:
                 result = self.handlers[command](scope, payload, caller)
+            if (command in {"subagent.report_start_failure", "subagent.confirm_exit"}
+                    and result["state"] == "FAILED" and result["terminal_confirmed"] is True
+                    and result["failure_class"] in RESOURCE_FAILURES):
+                resource_failure = self.resources.failure_observation(
+                    result["option_id"], result["failure_class"], source="execution:" + result["attempt_id"],
+                )
+                arguments = {key: resource_failure[key] for key in ("option_id", "failure", "source", "checked_at", "retry_at")}
+                self.store.put("authority", "resource_failure", result["attempt_id"], {"arguments": arguments}, None)
             fields = correlation(scope, payload, record=result, store=self.store)
             if selected_run is not None and selected_run != stages.INITIAL_RUN_ID:
                 fields["run_id"] = selected_run
@@ -276,11 +295,15 @@ class Controller:
             response = {"accepted": True, "result": result, "events_cursor": seq}
             db.execute("INSERT INTO commands VALUES(?,?,?,?)", (caller.identity, request, fingerprint, canonical(response)))
             db.execute("COMMIT")
-            return response
         except BaseException:
             if db.in_transaction:
                 db.execute("ROLLBACK")
             raise
+        if resource_failure is not None:
+            self.resources.publish_failure(resource_failure)
+        elif command == "resources.recheck_failure":
+            self.resources.clear_failure(result["option_id"], result["observation_id"])
+        return response
 
     def project(self, scope):
         return self.store.get(scope, "project", scope)
@@ -631,6 +654,18 @@ class Controller:
         self.store.put(scope, "observation", p["request_id"], {"arguments": arguments}, None)
         return observation
 
+    def resources_recheck_failure(self, scope, p, caller):
+        fields = ("configuration_revision", "option_id", "observation_id")
+        require(p.keys() == {"scope_id", "request_id", *fields}
+                and all(isinstance(p[key], str) and p[key].strip() for key in fields),
+                "INPUT_INVALID", "Provide the configuration revision, option ID and failure observation ID")
+        require(self.resources is not None, "RESOURCE_CONFIG_UNAVAILABLE", "No resource source configured")
+        binding = {key: p[key] for key in fields}
+        require(self.resources.current_failure_id(p["configuration_revision"], p["option_id"]) == p["observation_id"],
+                "EVIDENCE_STALE", "Resource configuration or current applicable failure changed")
+        self.store.put(scope, "resource_failure_recheck", p["observation_id"], binding, None)
+        return binding
+
     def candidates(self, role, groups, *, project=None, task=None, constraints=None, diagnose=False):
         require(self.resources is not None, "RESOURCE_CONFIG_UNAVAILABLE", "No resource source configured")
         groups, constraints, policy = resource_selection(project, task, role, groups, constraints)
@@ -879,10 +914,6 @@ class Controller:
         ended = p.get("confirmed_not_created") is True
         attempt.update(state="FAILED" if ended else "SUSPECT", failure_class=failure, failure_evidence=p["evidence_ref"], terminal_confirmed=ended)
         if ended:
-            negative = {"option_id": attempt["option_id"], "failure": failure, "source": "execution:" + attempt["attempt_id"]}
-            observed = self.resources.negative(**negative)
-            negative["checked_at"] = observed["checked_at"]
-            self.store.put("authority", "resource_failure", attempt["attempt_id"], {"arguments": negative}, None)
             task = self.task(scope, attempt["task_id"])
             task["state"] = "BLOCKED"
             self.save(scope, "task", task["task_id"], task)
@@ -965,11 +996,6 @@ class Controller:
             state = "SUCCEEDED" if succeeded else "FAILED"
             attempt.update(exit_code=p["exit_code"], failure_class=p.get("failure_class", "EXECUTION_FAILED"))
         attempt.update(state="CANCELLED" if cancelled else state, terminal_confirmed=True, exit_evidence=p["evidence_ref"])
-        if attempt["state"] == "FAILED" and attempt["failure_class"] in RESOURCE_FAILURES:
-            negative = {"option_id": attempt["option_id"], "failure": attempt["failure_class"], "source": "execution:" + attempt["attempt_id"]}
-            observed = self.resources.negative(**negative)
-            negative["checked_at"] = observed["checked_at"]
-            self.store.put("authority", "resource_failure", attempt["attempt_id"], {"arguments": negative}, None)
         if not succeeded or cancelled:
             task["state"] = "BLOCKED"
             self.save(scope, "task", task["task_id"], task)

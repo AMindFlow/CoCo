@@ -66,6 +66,7 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 | `feedback.record/get` | 绑定候选摘要、需求与用户观察。缺陷先创建 Test 分析任务固化回归依据；该任务的输出用来放行修复提案，后续可执行测试仍须走独立 Test PR。 |
 | `resources.observe` | operator authority scope；observation 含 signal/source 及适用 harness 或 option_id |
 | `resources.probe` | operator authority scope 的可选异步现场重查；提交 `request_id`、当前 `configuration_revision`、`option_id`，用 `job.status` 读结果。 |
+| `resources.recheck_failure` | operator 使用 `scope_id="authority"`，提交 `request_id` 及诊断中的当前 `configuration_revision`、`option_id` 和失败 `observation_id`。 |
 | `resources.candidates/diagnose` | role、config_groups、可选 task_id 和 constraints；`capacity_scope=controller_local` 表示当前 Controller 的按组额度，已登记交接身份时附 `authority_id` |
 | `subagent.plan_chain` | task_revision；候选 option IDs、选择理由及有界预算。收到 `source_candidate_set_id` 时核对当前同约束的候选集合 |
 | `subagent.reserve` | task_revision；chain_id、模型/effort 和显式 native 参数或 CLI argv |
@@ -151,6 +152,8 @@ Operator 通过 `harness.observe` 核实 Harness 对应 `family=dsh`、`version=
 在状态目录的私有 `resource-probes.json` 中使用 `schema_version: 1`，以 `options` 对象的键绑定当前 `resources.diagnose` 返回的 `option_id`。每项填写精确的 OpenAI-compatible `models_url`（如 `http://localhost:8080/v1/models`）或 `credential_file`，也可同时填写。凭据文件为 owner-only 的纯文本 Bearer 密钥文件，路径可相对于状态目录，并与正整数 `credential_revision` 一起设置。轮换时更新文件和版本。Bearer 只发往配置的 HTTPS 地址或本机回环 HTTP 地址。带鉴权的 HTTP `localhost` 固定连接 `127.0.0.1`，仅监听 IPv6 回环的服务可显式使用 `[::1]`。私有配置及凭据文件不进入 orchestrator 或交接包。
 
 daemon 自动观察已配置且启用的选项，启动时复用新鲜记录，绑定变化或缓存将到期时安排后台作业。候选读取不等待网络。`/models` 查询失败只产生诊断，仍可凭适用的凭据或 Host 信号预计可用。已确认的资源失败及有效冷却保持优先。没有探测配置时继续使用 Host 或 operator 登记的信号。
+
+执行确认的 `RESOURCE_TRANSIENT` 从原 `checked_at` 冷却 60 秒，重启沿用原截止时间。执行未能证明实际凭据绑定时，探测成功或探测凭据轮换不会解除该次失败。Operator 可用 `resources.recheck_failure` 解除当前适用的确切失败，资源版本或失败已变化时返回 `EVIDENCE_STALE`。解除后重新按现有正面信号判断可用性。原请求重放返回原回执，不会解除后续失败。该命令只修改本机观察记录，不执行调用或改动任务回退链。参见[资源可用性估计](Multi_Agent_Delivery_Design.md#d2-原配置可用性估计与热加载v10)和[回退链](Multi_Agent_Delivery_Design.md#d3-candidatesetapprovedfallbackchain-与启动协议v10)。
 
 登记观察前先在 SQLite 写事务外重读私有绑定，事务内再核对当前资源版本。外部文件编辑与 SQLite 提交之间没有共同事务，文件可能在最终读取后变化。
 

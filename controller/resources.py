@@ -2,7 +2,7 @@
 
 from contextlib import contextmanager
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 import os
@@ -18,6 +18,7 @@ SIGNALS = ("MODEL_LISTED", "CREDENTIAL_PRESENT", "HOST_EXPOSED")
 RESOURCE_FAILURES = (
     "RESOURCE_AUTH", "RESOURCE_UNSUPPORTED", "RESOURCE_TRANSIENT", "START_NOT_CREATED",
 )
+TRANSIENT_FAILURE_COOLDOWN = timedelta(seconds=60)
 ENTRY_KEYS = ("model", "effort", "harness")
 
 
@@ -317,24 +318,52 @@ class ResourceManager:
     def observe_host(self, **kwargs):
         return self.observe("HOST_EXPOSED", **kwargs)
 
-    def negative(self, option_id, failure, *, source, device_id=None, credential_ref=None,
-                 credential_revision=None, checked_at=None, retry_at=None):
-        """Record a confirmed resource failure for an option."""
+    def failure_observation(self, option_id, failure, *, source, device_id=None, credential_ref=None,
+                            credential_revision=None, checked_at=None, retry_at=None):
+        """Build a confirmed failure without publishing it to the resource reader."""
         if not _name(option_id) or failure not in RESOURCE_FAILURES:
             raise ResourceError("RESOURCE_OBSERVATION_INVALID", "Invalid option or resource failure")
+        checked = self._clock() if checked_at is None else _time(checked_at)
+        if failure == "RESOURCE_TRANSIENT" and retry_at is None:
+            retry_at = checked + TRANSIENT_FAILURE_COOLDOWN
         observation = self._observation(
-            source, device_id, credential_ref, credential_revision, checked_at, retry_at,
+            source, device_id, credential_ref, credential_revision, checked, retry_at,
         )
         observation.update({
             "option_id": option_id, "failure": failure, "retry_at": observation.pop("expires_at"),
         })
         observation["observation_id"] = _revision(observation)
-        key = (observation["device_id"], option_id, credential_ref)
+        return observation
+
+    def publish_failure(self, observation):
+        key = (observation["device_id"], observation["option_id"], observation["credential_ref"])
         with self._lock:
             prev = self._failures.get(key)
             if prev is None or prev["checked_at"] <= observation["checked_at"]:
                 self._failures[key] = observation
+
+    def negative(self, option_id, failure, **arguments):
+        observation = self.failure_observation(option_id, failure, **arguments)
+        self.publish_failure(observation)
         return deepcopy(observation)
+
+    def current_failure_id(self, configuration_revision, option_id):
+        with self._lock:
+            snapshot = self._snapshot
+            if snapshot is None or snapshot["configuration_revision"] != configuration_revision:
+                return None
+            option = snapshot["options"].get(option_id)
+            if option is None:
+                return None
+            _, failure = self._availability(option, _text_time(self._clock()))
+            return failure["observation_id"] if failure else None
+
+    def clear_failure(self, option_id, observation_id):
+        with self._lock:
+            key = next((key for key, item in self._failures.items()
+                        if key[:2] == (self.device_id, option_id) and item["observation_id"] == observation_id), None)
+            if key is not None:
+                del self._failures[key]
 
     def clear_negative(self, option_id, *, device_id=None):
         """Clear option feedback in response to an explicit recheck or retry request."""
@@ -394,11 +423,12 @@ class ResourceManager:
             )["credential_revision"] != item["credential_revision"]:
                 continue
             negatives.append(item)
+        blocking_failure = None
         if not option["enabled"]:
             checked.update({"availability": "UNAVAILABLE", "basis": "DISABLED"})
         elif negatives:
             # An indefinite failure takes precedence over temporary feedback.
-            item = max(negatives, key=lambda value: (
+            blocking_failure = item = max(negatives, key=lambda value: (
                 value["retry_at"] is None, value["checked_at"], value["observation_id"],
             ))
             checked.update({
@@ -417,7 +447,7 @@ class ResourceManager:
         return {
             **option, **checked,
             "observation_refs": sorted(item["observation_id"] for item in relevant),
-        }
+        }, blocking_failure
 
     def candidates(self, role, config_groups, *, policy_revision=None, constraints=None,
                    include_unavailable=False, snapshot_status=None):
@@ -443,7 +473,7 @@ class ResourceManager:
                 for option_id in dict.fromkeys(pool.get(role, [])):
                     option = snapshot["options"][option_id]
                     values = {"option_id": option_id, **option["entry"]}
-                    item = self._availability(option, now)
+                    item, _ = self._availability(option, now)
                     if any(values[key] not in allowed for key, allowed in constraints.items()):
                         item["exclusion_reason"] = "TASK_CONSTRAINT"
                     elif item["availability"] == "EXPECTED_AVAILABLE":
