@@ -1,0 +1,170 @@
+{
+  "source_commit": "b321e21",
+  "command": "python -m pytest -q -s tests/measure_local_performance.py --tb=short",
+  "result": "4 passed in 5.75s",
+  "measurements": [
+    {
+      "measurement": "NFR-01 latency",
+      "result": {
+        "cli_full_process": {
+          "events.read": {
+            "max_ms": 80.38375,
+            "n": 5,
+            "p50_ms": 75.182458,
+            "p95_ms": 80.38375
+          },
+          "project.status": {
+            "max_ms": 85.586791,
+            "n": 5,
+            "p50_ms": 75.131791,
+            "p95_ms": 85.586791
+          },
+          "task.submit_result": {
+            "max_ms": 76.885,
+            "n": 5,
+            "p50_ms": 75.695041,
+            "p95_ms": 76.885
+          }
+        },
+        "failed_requests": 0,
+        "in_flight_requests": 1,
+        "platform": "macOS-27.2-arm64-arm-64bit",
+        "projects": 1,
+        "python": "3.12.16",
+        "registered_tasks": 1,
+        "socket_round_trip": {
+          "events.read": {
+            "max_ms": 0.313625,
+            "n": 100,
+            "p50_ms": 0.255167,
+            "p95_ms": 0.290292
+          },
+          "project.status": {
+            "max_ms": 0.323541,
+            "n": 100,
+            "p50_ms": 0.239292,
+            "p95_ms": 0.275583
+          },
+          "task.submit_result": {
+            "max_ms": 1.2715,
+            "n": 100,
+            "p50_ms": 0.8565,
+            "p95_ms": 1.152833
+          }
+        },
+        "sqlite": "3.53.1",
+        "warmup_rounds": 10
+      }
+    },
+    {
+      "measurement": "NFR-01 latency",
+      "result": {
+        "cli_full_process": {
+          "events.read": {
+            "max_ms": 76.265209,
+            "n": 5,
+            "p50_ms": 75.1995,
+            "p95_ms": 76.265209
+          },
+          "project.status": {
+            "max_ms": 77.955,
+            "n": 5,
+            "p50_ms": 75.370292,
+            "p95_ms": 77.955
+          },
+          "task.submit_result": {
+            "max_ms": 78.050708,
+            "n": 5,
+            "p50_ms": 76.05275,
+            "p95_ms": 78.050708
+          }
+        },
+        "failed_requests": 0,
+        "in_flight_requests": 1,
+        "platform": "macOS-27.2-arm64-arm-64bit",
+        "projects": 20,
+        "python": "3.12.16",
+        "registered_tasks": 100,
+        "socket_round_trip": {
+          "events.read": {
+            "max_ms": 0.333667,
+            "n": 100,
+            "p50_ms": 0.230208,
+            "p95_ms": 0.273417
+          },
+          "project.status": {
+            "max_ms": 0.457583,
+            "n": 100,
+            "p50_ms": 0.253291,
+            "p95_ms": 0.290542
+          },
+          "task.submit_result": {
+            "max_ms": 1.298208,
+            "n": 100,
+            "p50_ms": 0.851833,
+            "p95_ms": 1.090791
+          }
+        },
+        "sqlite": "3.53.1",
+        "warmup_rounds": 10
+      }
+    },
+    {
+      "measurement": "NFR-02 write transaction",
+      "result": {
+        "after_lock_through_commit": {
+          "at_or_above_goal": 0,
+          "max_ms": 0.903084,
+          "n": 100,
+          "p50_ms": 0.618375,
+          "p95_ms": 0.791375
+        },
+        "begin_immediate_call": {
+          "max_ms": 0.002041,
+          "n": 100,
+          "p50_ms": 0.0015,
+          "p95_ms": 0.001875
+        },
+        "command": "task.submit_result",
+        "failed_transactions": 0,
+        "projects": 20,
+        "registered_tasks": 100
+      }
+    },
+    {
+      "measurement": "NFR-01 asynchronous handles",
+      "result": {
+        "doctor": {
+          "cli_submit_ms": 78.84075,
+          "handle_while_blocked": true,
+          "terminal": "SUCCEEDED"
+        },
+        "handoff.export": {
+          "cli_submit_ms": 75.167541,
+          "handle_while_blocked": true,
+          "terminal": "SUCCEEDED"
+        },
+        "recover.github": {
+          "cli_submit_ms": 78.942834,
+          "handle_while_blocked": true,
+          "terminal": "SUCCEEDED"
+        }
+      }
+    }
+  ],
+  "scope": "Actual local daemon and socket; synthetic native handles, no paid models; GitHub uses controlled responses. Sequential requests; not saturation testing. NFR-02 full external-wait boundary checks remain pending.",
+  "cross_boot": {
+    "production_source": "e8e97e95fe33adbb0b29466c33360931a00b11c4",
+    "independent_tests": "608ff8e32f97a4cba0c6c89da29fa9255f480646",
+    "baseline": "7129ba3: valid-proof case FAILED because recovered state was SUSPECT",
+    "candidate": "4 passed in 12.71s",
+    "integrated": "35ca418: 33 passed; one scheduler setup error (missing deliveryctl), then that case passed in 1.55s after installing CLI",
+    "physical_reboot": false,
+    "proof": "Real persisted kernel zero-member proof with synthetic boot observation change"
+  },
+  "source_log_sha256": {
+    "coco-macos-crossboot-red-7129ba3-final.log": "9516522661ddf08e62ae758a2120b6c5cf5f509c95fe624f665cee331af5734d",
+    "coco-macos-crossboot-green-e8e97e9-final.log": "f432fb461d9f777dd5d6abaad6205922577b159341a8b0e8b3be241a6122506c",
+    "coco-nfr-integrated-1202.log": "71386dfb150e1768d0be760141ec968f157aef07363ea54c2d44765a15bb8f92"
+  }
+}

@@ -57,11 +57,11 @@ DSH 固定事件协议、错误分类及交换目录逻辑仍散在 `controller/
 | Controller 与角色流程 | CLI/MCP、持久状态、资源与规格、独立 PR、CI/Review、Candidate/发布门禁及恢复已有实现 | 从已验代码继续，仍须逐项核对 MUST/NFR；接口存在不等于真实端到端通过 |
 | 便携计划交接 | 源端先交权再签名，目标预配公钥、重读 GitHub 后原子接管。独立候选 10 项、根集成 29 项通过；真实 GitHub 只读双 home 接管通过 | 两个 home 在同一 Mac；物理双设备、网络分区仍未验。旧凭据可能继续有效，不得声称 epoch 撤销 token |
 | macOS 同 boot | 独占 coalition、取消/超时、缺 wrapper 原回执后收束已整合 | 已证零成员才放额；缺业务结果记 LOST、仅显式重试，不制造退出码 |
-| macOS 跨 boot | 实现 `e8e97e95fe33adbb0b29466c33360931a00b11c4` 未整合。开发同 boot 15 项和逻辑 24 项通过；没有独立跨 boot RED/GREEN | 实现归档 `archive/handoff-20261202/e8e97e95fe33`、未验测试快照 `archive/handoff-20261202/5f1d2895c1fa` 分开；测试草稿仅语法检查，构建依赖获取失败，测试体未运行。先修测试基准取值时机并补错绑定/缺 raw→LOST，再固定 SHA 独立验证；不能直接合入 |
+| macOS 跨 boot | 候选 `e8e97e9` 与独立测试 `608ff8e` 已整合为 `76700a1`、`35ca418`。旧版有效证明恢复为 SUSPECT，固定候选四项独立检查通过 | 覆盖原结果保留、内部一致但 epoch 错绑、缺证明及缺 raw→LOST；测试模拟 boot 切换，未重启机器。整合回归33项通过、1项补齐CLI后单独通过；无零证的重启恢复仍未实现 |
 | DSH 演示 | Develop #1、Test #2 已按各自批准经原生队列合入 phase=`5e0ff1b43fbe5478252cc1127ddef6e4fa22c4f8`；main 仍 `e43da35a52434a1aed6805c98370e72f9248ee63` | [Candidate PR #3](https://github.com/AMindFlow/CoCo-demo-dsh/pull/3)精确 B→G，可信普通 Review 同 G 通过；继续下面的冻结准备，不合入 main |
 | Codex 演示 | Develop 已合入 phase=`005e6fface542463dc669beaa0db3eb044d56337`。Test 期望提交 `6969568a63b166d6402f60e34a83f8881ff0c8b4` 本地安装 6 项通过 | [PR #2](https://github.com/AMindFlow/CoCo-demo-codex/pull/2)仍 draft/open，远端旧 head=`786f5f69eefe1e485baa8cf3fd54f2eaab558ab7`。push job/outbox UNKNOWN；一次补偿推送待用户批准，**禁止重推** |
 | AC-010 | 固定格式解析、短触发及结构化阻断已实现；真实同轮来源关联、处置与正向放行尚未完成。真实短触发取得普通可信无发现摘要，未取得服务生成的 CoCo JSON 块 | 结构化模式继续阻断。待用户说明固定 Prompt 配置页面/字段，核验服务能力；不能再次把 Prompt 贴到评论或伪造报告 |
-| NFR 与最终交付 | 未完成完整验收 | NFR-01/02 负载 p95/事务测量未完成；跨 boot 无零证路径、休眠/断网/双设备、非原生队列原子保护适配、真实签名安装等未闭合。Windows daemon 未验；最终范围依需求支持矩阵，不能自动扩大平台 |
+| NFR 与最终交付 | 未完成完整验收 | NFR-01负载和NFR-02常规写事务量测已通过，见[当前证据](../specs/spike/controller-v1/evidence/local-runtime-20261202.json)；NFR-02完整外部等待边界待验；跨 boot 无零证路径、休眠/断网/双设备、非原生队列原子保护适配、真实签名安装等未闭合。Windows daemon 未验；最终范围依需求支持矩阵，不能自动扩大平台 |
 
 跨 boot 候选只重放已 fsync 的有效零成员证明，绑定 authority/home/project/run/epoch/attempt；不访问旧 boot 的 CID/PID/launchd label。旧记录无新 binding 只保留 same-boot 兼容；无证明仍 SUSPECT。它不是完整重启恢复。开发者成功环境说明仅作线索：已有 setuptools 的 Python 3.12 venv、`PIP_NO_INDEX=1 PIP_NO_BUILD_ISOLATION=0`；该环境取值 0 曾成功；应核对实际 pip 行为，不把 setup 失败报成 EXPECTED_RED。
 
