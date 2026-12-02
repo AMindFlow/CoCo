@@ -159,6 +159,28 @@ def test_recheck_rejects_a_newer_failure_and_replay_does_not_clear_it(timed_cont
     assert by_model(scoped_diagnostics(harness))["first"]["availability"] == "UNAVAILABLE"
 
 
+def test_recheck_restores_unknown_when_positive_evidence_has_expired(timed_controller):
+    harness, clock = timed_controller
+    harness.ready_project("alpha")
+    expiry = clock.now + timedelta(seconds=5)
+    harness.write("resources.observe", "authority", caller=harness.operator, observation={
+        "signal": "HOST_EXPOSED", "source": "fixture", "harness": "native", "expires_at": expiry.isoformat(),
+    })
+    chain = harness.plan_chain("alpha", harness.candidates("alpha"))
+    attempt = harness.begin("alpha", harness.reserve("alpha", chain))
+    harness.attempt_command("report_start_failure", "alpha", attempt, confirmed_not_created=True,
+        failure_class="RESOURCE_AUTH", evidence_ref="fixture:launch-auth-denied")
+
+    clock.now = expiry
+    report = scoped_diagnostics(harness)
+    assert by_model(report)["first"]["availability"] == "UNAVAILABLE"
+    cleared = harness.write("resources.recheck_failure", "authority", caller=harness.operator,
+                            **recheck_arguments(report, "first"))
+    assert cleared["accepted"] is True
+    assert by_model(scoped_diagnostics(harness))["first"]["availability"] == "UNKNOWN"
+    assert harness.candidates("alpha")["candidates"] == []
+
+
 def test_probe_does_not_clear_real_auth_failure_and_only_exact_operator_recheck_does(local_delivery, models_server):
     daemon = local_delivery
     origin, calls, _, _, _ = models_server
