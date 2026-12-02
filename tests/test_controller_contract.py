@@ -14,7 +14,8 @@ import pytest
 from cli.client import request
 from controller.core import Caller, Controller
 from controller.errors import DeliveryError
-from controller.specs import validate_profile
+from controller.specs import SpecError, validate_profile
+from controller.workspaces import prepare_workspace
 
 
 @dataclass
@@ -509,6 +510,14 @@ def test_delegated_implementation_requires_a_ready_oracle_before_booking_capacit
 )
 def test_optional_oracle_uses_frozen_profile_and_keeps_issue_requirement(harness, issue_ref, expected_error):
     harness.register("alpha")
+    repository = harness.root / "alpha"
+    subprocess.run(["git", "-C", str(repository), "init", "--initial-branch=main"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repository), "config", "user.name", "Fixture"], check=True)
+    subprocess.run(["git", "-C", str(repository), "config", "user.email", "fixture@example.invalid"], check=True)
+    subprocess.run(["git", "-C", str(repository), "commit", "--allow-empty", "-m", "Fixture baseline"],
+                   check=True, capture_output=True)
+    base_commit = subprocess.run(["git", "-C", str(repository), "rev-parse", "HEAD"], check=True,
+                                 capture_output=True, text=True).stdout.strip()
     project = harness.controller.store.get("alpha", "project", "alpha")
     profile = validate_profile({
         **{key: value for key, value in project["spec_profile"].items() if key != "profile_revision"},
@@ -527,21 +536,36 @@ def test_optional_oracle_uses_frozen_profile_and_keeps_issue_requirement(harness
     assert frozen["spec_workflow_profile"]["revision"] == profile["profile_revision"]
     assert frozen.get("oracle_ref") is None
     harness.write("run.start", "alpha", expected_revision=0)
+    prepare_workspace(harness.controller.store, "alpha", "work", expected_revision=frozen["task_revision"],
+                      branch="work/feature", base_commit=base_commit)
+    frozen = harness.query("task.get", "alpha", task_id="work")
     harness.observe_native()
     view = harness.query("resources.candidates", "alpha", role="develop", config_groups=["g"])
-    chain = harness.plan_chain("alpha", view)
+    chain = harness.write(
+        "subagent.plan_chain", "alpha", task_id="work", expected_revision=frozen["task_revision"],
+        config_groups=["g"], ordered_option_ids=[candidate["option_id"] for candidate in view["candidates"]],
+        selection_reason="Use the currently configured order.",
+    )["result"]["chain_id"]
 
     if expected_error:
-        with pytest.raises(DeliveryError) as missing_issue:
-            harness.reserve("alpha", chain)
-        assert missing_issue.value.code == expected_error
+        with pytest.raises((DeliveryError, SpecError)) as missing_issue:
+            harness.write(
+                "subagent.reserve", "alpha", task_id="work", expected_revision=frozen["task_revision"],
+                chain_id=chain, requested_model="first", requested_effort="high",
+                invocation={"mode": "native", "tool": "spawn", "arguments": {}, "harness_family": "codex"},
+            )
+        assert missing_issue.value.code == expected_error, str(missing_issue.value)
         assert harness.query("project.status", "alpha")["attempts"] == []
         return
 
-    reserved = harness.reserve("alpha", chain)
+    reserved = harness.write(
+        "subagent.reserve", "alpha", task_id="work", expected_revision=frozen["task_revision"],
+        chain_id=chain, requested_model="first", requested_effort="high",
+        invocation={"mode": "native", "tool": "spawn", "arguments": {}, "harness_family": "codex"},
+    )["result"]
     assert reserved["state"] == "RESERVED"
     begun = harness.begin("alpha", reserved)
-    assert begun["state"] == "RUNNING"
+    assert begun["state"] == "STARTING"
 
 
 @pytest.mark.parametrize("same_baseline", [False, True], ids=["stale_baseline", "matching_baseline"])
