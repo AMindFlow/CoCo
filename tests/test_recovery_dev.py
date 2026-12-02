@@ -298,21 +298,36 @@ class RecoveryTests(unittest.TestCase):
     def test_export_outbox_uses_the_same_read_snapshot_as_records(self):
         writer = Store(self.old.root)
         self.addCleanup(writer.close)
+        writer.put(SOURCE, "task", "snapshot-generation", {"task_id": "snapshot-generation", "generation": 0}, None)
+        writer.db.execute("INSERT INTO outbox VALUES(?,?,?,?,?)",
+                          ("snapshot-generation", SOURCE, "release", "UNKNOWN", canonical({"generation": 0})))
         read_rows = recovery._project_rows
 
         def concurrent_write(store, scope):
             rows = read_rows(store, scope)
-            writer.put(SOURCE, "task", "after-snapshot", {"task_id": "after-snapshot"}, None)
-            writer.db.execute("INSERT INTO outbox VALUES(?,?,?,?,?)",
-                              ("after-snapshot", SOURCE, "release", "UNKNOWN", canonical({"id": "remote"})))
+            # Keep the export's read transaction open while another connection
+            # advances both sides of the relation in several committed writes.
+            for generation in range(1, 4):
+                writer.db.execute("BEGIN IMMEDIATE")
+                task = writer.get(SOURCE, "task", "snapshot-generation")
+                writer.put(SOURCE, "task", "snapshot-generation",
+                           {"task_id": "snapshot-generation", "generation": generation}, task["revision"])
+                writer.db.execute("UPDATE outbox SET data=? WHERE id=?",
+                                  (canonical({"generation": generation}), "snapshot-generation"))
+                writer.db.execute("COMMIT")
             return rows
 
         with patch.object(recovery, "_project_rows", side_effect=concurrent_write):
             recovery.export_project(self.old, SOURCE, self.file, key=KEY)
         payload = self.unpack()
-        self.assertNotIn("after-snapshot", [row["id"] for row in payload["records"]])
-        self.assertEqual(payload["operations"], [])
-        self.assertEqual(writer.get(SOURCE, "task", "after-snapshot")["task_id"], "after-snapshot")
+        task = next(row for row in payload["records"]
+                    if row["kind"] == "task" and row["id"] == "snapshot-generation")
+        operation = next(item for item in payload["operations"] if item["id"] == "snapshot-generation")
+        self.assertEqual(task["data"]["generation"], 0)
+        self.assertEqual(operation["data"]["generation"], 0)
+        self.assertEqual(writer.get(SOURCE, "task", "snapshot-generation")["generation"], 3)
+        latest_operation = writer.db.execute("SELECT data FROM outbox WHERE id=?", ("snapshot-generation",)).fetchone()
+        self.assertEqual(json.loads(latest_operation["data"])["generation"], 3)
 
 
 if __name__ == "__main__":
