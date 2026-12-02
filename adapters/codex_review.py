@@ -85,10 +85,11 @@ def _by_reviewer(entry, actor, user_id):
 
 def _findings_unverified(raw, actor, user_id, head_sha):
     for collection in ("reviews", "review_comments"):
+        commit_field = "original_commit_id" if collection == "review_comments" else "commit_id"
         for entry in raw[collection]:
             if not _by_reviewer(entry, actor, user_id):
                 continue
-            commit = entry.get("commit_id")
+            commit = entry.get(commit_field)
             if isinstance(commit, str) and _SHA.fullmatch(commit) and commit != head_sha:
                 continue
             if (collection == "review_comments" or entry.get("state") not in ("APPROVED", "COMMENTED")
