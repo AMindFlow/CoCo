@@ -698,22 +698,26 @@ class Controller:
                                   constraints=chain.get("constraints"))
         require(option["option_id"] in {c["option_id"] for c in current["candidates"]}, "RESOURCE_UNAVAILABLE", "Option removed or no longer expected available")
         if task["role"] == "develop" and task["kind"] == "change":
-            oracle_id = task.get("oracle_ref")
-            require(bool(oracle_id), "ORACLE_NOT_READY", "Develop requires a reviewed Oracle")
-            oracle = self.store.get(scope, "oracle", oracle_id)
-            require(oracle.get("task_revision", 1) == task["task_revision"]
-                    or oracle.get("task_input_digest") == changes.oracle_input_digest(task),
-                    "EVIDENCE_STALE", "Oracle belongs to another task input revision")
-            self.store.object_get(scope, oracle["oracle_content_ref"])
-            self.store.object_get(scope, oracle["review"]["evidence_ref"])
-            author = self.attempt(scope, oracle["author_attempt_id"])
-            author_task = self.task(scope, author["task_id"])
-            actual = {**author, "role": author_task["role"], "effective_specs_digest": author_task["effective_specs_digest"],
-                      "execution_handle_ref": canonical(author["handle"]), "launch_plan_ref": author["plan_digest"],
-                      "harness_family": author.get("observed_harness_family")}
-            validate_oracle(task_profile(self.store, project, task), {**task, "effective_specs_snapshot": {"digest": task["effective_specs_digest"]}},
+            profile = task_profile(self.store, project, task)
+            oracle = actual = review_decision = None
+            if profile["oracle_required_before_delegated_implementation"]:
+                oracle_id = task.get("oracle_ref")
+                require(bool(oracle_id), "ORACLE_NOT_READY", "Develop requires a reviewed Oracle")
+                oracle = self.store.get(scope, "oracle", oracle_id)
+                require(oracle.get("task_revision", 1) == task["task_revision"]
+                        or oracle.get("task_input_digest") == changes.oracle_input_digest(task),
+                        "EVIDENCE_STALE", "Oracle belongs to another task input revision")
+                self.store.object_get(scope, oracle["oracle_content_ref"])
+                self.store.object_get(scope, oracle["review"]["evidence_ref"])
+                author = self.attempt(scope, oracle["author_attempt_id"])
+                author_task = self.task(scope, author["task_id"])
+                actual = {**author, "role": author_task["role"], "effective_specs_digest": author_task["effective_specs_digest"],
+                          "execution_handle_ref": canonical(author["handle"]), "launch_plan_ref": author["plan_digest"],
+                          "harness_family": author.get("observed_harness_family")}
+                review_decision = self.store.get(scope, "decision", oracle["review"]["decision_ref"])
+            validate_oracle(profile, {**task, "effective_specs_snapshot": {"digest": task["effective_specs_digest"]}},
                 oracle, actual, {"attempt_id": attempt_id, "harness_family": self.harness_family(option)},
-                review_decision=self.store.get(scope, "decision", oracle["review"]["decision_ref"]))
+                review_decision=review_decision)
         return current
 
     def _require_attempt_budget(self, scope, task, chain):
