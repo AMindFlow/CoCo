@@ -7,7 +7,7 @@ read_when:
 
 # CoCo 接续交接（2026-12-02）
 
-本文件是本次换宿主的入口；项目仍为 `approved / in_progress`，不是产品完成报告。用户因 Codex 额度不足暂停长期开发，本次只授权整理、普通开发分支提交/推送和 GitHub 交接。没有新 main 合并、tag、Release、保护或权限变更授权。接手后先报告核对结果和最小计划，再推进已授权实现；未知外部写入只读对账。
+本文件保留换宿主时的交接快照；项目仍为 `approved / in_progress`，不是产品完成报告。2026-12-02 用户通知 Codex 额度重置并明确恢复开发；DSH Desktop 因 Mac 锁屏暂不操作，先推进其他部分。可拆卸、用户可扩展 Harness 的方向仍有效，源码及证据归档保留。没有新 main 合并、tag、Release、保护或权限变更授权；未知外部写入只读对账。
 
 ## 新 Harness 启动提示词
 
@@ -84,7 +84,7 @@ DSH 固定事件协议、错误分类及交换目录逻辑仍散在 `controller/
 
 ## 运行状态与本地恢复
 
-长期目标及桌面会话暂停，不等于 Controller 项目字段已 PAUSED。交接时两个真实演示 daemon 仍运行：Codex `585291c`，DSH `dbeec4f`；两个旧 Desktop acceptance daemon 也保留。只读盘点没有活跃本地 attempt/job，Codex 保留 1 个 UNKNOWN 作业。不要再启动同 home 的第二个 daemon。
+长期目标现已恢复，DSH Desktop 操作暂缓；此前暂停会话不等于 Controller 项目字段已 PAUSED。交接时两个真实演示 daemon 仍运行：Codex `585291c`，DSH `dbeec4f`；两个旧 Desktop acceptance daemon 也保留。只读盘点没有活跃本地 attempt/job，Codex 保留 1 个 UNKNOWN 作业。不要再启动同 home 的第二个 daemon。
 
 同一 Mac 换 Harness：保留原 home 和 daemon，只更换 CLI/MCP 连接及规则加载；先健康检查和只读状态，不重新注册演示项目。换设备：活动 SQLite/WAL 不可直接复制后双端启动；停妥/对账、显式私有导出与配对/交权，再恢复原有事实和资源。新设备 token、模型、签名身份由用户安全配置。原始密钥、PAT、connections、DB/WAL/spool、恢复脚本与完整日志的位置见用户持有的 `LOCAL_ONLY.md`，不从 GitHub 寻找秘密。
 
