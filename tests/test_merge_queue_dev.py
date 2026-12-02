@@ -1,6 +1,7 @@
 from copy import deepcopy
 import json
 from unittest import TestCase
+from urllib.parse import parse_qs, urlsplit
 
 from adapters.github import GitHubAdapter, role_app_permissions
 from controller import delivery
@@ -341,6 +342,50 @@ class MergeQueueTests(TestCase):
         self.assertEqual(protection["required_status_checks"]["checks"], [{"context": "gate", "app_id": 42}])
         self.assertTrue(protection["protection"]["enforce_admins"]["enabled"])
         self.assertEqual(calls[-1][2]["variables"]["ref"], "refs/heads/main")
+
+    def test_native_queue_start_accepts_the_unique_active_queue_on_a_later_page(self):
+        target = "phase/current"
+        gate = queue_gate_name("CoCo phase gate", target)
+        rules = [{"type": kind, "ruleset_id": number, "ruleset_source_type": "Repository"}
+                 for number in range(200, 250) for kind in ("deletion", "non_fast_forward")]
+        rules.append({**self.remote.native_rules[0], "ruleset_id": 250, "ruleset_source_type": "Repository"})
+
+        def transport(method, url, headers, body):
+            if method == "GET":
+                route = urlsplit(url)
+                self.assertEqual((route.netloc, route.path),
+                                 ("api.github.com", "/repos/owner/repo/rules/branches/phase%2Fcurrent"))
+                query = parse_qs(route.query)
+                size, = query.get("per_page", ["30"])
+                page, = query.get("page", ["1"])
+                size, page = int(size), int(page)
+                start, end = (page - 1) * size, page * size
+                response_headers = {}
+                if end < len(rules):
+                    next_url = f"{route.scheme}://{route.netloc}{route.path}?per_page={size}&page={page + 1}"
+                    response_headers["Link"] = f'<{next_url}>; rel="next"'
+                return 200, response_headers, json.dumps(rules[start:end]).encode()
+
+            self.assertEqual((method, url), ("POST", "https://api.github.com/graphql"))
+            request = json.loads(body)
+            self.assertTrue(request["query"].startswith("query QueueProtection"))
+            self.assertEqual(request["variables"], {"owner": "owner", "repo": "repo", "ref": f"refs/heads/{target}"})
+            branch = {"isAdminEnforced": True, "allowsDeletions": False, "allowsForcePushes": False,
+                      "requiresLinearHistory": False, "requiresStatusChecks": True,
+                      "requiredStatusChecks": [{"context": check["context"], "app": {"databaseId": check["app_id"]}}
+                                               for check in self.remote.required["checks"]]}
+            ref = {"name": target, "prefix": "refs/heads/", "branchProtectionRule": branch}
+            return 200, {}, json.dumps({"data": {"repository": {"ref": ref}}}).encode()
+
+        adapter = GitHubAdapter("owner", "repo", transport=transport,
+                               identities={"integrate": {"app_id": 42, "installation_id": 122, "token_ref": "testing", "actor_login": APP}},
+                               token_provider=lambda ref: "synthetic-token")
+        self.remote.native_queue_protection = adapter.native_queue_protection
+
+        operation = self.start()
+        self.assertEqual((operation["state"], operation["target"], operation["gate_name"]),
+                         ("HEAD_VERIFIED", target, gate))
+        self.assertEqual(self.remote.writes, [("check", self.fixture.head)])
 
     def test_graphql_enqueue_and_legacy_receipt_never_request_direct_merge(self):
         head = "a" * 40
