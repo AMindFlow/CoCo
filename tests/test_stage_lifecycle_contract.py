@@ -12,6 +12,7 @@ from controller.storage import Store, canonical
 
 from test_branch_push_transport_contract import branch_fixture, push, trace
 from test_controller_contract import task
+from test_database_contract import assert_migration
 from test_execution_contract import checkout, git, start_arguments, start_daemon_with_fault
 from test_handoff_contract import handoff_job
 from test_project_policy_contract import invoke, reject, status
@@ -221,9 +222,11 @@ def test_next_stage_reads_current_protection_and_preserves_old_task_history(loca
     assert (moved["status"], moved["error"]["code"]) == ("FAILED", "EVIDENCE_STALE")
     assert daemon.cli("stage.list", scope_id=scope) == before
     git(remote, "update-ref", "refs/heads/phase/next", next_base, first)
+    prior_project = status(daemon, scope)["project"]
     result = create_stage(daemon, "start-next", "approved-next", exact)
     assert result["status"] == "SUCCEEDED", result
     assert daemon.cli("database.inspect_schema", scope_id="authority")["schema_version"] == 2
+    assert_migration(daemon, "stage.create", scope, result["job_id"], {scope: prior_project})
     timeline = daemon.cli("stage.list", scope_id=scope)
     new = timeline["current_run_id"]
     assert new != "initial"

@@ -10,6 +10,7 @@ from controller import github_runtime
 from controller.storage import Store, canonical
 from test_branch_push_transport_contract import branch_fixture, push, trace
 from test_controller_contract import task
+from test_database_contract import assert_migration, migration_receipts
 from test_execution_contract import checkout, git, start_arguments, start_daemon_with_fault
 from test_handoff_contract import handoff_job
 from test_serial_integration_contract import wait
@@ -170,6 +171,8 @@ def test_policy_adoption_is_versioned_and_only_changes_future_eligible_work(loca
     assert_database_schema(daemon, 1)
 
     other = finish_analysis(daemon, "beta", begin_analysis(daemon, "beta", "other"))
+    previous_projects = {scope: status(daemon, scope)["project"] for scope in ("alpha", "beta")}
+    resource_file = daemon.resources.read_bytes()
     adopted = invoke(daemon, "alpha", "project.policy.apply", "adopt-policy",
                      expected_revision=revision, decision_ref="resource-policy")
     assert adopted["result"]["affected_task_ids"] == ["next"]
@@ -189,6 +192,9 @@ def test_policy_adoption_is_versioned_and_only_changes_future_eligible_work(loca
     raw = daemon.cli("object.get", scope_id="alpha", object_ref=historical["source_ref"])
     assert raw["content"] == APPROVAL_MESSAGE
     assert_database_schema(daemon, 2)
+    receipt = assert_migration(daemon, "project.policy.apply", "alpha", "alpha-adopt-policy", previous_projects)
+    original_backups = list((daemon.home / "backups").glob("*.sqlite"))
+    assert len(original_backups) == 1 and daemon.resources.read_bytes() == resource_file
 
     # A former CAS version is valid only as an exact replay of the already adopted request.
     after = status(daemon, "alpha")
@@ -197,6 +203,8 @@ def test_policy_adoption_is_versioned_and_only_changes_future_eligible_work(loca
     daemon.start()
     assert invoke(daemon, "alpha", "project.policy.apply", "adopt-policy",
                   expected_revision=revision, decision_ref="resource-policy") == adopted
+    assert migration_receipts(daemon) == [receipt]
+    assert list((daemon.home / "backups").glob("*.sqlite")) == original_backups
     reject(daemon, "alpha", "project.policy.apply", "adopt-policy", "STATE_CONFLICT",
            expected_revision=revision, decision_ref="only-beta")
     assert status(daemon, "alpha") == after
@@ -220,8 +228,11 @@ def test_policy_adoption_is_versioned_and_only_changes_future_eligible_work(loca
     invoke(daemon, "alpha", "decision.submit", "approve-restore", **policy_decision(
         restore_from["revision"], "restore-resource-policy", changes={"policy": INITIAL_POLICY},
     ))
+    previous_backups = set((daemon.home / "backups").glob("*.sqlite"))
     invoke(daemon, "alpha", "project.policy.apply", "restore-original-content", expected_revision=restore_from["revision"],
            decision_ref="restore-resource-policy")
+    assert migration_receipts(daemon) == [receipt]
+    assert set((daemon.home / "backups").glob("*.sqlite")) == previous_backups
     restored = status(daemon, "alpha")["project"]
     assert restored["policy_revision"] not in {paused["policy_revision"], current["policy_revision"]}
     new_history = daemon.cli("project.policy.get", scope_id="alpha", policy_revision=restored["policy_revision"])
