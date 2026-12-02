@@ -14,6 +14,7 @@ import pytest
 from cli.client import request
 from controller.core import Caller, Controller
 from controller.errors import DeliveryError
+from controller.specs import validate_profile
 
 
 @dataclass
@@ -499,6 +500,48 @@ def test_delegated_implementation_requires_a_ready_oracle_before_booking_capacit
     assert harness.query("project.status", "alpha")["attempts"] == []
     after = harness.query("resources.candidates", "alpha", role="develop", config_groups=["g"])
     assert after["capacity_by_group"]["g"]["available_for_admission"] == 1
+
+
+@pytest.mark.parametrize(
+    ("issue_ref", "expected_error"),
+    [("https://github.com/example/project/issues/42", None), (None, "SPEC_SOURCE_MISSING")],
+    ids=["issue-linked", "issue-required"],
+)
+def test_optional_oracle_uses_frozen_profile_and_keeps_issue_requirement(harness, issue_ref, expected_error):
+    harness.register("alpha")
+    project = harness.controller.store.get("alpha", "project", "alpha")
+    profile = validate_profile({
+        **{key: value for key, value in project["spec_profile"].items() if key != "profile_revision"},
+        "issue_link_required_for_implementation": True,
+        "oracle_required_before_delegated_implementation": False,
+    })
+    harness.controller.store.put("alpha", "project", "alpha", {**project, "spec_profile": profile}, project["revision"])
+    baseline_ref = harness.confirm_baseline("alpha")
+    work = task("work") | {
+        "role": "develop", "kind": "change", "owned_paths": ["src/feature.py"],
+    }
+    if issue_ref is not None:
+        work["issue_ref"] = issue_ref
+    harness.write("plan.commit", "alpha", expected_revision=0, baseline_ref=baseline_ref, tasks=[work])
+    frozen = harness.query("task.get", "alpha", task_id="work")
+    assert frozen["spec_workflow_profile"]["revision"] == profile["profile_revision"]
+    assert frozen.get("oracle_ref") is None
+    harness.write("run.start", "alpha", expected_revision=0)
+    harness.observe_native()
+    view = harness.query("resources.candidates", "alpha", role="develop", config_groups=["g"])
+    chain = harness.plan_chain("alpha", view)
+
+    if expected_error:
+        with pytest.raises(DeliveryError) as missing_issue:
+            harness.reserve("alpha", chain)
+        assert missing_issue.value.code == expected_error
+        assert harness.query("project.status", "alpha")["attempts"] == []
+        return
+
+    reserved = harness.reserve("alpha", chain)
+    assert reserved["state"] == "RESERVED"
+    begun = harness.begin("alpha", reserved)
+    assert begun["state"] == "RUNNING"
 
 
 @pytest.mark.parametrize("same_baseline", [False, True], ids=["stale_baseline", "matching_baseline"])
