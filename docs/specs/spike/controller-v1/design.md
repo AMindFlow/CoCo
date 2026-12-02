@@ -32,7 +32,9 @@ Codex Desktop 与 DSH Desktop 各自运行一次。两端从同一需求和可�
 
 测试入口落实后使用 `python -m pytest`，重点测试先执行对应文件。CLI/daemon/MCP 的隔离自动测试使用临时目录，无付费模型调用。AC-007 采用实际授权的 Desktop 会话和资源。最终独立核验固定提交，记录实际命令、退出状态与边界。
 
-NFR 验证使用空载及 20 项目/100 任务，记录 submit/status/inbox p95；低于 1 秒为阈值。写事务 50ms 为目标。真实 GitHub App、用户 steer、MFA、签名和最终 Candidate 人工验收不以模拟替代。
+NFR-01 使用 `python -m pytest -s tests/measure_local_performance.py` 单独量测。使用隔离 daemon 的生产 Unix socket 客户端，分别在无其他负载的单项目合法夹具和 20 个活动项目、100 个已登记任务下，预热 10 轮后各采样 100 次真实 `task.submit_result`、`project.status` 和有事件的 `events.read`。各场景、各命令 p95 均须低于 1 秒。CLI 进程启动和命令全程另列。用受控等待验证 `doctor`、`handoff.export`、`recover.github` 在完成前返回可查询的异步句柄。
+
+NFR-02 另开插桩轮，记录 SQLite 取得写锁至提交返回的耗时，锁获取耗时单列。50 ms 为性能目标。记录固定提交、环境、实际状态、样本量及失败数。使用本地夹具和 GitHub 读取替身。真实 GitHub App、用户 steer、MFA、签名和最终 Candidate 人工验收仍走既有验收。
 
 ### 产物对象持久化
 
