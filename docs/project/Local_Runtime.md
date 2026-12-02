@@ -31,6 +31,20 @@ python3 -m venv .venv
 
 `deliveryd --home <目录> --resources <文件>` 前台运行，便于诊断。CLI 的 `daemon start` 后台运行。停止 daemon 不等于取消已委托进程；重新启动会先检查 spool 回执。休眠和关机期间不承诺执行。
 
+## 配置 GitHub 仓库基线
+
+仓库管理员先运行 `gh auth login --hostname github.com`，再启动随 CoCo 安装的 `coco-github-setup`。终端里可键入仓库名筛选，用方向键移动、Enter 选择、Esc 取消。也可直接填写 `OWNER/REPO`，或在组织下创建仓库。创建前确认仓库名与可见性，GitHub 初始化默认分支后再预览保护配置。
+
+从项目的 CI 记录查到每项业务检查的准确名称和 GitHub App ID，按 `CONTEXT=APP_ID` 输入。Integrate App ID 单独输入，晋升 gate 前缀需与项目的 `policy.github.merge_queue.promotion.gate` 一致。已有仓库可用完整参数做只读预览：
+
+```sh
+coco-github-setup --repo OWNER/REPO --gate-app 123456 --check 'build=15368'
+```
+
+替换示例中的仓库、App ID 和检查名。需要多个业务检查时重复 `--check`。在交互终端追加 `--apply` 可在预览后确认写入。写入后程序回读 GitHub 的实际保护。同样的配置再次运行时跳过已完成的操作；若看到配置冲突，先检查仓库现有规则。经典保护已写入而队列创建失败时，重跑同一配置会先回读保护并只补缺失的队列规则。
+
+工具配置默认分支。如默认分支名不是 `main`，将 CoCo 项目的 `spec_profile.activation_ref` 设为相同的完整 ref。原生队列需要 GitHub 支持，组织的私有仓库需要 Enterprise Cloud。CI 工作流的 `pull_request` 与 `merge_group` 触发、Integrate App 的单仓授权、独立 Review 和真实门禁回执均按[管理员配置清单](../workflow/security.md#管理员配置清单)准备。
+
 ## 连接与权限
 
 CLI 默认使用状态目录中的 operator 连接。通过 `credential.issue` 为项目签发 Leader 连接，为当前任务 attempt 签发 Worker 连接。`COCO_TOKEN` 指定连接凭据；角色由 daemon 的绑定确定，不读取 payload 自报的角色。

@@ -7,13 +7,14 @@ name = "coco-delivery"
 version = "0.1.0"
 description = "Local multi-agent delivery controller"
 requires-python = ">=3.12"
-dependencies = ["mcp==1.26.0", "jsonschema==4.26.0", "cryptography==50.0.2", "PyJWT==2.15.1", "watchdog==7.1.1"]
+dependencies = ["mcp==1.26.0", "jsonschema==4.26.0", "cryptography==50.0.2", "PyJWT==2.15.1", "watchdog==7.1.1", "prompt-toolkit==3.0.52"]
 
 [project.optional-dependencies]
 test = ["pytest==9.0.2", "hypothesis==6.151.9"]
 
 [project.scripts]
 deliveryctl = "cli.main:main"
+coco-github-setup = "cli.github_setup:main"
 deliveryd = "controller.daemon:main"
 delivery-mcp = "mcp_facade:main"
 

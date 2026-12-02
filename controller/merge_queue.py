@@ -20,6 +20,10 @@ COMMANDS = {"merge_queue.start", "merge_queue.advance", "merge_queue.reconcile"}
 _ROLE = "integrate"
 _PENDING = "OPERATION_UNKNOWN"
 _TERMINAL = {"MERGED", "REMOVED"}
+NATIVE_QUEUE_REQUIRED = {
+    "merge_method": "MERGE", "grouping_strategy": "ALLGREEN", "max_entries_to_build": 1,
+    "max_entries_to_merge": 1, "min_entries_to_merge": 1,
+}
 
 
 def validate_queue_payload(command, payload):
@@ -80,12 +84,10 @@ def _queue_protection(adapter, target, prefix):
     gate = queue_gate_name(prefix, target)
     actual = adapter.native_queue_protection(target)
     rules = [rule.get("parameters", {}) for rule in actual["active_rules"] if rule.get("type") == "merge_queue"]
-    config = {"merge_method": "MERGE", "grouping_strategy": "ALLGREEN", "max_entries_to_build": 1,
-              "max_entries_to_merge": 1, "min_entries_to_merge": 1}
     branch = actual["protection"]
     checks = actual["required_status_checks"]
     required = {(entry.get("context"), entry.get("app_id")) for entry in checks.get("checks", [])}
-    if not (len(rules) == 1 and all(rules[0].get(key) == value for key, value in config.items())
+    if not (len(rules) == 1 and all(rules[0].get(key) == value for key, value in NATIVE_QUEUE_REQUIRED.items())
             and branch.get("enforce_admins", {}).get("enabled") is True
             and all(branch.get(flag, {}).get("enabled") is False
                     for flag in ("allow_force_pushes", "allow_deletions", "required_linear_history"))
