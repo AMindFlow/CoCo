@@ -4,6 +4,14 @@
 
 采用系统设计 A.3 的 Python 3.12+ / asyncio / SQLite / 官方 MCP SDK。模块位于 `controller/`，`cli/` 和 MCP facade 只经受控本机 IPC 调用同一 daemon。资源和规格策略为纯逻辑模块；持久化、调度与命令处理器统一持有事务。运行数据存仓库外。
 
+### 内建 CLI 适配
+
+D.8 / AC-004 的 DSH 适配静态识别已观察的版本与 argv，封装 `--add-dir` 位置及单会话 JSONL 终端解码。预留固定原协议 ID，启动前复核当前观察，原 plan 与 receipt 继续可读。
+
+Runner 管理冻结输入、专属交换目录、结果文件校验和内核整树终止证明。只有真实非零退出、整树结束且完整终端证据匹配时才采纳资源失败分类。普通 CLI 沿用显式 argv、Context 与 Result Schema。
+
+独立验证用安装 wheel 的绝对路径 Runner 在 checkout 外运行，并对照普通 CLI、旧固定 plan 与 DSH 沙箱行为。用户可通过现有 CLI 或 native 接口接入 Harness。
+
 ## 前置 Oracle
 
 独立 Test 会话 `/root/oracle`（GPT-6.2 Sol，High；Codex 原生子任务）只从 v1.0 需求和公开契约制定 Oracle，未读取实现。Leader 在实现前复核并接受以下合同。独立性采用本仓库允许的独立 Codex 会话，未声称 DSH 验证。

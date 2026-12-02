@@ -13,6 +13,7 @@ import sys
 import time
 import uuid
 
+from .cli_protocol import TERMINAL_RESOURCE_FAILURES, terminal_protocol
 from .core import Caller, Controller
 from .errors import DeliveryError, require
 from .github_flow import CANDIDATE_REVIEW_COMMANDS, validate_candidate_review_action
@@ -20,8 +21,7 @@ from .observability import correlation, identifier, operation_log, public_error,
 from .permissions import require_supported_permission
 from .planned_handoff import assert_authority, authority_home_binding
 from .pr_sync import READY, READY_RECONCILE, SYNC
-from .runner import (DSH_HEADLESS_PROTOCOL, DSH_RESOURCE_FAILURES, PROOF_LINUX_TREE_ENDED, PROOF_NOT_STARTED,
-                     observes_dsh_headless, request_cancel, write_json)
+from .runner import PROOF_LINUX_TREE_ENDED, PROOF_NOT_STARTED, request_cancel, write_json
 from .runner import __file__ as runner_file
 from .schemas import DEFAULT_CLI_WALL_SECONDS, execution_wall_limit
 from . import macos_runner, stages
@@ -426,9 +426,10 @@ class Daemon:
             "context_placeholder": PLACEHOLDER if attempt["context_transport"] == "argv_inline" else None,
             "cwd": attempt["workspace"], "wall_seconds": wall_seconds,
             "log_limit": project["policy"].get("log_limit_bytes", 1024 * 1024)}
-        if (attempt.get("terminal_protocol") == DSH_HEADLESS_PROTOCOL
-                and observes_dsh_headless(self.core.harness_observation(attempt["option"]), argv)):
-            plan["terminal_protocol"] = DSH_HEADLESS_PROTOCOL
+        protocol_id = attempt.get("terminal_protocol")
+        protocol = terminal_protocol(protocol_id)
+        if protocol is not None and protocol.matches(self.core.harness_observation(attempt["option"]), argv):
+            plan["terminal_protocol"] = protocol_id
         write_json(folder / "plan.json", plan)
         stage = {"run_id": attempt["run_id"]} if "run_id" in attempt else {}
         credential = self.core.execute("credential.issue", {"scope_id": scope, **stage, "request_id": "worker-token:" + attempt["attempt_id"],
@@ -574,10 +575,10 @@ class Daemon:
             return
         cancelled = attempt["state"] == "CANCEL_REQUESTED" or attempt.get("cancel_requested")
         failure = exit_info.get("failure_class", "EXECUTION_FAILED")
-        if failure in DSH_RESOURCE_FAILURES.values():
+        if failure in TERMINAL_RESOURCE_FAILURES:
             if cancelled:
                 failure = "CANCELLED"
-            elif not (sys.platform == "linux" and attempt.get("terminal_protocol") == DSH_HEADLESS_PROTOCOL
+            elif not (sys.platform == "linux" and terminal_protocol(attempt.get("terminal_protocol")) is not None
                       and exit_info.get("terminal_proof") == PROOF_LINUX_TREE_ENDED and exit_info["exit_code"] > 0):
                 failure = "EXECUTION_FAILED"
         if exit_info["exit_code"] == 0 and not exit_info.get("failure_class") and not cancelled:

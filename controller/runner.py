@@ -17,16 +17,16 @@ import time
 
 if __package__:
     from . import macos_runner
+    from .cli_protocol import terminal_protocol
+    from .dsh_headless import Terminal as DshTerminal, matches as observes_dsh_headless
 else:
     import macos_runner
+    from cli_protocol import terminal_protocol
 
 
 _REDACTED = b"[REDACTED]"
 PROOF_NOT_STARTED = "not_started"
 PROOF_LINUX_TREE_ENDED = "linux_subreaper"
-DSH_HEADLESS_VERSION = "0.2.2-rc.5"
-DSH_HEADLESS_PROTOCOL = "dsh_headless_" + DSH_HEADLESS_VERSION
-DSH_RESOURCE_FAILURES = {"AUTH": "RESOURCE_AUTH", "RATE_LIMIT": "RESOURCE_TRANSIENT"}
 _LINUX_WAIT_ALL = 0x40000000  # Linux __WALL includes clone children.
 _URL_CREDENTIALS = re.compile(rb"(?i)(\b(?:https?|ssh)://)[^/@\s]+(@)")
 _NAMED_CREDENTIAL = re.compile(rb"""(?ix)
@@ -125,11 +125,6 @@ def request_cancel(folder, *, confirm_not_started=False):
         }, sync_directory=True)
 
 
-def observes_dsh_headless(harness, argv):
-    return (harness is not None and harness["family"] == "dsh" and harness["version"] == DSH_HEADLESS_VERSION
-            and Path(argv[0]).name == "dsh" and argv[1:4] == ["--profile", "headless", "--json"])
-
-
 def _prepare_dsh_exchange(folder, context):
     # Only the exchange leaf is passed to DSH, never its Controller-owned parent.
     path = Path(mkdtemp(prefix="dsh-exchange-", dir=folder)).resolve()
@@ -165,45 +160,6 @@ def _cleanup_dsh_exchange(exchange, outcome, sensitive):
         return
     except OSError as error:
         outcome["exchange_cleanup_error"] = redact_text(error, sensitive)
-
-
-class DshTerminal:
-    """Read the terminal enum from a complete, single-session DSH stdout stream."""
-
-    def __init__(self):
-        self.session_id = None
-        self.final = False
-        self.valid = True
-        self.failure = None
-
-    def observe(self, line):
-        if not self.valid:
-            return
-        try:
-            event = json.loads(line) if line.endswith(b"\n") else None
-        except (ValueError, RecursionError):
-            event = None
-        if self.final or not isinstance(event, dict):
-            self.valid = False
-            return
-        kind, session = event.get("type"), event.get("sessionId")
-        if self.session_id is None:
-            if kind == "session" and isinstance(session, str) and session.strip():
-                self.session_id = session
-            else:
-                self.valid = False
-            return
-        if kind == "final":
-            self.final = True
-            reason = event.get("reason")
-            if session == self.session_id and isinstance(reason, dict) and reason.get("kind") == "error":
-                error = reason.get("error")
-                code = error.get("code") if isinstance(error, dict) else None
-                if isinstance(code, str):
-                    self.failure = DSH_RESOURCE_FAILURES.get(code)
-        elif (kind not in ("status", "text", "thinking", "tool_call", "tool_result")
-              or "sessionId" in event and session != self.session_id):
-            self.valid = False
 
 
 async def drain(stream, path, limit, sensitive=(), *, terminal=None):
@@ -337,8 +293,8 @@ async def _supervise_linux(process, folder, wall_seconds):
     return None, 0
 
 
-async def _run_linux_process(process, folder, plan, sensitive, exchange):
-    terminal = DshTerminal() if plan.get("terminal_protocol") == DSH_HEADLESS_PROTOCOL else None
+async def _run_linux_process(process, folder, plan, sensitive, exchange, protocol):
+    terminal = protocol.Terminal() if protocol is not None else None
     stdout = asyncio.create_task(drain(process.stdout, folder / "stdout.log", plan["log_limit"], sensitive,
                                        terminal=terminal))
     logs = [stdout, asyncio.create_task(drain(process.stderr, folder / "stderr.log", plan["log_limit"], sensitive))]
@@ -443,7 +399,8 @@ async def _run_locked(folder, *, launchd):
             return
     exchange = None
     io_folder = folder
-    if linux and plan.get("terminal_protocol") == DSH_HEADLESS_PROTOCOL:
+    protocol = terminal_protocol(plan.get("terminal_protocol")) if linux else None
+    if protocol is not None:
         try:
             if raw_context is None:
                 raise OSError("The DSH exchange requires a frozen context")
@@ -454,8 +411,7 @@ async def _run_locked(folder, *, launchd):
                 "error": redact_text(error, sensitive), "terminal_confirmed": True}, sync_directory=True)
             return
         io_folder = exchange[0]
-        # The pinned headless parser takes directory grants before the task text.
-        argv = [*argv[:4], "--add-dir", str(io_folder), *argv[4:]]
+        argv = protocol.with_exchange(argv, io_folder)
     env = {**os.environ, "COCO_RESULT_PATH": str(io_folder / "result.json"),
            "COCO_CONTEXT_PATH": str(io_folder / "context.json")}
     try:
@@ -479,7 +435,7 @@ async def _run_locked(folder, *, launchd):
     write_json(folder / "child.json", child, sync_directory=scope is not None)
     if linux:
         try:
-            return await _run_linux_process(process, folder, plan, sensitive, exchange)
+            return await _run_linux_process(process, folder, plan, sensitive, exchange, protocol)
         finally:
             if exchange:
                 os.close(exchange[1])

@@ -7,6 +7,7 @@ from pathlib import Path
 import time
 import uuid
 
+from .cli_protocol import match_terminal_protocol
 from .context import RULES_SNAPSHOT_KIND, capture_rules_ref, legacy_adopted_rules_ref, task_profile
 from .errors import DeliveryError, require
 from .github_flow import _branch
@@ -14,7 +15,6 @@ from .jobs import PHASE_INTEGRATION_COMMANDS, TASK_WRITE_COMMANDS
 from .observability import correlation, identifier
 from .permissions import permission_view, require_supported_permission
 from .resources import resource_selection
-from .runner import DSH_HEADLESS_PROTOCOL, observes_dsh_headless
 from .storage import Store, canonical, digest
 from .specs import ACTIVATION_OBSERVATION, validate_profile, validate_oracle
 from .schemas import DEFAULT_CLI_WALL_SECONDS, RESULT, execution_wall_limit, task_attempt_limit, validate_task
@@ -770,8 +770,8 @@ class Controller:
             attempt["run_id"] = task["run_id"]
         if invocation["mode"] == "cli":
             attempt["max_execution_wall_seconds"] = execution_wall_limit(task) or DEFAULT_CLI_WALL_SECONDS
-            if observes_dsh_headless(observed, invocation["argv"]):
-                attempt["terminal_protocol"] = DSH_HEADLESS_PROTOCOL
+            if protocol_id := match_terminal_protocol(observed, invocation["argv"]):
+                attempt["terminal_protocol"] = protocol_id
         attempt["plan_digest"] = digest(attempt)
         result = self.store.put(scope, "attempt", attempt_id, attempt, None)
         task.update(state="ACTIVE", current_attempt_id=attempt_id, current_chain_id=chain["chain_id"])
