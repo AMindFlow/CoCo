@@ -15,7 +15,9 @@ from controller.storage import Store, canonical, digest
 
 
 B, D, T, M, N = (character * 40 for character in "bdace")
-CHECKOUT_POLICY = {"workflow_id": 87, "workflow_path": ".github/workflows/review.yml", "workflow_blob": "b" * 40, "producer_job": "checkout-evidence", "untrusted_step": "Install dependencies"}
+CHECKOUT_POLICY = {"workflow_id": 86, "workflow_path": ".github/workflows/review.yml", "workflow_blob": "b" * 40, "producer_job": "checkout-evidence", "untrusted_step": "Install dependencies"}
+BUILD_RUN_ID = 50
+BUILD_RUN_ATTEMPT = 1
 
 
 @dataclass(frozen=True)
@@ -159,14 +161,23 @@ class GitHubFixture:
 
     def workflow_attempt(self, role, workflow_run_id, run_attempt):
         self.observe("workflow", role=role, attempt=run_attempt)
-        return {"id": 50, "run_attempt": run_attempt, "head_sha": T, "status": "completed", "conclusion": "success",
+        return {"id": BUILD_RUN_ID, "run_attempt": run_attempt, "head_sha": T, "status": "completed", "conclusion": "success",
                 "workflow_id": 87, "path": f".github/workflows/release.yml@{self.phase}", "repository": {"id": 90},
+                "head_repository": {"id": 90}, "head_branch": self.phase, "event": "workflow_dispatch",
                 "run_started_at": "2026-11-30T00:00:00Z", "updated_at": "2026-11-30T00:02:00Z"}
+
+    def workflow_attempt_jobs(self, role, workflow_run_id, run_attempt):
+        assert (workflow_run_id, run_attempt) == (BUILD_RUN_ID, BUILD_RUN_ATTEMPT)
+        check, = [item for item in self.by_commit[T] if item["name"] == "launch-macos"]
+        return [{"id": 625, "run_id": workflow_run_id, "run_attempt": run_attempt, "head_sha": T,
+                 "name": check["name"], "status": check["status"], "conclusion": check["conclusion"],
+                 "check_run_url": f"https://api.github.com/repos/owner/repo/check-runs/{check['id']}",
+                 "started_at": "2026-11-30T00:00:20Z", "completed_at": "2026-11-30T00:01:30Z"}]
 
     def artifact_metadata(self, role, artifact_id):
         self.observe("artifact", role=role, artifact_id=artifact_id)
         return {"id": 99, "expired": False, "created_at": "2026-11-30T00:01:00Z",
-                "workflow_run": {"id": 50, "head_sha": T, "repository_id": 90, "head_repository_id": 90}}
+                "workflow_run": {"id": BUILD_RUN_ID, "head_sha": T, "repository_id": 90, "head_repository_id": 90}}
 
     def artifact_files(self, role, artifact_id, *, source_commit, workflow_run_id):
         self.observe("download", role=role, artifact_id=artifact_id)
@@ -381,15 +392,15 @@ class GitHubFlowTests(unittest.TestCase):
             self.assertEqual(self.store.get("project", "task", task)["state"], "DONE")
         self.github.workflow_files = {
             "app.dmg": b"actual installer",
-            "inputs.json": canonical({"source_commit": T, "main_base_sha": B, "workflow_run_id": 50,
-                                      "run_attempt": 1, "inputs": {"runtime": "fixture"},
+            "inputs.json": canonical({"source_commit": T, "main_base_sha": B, "workflow_run_id": BUILD_RUN_ID,
+                                      "run_attempt": BUILD_RUN_ATTEMPT, "inputs": {"runtime": "fixture"},
                                       "installation_artifacts": [{
                                           "artifact_id": 99, "file_name": "app.dmg", "platform": "macos-arm64",
                                           "sha256": sha256(b"actual installer").hexdigest(),
                                           "check_id": run(T, "launch-macos")["id"],
                                       }]}).encode(),
         }
-        files = self.command("artifacts.fetch", artifact_id=99, workflow_run_id=50, run_attempt=1,
+        files = self.command("artifacts.fetch", artifact_id=99, workflow_run_id=BUILD_RUN_ID, run_attempt=BUILD_RUN_ATTEMPT,
                              source_commit=T, expected_revision=self.store.get("project", "project", "project")["revision"])
         self.assertEqual(self.store.object_get("project", files["files"]["app.dmg"]["sha256"]), b"actual installer")
         return files

@@ -277,6 +277,12 @@ class CandidateHTTP:
         if suffix == f"/commits/{self.test_merge}/check-runs":
             check = fixtures.run(self.test_merge, "promotion")
             return respond({"check_runs": [{**check, "app": {"id": check["app_id"]}}]})
+        build = fixtures.BUILD_RUN_ID, fixtures.BUILD_RUN_ATTEMPT
+        attempt = f"/actions/runs/{build[0]}/attempts/{build[1]}"
+        if suffix == attempt:
+            return respond(self.fixture.workflow_attempt(caller, *build))
+        if suffix == f"{attempt}/jobs":
+            return respond({"jobs": self.fixture.workflow_attempt_jobs(caller, *build)})
         raise AssertionError(f"Unexpected GitHub fixture request: {method} {suffix}")
 
     def pulls(self, method, route, caller, body, respond):
@@ -593,6 +599,42 @@ async def prepare_complete_review(client, project_revision, candidate_id, checko
     opened = await succeeded(client, "candidate.review.open", **open_args(project_revision, candidate_id))
     await succeeded(client, "candidate.review.request",
                     **request_args(opened["revision"], candidate_id, checkout_evidence=checkout_evidence))
+
+
+@pytest.mark.parametrize("observe_build_job", [True, False], ids=["independent-build-job", "build-jobs-unavailable"])
+def test_freeze_requires_installation_job_evidence_for_the_bound_build_attempt(monkeypatch, reviewed_sources, observe_build_job):
+    with candidate_case(monkeypatch, reviewed_sources) as (case, report, client):
+        _, adapter, integration = configure_review_client(monkeypatch, case, client, exact_checkout=True)
+        attempt = fixtures.BUILD_RUN_ID, fixtures.BUILD_RUN_ATTEMPT
+        if not observe_build_job:
+            monkeypatch.setattr(case.github, "workflow_attempt_jobs", lambda role, run_id, run_attempt: [])
+        jobs = adapter.workflow_attempt_jobs("leader", *attempt)
+        check_id = str(fixtures.run(fixtures.T, "launch-macos")["id"])
+        assert check_id not in integration.report["jobs"]
+        assert integration.run_id != attempt[0]
+        if observe_build_job:
+            [installation] = jobs
+            assert installation["check_run_url"].endswith(f"/check-runs/{check_id}")
+        else:
+            assert jobs == []
+
+        async def exercise():
+            async with asyncio.timeout(25), listen(client.home):
+                current = await revision(client)
+                await submit_report(client, report, current)
+                await prepare_complete_review(client, current, CANDIDATE, SELECTION)
+                args = freeze_args(current)
+                if not observe_build_job:
+                    error = await denied(client, "candidate.freeze", **args)
+                    assert error["code"] == "CANDIDATE_ARTIFACTS_INCOMPLETE"
+                    assert case.store.find(SCOPE, "candidate") == []
+                    return
+                frozen = await succeeded(client, "candidate.freeze", **args)
+                assert (frozen["build"]["workflow_run_id"], frozen["build"]["run_attempt"]) == attempt
+                [artifact] = frozen["artifacts"]
+                assert artifact["installation_evidence_ref"] == check_id
+
+        asyncio.run(exercise())
 
 
 def prepare_review_fixture(case, candidate_id, checkout_evidence):
