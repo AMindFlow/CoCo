@@ -88,7 +88,7 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 | `checkpoint.create/list`、`recover.plan` | 固定对象与引用；未知旧 authority 保持只读恢复 |
 | `recover.github` | operator 的 authority scope、request_id、expected_absent=true、target_project_id、数字字符串 repository_id、target_branch；可选 pull_requests 编号与 release_tags，各至多 20 项 |
 
-普通写响应含 `accepted/result/events_cursor`；异步作业返回 `job_id`，以 `job.status` 查询。`resources.migrate_plan` 只读，`resources.migrate` 要求 operator、源摘要和显式请求，先保存意图，再备份/CAS/原子替换。未知结果先对账，不重放写入。
+普通写响应含 `accepted/result/events_cursor`；异步作业返回 `job_id`，以 `job.status` 查询。`resources.migrate_plan` 只读，`resources.migrate` 要求 operator、源摘要和显式请求，先保存意图，再备份/CAS/原子替换。迁移在源文件父目录保留私有 `.coco-resource-migration-locks/`，同一文件系统识别的路径别名共用同一锁。备份及迁移记录仍保存在 Controller 私有状态目录。未知结果先对账，不重放写入。
 
 最终比较审阅命令均要求 `scope_id`、`run_id` 和 `request_id`。两个 `.reconcile` 使用相同的项目、run 和 Candidate ID，加新的请求 ID 和原 `original_request_id`，由原请求者执行只读对账。必需 CI 的 `checkout_evidence` 含 `workflow_run_id`、`run_attempt`、`artifact_id`。冻结核对专用 PR 的完整比较及当前请求，将证明存入 Candidate 清单。main 与 phase 树相同时存入空变更事实。同一 ref 对已有其他开放 PR 时，具备权限的用户先处理占用 PR，再以新 Candidate ID 继续。
 

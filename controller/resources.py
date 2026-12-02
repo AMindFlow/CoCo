@@ -644,10 +644,32 @@ def _migration_lock(source, backup_dir):
     if not stat.S_ISDIR(mode.st_mode) or mode.st_uid != os.geteuid() or mode.st_mode & 0o077:
         raise ResourceError("RESOURCE_BACKUP_NOT_PRIVATE",
                             "Use a backup directory owned by the Controller user with private permissions")
-    lock_name = f"{_digest(os.fsencode(source))}.lock"
-    with (backup_dir / lock_name).open("a+b") as stream:
-        flock(stream.fileno(), LOCK_EX)
-        yield
+
+    # Use the filesystem's name matching and retain the lock inode across source replacements.
+    lock_dir = source.parent / ".coco-resource-migration-locks"
+    lock_dir.mkdir(mode=0o700, exist_ok=True)
+    directory_fd = os.open(lock_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        directory_stat = os.fstat(directory_fd)
+        if directory_stat.st_uid != os.geteuid() or directory_stat.st_mode & 0o077:
+            raise ResourceError("RESOURCE_MIGRATION_IO", "Resource migration lock directory must be private")
+        lock_flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+        # Concurrent nonexclusive openat(O_CREAT) can return ENOENT on macOS.
+        try:
+            lock_fd = os.open(source.name, lock_flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory_fd)
+        except FileExistsError:
+            lock_fd = os.open(source.name, lock_flags, dir_fd=directory_fd)
+        try:
+            lock_stat = os.fstat(lock_fd)
+            if (not stat.S_ISREG(lock_stat.st_mode) or lock_stat.st_uid != os.geteuid()
+                    or lock_stat.st_mode & 0o077):
+                raise ResourceError("RESOURCE_MIGRATION_IO", "Resource migration lock must be a private file")
+            flock(lock_fd, LOCK_EX)
+            yield
+        finally:
+            os.close(lock_fd)
+    finally:
+        os.close(directory_fd)
 
 
 def _source_changed(expected, current):
