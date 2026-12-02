@@ -10,24 +10,23 @@ import sys
 import pytest
 
 
-@pytest.fixture(scope="session")
-def installed_runner(tmp_path_factory):
-    source = Path(__file__).resolve().parents[1]
-    runtime = tmp_path_factory.mktemp("dsh-runner-wheel")
-    wheelhouse = runtime / "wheelhouse"
+def build_local_wheel(source, wheelhouse):
     wheelhouse.mkdir()
-    python = Path(sys.executable)
     subprocess.run(
-        [str(python), "-m", "pip", "wheel", "--no-build-isolation", "--no-deps",
+        [sys.executable, "-m", "pip", "wheel", "--no-index", "--no-build-isolation", "--no-deps",
          "--wheel-dir", str(wheelhouse), str(source)],
-        cwd=runtime,
+        cwd=wheelhouse.parent,
         check=True,
     )
     wheel, = wheelhouse.glob("*.whl")
+    return wheel
+
+
+def install_local_wheel(wheel, runtime):
     environment = runtime / "venv"
-    subprocess.run([str(python), "-m", "venv", str(environment)], check=True)
+    subprocess.run([sys.executable, "-m", "venv", str(environment)], check=True)
     runner_python = environment / "bin" / "python"
-    subprocess.run([str(runner_python), "-m", "pip", "install", "--no-deps", str(wheel)], check=True)
+    subprocess.run([str(runner_python), "-m", "pip", "install", "--no-index", "--no-deps", str(wheel)], check=True)
     site_packages = Path(subprocess.run(
         [str(runner_python), "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
         capture_output=True,
@@ -40,7 +39,7 @@ def installed_runner(tmp_path_factory):
         text=True,
         check=True,
     ).stdout.strip())
-    assert dependency_site.resolve() != source.resolve()
+    assert dependency_site.resolve() != site_packages.resolve()
     (site_packages / "coco-test-dependencies.pth").write_text(str(dependency_site.resolve()), encoding="utf-8")
     runner = site_packages / "controller" / "runner.py"
     assert runner.is_file()
@@ -54,6 +53,13 @@ def installed_runner(tmp_path_factory):
     assert Path(imported_daemon).resolve().is_relative_to(site_packages.resolve()), imported_daemon
     return {"python": runner_python, "runner": runner, "site_packages": site_packages,
             "deliveryctl": environment / "bin" / "deliveryctl", "runtime": runtime}
+
+
+@pytest.fixture(scope="session")
+def installed_runner(tmp_path_factory):
+    source = Path(__file__).resolve().parents[1]
+    runtime = tmp_path_factory.mktemp("dsh-runner-wheel")
+    return install_local_wheel(build_local_wheel(source, runtime / "wheelhouse"), runtime)
 
 
 def test_installed_absolute_runner_executes_pinned_dsh_outside_checkout(installed_runner, tmp_path):
