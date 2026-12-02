@@ -205,6 +205,44 @@ def test_empty_summary_checks_native_findings_against_the_original_review_commit
         assert (evidence["head_sha"], evidence["review_id"], evidence["findings"]) == (D, codex_summary["id"], [])
 
 
+@pytest.mark.parametrize(
+    ("security_review", "blocked"),
+    [
+        pytest.param((D, "completed", True, True), True, id="current-unresolved-security-findings"),
+        pytest.param((D, "completed", None, None), True, id="current-security-missing-completion-flags"),
+        pytest.param((PRIOR_REVIEW_HEAD, "completed", True, True), False, id="historical-security-findings"),
+        pytest.param(None, False, id="legacy-no-security-section"),
+        pytest.param((None, None, None, None), False, id="legacy-null-security-section"),
+        pytest.param((D, "completed", False, False), False, id="current-clean-security-review"),
+    ],
+)
+def test_empty_summary_checks_the_current_security_result(security_review, blocked):
+    summary = load_codex_summary()
+    heading, marker = summary["body"].splitlines()
+    prefix, suffix = "<!-- codex-review-state:v1 ", " -->"
+    state = json.loads(marker.removeprefix(prefix).removesuffix(suffix))
+    if security_review is None:
+        del state["security_review"]
+    else:
+        commit, status, any_findings, unresolved = security_review
+        state["security_review"] = {"commit_sha": commit, "status": status, "has_any_findings": any_findings,
+                                    "has_unresolved_findings": unresolved}
+    summary["body"] = f"{heading}\n{prefix}{json.dumps(state)}{suffix}"
+    user = summary["user"]
+    facts = {"repository_id": REPOSITORY_ID, "pr_number": PR, "head_sha": D,
+             "issue_comments": [summary], "reviews": [], "review_comments": []}
+    trust = {"format": "codex-review-state:v1", "user_id": user["id"],
+             "app_id": summary["performed_via_github_app"]["id"]}
+
+    if blocked:
+        with pytest.raises(DeliveryError) as error:
+            completed_review(facts, issue_url=ISSUE, head_sha=D, actor=user["login"], trust=trust)
+        assert error.value.code == "REVIEW_UNCONFIRMED"
+    else:
+        evidence = completed_review(facts, issue_url=ISSUE, head_sha=D, actor=user["login"], trust=trust)
+        assert (evidence["head_sha"], evidence["review_id"], evidence["findings"]) == (D, summary["id"], [])
+
+
 def policy_requests(daemon, scope, label, policy):
     project = daemon.cli("project.status", scope_id=scope)["project"]
     binding = {"scope_id": scope, "expected_revision": project["revision"]}
