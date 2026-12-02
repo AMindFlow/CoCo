@@ -23,6 +23,47 @@ from test_transport_contract import LocalDelivery
 pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="macOS native process-group behavior")
 
 
+REJECT_OLD_IDENTITY_ACCESS = """
+import json, sys
+from pathlib import Path
+from controller import macos_runner
+
+folder = Path(sys.argv.pop(1))
+intent = json.loads((folder / "macos-launch.json").read_text())
+scope = json.loads((folder / "macos-scope.json").read_text())
+coalitions = {intent["launcher_coalition_id"], scope["resource_coalition_id"]}
+pids = {scope["wrapper_pid"]}
+target = intent["target"]
+
+def forbidden(name):
+    raise AssertionError("recovery accessed a previous-boot kernel or launchd identity: " + name)
+
+counts = macos_runner._counts
+def guarded_counts(coalition):
+    if coalition in coalitions:
+        forbidden("coalition")
+    return counts(coalition)
+macos_runner._counts = guarded_counts
+
+resource_coalition = macos_runner._resource_coalition
+def guarded_resource_coalition(pid):
+    if pid in pids:
+        forbidden("pid")
+    return resource_coalition(pid)
+macos_runner._resource_coalition = guarded_resource_coalition
+
+launchctl = macos_runner._launchctl
+def guarded_launchctl(*args, **options):
+    if target in args:
+        forbidden("launch label")
+    return launchctl(*args, **options)
+macos_runner._launchctl = guarded_launchctl
+
+from controller.daemon import main
+main()
+"""
+
+
 @pytest.fixture(scope="session")
 def packaged_runtime(tmp_path_factory):
     project_root = Path(__file__).resolve().parents[1]
@@ -478,6 +519,223 @@ def test_detached_writer_keeps_attempt_and_capacity_unconfirmed(local_delivery, 
         assert finished["state"] == "SUCCEEDED" and finished["terminal_confirmed"] is True, finished
         assert available_capacity(attempt.project) == 1
         assert not (attempt.folder / "term-observed").exists()
+
+
+@pytest.mark.parametrize("recovery_record", ["valid", "wrong-authority-epoch", "missing-zero-proof"])
+def test_replays_durable_zero_proof_after_synthetic_boot_change(local_delivery, tmp_path, recovery_record):
+    daemon = local_delivery
+    project = ExecutionProject(daemon, daemon.workspace)
+    authority = daemon.cli("handoff.authority", scope_id="authority", request_id="read-authority",
+                           signing_identity=False)
+    project_row = project.read("project.status")["project"]
+    home_stat = daemon.home.stat()
+    expected_binding = {"version": 1, "authority_id": authority["authority_id"],
+                        "home_identity": {"device": home_stat.st_dev, "inode": home_stat.st_ino},
+                        "project_id": project_row["project_id"], "run_id": project_row["run_id"],
+                        "authority_epoch": project_row["epoch"]}
+    output_ref = project.write("object.put", content="Result retained across a simulated reboot.")["object_ref"]
+    worker = """
+import json, os, sys
+from pathlib import Path
+
+manifest = json.loads(Path(os.environ["COCO_CONTEXT_PATH"]).read_text(encoding="utf-8"))
+manifest.update(schema_version=1, outcome="OUTPUT_READY", outputs=[{"kind": "object", "ref": sys.argv[1]}])
+Path(os.environ["COCO_RESULT_PATH"]).write_text(json.dumps(manifest), encoding="utf-8")
+"""
+    invocation = {"mode": "cli", "argv": [sys.executable, "-c", worker, output_ref],
+                  "cwd": str(daemon.workspace), "harness_family": "fixture"}
+    held = project.write("subagent.reserve", **project.reservation(project.chain(), invocation))
+    start = project.payload(**start_arguments(held))
+    spool = daemon.home / "spool" / held["attempt_id"]
+
+    crash_after_proof = """
+import os
+from pathlib import Path
+from controller import daemon as daemon_module
+
+write = daemon_module.write_json
+def persist_then_crash(path, value, **options):
+    write(path, value, **options)
+    if Path(path).name == "exit.json" and value.get("terminal_proof") == "darwin_coalition_empty":
+        os._exit(73)
+
+daemon_module.write_json = persist_then_crash
+from controller.daemon import main
+main()
+"""
+    daemon.close()
+    restart_packaged_daemon(daemon, crash_after_proof)
+    try:
+        daemon.cli("subagent.start", **start)
+        assert daemon.daemon.wait(timeout=12) == 73, "fixture daemon must die after syncing the terminal proof"
+
+        intent_path = spool / "macos-launch.json"
+        scope_path = spool / "macos-scope.json"
+        exit_path = spool / "exit.json"
+        intent = json.loads(intent_path.read_text(encoding="utf-8"))
+        scope = json.loads(scope_path.read_text(encoding="utf-8"))
+        exit_info = json.loads(exit_path.read_text(encoding="utf-8"))
+        assert exit_info["terminal_confirmed"] is True, exit_info
+        assert exit_info["terminal_proof"] == "darwin_coalition_empty", exit_info
+        assert type(exit_info["tasks_started"]) is int and exit_info["tasks_started"] > 0, exit_info
+        assert exit_info["tasks_started"] == exit_info["tasks_exited"], exit_info
+        assert exit_info["macos_scope"] == scope and scope["attempt_id"] == held["attempt_id"]
+        assert exit_info["exit_code"] == 0
+        assert (spool / "result.json").is_file()
+        original_binding = intent.get("controller_binding")
+
+        # Change only this fixture's persisted boot observation; retain the real proof and scope bindings.
+        previous_boot = "synthetic-prior-boot-session"
+        intent["boot_session"] = previous_boot
+        scope["boot_session"] = previous_boot
+        exit_info["macos_scope"] = scope
+        if recovery_record == "wrong-authority-epoch":
+            assert original_binding == expected_binding
+            wrong_binding = {**original_binding, "authority_epoch": expected_binding["authority_epoch"] + 1}
+            intent["controller_binding"] = wrong_binding
+            scope["controller_binding"] = wrong_binding
+            exit_info["macos_scope"] = scope
+        elif recovery_record == "missing-zero-proof":
+            exit_info.pop("terminal_proof")
+            exit_info.pop("tasks_started")
+            exit_info.pop("tasks_exited")
+        for path, value in ((intent_path, intent), (scope_path, scope), (exit_path, exit_info)):
+            with path.open("w", encoding="utf-8") as stream:
+                json.dump(value, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+
+        # A recovery that probes the previous kernel or launchd identity fails visibly.
+        restart_packaged_daemon(daemon, REJECT_OLD_IDENTITY_ACCESS, str(spool))
+        recovered = project.wait_for_attempt(held["attempt_id"], {"SUCCEEDED", "FAILED", "LOST", "SUSPECT"})
+        if recovery_record == "valid":
+            assert recovered["state"] == "SUCCEEDED" and recovered["terminal_confirmed"] is True, recovered
+            assert recovered["exit_code"] == 0 and recovered.get("result_ref"), recovered
+            manifest = json.loads(project.read("object.get", object_ref=recovered["result_ref"])["content"])
+            assert manifest["attempt_id"] == held["attempt_id"]
+            assert manifest["outputs"] == [{"kind": "object", "ref": output_ref}]
+            assert original_binding == expected_binding
+            assert intent["controller_binding"] == expected_binding
+            assert scope["controller_binding"] == expected_binding
+            expected_capacity = 1
+        else:
+            assert recovered["state"] == "SUSPECT" and recovered.get("terminal_confirmed") is not True, recovered
+            assert recovered.get("result_ref") is None and recovered.get("exit_code") is None, recovered
+            expected_capacity = 0
+
+        # Replaying the same public start request cannot create a new attempt or alter capacity.
+        replay = daemon.cli("subagent.start", **start)["result"]
+        assert replay["attempt_id"] == held["attempt_id"]
+        assert project.read("subagent.status", attempt_id=held["attempt_id"]) == recovered
+        assert available_capacity(project) == expected_capacity
+    finally:
+        if daemon.daemon.poll() is not None:
+            restart_packaged_daemon(daemon)
+        cleanup_launchd_attempt(daemon, held["attempt_id"])
+
+
+def test_missing_raw_receipt_with_durable_zero_proof_recovers_as_lost_after_boot_change(local_delivery, tmp_path):
+    daemon = local_delivery
+    daemon.cli("handoff.authority", scope_id="authority", request_id="register-recovery-authority",
+               signing_identity=False)
+    with detached_attempt(daemon, tmp_path / "detached", allow_retry=True) as attempt:
+        spool = daemon.home / "spool" / attempt.attempt_id
+        intent_path = spool / "macos-launch.json"
+        scope_path = spool / "macos-scope.json"
+        exit_path = spool / "exit.json"
+        proof_path = spool / "macos-exit-proof.json"
+        intent = json.loads(wait_for_file(intent_path))
+        target = intent["target"]
+        launch_status = lambda: subprocess.run(["/bin/launchctl", "print", target],
+                                                capture_output=True, text=True, check=False)
+        daemon.close()
+        (attempt.folder / "release-parent").touch()
+        raw = json.loads(wait_for_file(exit_path))
+        assert raw.get("terminal_confirmed") is not True, raw
+        assert owned_process_matches(attempt.pid, attempt.token, attempt.identity)
+        deadline = time.monotonic() + 4
+        while True:
+            job = launch_status()
+            assert job.returncode == 0, job.stderr
+            if "state = not running" in job.stdout:
+                break
+            assert time.monotonic() < deadline, job.stdout
+            time.sleep(0.025)
+        exit_path.unlink()
+        (spool / "result.json").unlink(missing_ok=True)
+        (attempt.folder / "release-leaf").touch()
+        deadline = time.monotonic() + 5
+        while owned_process_matches(attempt.pid, attempt.token, attempt.identity):
+            assert time.monotonic() < deadline, "fixture descendant must exit before proof recovery"
+            time.sleep(0.025)
+
+        release_counts = tmp_path / "release-proof-read"
+        crash_after_missing_proof = """
+import os, sys, time
+from pathlib import Path
+from controller import daemon as daemon_module
+from controller import macos_runner
+
+release_counts = Path(sys.argv.pop(1))
+counts = macos_runner._counts
+def gated_counts(coalition):
+    deadline = time.monotonic() + 10
+    while not release_counts.exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError("test did not release proof read")
+        time.sleep(0.01)
+    return counts(coalition)
+macos_runner._counts = gated_counts
+
+write = daemon_module.write_json
+def persist_then_crash(path, value, **options):
+    write(path, value, **options)
+    if Path(path).name == "macos-exit-proof.json" and value.get("terminal_proof") == "darwin_coalition_empty":
+        os._exit(73)
+
+daemon_module.write_json = persist_then_crash
+from controller.daemon import main
+main()
+"""
+        restart_packaged_daemon(daemon, crash_after_missing_proof, str(release_counts))
+        try:
+            release_counts.touch()
+            assert daemon.daemon.wait(timeout=10) == 73, "fixture daemon must die after syncing the missing-receipt zero proof"
+            intent = json.loads(intent_path.read_text(encoding="utf-8"))
+            scope = json.loads(scope_path.read_text(encoding="utf-8"))
+            proof = json.loads(proof_path.read_text(encoding="utf-8"))
+            assert proof["terminal_proof"] == "darwin_coalition_empty" and proof["terminal_confirmed"] is True, proof
+            assert type(proof["tasks_started"]) is int and proof["tasks_started"] > 0, proof
+            assert proof["tasks_started"] == proof["tasks_exited"], proof
+            assert proof.get("exit_code") is None and proof.get("signal") is None, proof
+            assert proof["macos_scope"] == scope and scope["attempt_id"] == attempt.attempt_id
+
+            previous_boot = "synthetic-prior-boot-session"
+            intent["boot_session"] = previous_boot
+            scope["boot_session"] = previous_boot
+            proof["macos_scope"] = scope
+            for path, value in ((intent_path, intent), (scope_path, scope), (proof_path, proof)):
+                with path.open("w", encoding="utf-8") as stream:
+                    json.dump(value, stream)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+
+            restart_packaged_daemon(daemon, REJECT_OLD_IDENTITY_ACCESS, str(spool))
+            lost = attempt.project.wait_for_attempt(attempt.attempt_id, {"LOST", "FAILED", "SUCCEEDED", "SUSPECT"})
+            assert lost["state"] == "LOST" and lost["terminal_confirmed"] is True, lost
+            assert lost.get("exit_code") is None and lost.get("result_ref") is None, lost
+            assert lost["exit_evidence"] == str(proof_path)
+            assert available_capacity(attempt.project) == 1
+
+            replay = daemon.cli("subagent.start", **attempt.start)["result"]
+            assert replay["attempt_id"] == attempt.attempt_id
+            assert attempt.project.read("subagent.status", attempt_id=attempt.attempt_id) == lost
+            assert available_capacity(attempt.project) == 1
+            assert not (spool / "result.json").exists()
+        finally:
+            if daemon.daemon.poll() is not None:
+                restart_packaged_daemon(daemon)
+            cleanup_launchd_attempt(daemon, attempt.attempt_id)
 
 
 @pytest.mark.parametrize(("ending", "state", "failure"), [
