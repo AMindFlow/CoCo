@@ -18,6 +18,7 @@ from test_execution_contract import git
 import test_github_flow_dev as fixtures
 from test_handoff_contract import handoff_job
 from test_review_trigger_contract import PAT, REPOSITORY, USER, user_config
+from test_specs_dev import item
 from test_transport_contract import LocalDelivery
 from test_verification_contract import listen
 
@@ -29,10 +30,17 @@ SELECTION = {"workflow_run_id": 55, "run_attempt": 2, "artifact_id": 66}
 
 
 @pytest.fixture
-def reviewed_sources(tmp_path, monkeypatch):
+def reviewed_sources(tmp_path, monkeypatch, request):
     git(tmp_path, "init", "--initial-branch=main")
+    if official := getattr(request, "param", None):
+        spec = tmp_path / official / "preview.md"
+        spec.parent.mkdir(parents=True)
+        spec.write_text(item(1, "Keep the approved project behavior."), encoding="utf-8")
+        git(tmp_path, "add", str(spec))
     git(tmp_path, "commit", "--allow-empty", "-m", "main")
     base = git(tmp_path, "rev-parse", "HEAD")
+    if official:
+        git(tmp_path, "switch", "-c", "feature/dev")
     (tmp_path / "src").mkdir()
     (tmp_path / "src/tool.py").write_text("print('reviewed develop change')\n")
     git(tmp_path, "add", "src/tool.py")

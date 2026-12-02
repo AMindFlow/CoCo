@@ -3,24 +3,35 @@
 import asyncio
 import json
 
+import pytest
+
+from controller.git_inputs import snapshot_git_specs
 from controller.jobs import Jobs
+from controller.specs import validate_profile
+from test_candidate_review_contract import (
+    CANDIDATE, PHASE, SELECTION, candidate_case, cli, configure_review_client, denied,
+    freeze_args, prepare_complete_review, prepare_review_fixture, reviewed_sources, revision, submit_report, succeeded,
+)
 from test_serial_integration_contract import read, wait
+from test_specs_dev import DIMENSIONS
 from test_verification_contract import listen
 from test_transport_contract import LocalDelivery
-from test_candidate_review_contract import PHASE, configure_review_client, prepare_complete_review, prepare_review_fixture
 import test_ci_checkout_dev as checkout_fixtures
 import test_github_flow_dev as github_fixtures
 from test_controller_contract import ControllerFixture, task as controller_task
 
 
 class PhaseActions(checkout_fixtures.Actions):
-    def __init__(self, check_run, *, selection=checkout_fixtures.EVIDENCE):
+    def __init__(self, check_run, *, selection=checkout_fixtures.EVIDENCE, additional_checkouts=()):
         super().__init__()
-        self.check_run = check_run
+        checkouts = [(check_run, github_fixtures.D), *additional_checkouts]
+        self.check_runs = [check for check, _ in checkouts]
         self.run_id = selection["workflow_run_id"]
         self.attempt = selection["run_attempt"]
         self.aggregate = selection["artifact_id"]
-        self.fragment = self.aggregate + 104
+        fragments = [(self.aggregate + 104 + index, str(check["id"]), checkout)
+                     for index, (check, checkout) in enumerate(checkouts)]
+        self.fragment_checks = {artifact_id: check_id for artifact_id, check_id, _ in fragments}
         self.job_offset = self.run_id - checkout_fixtures.EVIDENCE["workflow_run_id"]
         self.producer = 102 + self.job_offset
         policy = github_fixtures.CHECKOUT_POLICY
@@ -29,7 +40,8 @@ class PhaseActions(checkout_fixtures.Actions):
         self.event = "push"
         self.workflow_versions = {commit: policy["workflow_blob"] for commit in (github_fixtures.B, github_fixtures.T)}
         self.report.update(workflow_run_id=self.run_id, run_attempt=self.attempt, producer_check_run_id=self.producer,
-                           jobs={str(check_run["id"]): checkout_fixtures.entry(github_fixtures.D, self.fragment)})
+                           jobs={check_id: checkout_fixtures.entry(checkout, artifact_id)
+                                 for artifact_id, check_id, checkout in fragments})
 
     def workflow_attempt(self, role, workflow_run_id, run_attempt):
         run = super().workflow_attempt(role, workflow_run_id, run_attempt)
@@ -38,34 +50,33 @@ class PhaseActions(checkout_fixtures.Actions):
                 "head_branch": self.ref, "event": self.event}
 
     def workflow_attempt_jobs(self, role, workflow_run_id, run_attempt):
-        source, _, producer = super().workflow_attempt_jobs(role, workflow_run_id, run_attempt)
-        check = self.check_run
-        source.update(head_sha=github_fixtures.T, name=check["name"],
-                      check_run_url=f"https://api.github.com/repos/{self.owner}/{self.repo}/check-runs/{check['id']}")
+        *source_jobs, producer = super().workflow_attempt_jobs(role, workflow_run_id, run_attempt)
+        sources = source_jobs[:len(self.check_runs)]
+        for source, check in zip(sources, self.check_runs, strict=True):
+            source.update(head_sha=github_fixtures.T, name=check["name"],
+                          check_run_url=f"https://api.github.com/repos/{self.owner}/{self.repo}/check-runs/{check['id']}")
         producer.update(head_sha=github_fixtures.T,
                         check_run_url=f"https://api.github.com/repos/{self.owner}/{self.repo}/check-runs/{self.producer}")
-        for item in (source, producer):
+        for item in (*sources, producer):
             item.update(id=item["id"] + self.job_offset, run_id=self.run_id)
-        return [source, producer]
+        return [*sources, producer]
 
     def artifact_metadata(self, role, artifact_id):
-        assert artifact_id in (self.aggregate, self.fragment)
         aggregate = artifact_id == self.aggregate
         item = super().artifact_metadata(role, 66 if aggregate else 170)
         item["id"] = artifact_id
         item["workflow_run"].update(id=self.run_id, repository_id=90, head_repository_id=90, head_sha=github_fixtures.T)
         item["name"] = (f"coco-checkout-{self.attempt}-{self.producer}" if aggregate
-                        else f"coco-job-checkout-{self.attempt}-{self.check_run['id']}")
+                        else f"coco-job-checkout-{self.attempt}-{self.fragment_checks[artifact_id]}")
         return item
 
     def artifact_files(self, role, artifact_id, *, source_commit, workflow_run_id):
         assert (source_commit, workflow_run_id) == (github_fixtures.T, self.run_id)
         if artifact_id == self.aggregate:
             return {"coco-checkout.json": json.dumps(self.report).encode()}
-        assert artifact_id == self.fragment
-        check_id = self.check_run["id"]
-        return {"checkout.json": json.dumps({"check_run_id": check_id,
-                "checked_out_sha": self.report["jobs"][str(check_id)]["checked_out_sha"]}).encode()}
+        check_id = self.fragment_checks[artifact_id]
+        return {"checkout.json": json.dumps({"check_run_id": int(check_id),
+                "checked_out_sha": self.report["jobs"][check_id]["checked_out_sha"]}).encode()}
 
 
 def test_candidate_fails_until_approved_phase_ci_actually_checks_out_c(monkeypatch):
@@ -177,6 +188,49 @@ def test_candidate_fails_until_approved_phase_ci_actually_checks_out_c(monkeypat
         asyncio.run(exercise())
     finally:
         fixture.doCleanups()
+
+
+@pytest.mark.parametrize("reviewed_sources", ["spec/catalog"], indirect=True)
+@pytest.mark.parametrize("sdd_uses_current_source", [False, True], ids=["old-sdd-checkout", "custom-official-path"])
+def test_candidate_sdd_freeze_binds_actual_checkout_and_official_profile(
+    monkeypatch, reviewed_sources, sdd_uses_current_source,
+):
+    with candidate_case(monkeypatch, reviewed_sources) as (case, report, client):
+        source, base = github_fixtures.T, github_fixtures.B
+        sdd = github_fixtures.run(source, "validate-final-sdd")
+        checks = case.github.by_commit[source]
+        integration, = [check for check in checks if check["name"] == "integration"]
+        checks.append(sdd)
+        sdd_checkout = source if sdd_uses_current_source else base
+        actions = PhaseActions(integration, additional_checkouts=[(sdd, sdd_checkout)])
+        actions.ref = case.phase
+        actions.report["jobs"][str(integration["id"])]["checked_out_sha"] = source
+        configure_review_client(monkeypatch, case, client, actions=actions)
+
+        profile = validate_profile({"profile_id": "dimension-sdd-v1", "paths": {"official": "spec/catalog"}})
+        snapshot = snapshot_git_specs(client.workspace, profile, DIMENSIONS, base, [], {})
+        project = case.store.get("project", "project", "project")
+        project.update(spec_profile=profile, spec_profile_explicit=True, effective_specs_digest=snapshot["digest"])
+        project["policy"]["github"]["sdd_check"] = {"name": sdd["name"], "app_id": sdd["app_id"]}
+        case.store.put("project", "project", "project", project, project["revision"])
+
+        async def exercise():
+            async with asyncio.timeout(25), listen(client.home):
+                current = await revision(client)
+                await submit_report(client, report, current)
+                await prepare_complete_review(client, current, CANDIDATE, SELECTION)
+                if not sdd_uses_current_source:
+                    error = await denied(client, "candidate.freeze", **freeze_args(current))
+                    assert error["code"] in {"CI_CHECKOUT_UNVERIFIED", "CANDIDATE_SDD_UNCONFIRMED"}
+                    assert case.store.find("project", "candidate") == []
+                    return
+
+                candidate = await succeeded(client, "candidate.freeze", **freeze_args(current))
+                assert candidate["spec_policy_ref"] == profile["profile_revision"]
+                assert candidate["effective_specs_snapshot"] == snapshot["digest"]
+                assert candidate["candidate_specs_ref"] == f"{source}:spec/catalog/"
+
+        asyncio.run(exercise())
 
 
 def retired_task_from_approved_change(root):
