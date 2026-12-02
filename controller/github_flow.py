@@ -8,7 +8,7 @@ import re
 from adapters.github import _structured_review_comment
 
 from . import delivery
-from .ci_checkout import checkout_binding, checkout_selection, evaluate_checkout
+from .ci_checkout import _check_id, checkout_binding, checkout_selection, evaluate_checkout
 from .errors import DeliveryError, require
 from .permissions import bind_report_permissions, require_supported_permission
 from . import pr_sync
@@ -1536,6 +1536,27 @@ class GitHubFlow:
         }
         require(len(installation) == len(set(binding["platforms"])), "CANDIDATE_ARTIFACTS_INCOMPLETE",
                 "Install and launch checks are required for every target platform")
+        checkout_jobs = integration["checkout_evidence"]["checks"]
+        required_build_checks = {
+            (check["id"], check["name"])
+            for result in installation.values() for check in result["checks"]
+            if not ((job := checkout_jobs.get(str(check["id"]))) and job["name"] == check["name"]
+                    and job["checked_out_sha"] == source)
+        }
+        build = binding["build_input_file"]
+        if required_build_checks:
+            # The build manifest binds source and inputs. Actions identifies the jobs for that exact attempt.
+            run_id, attempt = build["workflow_run_id"], build["run_attempt"]
+            jobs = self.adapter.workflow_attempt_jobs(role, run_id, attempt)
+            required_names = {name for _, name in required_build_checks}
+            verified_build_checks = {
+                (_check_id(job, self.adapter), job["name"]) for job in jobs
+                if job.get("name") in required_names and job.get("run_id") == run_id
+                and job.get("head_sha") == source and job.get("status") == "completed"
+                and job.get("conclusion") == "success" and job.get("check_run_url")
+            }
+            require(required_build_checks <= verified_build_checks, "CANDIDATE_ARTIFACTS_INCOMPLETE",
+                    "Installation checks must identify successful jobs in the bound build attempt or the verified checkout")
         artifacts, raw = [], {}
         proofs = binding["build_installation_proofs"]
         require(isinstance(proofs, list) and all(isinstance(item, dict) for item in proofs),
@@ -1556,7 +1577,6 @@ class GitHubFlow:
                 "installation_evidence_ref": str(check_id),
             })
             raw[file["file_name"]] = self.store.object_get(scope, file["object_ref"])
-        build = binding["build_input_file"]
         manifest = {
             "schema_version": 1, "candidate_id": body["candidate_id"], "version": body["version"],
             "project_id": scope, "phase_id": phase_branch, "source_commit": source, "source_tree": source_tree,
