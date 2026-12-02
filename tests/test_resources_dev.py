@@ -1,11 +1,13 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from itertools import permutations
 import os
 from pathlib import Path
 import stat
 from tempfile import TemporaryDirectory
+from threading import Event, local
 import unittest
 from unittest.mock import patch
 
@@ -287,6 +289,109 @@ class ResourcesTest(unittest.TestCase):
         self.assertCountEqual(result, [True, "RESOURCE_SOURCE_CHANGED"])
         self.assertEqual(sum(path.is_dir() for path in self.backup.iterdir()), 1)
         self.assertEqual(resources.read_resources(self.source)["source_schema"], 1)
+
+    def _interleave_migrations_at_replace(self, second, original, *, same_source):
+        import fcntl
+
+        # A real nonblocking acquisition distinguishes two locks even when thread scheduling varies.
+        real_flock, real_replace = fcntl.flock, os.replace
+        caller = local()
+        lock_attempted = Event()
+        lock_result = []
+        at_replace = [Event(), Event()]
+        allow_replace = [Event(), Event()]
+        replacements = []
+        watchdog = 8
+
+        def observe_flock(fd, operation):
+            if getattr(caller, "index", None) != 1 or operation != fcntl.LOCK_EX or lock_attempted.is_set():
+                return real_flock(fd, operation)
+            try:
+                real_flock(fd, operation | fcntl.LOCK_NB)
+            except BlockingIOError:
+                lock_result.append("busy")
+                lock_attempted.set()
+                return real_flock(fd, operation)
+            lock_result.append("acquired")
+            lock_attempted.set()
+            # The nonblocking probe already holds the real exclusive lock on this descriptor.
+            return None
+
+        def pause_replace(staged, destination):
+            index = getattr(caller, "index", None)
+            if index is not None and Path(staged).parent.name.startswith(".coco-migration-"):
+                at_replace[index].set()
+                self.assertTrue(allow_replace[index].wait(watchdog), "Source replacement was never released")
+                replacements.append(index)
+            return real_replace(staged, destination)
+
+        def migrate(index, source):
+            caller.index = index
+            try:
+                return resources.apply_migration(source, backup_dir=self.backup, expected_source_digest=sha256(original).hexdigest())
+            except resources.ResourceError as error:
+                return error
+
+        with (patch.object(fcntl, "flock", new=observe_flock), patch.object(resources.os, "replace", new=pause_replace),
+              ThreadPoolExecutor(max_workers=2) as executor):
+            try:
+                first_job = executor.submit(migrate, 0, self.source)
+                self.assertTrue(at_replace[0].wait(watchdog), "First migration did not pass the final source CAS")
+                second_job = executor.submit(migrate, 1, second)
+                self.assertTrue(lock_attempted.wait(watchdog), "Second migration did not attempt its file lock")
+                if lock_result == ["acquired"]:
+                    # On a broken alias lock, enforce that both migrations have already passed CAS.
+                    self.assertTrue(at_replace[1].wait(watchdog), "Independent lock did not let the second request reach replace")
+                first_release, last_release = (0, 1) if same_source or lock_result == ["busy"] else (1, 0)
+                jobs = (first_job, second_job)
+                outcomes = [None, None]
+                for index in (first_release, last_release):
+                    allow_replace[index].set()
+                    outcomes[index] = jobs[index].result(timeout=watchdog)
+            finally:
+                for gate in allow_replace:
+                    gate.set()
+        return lock_result, replacements, outcomes
+
+    def _assert_migrated_bytes(self, source, applied, original):
+        self.assertIsInstance(applied, dict)
+        self.assertIs(applied["applied"], True)
+        backup = Path(applied["backup_ref"])
+        self.assertEqual(backup.parent.resolve(), self.backup.resolve())
+        self.assertEqual(stat.S_IMODE(backup.stat().st_mode) & 0o077, 0)
+        self.assertEqual((backup / "source.json").read_bytes(), original)
+        self.assertEqual(applied["source_file_digest"], sha256(original).hexdigest())
+        self.assertEqual(json.loads(source.read_bytes()), {"schemaVersion": 1, "groups": self.raw})
+        self.assertEqual(resources.read_resources(source)["source_file_digest"], applied["target_file_digest"])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX migration")
+    def test_case_aliases_serialize_before_either_can_replace_the_same_source(self):
+        second = self.source.with_name(self.source.name.upper())
+        if not second.exists():
+            self.skipTest("Temporary filesystem does not expose a case-insensitive alias")
+        self.assertTrue(second.samefile(self.source))
+        original = self.source.read_bytes()
+        locks, replacements, (first, other) = self._interleave_migrations_at_replace(second, original, same_source=True)
+        outcome = other.code if isinstance(other, resources.ResourceError) else other["applied"]
+        self.assertEqual((locks, replacements, outcome), (["busy"], [0], "RESOURCE_SOURCE_CHANGED"))
+        self.assertIs(other.details["committed"], False)
+        self.assertIsNone(other.details["backup_ref"])
+        self._assert_migrated_bytes(self.source, first, original)
+        self.assertEqual(second.read_bytes(), self.source.read_bytes())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX migration")
+    def test_distinct_sources_can_commit_independently(self):
+        second = self.source.with_name(self.source.name.upper())
+        if second.exists():
+            second = self.source.with_name("other-orchestrator.json")
+        original = self.source.read_bytes()
+        second.write_bytes(original)
+        self.assertFalse(second.samefile(self.source))
+        locks, replacements, (first, other) = self._interleave_migrations_at_replace(second, original, same_source=False)
+        self.assertEqual((locks, replacements), (["acquired"], [1, 0]))
+        self._assert_migrated_bytes(self.source, first, original)
+        self._assert_migrated_bytes(second, other, original)
+        self.assertNotEqual(first["backup_ref"], other["backup_ref"])
 
     @unittest.skipUnless(os.name == "posix", "POSIX migration")
     def test_backup_failure_leaves_source_unchanged(self):
