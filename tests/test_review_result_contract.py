@@ -27,8 +27,7 @@ from test_transport_contract import local_delivery
 PRIOR_REVIEW_HEAD = "a" * 40
 
 
-@pytest.fixture
-def codex_summary():
+def load_codex_summary():
     # Captured GitHub issue comment 7297161630. Change the test PR namespace and H,
     # preserving the machine block, source IDs, and absence of any request backlink.
     path = Path(__file__).parent / "fixtures" / "codex-review-summary.json"
@@ -40,9 +39,10 @@ def codex_summary():
 
 
 @pytest.fixture
-def result_daemon(review_daemon, codex_summary):
-    daemon, summary = review_daemon, codex_summary
+def result_daemon(review_daemon):
+    daemon = review_daemon
     daemon.close()
+    summary = load_codex_summary()
     with closing(Store(daemon.home)) as store:
         project = store.get(SCOPE, "project", SCOPE)
         github = project["policy"]["github"]
@@ -181,8 +181,9 @@ def test_untrusted_unsupported_or_conflicting_results_cannot_reuse_a_previous_pa
     ],
 )
 def test_empty_summary_checks_native_findings_against_the_original_review_commit(
-    codex_summary, review_head, review_body, inline_commits, blocked,
+    review_head, review_body, inline_commits, blocked,
 ):
+    codex_summary = load_codex_summary()
     actor = codex_summary["user"]
     native_review = {"id": 100501, "user": actor, "commit_id": review_head,
                      "state": "COMMENTED", "body": review_body, "submitted_at": "2026-12-01T01:09:47Z"}
