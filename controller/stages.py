@@ -263,6 +263,7 @@ def create(home, payload, caller, job_id):
         phase, target, base = (binding[key] for key in ("phase_id", "target_branch", "base_commit"))
         protection = observe_target(store.root, previous, target, base)
         protection_ref = store.object_put(scope, canonical(protection))
+        database_upgrade = store.prepare_versioned_project_state()
         with _transaction(store.db, write=True):
             project = store.get(scope, "project", scope)
             assert_authority(project)
@@ -278,7 +279,7 @@ def create(home, payload, caller, job_id):
                         for old in [project, *(item["project"] for item in store.find(scope, STAGE))]),
                     "STATE_CONFLICT", "The project has already used this phase ID or target branch")
             _require_drained(store, scope, job_id)
-            store.enable_versioned_project_state()
+            store.enable_versioned_project_state(database_upgrade, command=CREATE, scope_id=scope, operation_id=job_id)
             _archive_current(store, scope, project)
             next_run = {key: value for key, value in project.items() if key not in _RUN_FIELDS}
             next_run.update(run_id=str(uuid4()), previous_run_id=binding["run_id"], phase_id=phase, target_branch=target,

@@ -166,6 +166,8 @@ class Controller:
         if command == "project.policy.apply" or command == "decision.submit" and payload.get("kind") == "project_policy":
             prepared = project_policy.prepare(self.store, scope, command,
                 {key: value for key, value in payload.items() if key != "run_id"})
+            if command == "project.policy.apply":
+                prepared["database_upgrade"] = self.store.prepare_versioned_project_state()
         elif command == "decision.submit" and payload.get("kind") == RETRY_DECISION:
             require(caller.role == "operator" and not caller.delegated,
                     "PERMISSION_REQUIRED", "An operator must record the approved verification retry")
@@ -332,7 +334,7 @@ class Controller:
             "actor_id": p["actor_id"], "authentication_source": "operator_cli" if caller.role == "operator" else "leader_attested"}, None)
 
     def project_policy_apply(self, scope, p, caller, *, prepared):
-        return project_policy.apply(self.store, scope, prepared)
+        return project_policy.apply(self.store, scope, prepared, request_id=p["request_id"])
 
     def change_propose(self, scope, p, caller):
         return changes.propose_change(self, scope, p, caller)

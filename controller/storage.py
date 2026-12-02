@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sqlite3
 import tempfile
+from uuid import uuid4
 
 from .errors import DeliveryError, require
 
@@ -106,11 +107,42 @@ class Store:
     def close(self):
         self.db.close()
 
-    def enable_versioned_project_state(self):
-        """Fence older runtimes before committing project state they cannot interpret."""
+    def prepare_versioned_project_state(self):
+        """Capture a verified pre-upgrade snapshot before acquiring a write transaction."""
+        require(not self.db.in_transaction, "STATE_CONFLICT", "Database upgrade backup must precede the write transaction")
+        version = self.db.execute("PRAGMA user_version").fetchone()[0]
+        if version == SCHEMA_VERSION:
+            return None
+        require(version == _INITIAL_SCHEMA_VERSION, "DATABASE_SCHEMA_UNSUPPORTED", "Cannot upgrade this database version")
+        data_version = self.db.execute("PRAGMA data_version").fetchone()[0]
+        own_changes = self.db.total_changes
+        try:
+            backup = _publish_database_backup(
+                self, f"schema-{version}-to-{SCHEMA_VERSION}-{uuid4()}", expected_version=version)
+        except OSError as error:
+            raise DeliveryError("DATABASE_BACKUP_INVALID", "The pre-upgrade SQLite backup could not be saved") from error
+        if backup is None:
+            return None  # A competing operation upgraded the source before the backup captured it.
+        return self.db, data_version, own_changes, backup
+
+    def enable_versioned_project_state(self, prepared, *, command, scope_id, operation_id):
+        """Advance the interpretation fence atomically with the operation it enables."""
         require(self.db.in_transaction, "STATE_CONFLICT", "Versioned project state requires its write transaction")
-        if self.db.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
-            self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+        version = self.db.execute("PRAGMA user_version").fetchone()[0]
+        if version == SCHEMA_VERSION:
+            return
+        require(version == _INITIAL_SCHEMA_VERSION, "DATABASE_SCHEMA_UNSUPPORTED", "Cannot upgrade this database version")
+        require(prepared is not None, "EVIDENCE_STALE", "A verified pre-upgrade SQLite backup is required")
+        connection, data_version, own_changes, backup = prepared
+        # data_version is connection-local and ignores writes made through that same connection.
+        require(connection is self.db and data_version == self.db.execute("PRAGMA data_version").fetchone()[0]
+                and own_changes == self.db.total_changes,
+                "EVIDENCE_STALE", "The database changed after its pre-upgrade backup")
+        self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+        self.put("authority", "database_migration", f"{version}-to-{SCHEMA_VERSION}", {
+            "from_version": version, "to_version": SCHEMA_VERSION, "backup": backup,
+            "trigger": {"command": command, "scope_id": scope_id, "operation_id": operation_id},
+        }, None)
 
     def get(self, scope, kind, key):
         row = self.db.execute("SELECT revision,data FROM records WHERE scope=? AND kind=? AND id=?",
@@ -199,14 +231,18 @@ class Store:
 
 def backup_database(root, backup_id):
     """Publish a private, checked snapshot via the SQLite Online Backup API."""
-    directory = Path(root) / "backups"
+    with closing(Store(root)) as store:
+        return _publish_database_backup(store, backup_id)
+
+
+def _publish_database_backup(store, backup_id, *, expected_version=None):
+    directory = store.root / "backups"
     directory.mkdir(mode=0o700, exist_ok=True)
     destination = directory / (backup_id + ".sqlite")
     with tempfile.TemporaryDirectory(prefix=".backup-", dir=directory) as staging:
         snapshot = Path(staging) / "state.sqlite"
         try:
-            with closing(Store(root)) as store:
-                store.backup(snapshot)
+            store.backup(snapshot)
             snapshot.chmod(0o600)
             with closing(sqlite3.connect(snapshot)) as db:
                 report = _schema_report(db)
@@ -214,6 +250,8 @@ def backup_database(root, backup_id):
                         "DATABASE_BACKUP_INVALID", "The SQLite backup failed verification")
         except sqlite3.DatabaseError as error:
             raise DeliveryError("DATABASE_BACKUP_INVALID", "The SQLite backup failed verification") from error
+        if expected_version is not None and report["schema_version"] != expected_version:
+            return None
         with snapshot.open("rb") as stream:
             checksum = hashlib.file_digest(stream, "sha256").hexdigest()
             os.fsync(stream.fileno())
@@ -221,10 +259,11 @@ def backup_database(root, backup_id):
             os.link(snapshot, destination)
         except FileExistsError as error:
             raise DeliveryError("STATE_CONFLICT", "This backup destination already exists") from error
-        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        for parent in (directory, store.root):
+            fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
     return {"path": str(destination), "sha256": checksum, "schema_version": report["schema_version"],
             "contents": "SQLITE_ONLY"}

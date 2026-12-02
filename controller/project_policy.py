@@ -303,12 +303,14 @@ def _keep_profile(store, scope, profile):
         store.put(scope, _PROFILE_KIND, revision, {"profile_revision": revision, "profile": profile}, None)
 
 
-def apply(store, scope, prepared):
+def apply(store, scope, prepared, *, request_id):
     verify_prepared(store, scope, prepared)
     activity = project_activity(store, scope)
     if any(activity.values()):
         raise DeliveryError("PROJECT_NOT_QUIESCENT", "Resolve this project's execution and external operations first",
                             details=activity)
+    store.enable_versioned_project_state(prepared["database_upgrade"], command="project.policy.apply",
+                                         scope_id=scope, operation_id=request_id)
     project, proposed, decision = (prepared[key] for key in ("project", "proposed", "decision"))
     binding = prepared["binding"]
     for profile in (project["spec_profile"], proposed["spec_profile"]):
@@ -337,7 +339,6 @@ def apply(store, scope, prepared):
             if key not in stale:
                 store.put(scope, _STALE_CANDIDATE, key, {"candidate_id": key, "policy_revision": revision}, None)
     updated = store.put(scope, "project", scope, proposed, project["revision"])
-    store.enable_versioned_project_state()
     return {**versions(store, updated), "project_revision": updated["revision"],
             **{key: binding[key] for key in ("affected_task_ids", "rebuilt_task_ids")}}
 

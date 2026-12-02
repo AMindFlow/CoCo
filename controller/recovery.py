@@ -696,12 +696,17 @@ def import_project(store, source, project_id, *, key):
                 proof["prepared_handoff_signature"] = signature
         if signature is not None and not proof:
             _fail("RECOVERY_BUNDLE_INVALID", "A portable signature requires a portable handoff receipt")
+        versioned_state = any(row["kind"] in {"project_policy", "project_profile", "candidate_policy_stale",
+                                             stages.STAGE, stages.ARCHIVE, stages.RECEIPT} for row in records)
+        if versioned_state:
+            require_unused_namespace(store, project_id)
+            database_upgrade = store.prepare_versioned_project_state()
     with _transaction(store.db, write=True):
         with _import_validation():
             require_unused_namespace(store, project_id)
-        if any(row["kind"] in {"project_policy", "project_profile", "candidate_policy_stale", stages.STAGE,
-                               stages.ARCHIVE, stages.RECEIPT} for row in records):
-            store.enable_versioned_project_state()
+            if versioned_state:
+                store.enable_versioned_project_state(database_upgrade, command="handoff.import",
+                                                     scope_id=project_id, operation_id=snapshot_digest)
         for ref, raw in objects.items():
             store.object_put(project_id, raw)
             store.object_get(project_id, ref)
