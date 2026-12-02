@@ -35,8 +35,8 @@ git status --short
 
 - [需求规格](Multi_Agent_Delivery_Requirements.md)、[系统设计](Multi_Agent_Delivery_Design.md)、[实施交接](Implementation_Handoff.md)是 v1.0 基线。
 - [Spec 与批准](../specs/spike/controller-v1/spec.md)、[验证合同](../specs/spike/controller-v1/design.md)、[任务与既有证据](../specs/spike/controller-v1/tasks.md)。Material 工作遵循 [SDD](../workflow/sdd.md) 和[独立验证](../.agent/conventions/validation.md)。
-- 主开发 [PR #1](https://github.com/AMindFlow/CoCo/pull/1) 保持 draft。最后完整验证的代码提交是 `e3bdb253b92d52d3e2a90d37b6bf0fa909cd1257`；之后本次提交仅交接资料，不宣称 CI 已覆盖未来版本。
-- [完整 CI](https://github.com/AMindFlow/CoCo/actions/runs/46642917158)成功：Linux 461 passed / 15 skipped，macOS 463 passed / 13 skipped，两端各 52 subtests；wheel 和 checkout producer 成功。[机器摘要](handoff/2026-12-02/integrated-ci.json)。
+- 主开发 [PR #1](https://github.com/AMindFlow/CoCo/pull/1) 保持 draft。最近完整 CI 通过的提交是 `c454ad8c780793f095c3f7e1978612162de9b1a8`，覆盖跨 boot 正零证重放；后续 CLI 适配与等待边界改动另验。
+- [最近完整 CI](https://github.com/AMindFlow/CoCo/actions/runs/46802184486)的 Linux、macOS 测试及 wheel、checkout producer 成功。[原交接时 CI 快照](handoff/2026-12-02/integrated-ci.json)保留旧固定版本证据。
 - [源码保全清单](handoff/2026-12-02/repository-inventory.json)逐工作区记录原 HEAD、分支、未提交文件快照及远端归档 ref。`archive/handoff-20261202/*` 只是保全，不是推荐合并；旧测试变体常已被后继取代，先检查 PR 历史和 `cherry-pick -x` 来源。
 - [证据目录](handoff/2026-12-02/README.md)包含脱敏原始测试输出、真实 GitHub 只读交接、DSH 候选字节及摘要。私密状态和本地绝对路径清单由用户单独保留，不上传凭据或 SQLite。
 
@@ -46,9 +46,9 @@ git status --short
 
 现状：D.8 / C.5 已有 generic native / CLI 路径，`harness` 不是 Codex/DSH 白名单。native 的 tool/arguments/handle 仍由 Leader/Host 调用与回报；原生 subagent 存在不证明 wait/cancel/终止/恢复全部可用。显式执行时限目前仅 managed CLI。MCP 当前 stdio，本地 IPC 是 Unix socket；GUI 要有实际连接能力或桥接，不能宣称任意聊天 GUI 即插即用。活动 native 句柄不得无证据跨宿主或跨设备接续。
 
-DSH 固定事件协议、错误分类及交换目录逻辑仍散在 `controller/runner.py`、`core.py`、`daemon.py`。GitHub 审阅触发/解析含 Codex 专用逻辑（`adapters/github.py`、`codex_review.py`）。执行 Harness 与审阅服务应分开；换 Leader 不必同时换 Review 服务。
+DSH 固定版本识别、事件协议、错误分类及目录参数已集中到 `controller/dsh_headless.py`，静态选择入口为 `cli_protocol.py`；交换目录、凭据和整树证明仍由 Runner 管理。GitHub 审阅触发/解析含 Codex 专用逻辑（`adapters/github.py`、`codex_review.py`）。执行 Harness 与审阅服务应分开；换 Leader 不必同时换 Review 服务。
 
-**后继设计建议，尚未实现或形成具体接口批准**：Controller 消费统一生命周期/结果；厂商命令、JSONL、错误码、目录权限与会话恢复归独立 adapter。先配置接入，特殊协议再扩展模块；保留 ticket、凭据、容量和可信终止边界。提供适配接口、最小样例及兼容验证；用第三种 Harness 的真实交付检验可扩展性。新接口与验收先按现行 SDD 确定，不能把建议当已通过的功能。
+[用户 CLI Worker 样例](../../examples/cli-worker/README.md)复用现有 Context/Result、显式 argv 和本机 CLI，不加载第三方 Controller 模块。专用协议扩展和第三种 Harness 的真实交付仍待后继验证；资源标签不证明实际调用的模型。新接口与验收先按现行 SDD 确定，不能把样例当真实 Harness 已通过。
 
 ## 当前结果与下一步
 
@@ -61,7 +61,7 @@ DSH 固定事件协议、错误分类及交换目录逻辑仍散在 `controller/
 | DSH 演示 | Develop #1、Test #2 已按各自批准经原生队列合入 phase=`5e0ff1b43fbe5478252cc1127ddef6e4fa22c4f8`；main 仍 `e43da35a52434a1aed6805c98370e72f9248ee63` | [Candidate PR #3](https://github.com/AMindFlow/CoCo-demo-dsh/pull/3)精确 B→G，可信普通 Review 同 G 通过；继续下面的冻结准备，不合入 main |
 | Codex 演示 | Develop 已合入 phase=`005e6fface542463dc669beaa0db3eb044d56337`。Test 期望提交 `6969568a63b166d6402f60e34a83f8881ff0c8b4` 本地安装 6 项通过 | [PR #2](https://github.com/AMindFlow/CoCo-demo-codex/pull/2)仍 draft/open，远端旧 head=`786f5f69eefe1e485baa8cf3fd54f2eaab558ab7`。push job/outbox UNKNOWN；一次补偿推送待用户批准，**禁止重推** |
 | AC-010 | 固定格式解析、短触发及结构化阻断已实现；真实同轮来源关联、处置与正向放行尚未完成。真实短触发取得普通可信无发现摘要，未取得服务生成的 CoCo JSON 块 | 结构化模式继续阻断。待用户说明固定 Prompt 配置页面/字段，核验服务能力；不能再次把 Prompt 贴到评论或伪造报告 |
-| NFR 与最终交付 | 未完成完整验收 | NFR-01负载和NFR-02常规写事务量测已通过，见[当前证据](../specs/spike/controller-v1/evidence/local-runtime-20261202.json)；NFR-02完整外部等待边界待验；跨 boot 无零证路径、休眠/断网/双设备、非原生队列原子保护适配、真实签名安装等未闭合。Windows daemon 未验；最终范围依需求支持矩阵，不能自动扩大平台 |
+| NFR 与最终交付 | 未完成完整验收 | NFR-01负载和NFR-02常规写事务量测已通过，见[当前证据](../specs/spike/controller-v1/evidence/local-runtime-20261202.json)；NFR-02受控外部等待边界已验，真实模型和人工输入未由该夹具覆盖；跨 boot 无零证路径、休眠/断网/双设备、非原生队列原子保护适配、真实签名安装等未闭合。Windows daemon 未验；最终范围依需求支持矩阵，不能自动扩大平台 |
 
 跨 boot 候选只重放已 fsync 的有效零成员证明，绑定 authority/home/project/run/epoch/attempt；不访问旧 boot 的 CID/PID/launchd label。旧记录无新 binding 只保留 same-boot 兼容；无证明仍 SUSPECT。它不是完整重启恢复。开发者成功环境说明仅作线索：已有 setuptools 的 Python 3.12 venv、`PIP_NO_INDEX=1 PIP_NO_BUILD_ISOLATION=0`；该环境取值 0 曾成功；应核对实际 pip 行为，不把 setup 失败报成 EXPECTED_RED。
 

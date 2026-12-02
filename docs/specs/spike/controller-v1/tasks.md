@@ -33,4 +33,8 @@ AC-010 固定格式解析、Schema 与平台配置参考已实现。按用户纠
 
 AT-33 的只读恢复及交权源状态已补齐旧 GitHub 凭据可能仍有效的边界提示，独立真实 CLI 原版 2 项失败、修复版相关 14 项通过。便携计划交接已补齐预配 Ed25519 公钥、源端先交权再签名冻结快照、目标重新读取 GitHub 后原子接管。独立固定测试在原版 4 项按预期失败，候选 `05062e6` 的 10 项检查通过；根集成 `7129ba3` 的交接与恢复 29 项检查通过。测试使用隔离私有 home、真实 CLI/daemon/Git 和受控 GitHub 响应，关闭源 daemon 并隔离其原目录，覆盖错目标、签名伪造、远端漂移、崩溃重导与接管竞争。导入前确定校验失败记录 `FAILED`，可能已提交仍保留 `UNKNOWN`。真实双物理设备及其 GitHub 交接尚未验收。
 
-NFR-01 的可选量测已实现并独立、根集成各4项通过。根满载20项目/100任务、每项100个串行socket请求的p95：submit 1.091ms、status 0.291ms、inbox 0.273ms；三类长操作在工作未完成时返回句柄。NFR-02常规写事务p95 0.791ms，完整外部等待边界待验；[测量方法与原始数值](evidence/local-runtime-20261202.json)。命令：`python -m pytest -q -s tests/measure_local_performance.py --tb=short`，默认CI不收集。
+NFR-01 的可选量测已实现并独立、根集成各4项通过。根满载20项目/100任务、每项100个串行socket请求的p95：submit 1.091ms、status 0.291ms、inbox 0.273ms；三类长操作在工作未完成时返回句柄。NFR-02常规写事务p95 0.791ms；已补充 GitHub 请求、进程退出、native 启动及审批等待的受控边界检查，根集成11项通过。模型与人工输入使用生命周期夹具；[测量方法与原始数值](evidence/local-runtime-20261202.json)。命令：`python -m pytest -q -s tests/measure_local_performance.py --tb=short`，默认CI不收集。
+
+用户 CLI Worker [接入样例](../../../../examples/cli-worker/README.md)已实现，沿用现有 Context/Result 和显式 argv；独立安装包正负用例通过，根整合连同 DSH 入口及协议检查11项通过。验证真实本地 `tr` 输出、结果对象、凭据环境边界及失败不自动轮换；未调用第三方模型。[固定版本与范围](evidence/local-runtime-20261202.json)。
+
+NFR-07 首次数据库 v1→v2 的备份前置已补齐，三个入口及故障、并发、重放由独立旧版5例失败和候选24项通过验证，根整合7项通过。实际运行库未升级；完整安装升级验收仍待完成。[固定提交与边界](evidence/local-runtime-20261202.json)。

@@ -152,7 +152,7 @@
       }
     }
   ],
-  "scope": "Actual local daemon and socket; synthetic native handles, no paid models; GitHub uses controlled responses. Sequential requests; not saturation testing. NFR-02 full external-wait boundary checks remain pending.",
+  "scope": "Actual local daemon and socket; synthetic native handles, no paid models; GitHub uses controlled responses. Sequential requests; not saturation testing. External-wait evidence is recorded separately below.",
   "cross_boot": {
     "production_source": "e8e97e95fe33adbb0b29466c33360931a00b11c4",
     "independent_tests": "608ff8e32f97a4cba0c6c89da29fa9255f480646",
@@ -165,6 +165,80 @@
   "source_log_sha256": {
     "coco-macos-crossboot-red-7129ba3-final.log": "9516522661ddf08e62ae758a2120b6c5cf5f509c95fe624f665cee331af5734d",
     "coco-macos-crossboot-green-e8e97e9-final.log": "f432fb461d9f777dd5d6abaad6205922577b159341a8b0e8b3be241a6122506c",
-    "coco-nfr-integrated-1202.log": "71386dfb150e1768d0be760141ec968f157aef07363ea54c2d44765a15bb8f92"
+    "coco-nfr-integrated-1202.log": "71386dfb150e1768d0be760141ec968f157aef07363ea54c2d44765a15bb8f92",
+    "coco-adapter-waits-integrated-1202.log": "573f578b6eb43904a5fcf9ba33c54858f8def4af1b8fbdeadd0b75ecccfb0848",
+    "coco-waits-final-integrated-1202.log": "41104306ce613149266a9edeee52659fb3774f0479b2c9dacd1fbbe541664628",
+    "coco-nfr-cancel-ece6544-installed.log": "165322095d4f5a86f9f8c9df36b85bcf671cc769c105222d70fb1f3f87d58c1d",
+    "coco-cli-extensions-integrated-1202.log": "1988404a674ccb4e6aafb69f9d2780394e00bd1a788855ca0a8fd1d228ffb6d4",
+    "coco-db-migration-01a-red.log": "2914e9b2e5e0dd89961fd7096669edeabb16e6b03685874911eb4c73ebcfbb0d",
+    "coco-db-migration-0699-candidate.log": "bc93b013bfe1488896cd0ee1fe30f770eb0c5b6520787a14c674d8188dcf5174",
+    "coco-db-migration-integrated-1202.log": "efbf9cf464902d9cbf8229365a514c2da13b1893db3af571b6f9df35c54c6f61"
+  },
+  "external_waits": {
+    "source_commit": "01a89056100615a375b7d89c7e007dc5069c71a9",
+    "independent_tests": "d4ed16eb389c21b914426a9c081072b06efa8315",
+    "cancellation_test_fix": "ece6544c126d0def488c58127b1c126a70ea5c4a",
+    "command": "python -m pytest -q tests/test_execution_contract.py tests/test_input_wait_contract.py tests/measure_local_performance.py",
+    "integrated_result": "11 passed in 18.66s",
+    "independent_installed_result": "20 passed in 20.66s, including DSH protocol and installed absolute Runner entry",
+    "observations": [
+      "Three controlled GitHub HTTP calls observe actual Store connections outside transactions.",
+      "A second project commits while a CLI descendant acknowledges cancellation but is explicitly held alive.",
+      "A second project commits and reads during native STARTING and persisted WAITING_INPUT approval states."
+    ],
+    "limits": "Native/model and human approval waits are controlled lifecycle fixtures. No real model, human approval, physical reboot or third-party Harness acceptance is claimed."
+  },
+  "cli_protocol": {
+    "production_source": "3b7778c0d95032b847ddc102ab32b938884f9a69",
+    "installed_runner_test_source": "18d3e17bfcc55da4add09c9ca03d92668aed66d7",
+    "integrated_source": "d13c3d7b82e4b12e638c7a9cda4fd4855aff3d86",
+    "result": "Installed absolute Runner and DSH unit checks passed on macOS; Linux exchange and bubblewrap require the new CI run.",
+    "independent_static_review": "Separate GPT-6.2 Sol session found no actionable regression in c454ad8..d13c3d7."
+  },
+  "full_ci": {
+    "source_commit": "c454ad8c780793f095c3f7e1978612162de9b1a8",
+    "url": "https://github.com/AMindFlow/CoCo/actions/runs/46802184486",
+    "result": "Linux and macOS behavior, wheel builds and checkout-evidence succeeded. This run predates CLI protocol extraction and external-wait tests."
+  },
+  "generic_cli_example": {
+    "source_commit": "8c49a26326742198c0be3962b98fedf9ff958e3a",
+    "example_source": "b1caac8c08f40baf27b9babad17dd158a063084d",
+    "independent_tests": "1c3f25f79e952e1fc2aae0628092a73b5e243860",
+    "command": "python -m pytest -q tests/test_generic_cli_wrapper_contract.py tests/test_dsh_packaged_runner_contract.py tests/test_dsh_terminal_dev.py",
+    "integrated_result": "11 passed in 7.64s",
+    "independent_result": "Two sample cases passed in 5.77s; three combined installed Runner/sample cases also passed.",
+    "observations": [
+      "Fresh wheel daemon outside checkout persists real tr stdout through the task token, accepts its manifest and releases capacity after proven exit.",
+      "Third-party command receives no COCO_* environment values; exit 7 remains EXECUTION_FAILED without an output manifest or fallback."
+    ],
+    "limits": "Runtime dependencies reused from the test environment through a .pth file; daemon import is asserted to come from the fresh wheel. No model, account authentication or real third Harness delivery."
+  },
+  "database_migration_backup": {
+    "source_commit": "d260f20e45fcb7f86078ad89d955784b9bd69643",
+    "production_source": "069969a1d11f20c8f92a3bf06766cd5bc6561506",
+    "independent_tests": "d8579d7343cbfd093a0dabe5070e17ba97b4b5ed",
+    "baseline": "01a8905: five expected failures; v2 transitions had no pre-upgrade backup or receipt.",
+    "independent_result": "24 passed in 72.09s",
+    "integrated_result": "7 passed in 27.84s",
+    "integrated_command": "python -m pytest -q tests/test_database_contract.py tests/test_project_policy_contract.py::test_policy_adoption_is_versioned_and_only_changes_future_eligible_work tests/test_stage_lifecycle_contract.py::test_next_stage_reads_current_protection_and_preserves_old_task_history --tb=short",
+    "observations": [
+      "Policy adoption, stage creation and versioned handoff import retain a private, verified v1 SQLite snapshot before the first v2 write.",
+      "Backup failure and process exit inside the migration transaction preserve v1 and original project state.",
+      "Other-project writes remain possible during backup. A confirmed write after the snapshot makes that snapshot stale; an explicit new request backs up the new state.",
+      "Exact replay and subsequent v2 changes do not repeat the migration backup."
+    ],
+    "limits": "Isolated test homes only; actual running user databases were not upgraded. Full old/new package upgrade acceptance remains separate."
+  },
+  "deployment_storage_observation": {
+    "date": "2026-12-02",
+    "deployments": [
+      "Codex demo",
+      "DSH demo"
+    ],
+    "method": "Read-only resolved path metadata and df -P",
+    "filesystem": "/dev/disk3s5",
+    "mount": "/System/Volumes/Data",
+    "database_and_wal": "Both state.sqlite and state.sqlite-wal exist directly in each local state directory; neither is a symlink.",
+    "limits": "This is a deployment-location observation, not a physical multi-device or continuous-write snapshot acceptance run."
   }
 }
