@@ -186,9 +186,9 @@ class ResourcesTest(unittest.TestCase):
         self.now = retry_at
         self.assertEqual(availability(), "EXPECTED_AVAILABLE")
 
-        self.manager.negative(self.first, "START_NOT_CREATED", source="attempt")
+        failure = self.manager.negative(self.first, "START_NOT_CREATED", source="attempt")
         self.assertEqual(availability(), "UNAVAILABLE")
-        self.assertEqual(self.manager.clear_negative(self.first)["cleared"], 2)
+        self.manager.clear_failure(self.first, failure["observation_id"])
         self.assertEqual(availability(), "EXPECTED_AVAILABLE")
         with self.assertRaises(resources.ResourceError):
             self.manager.negative(self.first, "BUSINESS_TEST_FAILED", source="tests")
