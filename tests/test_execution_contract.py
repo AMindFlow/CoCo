@@ -335,9 +335,16 @@ Path("parent-reaped-descendant").touch()
         assert pending.get("terminal_confirmed") is not True
     finally:
         (daemon.workspace / "release-descendant").touch()
-    terminal = project.wait_for_attempt(attempt_id, {"CANCELLED", "SUSPECT", "FAILED"})
-
-    assert terminal["state"] == "CANCELLED"
+    # macOS may briefly report SUSPECT while the just-exited coalition settles.
+    terminal = project.wait_for_attempt(attempt_id, {"CANCELLED", "FAILED", "LOST", "SUCCEEDED"})
+    assert terminal["state"] == "CANCELLED" and terminal["terminal_confirmed"] is True, terminal
+    if sys.platform == "darwin":
+        folder = daemon.home / "spool" / attempt_id
+        proof = json.loads((folder / "exit.json").read_text(encoding="utf-8"))
+        scope = json.loads((folder / "macos-scope.json").read_text(encoding="utf-8"))
+        assert proof["attempt_id"] == attempt_id and proof["macos_scope"] == scope
+        assert proof["terminal_proof"] == "darwin_coalition_empty" and proof["terminal_confirmed"] is True
+        assert 0 < proof["tasks_started"] == proof["tasks_exited"]
     assert (daemon.workspace / "descendant-stopped").exists()
     assert (daemon.workspace / "parent-reaped-descendant").exists()
     events = daemon.cli("events.read", scope_id="beta", cursor=received["events_cursor"] - 1)
