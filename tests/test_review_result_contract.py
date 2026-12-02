@@ -11,6 +11,8 @@ from zipfile import ZipFile
 
 import pytest
 
+from adapters.codex_review import completed_review
+from controller.delivery import DeliveryError
 from controller.specs import validate_profile
 from controller.storage import Store
 from test_github_flow_dev import CHECKOUT_POLICY, run
@@ -22,10 +24,11 @@ from test_review_trigger_contract import (
 from test_transport_contract import local_delivery
 
 
+PRIOR_REVIEW_HEAD = "a" * 40
+
+
 @pytest.fixture
-def result_daemon(review_daemon):
-    daemon = review_daemon
-    daemon.close()
+def codex_summary():
     # Captured GitHub issue comment 7297161630. Change the test PR namespace and H,
     # preserving the machine block, source IDs, and absence of any request backlink.
     path = Path(__file__).parent / "fixtures" / "codex-review-summary.json"
@@ -33,6 +36,13 @@ def result_daemon(review_daemon):
     summary.update(issue_url=ISSUE,
                    html_url=f"https://github.com/{REPOSITORY}/pull/{PR}#issuecomment-{summary['id']}",
                    body=summary["body"].replace("9d99ee9cc3aff7b8590d625bb7e1d4a486518548", D))
+    return summary
+
+
+@pytest.fixture
+def result_daemon(review_daemon, codex_summary):
+    daemon, summary = review_daemon, codex_summary
+    daemon.close()
     with closing(Store(daemon.home)) as store:
         project = store.get(SCOPE, "project", SCOPE)
         github = project["policy"]["github"]
@@ -154,6 +164,44 @@ def test_untrusted_unsupported_or_conflicting_results_cannot_reuse_a_previous_pa
     retargeted = refresh(daemon, "changed-review-scope")
     assert (retargeted["status"], retargeted["error"]["code"]) == ("FAILED", "PR_SCOPE_MISMATCH")
     assert comment_authors(daemon) == ["app"]
+
+
+@pytest.mark.parametrize(
+    ("review_head", "review_body", "inline_commits", "blocked"),
+    [
+        pytest.param(PRIOR_REVIEW_HEAD, "", {"original_commit_id": PRIOR_REVIEW_HEAD, "commit_id": D},
+                     False, id="historical-finding-moved-to-current-head"),
+        pytest.param(D, "", {"original_commit_id": D, "commit_id": PRIOR_REVIEW_HEAD},
+                     True, id="current-finding-moved-to-another-commit"),
+        pytest.param(PRIOR_REVIEW_HEAD, "", {"commit_id": PRIOR_REVIEW_HEAD},
+                     True, id="missing-original-commit"),
+        pytest.param(PRIOR_REVIEW_HEAD, "", {"original_commit_id": PRIOR_REVIEW_HEAD[:12], "commit_id": PRIOR_REVIEW_HEAD},
+                     True, id="abbreviated-original-commit"),
+        pytest.param(D, "The command accepts stale results.", None, True, id="nonempty-native-review-at-current-head"),
+    ],
+)
+def test_empty_summary_checks_native_findings_against_the_original_review_commit(
+    codex_summary, review_head, review_body, inline_commits, blocked,
+):
+    actor = codex_summary["user"]
+    native_review = {"id": 100501, "user": actor, "commit_id": review_head,
+                     "state": "COMMENTED", "body": review_body, "submitted_at": "2026-12-01T01:09:47Z"}
+    inline = []
+    if inline_commits is not None:
+        inline.append({"id": 100502, "pull_request_review_id": native_review["id"], "user": actor,
+                       "body": "The command accepts stale results.", "path": "src/tool.py", **inline_commits})
+    facts = {"repository_id": REPOSITORY_ID, "pr_number": PR, "head_sha": D,
+             "issue_comments": [codex_summary], "reviews": [native_review], "review_comments": inline}
+    trust = {"format": "codex-review-state:v1", "user_id": actor["id"],
+             "app_id": codex_summary["performed_via_github_app"]["id"]}
+
+    if blocked:
+        with pytest.raises(DeliveryError) as error:
+            completed_review(facts, issue_url=ISSUE, head_sha=D, actor=actor["login"], trust=trust)
+        assert error.value.code == "REVIEW_UNCONFIRMED"
+    else:
+        evidence = completed_review(facts, issue_url=ISSUE, head_sha=D, actor=actor["login"], trust=trust)
+        assert (evidence["head_sha"], evidence["review_id"], evidence["findings"]) == (D, codex_summary["id"], [])
 
 
 def policy_requests(daemon, scope, label, policy):
