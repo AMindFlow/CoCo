@@ -204,9 +204,11 @@
     "independent_static_review": "Separate GPT-6.2 Sol session found no actionable regression in c454ad8..d13c3d7."
   },
   "full_ci": {
-    "source_commit": "c454ad8c780793f095c3f7e1978612162de9b1a8",
-    "url": "https://github.com/AMindFlow/CoCo/actions/runs/46802184486",
-    "result": "Linux and macOS behavior, wheel builds and checkout-evidence succeeded. This run predates CLI protocol extraction and external-wait tests."
+    "source_commit": "da5894bcb03e4655e8d9c656782a17eced87a652",
+    "url": "https://github.com/AMindFlow/CoCo/actions/runs/46810765731",
+    "linux": "469 passed, 20 skipped, 52 subtests passed",
+    "macos": "476 passed, 13 skipped, 52 subtests passed",
+    "result": "Both behavior jobs, wheel builds and checkout-evidence succeeded. Predates the subsequent Review fixes and reboot witness implementation."
   },
   "generic_cli_example": {
     "source_commit": "8c49a26326742198c0be3962b98fedf9ff958e3a",
@@ -303,6 +305,51 @@
     "macos": "470 passed, 13 skipped, 3 setup errors, 52 subtests passed",
     "cause": "Offline package-test fixtures require the declared build backend in the test environment; setuptools was absent on both runners.",
     "fix_source": "13426751b5057794f1aab7929f5a010d4fae108b",
-    "fix": "CI installs build-system.requires read directly from pyproject.toml together with the locked runtime/test dependencies. Full CI must verify the fixed version."
+    "fix": "CI installs build-system.requires read directly from pyproject.toml together with locked runtime/test dependencies; verified by full_ci."
+  },
+  "release_crash_window": {
+    "independent_tests": "8cd5d1327a55bc94c46fa9fb7f6cf64e68c9af78",
+    "integrated_test_commit": "40fd0fc",
+    "independent_result": "10 passed in 1.67s",
+    "integrated_result": "10 passed in 1.94s",
+    "command": "python -m pytest -q tests/test_release_recovery_contract.py tests/test_release_flow_dev.py --tb=short",
+    "observation": "Persistent remote fixture records one draft before SIGKILL of the actual daemon while local outbox/job remain PREPARED/RUNNING. Restart preserves UNKNOWN; exact replay does not write. Read-only reconciliation settles both jobs with the same release ID; exactly one create and one lookup.",
+    "limits": "Private local daemon and durable GitHub substitute; no real remote write, credential or release."
+  },
+  "review_da5894b": {
+    "head_sha": "da5894bcb03e4655e8d9c656782a17eced87a652",
+    "trigger_url": "https://github.com/AMindFlow/CoCo/pull/1#issuecomment-7335331557",
+    "review_url": "https://github.com/AMindFlow/CoCo/pull/1#pullrequestreview-6144988613",
+    "summary_id": 7300176775,
+    "trusted_user_id": 199175422,
+    "trusted_app_id": 1144995,
+    "status": "completed",
+    "has_any_findings": true,
+    "has_unresolved_findings": true,
+    "new_finding_ids": [
+      4764933416,
+      4764933425
+    ],
+    "snapshot_sha256": "194c50cdf78867f58789f21fdff1ecf392fa082abd2641c65068a198e9e2fcf2",
+    "structured_service_report": false,
+    "limits": "All three source collections fully paginated; historical user-authored prompt/example is excluded. Findings and missing structured report prevent adopting this round as PASS."
+  },
+  "review_fix_validation": {
+    "source_commit": "03587f2b24b3c597729d7435c1affc14f854c40c",
+    "resource_production": "e10d924c4202dfff967342a798915fd50548c9e6",
+    "resource_tests": [
+      "65541cee99eda10fb0d071609333cf9433890397",
+      "9f00b41bc7b368712dbe2afb3e068a868b18825f",
+      "ff349712798647deace5da73b32d7c28b35a163c"
+    ],
+    "resource_baseline": "6 new cases EXPECTED_RED on da5894b; 2 existing comparisons passed",
+    "resource_independent": "22 passed, 8 subtests passed",
+    "optional_oracle_production": "787cc2a253a01e1c9bfa077b182e3b5c2798c983",
+    "optional_oracle_tests": "e66581aac3dc9194b920aacc8e3831f6d110c26c",
+    "optional_oracle_baseline": "Final fixture on da5894b: 2 product-gate failures, 1 existing default-required case passed",
+    "optional_oracle_independent": "3 focused cases passed; related controller/spec regression 31 passed, 1 daemon case deselected due local socket restrictions",
+    "integrated_result": "53 passed, 8 subtests passed in 42.76s",
+    "command": "python -m pytest -q tests/test_resource_failure_recheck_contract.py tests/test_resources_dev.py tests/test_resource_probe_contract.py tests/test_controller_contract.py tests/test_project_policy_contract.py --tb=short",
+    "limits": "Isolated Controller/real local daemon and synthetic resource service; no model calls. Frozen-profile selection reuses task_profile; optional-Oracle fixture does not vary the current project profile after planning. CI and service Review must still validate the new commit."
   }
 }
