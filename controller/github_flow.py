@@ -1603,11 +1603,13 @@ class GitHubFlow:
             check = policy.get("sdd_check")
             require(check is not None and project.get("effective_specs_digest"), "CANDIDATE_SDD_UNCONFIRMED",
                     "Candidate policy requires a verified final specification snapshot check")
-            delivery.check_ci(source, [check], runs)
+            checkout = integration["checkout_evidence"]
+            evaluate_checkout([check], runs, checkout, checkout["binding"])
+            profile = project["spec_profile"]
             manifest.update(
-                spec_policy_ref=project["spec_profile"]["profile_revision"],
+                spec_policy_ref=profile["profile_revision"],
                 effective_specs_snapshot=project["effective_specs_digest"],
-                candidate_specs_ref=f"{source}:docs/specs/official/",
+                candidate_specs_ref=f"{source}:{profile['paths']['official']}/",
             )
         phase = {
             "phase_id": phase_branch, "source_commit": source, "main_base_sha": base, "base_is_ancestor": True,
