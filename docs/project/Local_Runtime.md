@@ -126,6 +126,8 @@ Review 信任规则变更须使用本项目未采用过的 `review_policy_revisi
 
 用选定宿主的实际工具完成输入或授权。`subagent.resume` 只登记已观察事件，按填报者保留 `leader_attested` 或 `operator_cli` 来源。`host_event_ref` 指向含 `project_id`、`attempt_id`、`authority_epoch`、`handle`、`request_ref`、`event_id` 和 `event` 的对象，`event` 为 `input_accepted` 或 `resumed`。IPC 事件保存引用，输入原文留在宿主。
 
+用户自带 CLI 可通过[可运行的 Worker 样例](../../examples/cli-worker/README.md)接入现有 Context、Result 与执行链。
+
 受托 CLI 的 stdin 关闭。若 Harness 支持外部登录，完成后由原进程按它自己的协议继续；需要 stdin 或无法继续时，取消该 attempt 并从已验证 checkpoint 接续。CLI 的 `subagent.resume` 返回 `CAPABILITY_UNSUPPORTED`。
 
 Linux 受托 CLI 需要本机 `/proc`、child subreaper 和 pidfd 支持。Runner 在 Harness 退出、取消或超时时终止该次执行的后代，待内核确认没有剩余子进程才释放名额。缺少整树终止回执的活动 attempt 进入 `SUSPECT` 并保留名额。

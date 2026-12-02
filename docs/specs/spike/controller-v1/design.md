@@ -10,7 +10,7 @@ D.8 / AC-004 的 DSH 适配静态识别已观察的版本与 argv，封装 `--ad
 
 Runner 管理冻结输入、专属交换目录、结果文件校验和内核整树终止证明。只有真实非零退出、整树结束且完整终端证据匹配时才采纳资源失败分类。普通 CLI 沿用显式 argv、Context 与 Result Schema。
 
-独立验证用安装 wheel 的绝对路径 Runner 在 checkout 外运行，并对照普通 CLI、旧固定 plan 与 DSH 沙箱行为。用户可通过现有 CLI 或 native 接口接入 Harness。
+独立验证用安装 wheel 的绝对路径 Runner 在 checkout 外运行，并对照普通 CLI、旧固定 plan 与 DSH 沙箱行为。用户可通过[现有 CLI Worker 契约和样例](../../../../examples/cli-worker/README.md)接入非交互 CLI，native 接口沿用 D.8。
 
 ## 前置 Oracle
 
