@@ -223,7 +223,7 @@ def plan_baseline(name, business_checks, gate_prefix, gate_app):
         gh(f"{endpoint}/branches/{ref}")
 
     expected = ruleset_payload(branch)
-    active = gh(f"{endpoint}/rules/branches/{ref}")
+    active = gh(f"{endpoint}/rules/branches/{ref}", pages=True)
     _check_active_rules(active, desired)
     queues = [rule for rule in active if rule["type"] == "merge_queue"]
     if len(queues) > 1:
