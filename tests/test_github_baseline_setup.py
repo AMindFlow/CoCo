@@ -17,11 +17,12 @@ class Repository:
     def __init__(self):
         self.protection = None
         self.queue = None
+        self.active_rules = []
         self.writes = []
         self.branch = "trunk"
         self.reject_queue = False
 
-    def __call__(self, endpoint, *, method="GET", body=None, **_):
+    def __call__(self, endpoint, *, method="GET", body=None, pages=False, **_):
         if method != "GET":
             self.writes.append((method, endpoint, deepcopy(body)))
         if endpoint == "user":
@@ -45,8 +46,10 @@ class Repository:
             self.protection["required_status_checks"] = deepcopy(body)
             return deepcopy(body)
         if endpoint == f"{ROOT}/rules/branches/{self.branch}":
-            return [dict(rule, ruleset_id=27, ruleset_source_type="Repository")
-                    for rule in deepcopy(self.queue["rules"])] if self.queue else []
+            queue_rules = [dict(rule, ruleset_id=27, ruleset_source_type="Repository")
+                           for rule in self.queue["rules"]] if self.queue else []
+            rules = [*queue_rules, *self.active_rules]
+            return deepcopy(rules if pages else rules[:30])
         if endpoint == f"{QUEUE}?includes_parents=false&per_page=100":
             return []
         if endpoint == QUEUE and method == "POST":
@@ -154,6 +157,17 @@ def test_preserves_an_existing_queue_with_bypass(repo):
     repo.queue["bypass_actors"] = [{"actor_id": 8042, "actor_type": "Integration"}]
     repo.writes.clear()
     with pytest.raises(setup.SetupError, match="no bypass actors"):
+        apply()
+    assert repo.writes == []
+
+
+def test_later_page_approval_conflict_blocks_all_protection_writes(repo):
+    repo.active_rules = [{"type": "deletion", "ruleset_id": number, "ruleset_source_type": "Organization"}
+                         for number in range(100, 130)]
+    repo.active_rules.append({"type": "pull_request", "ruleset_id": 130, "ruleset_source_type": "Organization",
+                              "parameters": {"required_approving_review_count": 1}})
+
+    with pytest.raises(setup.SetupError, match="conflicts with zero approvals"):
         apply()
     assert repo.writes == []
 
