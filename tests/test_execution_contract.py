@@ -1,6 +1,7 @@
 """D.8 process and Git worktree checks through the installed CLI and daemon."""
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -11,7 +12,7 @@ import pytest
 
 from test_controller_contract import task
 from test_handoff_contract import handoff_job as await_job
-from test_transport_contract import local_delivery
+from test_transport_contract import local_delivery, register_project
 
 
 class ExecutionProject:
@@ -274,17 +275,23 @@ main()
 def test_running_cli_cancel_terminates_child_process_group_before_releasing_capacity(local_delivery):
     daemon = local_delivery
     project = ExecutionProject(daemon, daemon.workspace)
+    register_project(daemon, "beta")
     descendant = """
+import os
 import signal
 import time
 from pathlib import Path
 
 def stop(signum, frame):
+    Path("descendant-saw-cancel").touch()
+    while not Path("release-descendant").exists():
+        time.sleep(.01)
     Path("descendant-stopped").touch()
     raise SystemExit(0)
 
 signal.signal(signal.SIGTERM, stop)
-Path("descendant-running").touch()
+Path("descendant-pid.tmp").write_text(str(os.getpid()))
+Path("descendant-pid.tmp").rename("descendant-running")
 time.sleep(20)
 """
     worker = """
@@ -309,11 +316,31 @@ Path("parent-reaped-descendant").touch()
         assert time.monotonic() < deadline, "descendant never confirmed readiness"
         time.sleep(0.025)
 
-    project.write("subagent.cancel", attempt_id=attempt_id, expected_revision=running["revision"])
+    try:
+        cancelled = project.write("subagent.cancel", attempt_id=attempt_id, expected_revision=running["revision"])
+        assert cancelled["state"] == "CANCEL_REQUESTED" and cancelled.get("terminal_confirmed") is not True
+        signalled = daemon.workspace / "descendant-saw-cancel"
+        deadline = time.monotonic() + 5
+        while not signalled.exists():
+            assert time.monotonic() < deadline, "descendant did not acknowledge cancellation"
+            time.sleep(.01)
+        pid = int(ready.read_text(encoding="utf-8"))
+        os.kill(pid, 0)
+        received = daemon.cli("object.put", scope_id="beta", request_id="write-during-process-exit",
+                              content="The other project can write while cancellation waits for exit.")
+        assert received["accepted"] is True
+        os.kill(pid, 0)
+        assert not (daemon.workspace / "descendant-stopped").exists()
+        pending = project.read("subagent.status", attempt_id=attempt_id)
+        assert pending.get("terminal_confirmed") is not True
+    finally:
+        (daemon.workspace / "release-descendant").touch()
     terminal = project.wait_for_attempt(attempt_id, {"CANCELLED", "SUSPECT", "FAILED"})
 
     assert terminal["state"] == "CANCELLED"
     assert (daemon.workspace / "descendant-stopped").exists()
     assert (daemon.workspace / "parent-reaped-descendant").exists()
+    events = daemon.cli("events.read", scope_id="beta", cursor=received["events_cursor"] - 1)
+    assert any(event["seq"] == received["events_cursor"] and event["kind"] == "object.put" for event in events)
     capacity = project.read("resources.candidates", role="test", config_groups=["g"])["capacity_by_group"]["g"]
     assert capacity["available_for_admission"] == 1

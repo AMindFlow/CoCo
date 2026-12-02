@@ -75,10 +75,12 @@ ASYNC_GATES = """
 import json, sys, time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import local
 from urllib.parse import urlsplit
 from adapters import github, github_auth
 from controller import doctor, handoff
 from controller.daemon import main
+from controller.storage import Store
 
 folder = Path(sys.argv.pop(1))
 def wait_until_released(name):
@@ -101,9 +103,25 @@ def controlled_export(*args, **kwargs):
     return export(*args, **kwargs)
 handoff.export_project = controlled_export
 
+stores = local()
+open_store, close_store = Store.__init__, Store.close
+def track_open(self, root):
+    open_store(self, root)
+    if not hasattr(stores, 'opened'):
+        stores.opened = set()
+    stores.opened.add(self)
+def track_close(self):
+    close_store(self)
+    stores.opened.discard(self)
+Store.__init__, Store.close = track_open, track_close
+
 def github_http(method, url, headers, body):
     route = urlsplit(url)
     assert route.netloc == 'api.github.com' and route.scheme == 'https'
+    assert stores.opened, 'The HTTP boundary must observe the recovery Store'
+    assert all(not store.db.in_transaction for store in stores.opened), 'GitHub HTTP started inside a database transaction'
+    with (folder / 'verified-http-requests').open('a', encoding='utf-8') as report:
+        report.write(f'{method} {route.path}\\n')
     if method == 'POST':
         assert route.path == '/app/installations/17/access_tokens'
         assert json.loads(body) == {'repository_ids': [123], 'permissions': {'contents': 'read', 'pull_requests': 'read'}}
@@ -356,4 +374,7 @@ def test_long_operations_return_handles_before_the_work_finishes(measurement_hom
                              "cli_submit_ms": (returned - started) / 1e6}
     assert exported.read_bytes().startswith(b"CoCoProjectExport\x01")
     assert daemon.cli("project.status", scope_id="recovered")["project"]["authority_status"] == "RECOVERY_READ_ONLY"
+    http = (folder / "verified-http-requests").read_text(encoding="utf-8").splitlines()
+    assert {"POST /app/installations/17/access_tokens", "GET /repositories/123", "GET /repos/example/repo/git/ref/heads/main"} <= set(http)
+    observed["recover.github"]["http_calls_outside_transaction"] = len(http)
     print("NFR-01 asynchronous handles", json.dumps(observed, sort_keys=True))

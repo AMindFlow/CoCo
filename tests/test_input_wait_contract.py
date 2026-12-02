@@ -8,15 +8,28 @@ import pytest
 from cli.client import request
 from controller.errors import DeliveryError
 from test_execution_contract import ExecutionProject, start_arguments
-from test_transport_contract import local_delivery
+from test_transport_contract import local_delivery, register_project
 
 
 def test_scoped_input_wait_survives_restart_and_only_accepts_the_current_host_event(local_delivery):
     daemon = local_delivery
     project = ExecutionProject(daemon, daemon.workspace)
+    register_project(daemon, "beta")
+
+    def record_in_other_project(label, pending):
+        attempt_id = pending["attempt_id"]
+        assert project.read("subagent.status", attempt_id=attempt_id) == pending
+        written = daemon.cli("object.put", scope_id="beta", request_id=f"continue-beta-{label}", content=label)
+        assert written["accepted"] is True
+        received = daemon.cli("object.get", scope_id="beta", object_ref=written["result"]["object_ref"])
+        assert received["content"] == label
+        assert project.read("subagent.status", attempt_id=attempt_id) == pending
+
     invocation = {"mode": "native", "tool": "spawn", "arguments": {}, "harness_family": "fixture"}
     reserved = project.write("subagent.reserve", **project.reservation(project.chain(), invocation))
     began = project.write("subagent.begin", **start_arguments(reserved))
+    assert began["state"] == "STARTING"
+    record_in_other_project("before-host-bind", began)
     handle = "fixture:execution-awaiting-approval"
     running = project.write("subagent.bind", attempt_id=began["attempt_id"], expected_revision=began["revision"], handle=handle)
     native = {"attempt_id": running["attempt_id"]}
@@ -43,6 +56,7 @@ def test_scoped_input_wait_survives_restart_and_only_accepts_the_current_host_ev
     assert current == waiting
     assert current["wait_request_ref"] != superseded
     assert current["wait_reason"] == "approval" and current["unblock_condition"] == "Host reports approval accepted"
+    record_in_other_project("before-approval-observation", current)
 
     def capacity():
         resource = project.read("resources.candidates", role="test", config_groups=["g"], task_id="work")
