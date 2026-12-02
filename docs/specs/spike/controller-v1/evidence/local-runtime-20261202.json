@@ -172,7 +172,15 @@
     "coco-cli-extensions-integrated-1202.log": "1988404a674ccb4e6aafb69f9d2780394e00bd1a788855ca0a8fd1d228ffb6d4",
     "coco-db-migration-01a-red.log": "2914e9b2e5e0dd89961fd7096669edeabb16e6b03685874911eb4c73ebcfbb0d",
     "coco-db-migration-0699-candidate.log": "bc93b013bfe1488896cd0ee1fe30f770eb0c5b6520787a14c674d8188dcf5174",
-    "coco-db-migration-integrated-1202.log": "efbf9cf464902d9cbf8229365a514c2da13b1893db3af571b6f9df35c54c6f61"
+    "coco-db-migration-integrated-1202.log": "efbf9cf464902d9cbf8229365a514c2da13b1893db3af571b6f9df35c54c6f61",
+    "coco-install-upgrade-integrated-1202.log": "a30bee729cb9b246747bb4206886ca7673a6e32f199e43454a1d2be2b10880b7",
+    "coco-nfr07-upgrade-440faee-regression.log": "0a90f865b519c762471b372a8126c4e49d41f90795f2747c492a2c119a58b235",
+    "coco-nfr08-integrated-1202.log": "27eb5ae8749462bee4fc1349efc0be2576d5b5585c8e974541e7128c15164326",
+    "coco-resource-lock-ee4-red.log": "7aadf611bbea7831946d5469f956f433bde92ed51737fedc47447f8e605783b0",
+    "coco-resource-lock-5125-green.log": "dc81f1f9159396ebad654d422eed694871d9140c11b6b8f5a37202a557c492d4",
+    "coco-resource-lock-integrated-1202.log": "0fca8401a5d0df95d8b8c337a45bf26c51e291eb6d9810479bda079542c11df3",
+    "coco-ci-0e27-linux-job.log": "cf0f8f6f97d34092467afd2e4401b0f777f0de223de4f4a03d556de5e41b786d",
+    "coco-ci-0e27-macos-job.log": "9c68c1ef7fe6e7b6373bd4dee77a5ef4fa4d230f8b48813861d1b1d90faf010b"
   },
   "external_waits": {
     "source_commit": "01a89056100615a375b7d89c7e007dc5069c71a9",
@@ -227,7 +235,8 @@
       "Other-project writes remain possible during backup. A confirmed write after the snapshot makes that snapshot stale; an explicit new request backs up the new state.",
       "Exact replay and subsequent v2 changes do not repeat the migration backup."
     ],
-    "limits": "Isolated test homes only; actual running user databases were not upgraded. Full old/new package upgrade acceptance remains separate."
+    "limits": "Isolated test homes only; actual running user databases were not upgraded. Installed old/new wheel verification is recorded in installed_upgrade.",
+    "independent_static_review": "Separate GPT-6 Luna session reviewed fixed production source 069969a and found no actionable defect."
   },
   "deployment_storage_observation": {
     "date": "2026-12-02",
@@ -240,5 +249,60 @@
     "mount": "/System/Volumes/Data",
     "database_and_wal": "Both state.sqlite and state.sqlite-wal exist directly in each local state directory; neither is a symlink.",
     "limits": "This is a deployment-location observation, not a physical multi-device or continuous-write snapshot acceptance run."
+  },
+  "installed_upgrade": {
+    "independent_tests": "440faeec8ce4209cd86238239162dd6e58b18f6d",
+    "independent_result": "4 passed in 10.99s including shared installed Runner and generic CLI fixtures",
+    "integrated_command": "python -m pytest -q -s tests/test_installed_upgrade_contract.py tests/test_generic_cli_wrapper_contract.py tests/test_dsh_packaged_runner_contract.py --tb=short",
+    "integrated_result": "4 passed in 10.69s",
+    "observations": {
+      "baseline_ref": "098706153cec497324ee8b429ee440e16198153d73c6458af1a04f3a6b738d4d",
+      "current_checkout": "fcd260a035276f2831cb070e3ce795ab19aab36f",
+      "installed_current_source_sha256": {
+        "daemon": "9a908e3ce483aad2a10449afe47803572b1af43cc3071efcabb07ccf71f67808",
+        "storage": "e6eb39756e375cd29d5be3de6392f64137833f187f32819951204520baf4df4d"
+      },
+      "installed_legacy_source_sha256": {
+        "daemon": "78da0be4b4cd7769bc5984e6a8403a19ff5e405f93338e6461fd4f6f7c6df725",
+        "storage": "07fae490387c728b36e1d2210f113a0ca78db98dcfcd1dcb80ba3f4774d3ad79"
+      },
+      "legacy_commit": "c454ad8c780793f095c3f7e1978612162de9b1a8",
+      "orchestrator_sha256": "1d0a49dd7408e822ef5b859d2eee542afa2e11bc6e06e5ca7e1940f0eea8003b",
+      "same_private_home_and_venv": true,
+      "spec_object_ref": "7b0360144838a6767ba782a1c428c146a00db7440ef2bfe8c990b602dfe494bf",
+      "wheel_sha256": [
+        "71102e74128f192314ffc3b447b5a4bf0690b1538145776ad18e3f222e90c833",
+        "95139d61747ed9a11c594f0be87956a41fdf0a799efbcc743d2e1b1fbdb75597"
+      ]
+    },
+    "limits": "Both package versions are 0.1.0; actual installed module paths and source bytes distinguish the old and new builds. Only temporary environments were upgraded."
+  },
+  "snapshot_concurrency": {
+    "source_commit": "ee4df19b8d78e3ed2ff81c2d5a475e688a40c335",
+    "independent_tests": "5fd9150d99f92456d6d01ab9585f76cab55a6543",
+    "integrated_command": "python -m pytest -q tests/test_recovery_dev.py",
+    "integrated_result": "10 passed in 0.12s",
+    "observations": "During one real encrypted export read transaction, a second SQLite connection commits three generations of related records and outbox state. The export contains generation 0 on both sides; the source contains generation 3.",
+    "limits": "Exercises the actual recovery export layer directly; public CLI export transport is covered by existing handoff contracts."
+  },
+  "resource_alias_migration": {
+    "source_commit": "b58965432e09dc3e43b0109838d4a7126f112342",
+    "production_source": "51250695a705cb155a23c72a1200cdb847367e4d",
+    "independent_tests": "16e7ae04dc07ad6aa3af9ec148360c92e3461531",
+    "baseline": "ee4df19: alias case failed deterministically with two acquired locks and two successful replacements; distinct-file case passed.",
+    "independent_result": "15 passed, 8 subtests passed in 3.04s",
+    "integrated_result": "15 passed, 8 subtests passed in 2.87s",
+    "command": "python -m pytest -q tests/test_resources_dev.py tests/test_resource_selection_contract.py --tb=short",
+    "observations": "A real nonblocking flock probe demonstrates the alias is locked; only one replacement succeeds. Distinct files can complete independently. Original bytes remain in private verified backups.",
+    "limits": "macOS case-insensitive filesystem; Linux case-sensitive behavior requires CI. Scope is one Controller; hard-link names designate distinct atomic replacement targets."
+  },
+  "ci_build_prerequisite": {
+    "source_commit": "0e27a8f91df216b7f0355e5bc661addd013972ad",
+    "url": "https://github.com/AMindFlow/CoCo/actions/runs/46807968553",
+    "linux": "464 passed, 19 skipped, 3 setup errors, 52 subtests passed",
+    "macos": "470 passed, 13 skipped, 3 setup errors, 52 subtests passed",
+    "cause": "Offline package-test fixtures require the declared build backend in the test environment; setuptools was absent on both runners.",
+    "fix_source": "13426751b5057794f1aab7929f5a010d4fae108b",
+    "fix": "CI installs build-system.requires read directly from pyproject.toml together with the locked runtime/test dependencies. Full CI must verify the fixed version."
   }
 }
