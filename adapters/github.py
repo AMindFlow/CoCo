@@ -299,7 +299,7 @@ class GitHubAdapter:
                 "protection": protection, "required_status_checks": checks}
 
     def native_queue_protection(self, target):
-        rules = self._get("integrate", f"/rules/branches/{quote(target, safe='')}")
+        rules = list(self._pages("integrate", f"/rules/branches/{quote(target, safe='')}"))
         identity = self._identity("integrate")
         if not identity.get("actor_login"):
             raise DeliveryError("GITHUB_QUEUE_APP_ACTOR_REQUIRED", "Configure the reader-visible Integrate App actor login")
