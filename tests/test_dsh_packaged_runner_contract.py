@@ -34,10 +34,26 @@ def installed_runner(tmp_path_factory):
         text=True,
         check=True,
     ).stdout.strip())
+    dependency_site = Path(subprocess.run(
+        [sys.executable, "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip())
+    assert dependency_site.resolve() != source.resolve()
+    (site_packages / "coco-test-dependencies.pth").write_text(str(dependency_site.resolve()), encoding="utf-8")
     runner = site_packages / "controller" / "runner.py"
     assert runner.is_file()
     assert runner.resolve().is_relative_to(site_packages.resolve())
-    return {"python": runner_python, "runner": runner, "site_packages": site_packages, "runtime": runtime}
+    runtime_env = {key: os.environ[key] for key in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT")
+                   if key in os.environ}
+    imported_daemon = subprocess.run(
+        [str(runner_python), "-c", "import controller.daemon; print(controller.daemon.__file__)"],
+        cwd=runtime, env=runtime_env, capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert Path(imported_daemon).resolve().is_relative_to(site_packages.resolve()), imported_daemon
+    return {"python": runner_python, "runner": runner, "site_packages": site_packages,
+            "deliveryctl": environment / "bin" / "deliveryctl", "runtime": runtime}
 
 
 def test_installed_absolute_runner_executes_pinned_dsh_outside_checkout(installed_runner, tmp_path):
