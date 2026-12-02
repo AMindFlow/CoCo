@@ -14,7 +14,7 @@ FORMAT = "codex-review-state:v1"
 _SUMMARY = "<!-- codex-pull-request-review-summary -->"
 _STATE = re.compile(r"<!-- codex-review-state:v1 (\{.+\}) -->")
 _SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
-_CODE_REVIEW = {"commit_sha", "has_any_findings", "has_unresolved_findings", "status"}
+_REVIEW_FIELDS = {"commit_sha", "has_any_findings", "has_unresolved_findings", "status"}
 _REPORT_MARKS = ("COCO_REVIEW_V1_BEGIN", "COCO_REVIEW_V1_END")
 _REPORT_MARKERS = re.compile(rf"^({'|'.join(_REPORT_MARKS)})\r?$", re.MULTILINE)
 _SCHEMA_BYTES = files(__package__).joinpath("codex-review-v1.schema.json").read_bytes()
@@ -98,7 +98,23 @@ def _findings_unverified(raw, actor, user_id, head_sha):
     return False
 
 
-def _summary_state(comment, lines, issue_url):
+def _require_clean_security_review(state, head_sha):
+    if not isinstance(state, dict) or state.keys() != _REVIEW_FIELDS:
+        raise _unconfirmed("security_review_format_unsupported")
+    if all(value is None for value in state.values()):
+        return
+    commit = state["commit_sha"]
+    if not isinstance(commit, str) or not _SHA.fullmatch(commit):
+        raise _unconfirmed("security_review_head_unconfirmed")
+    if commit != head_sha:
+        return
+    if state["status"] != "completed":
+        raise _unconfirmed("security_review_not_completed")
+    if state["has_any_findings"] is not False or state["has_unresolved_findings"] is not False:
+        raise _unconfirmed("security_review_findings_unverified")
+
+
+def _summary_state(comment, lines, issue_url, head_sha):
     url = comment.get("issue_url")
     if not isinstance(url, str) or url.casefold() != issue_url.casefold():
         raise _unconfirmed("review_scope_mismatch")
@@ -115,7 +131,7 @@ def _summary_state(comment, lines, issue_url):
     except ValueError:
         raise _unconfirmed("review_format_unsupported") from None
     code = data.get("code_review") if isinstance(data, dict) else None
-    if (not isinstance(code, dict) or code.keys() != _CODE_REVIEW or data.keys() - {"code_review", "security_review"}
+    if (not isinstance(code, dict) or code.keys() != _REVIEW_FIELDS or data.keys() - {"code_review", "security_review"}
             or not isinstance(code["status"], str) or not code["status"]):
         raise _unconfirmed("review_format_unsupported")
     flags = (code["has_any_findings"], code["has_unresolved_findings"])
@@ -125,6 +141,8 @@ def _summary_state(comment, lines, issue_url):
     commit = code["commit_sha"]
     if not isinstance(commit, str) or not _SHA.fullmatch(commit):
         raise _unconfirmed("review_head_mismatch")
+    if "security_review" in data:
+        _require_clean_security_review(data["security_review"], head_sha)
     return code
 
 
@@ -146,7 +164,7 @@ def completed_review(raw, *, issue_url, head_sha, actor, trust):
         lines = body.splitlines()
         if not lines or lines[0] != _SUMMARY:
             continue
-        code = _summary_state(comment, lines, issue_url)
+        code = _summary_state(comment, lines, issue_url, head_sha)
         if code["commit_sha"] == head_sha:
             summaries.append((comment, code))
         else:
