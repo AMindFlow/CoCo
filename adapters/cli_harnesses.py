@@ -1,0 +1,737 @@
+"""Built-in CLI harness adapters and bounded local capability probing."""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+if not __package__:
+    _ROOT = str(Path(__file__).resolve().parent.parent)
+    if not sys.path or sys.path[0] != _ROOT:
+        sys.path.insert(0, _ROOT)
+
+from controller.errors import require
+
+
+ADAPTERS = frozenset({"codex_exec", "dsh_headless", "stdio_file"})
+ADAPTER_FAILURE_CLASSES = frozenset({
+    "RESOURCE_AUTH",
+    "RESOURCE_TRANSIENT",
+    "PERMISSION_BLOCKED",
+    "RESULT_INVALID",
+    "EXECUTION_FAILED",
+})
+
+_SAFE_ENV_KEYS = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT")
+_FORBIDDEN_CHILD_ENV = ("COCO_TOKEN", "COCO_HOME", "COCO_CONTEXT_PATH", "COCO_RESULT_PATH")
+_VERSION_RE = re.compile(r"\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\b")
+_FLAG_C_RE = re.compile(r"(?<!\S)(?:-C|--cd)\b")
+_FLAG_M_RE = re.compile(r"(?<!\S)(?:-m|--model)\b")
+
+_AUTH_CODES = frozenset({
+    "AUTH", "AUTHENTICATION_ERROR", "AUTHENTICATION_FAILED", "UNAUTHORIZED", "UNAUTHENTICATED", "RESOURCE_AUTH",
+})
+_TRANSIENT_CODES = frozenset({
+    "RATE_LIMIT", "RATE_LIMIT_EXCEEDED", "RATE_LIMITED", "TOO_MANY_REQUESTS", "OVERLOADED", "RESOURCE_TRANSIENT",
+})
+_PERMISSION_CODES = frozenset({
+    "APPROVAL_REQUIRED", "PERMISSION_DENIED", "PERMISSION_BLOCKED", "FORBIDDEN_TOOL", "SANDBOX_DENIED",
+})
+
+_AUTH_TEXT_RE = re.compile(
+    r"(?i)\b401\b|unauthorized|login required|authentication failed|not logged in|invalid api key"
+    r"|auth(?:entication)?\s+(?:error|required)"
+)
+_TRANSIENT_TEXT_RE = re.compile(
+    r"(?i)\b429\b|rate[\s_-]?limit|too many requests|quota exceeded|temporarily overloaded"
+)
+_PERMISSION_TEXT_RE = re.compile(
+    r"(?i)approval required|permission denied|requires approval|interactive approval"
+    r"|headless.*approval|sandbox.*denied"
+)
+
+_ADAPTER_BY_HARNESS = {
+    "codex": "codex_exec",
+    "codex_exec": "codex_exec",
+    "dsh": "dsh_headless",
+    "dsh_headless": "dsh_headless",
+    "stdio": "stdio_file",
+    "stdio_file": "stdio_file",
+}
+
+_DEFAULT_FAMILY_BY_ADAPTER = {
+    "codex_exec": "codex",
+    "dsh_headless": "dsh",
+    "stdio_file": "stdio",
+}
+
+_DEFAULT_BINARY_BY_ADAPTER = {
+    "codex_exec": "codex",
+    "dsh_headless": "dsh",
+}
+
+
+def _safe_env() -> dict[str, str]:
+    env = {key: os.environ[key] for key in _SAFE_ENV_KEYS if key in os.environ}
+    for forbidden in _FORBIDDEN_CHILD_ENV:
+        env.pop(forbidden, None)
+    return env
+
+
+def _git_env() -> dict[str, str]:
+    env = {key: value for key, value in _safe_env().items() if not key.startswith("GIT_")}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def _run_probe_cmd(argv: list[str], *, timeout: float) -> tuple[int, str]:
+    try:
+        completed = subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=_safe_env(),
+            timeout=max(0.1, timeout),
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return -1, ""
+    combined = "\n".join(part for part in (completed.stdout, completed.stderr) if part)
+    return completed.returncode, combined
+
+
+def _extract_capabilities(help_text: str) -> list[str]:
+    capabilities: list[str] = []
+    if "--json" in help_text:
+        capabilities.append("json_events")
+    if "--sandbox" in help_text:
+        capabilities.append("workspace_write_sandbox")
+    if _FLAG_C_RE.search(help_text):
+        capabilities.append("working_directory")
+    if _FLAG_M_RE.search(help_text):
+        capabilities.append("model_selection")
+    if "--profile" in help_text or "headless" in help_text:
+        capabilities.append("headless_profile")
+    if "--add-dir" in help_text:
+        capabilities.append("directory_grant")
+    return capabilities
+
+
+def _resolve_executable(harness: str, adapter: str | None, binary: str | None) -> Path | None:
+    if binary is not None:
+        candidate = Path(binary)
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate.resolve()
+        if os.sep not in binary and (os.altsep is None or os.altsep not in binary):
+            located = shutil.which(binary)
+            if located:
+                path = Path(located)
+                if path.is_file() and os.access(path, os.X_OK):
+                    return path.resolve()
+        return None
+    lookup = _DEFAULT_BINARY_BY_ADAPTER.get(adapter or "", harness)
+    located = shutil.which(lookup)
+    if not located:
+        return None
+    path = Path(located)
+    return path.resolve() if path.is_file() and os.access(path, os.X_OK) else None
+
+
+def probe_harness(harness: str, *, binary: str | None = None, family: str | None = None) -> dict:
+    """Inspect a local CLI harness using bounded local --version / --help checks."""
+    if harness == "stdio_file" or family == "stdio_file":
+        return {
+            "harness": harness,
+            "family": family or "stdio",
+            "binary_path": sys.executable,
+            "found": True,
+            "version": "1.0",
+            "adapter": "stdio_file",
+            "version_status": "verified",
+            "observed_capabilities": ["stdin_goal", "stdout_object", "result_manifest"],
+            "missing_receipts": [],
+            "allowed_deliver_to": ["local", "pr", "release"],
+        }
+
+    adapter = _ADAPTER_BY_HARNESS.get(harness) or _ADAPTER_BY_HARNESS.get(family or "")
+    resolved_family = family or _DEFAULT_FAMILY_BY_ADAPTER.get(adapter or "", harness)
+    executable = _resolve_executable(harness, adapter, binary)
+    if executable is None:
+        return {
+            "harness": harness,
+            "family": resolved_family,
+            "binary_path": str(binary) if binary else None,
+            "found": False,
+            "version": None,
+            "adapter": adapter,
+            "version_status": "missing",
+            "observed_capabilities": [],
+            "missing_receipts": ["binary_not_found"],
+            "allowed_deliver_to": [],
+        }
+
+    deadline = time.monotonic() + 2.0
+    _, version_output = _run_probe_cmd([str(executable), "--version"], timeout=min(1.2, deadline - time.monotonic()))
+    match = _VERSION_RE.search(version_output)
+    version = match.group(1) if match else None
+
+    help_output = ""
+    if adapter == "codex_exec":
+        code, help_output = _run_probe_cmd(
+            [str(executable), "exec", "--help"], timeout=min(1.2, max(0.1, deadline - time.monotonic()))
+        )
+        if code != 0 or not help_output.strip():
+            _, fallback_help = _run_probe_cmd(
+                [str(executable), "--help"], timeout=min(1.0, max(0.1, deadline - time.monotonic()))
+            )
+            help_output = fallback_help or help_output
+    else:
+        _, help_output = _run_probe_cmd(
+            [str(executable), "--help"], timeout=min(1.2, max(0.1, deadline - time.monotonic()))
+        )
+
+    capabilities = _extract_capabilities(help_output)
+
+    if adapter == "codex_exec":
+        verified = (
+            version is not None
+            and (version == "0.174.0" or version.startswith("0.174."))
+            and "json_events" in capabilities
+        )
+    elif adapter == "dsh_headless":
+        verified = version == "0.2.2-rc.5"
+    else:
+        verified = False
+
+    if verified:
+        version_status = "verified"
+        missing_receipts: list[str] = []
+        allowed_deliver_to = ["local", "pr", "release"]
+    else:
+        version_status = "unverified_version"
+        missing_receipts = ["verified_terminal_event_schema"]
+        allowed_deliver_to = ["local"]
+
+    return {
+        "harness": harness,
+        "family": resolved_family,
+        "binary_path": str(executable),
+        "found": True,
+        "version": version,
+        "adapter": adapter,
+        "version_status": version_status,
+        "observed_capabilities": capabilities,
+        "missing_receipts": missing_receipts,
+        "allowed_deliver_to": allowed_deliver_to,
+    }
+
+
+def resolve_cli_invocation(
+    invocation: dict,
+    *,
+    requested_model: str | None = None,
+    requested_effort: str | None = None,
+    placeholder: str = "@COCO_CONTEXT@",
+) -> dict:
+    """Validate explicit CLI argv or synthesize built-in adapter driver argv."""
+    if "adapter" not in invocation:
+        argv = invocation.get("argv")
+        require(
+            isinstance(argv, list) and bool(argv) and all(isinstance(arg, str) and bool(arg) for arg in argv),
+            "LAUNCH_PLAN_INVALID",
+            "CLI requires explicit argv",
+        )
+        require(argv.count(placeholder) <= 1, "LAUNCH_PLAN_INVALID", "CLI can inject the task context only once")
+        require(argv[0] != placeholder, "LAUNCH_PLAN_INVALID", "Context placeholder cannot be the executable")
+        return invocation
+
+    require("argv" not in invocation, "LAUNCH_PLAN_INVALID", "CLI adapter invocation must not supply explicit argv")
+    adapter = invocation["adapter"]
+    require(isinstance(adapter, str) and adapter in ADAPTERS, "LAUNCH_PLAN_INVALID", f"Unsupported CLI adapter: {adapter}")
+    if "binary" in invocation and invocation["binary"] is not None:
+        require(
+            isinstance(invocation["binary"], str) and bool(invocation["binary"].strip()),
+            "LAUNCH_PLAN_INVALID",
+            "CLI adapter binary must be a non-empty string",
+        )
+
+    driver = str(Path(__file__).resolve())
+    model = requested_model.strip() if isinstance(requested_model, str) else ""
+    effort = requested_effort.strip() if isinstance(requested_effort, str) and requested_effort.strip() else "medium"
+
+    if adapter == "codex_exec":
+        binary = invocation.get("binary") or "codex"
+        argv = [sys.executable, driver, "run", "--adapter", "codex_exec", "--binary", binary]
+        if model:
+            argv.extend(["--model", model])
+        argv.extend(["--effort", effort])
+    elif adapter == "dsh_headless":
+        binary = invocation.get("binary") or "dsh"
+        argv = [sys.executable, driver, "run", "--adapter", "dsh_headless", "--binary", binary]
+        if model:
+            argv.extend(["--model", model])
+    else:
+        command = invocation.get("command")
+        require(
+            isinstance(command, list)
+            and bool(command)
+            and all(isinstance(part, str) and bool(part) for part in command),
+            "LAUNCH_PLAN_INVALID",
+            "stdio_file adapter requires a non-empty command list",
+        )
+        argv = [sys.executable, driver, "run", "--adapter", "stdio_file", "--", *command]
+
+    return {**invocation, "argv": argv}
+
+
+def _write_json_atomic(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    with temporary.open("w", encoding="utf-8") as stream:
+        json.dump(payload, stream, ensure_ascii=False, separators=(",", ":"))
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+
+
+def _write_outcome(outcome_path: Path, failure_class: str, reason: str = "") -> None:
+    normalized = failure_class if failure_class in ADAPTER_FAILURE_CLASSES else "EXECUTION_FAILED"
+    _write_json_atomic(outcome_path, {"failure_class": normalized, "reason": reason})
+
+
+def _write_result(result_path: Path, context: dict, outputs: list[dict], *, summary: str = "") -> None:
+    manifest = {
+        "schema_version": 1,
+        "project_id": context["project_id"],
+        "task_id": context["task_id"],
+        "attempt_id": context["attempt_id"],
+        "task_revision": context["task_revision"],
+        "task_brief_digest": context["task_brief_digest"],
+        "authority_epoch": context["authority_epoch"],
+        "outcome": "OUTPUT_READY",
+        "outputs": outputs,
+    }
+    if summary:
+        manifest["summary"] = summary
+    _write_json_atomic(result_path, manifest)
+
+
+def _ipc_request(command: str, payload: dict) -> dict:
+    from cli import client
+
+    home = Path(os.environ["COCO_HOME"])
+    return asyncio.run(client.request(command, payload, home=home))
+
+
+def _fetch_oracle(context: dict) -> str | None:
+    oracle_ref = (context.get("inputs") or {}).get("oracle_object_ref")
+    if not oracle_ref:
+        return None
+    response = _ipc_request(
+        "object.get",
+        {"scope_id": context["project_id"], "object_ref": oracle_ref},
+    )
+    return response["content"]
+
+
+def _put_object(context: dict, content: str) -> str:
+    payload = {
+        "scope_id": context["project_id"],
+        "request_id": "adapter-output-" + context["attempt_id"],
+        "content": content,
+    }
+    if context.get("run_id"):
+        payload["run_id"] = context["run_id"]
+    response = _ipc_request("object.put", payload)
+    return response["result"]["object_ref"]
+
+
+def _classify_failure(*, code: str | None = None, text: str = "") -> str | None:
+    if isinstance(code, str) and code.strip():
+        upper = code.strip().upper()
+        if upper in _AUTH_CODES:
+            return "RESOURCE_AUTH"
+        if upper in _TRANSIENT_CODES:
+            return "RESOURCE_TRANSIENT"
+        if upper in _PERMISSION_CODES:
+            return "PERMISSION_BLOCKED"
+    if text:
+        if _PERMISSION_TEXT_RE.search(text):
+            return "PERMISSION_BLOCKED"
+        if _AUTH_TEXT_RE.search(text):
+            return "RESOURCE_AUTH"
+        if _TRANSIENT_TEXT_RE.search(text):
+            return "RESOURCE_TRANSIENT"
+    return None
+
+
+def _build_prompt(context: dict, oracle_text: str | None) -> str:
+    parts = [str(context["goal"])]
+    owned = context.get("owned_paths") or []
+    if owned:
+        parts.append("Owned paths: " + ", ".join(str(item) for item in owned))
+    if oracle_text is not None:
+        parts.append("Reviewed Oracle:\n" + oracle_text)
+    return "\n\n".join(parts)
+
+
+def _git_run(workspace: str, *args: str) -> subprocess.CompletedProcess[str] | None:
+    try:
+        return subprocess.run(
+            ["git", "--no-replace-objects", "-C", workspace, *args],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=_git_env(),
+            timeout=10,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+
+
+def _is_git_worktree(workspace: str) -> bool:
+    result = _git_run(workspace, "rev-parse", "--is-inside-work-tree")
+    return result is not None and result.returncode == 0 and result.stdout.strip() == "true"
+
+
+def _git_head(workspace: str) -> str | None:
+    result = _git_run(workspace, "rev-parse", "--verify", "HEAD^{commit}")
+    if result is None or result.returncode != 0:
+        return None
+    head = result.stdout.strip()
+    return head or None
+
+
+def _detect_outputs(context: dict, *, head_before: str | None, text_output: str | None) -> list[dict]:
+    workspace = context["workspace"]
+    if _is_git_worktree(workspace):
+        status = _git_run(workspace, "status", "--porcelain=v1", "--untracked-files=all")
+        if status is not None and status.returncode == 0 and status.stdout.strip():
+            return [{"kind": "worktree_changes", "ref": "worktree"}]
+        head_after = _git_head(workspace)
+        baseline = head_before or (context.get("inputs") or {}).get("instruction_source_commit")
+        if head_after and baseline and head_after != baseline:
+            return [{"kind": "git_commit", "ref": head_after}]
+    if isinstance(text_output, str) and text_output.strip():
+        object_ref = _put_object(context, text_output)
+        return [{"kind": "object", "ref": object_ref}]
+    return []
+
+
+def _extract_codex_error(event: dict) -> tuple[str | None, str]:
+    err = event.get("error")
+    reason = event.get("reason")
+    code = None
+    messages: list[str] = []
+    for candidate in (err, reason, event):
+        if isinstance(candidate, dict):
+            for key in ("code", "type"):
+                val = candidate.get(key)
+                if key == "type" and candidate is event:
+                    continue
+                if isinstance(val, str) and val.strip() and code is None:
+                    code = val.strip()
+            msg = candidate.get("message")
+            if isinstance(msg, str) and msg.strip():
+                messages.append(msg.strip())
+            nested = candidate.get("error")
+            if isinstance(nested, dict):
+                if isinstance(nested.get("code"), str) and code is None:
+                    code = nested["code"]
+                if isinstance(nested.get("message"), str) and nested["message"].strip():
+                    messages.append(nested["message"].strip())
+        elif isinstance(candidate, str) and candidate.strip():
+            messages.append(candidate.strip())
+    return code, "\n".join(messages)
+
+
+def _run_codex_exec(
+    context: dict,
+    result_path: Path,
+    outcome_path: Path,
+    *,
+    binary: str,
+    model: str,
+    effort: str,
+) -> int:
+    oracle_text = _fetch_oracle(context)
+    prompt = _build_prompt(context, oracle_text)
+    workspace = context["workspace"]
+    head_before = _git_head(workspace) if _is_git_worktree(workspace) else None
+
+    cmd = [binary, "exec", "--json"]
+    if model:
+        cmd.extend(["-m", model])
+    if effort:
+        cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
+    cmd.extend(["--sandbox", "workspace-write", "-C", workspace, prompt])
+
+    completed = subprocess.run(
+        cmd,
+        cwd=workspace,
+        env=_safe_env(),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    if completed.stdout:
+        sys.stdout.write(completed.stdout)
+        sys.stdout.flush()
+    if completed.stderr:
+        sys.stderr.write(completed.stderr)
+        sys.stderr.flush()
+
+    turn_completed = False
+    turn_failed = False
+    classified: str | None = None
+    agent_messages: list[str] = []
+
+    for line in completed.stdout.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            event = json.loads(stripped)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("type")
+        if kind == "turn.completed":
+            turn_completed = True
+        elif kind == "item.completed":
+            item = event.get("item")
+            if isinstance(item, dict) and item.get("type") == "agent_message":
+                text = item.get("text")
+                if isinstance(text, str) and text.strip():
+                    agent_messages.append(text)
+        if kind in {"turn.failed", "error"} or event.get("error"):
+            if kind == "turn.failed":
+                turn_failed = True
+            code, msg = _extract_codex_error(event)
+            detected = _classify_failure(code=code, text=msg)
+            if detected and classified is None:
+                classified = detected
+
+    if completed.returncode != 0:
+        if classified is None:
+            classified = _classify_failure(text=completed.stderr + "\n" + completed.stdout)
+        _write_outcome(outcome_path, classified or "EXECUTION_FAILED", f"codex_exec exited with status {completed.returncode}")
+        return completed.returncode if completed.returncode > 0 else 1
+
+    if turn_failed:
+        _write_outcome(outcome_path, classified or "EXECUTION_FAILED", "codex_exec reported turn.failed")
+        return 1
+
+    if not turn_completed:
+        _write_outcome(outcome_path, "RESULT_INVALID", "codex_exec exited 0 without turn.completed")
+        return 1
+
+    text_output = "\n\n".join(agent_messages) if agent_messages else None
+    outputs = _detect_outputs(context, head_before=head_before, text_output=text_output)
+    if not outputs:
+        _write_outcome(outcome_path, "RESULT_INVALID", "codex_exec exited 0 without verifiable output")
+        return 1
+
+    _write_result(result_path, context, outputs)
+    return 0
+
+
+def _run_dsh_headless(
+    context: dict,
+    result_path: Path,
+    outcome_path: Path,
+    *,
+    binary: str,
+) -> int:
+    from controller import dsh_headless
+
+    oracle_text = _fetch_oracle(context)
+    prompt = _build_prompt(context, oracle_text)
+    workspace = context["workspace"]
+    head_before = _git_head(workspace) if _is_git_worktree(workspace) else None
+
+    cmd = [binary, "--profile", "headless", "--json", prompt]
+    completed = subprocess.run(
+        cmd,
+        cwd=workspace,
+        env=_safe_env(),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    if completed.stdout:
+        sys.stdout.write(completed.stdout)
+        sys.stdout.flush()
+    if completed.stderr:
+        sys.stderr.write(completed.stderr)
+        sys.stderr.flush()
+
+    terminal = dsh_headless.Terminal()
+    final_completed = False
+    final_error = False
+    classified: str | None = None
+    text_chunks: list[str] = []
+
+    for line in completed.stdout.splitlines(keepends=True):
+        terminal.observe(line.encode("utf-8"))
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("type")
+        if kind == "text":
+            chunk = event.get("text") if isinstance(event.get("text"), str) else event.get("content")
+            if isinstance(chunk, str) and chunk:
+                text_chunks.append(chunk)
+        elif kind == "final":
+            reason = event.get("reason")
+            if isinstance(reason, dict):
+                if reason.get("kind") == "completed":
+                    final_completed = True
+                elif reason.get("kind") == "error":
+                    final_error = True
+                    error = reason.get("error")
+                    code = error.get("code") if isinstance(error, dict) else None
+                    message = error.get("message") if isinstance(error, dict) else str(error or "")
+                    detected = _classify_failure(code=code, text=message or "")
+                    if detected and classified is None:
+                        classified = detected
+
+    if classified is None and terminal.valid and terminal.failure:
+        classified = terminal.failure
+
+    if completed.returncode != 0:
+        if classified is None:
+            classified = _classify_failure(text=completed.stderr + "\n" + completed.stdout)
+        _write_outcome(outcome_path, classified or "EXECUTION_FAILED", f"dsh_headless exited with status {completed.returncode}")
+        return completed.returncode if completed.returncode > 0 else 1
+
+    if final_error:
+        _write_outcome(outcome_path, classified or "EXECUTION_FAILED", "dsh_headless reported final error")
+        return 1
+
+    if not (terminal.valid and terminal.final and final_completed):
+        _write_outcome(outcome_path, "RESULT_INVALID", "dsh_headless exited 0 without completed final event")
+        return 1
+
+    text_output = "".join(text_chunks) if text_chunks else None
+    outputs = _detect_outputs(context, head_before=head_before, text_output=text_output)
+    if not outputs:
+        _write_outcome(outcome_path, "RESULT_INVALID", "dsh_headless exited 0 without verifiable output")
+        return 1
+
+    _write_result(result_path, context, outputs)
+    return 0
+
+
+def _run_stdio_file(
+    context: dict,
+    result_path: Path,
+    outcome_path: Path,
+    *,
+    command: list[str],
+) -> int:
+    oracle_text = _fetch_oracle(context)
+    stdin_text = (
+        f"{context['goal']}\n\nReviewed Oracle:\n{oracle_text}\n"
+        if oracle_text is not None
+        else str(context["goal"])
+    )
+    completed = subprocess.run(
+        command,
+        input=stdin_text,
+        cwd=context["workspace"],
+        env=_safe_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    if completed.stderr:
+        sys.stderr.write(completed.stderr)
+        sys.stderr.flush()
+    if completed.returncode != 0:
+        _write_outcome(outcome_path, "EXECUTION_FAILED", f"stdio_file exited with status {completed.returncode}")
+        return completed.returncode if completed.returncode > 0 else 1
+    if not completed.stdout.strip():
+        _write_outcome(outcome_path, "RESULT_INVALID", "stdio_file produced empty stdout")
+        return 1
+
+    object_ref = _put_object(context, completed.stdout)
+    _write_result(result_path, context, [{"kind": "object", "ref": object_ref}])
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if "--" in raw:
+        sep = raw.index("--")
+        head, passthrough = raw[:sep], raw[sep + 1:]
+    else:
+        head, passthrough = raw, []
+
+    parser = argparse.ArgumentParser(description="CoCo built-in CLI harness adapter driver")
+    subparsers = parser.add_subparsers(dest="subcommand", required=True)
+    run_parser = subparsers.add_parser("run")
+    run_parser.add_argument("--adapter", required=True, choices=sorted(ADAPTERS))
+    run_parser.add_argument("--binary", default="")
+    run_parser.add_argument("--model", default="")
+    run_parser.add_argument("--effort", default="medium")
+    args = parser.parse_args(head)
+
+    context_path = Path(os.environ["COCO_CONTEXT_PATH"])
+    result_path = Path(os.environ["COCO_RESULT_PATH"])
+    outcome_path = result_path.parent / "adapter-outcome.json"
+
+    try:
+        context = json.loads(context_path.read_text(encoding="utf-8"))
+        if args.adapter == "codex_exec":
+            return _run_codex_exec(
+                context,
+                result_path,
+                outcome_path,
+                binary=args.binary or "codex",
+                model=args.model,
+                effort=args.effort,
+            )
+        if args.adapter == "dsh_headless":
+            return _run_dsh_headless(
+                context,
+                result_path,
+                outcome_path,
+                binary=args.binary or "dsh",
+            )
+        if not passthrough:
+            _write_outcome(outcome_path, "EXECUTION_FAILED", "stdio_file adapter requires a child command")
+            return 2
+        return _run_stdio_file(context, result_path, outcome_path, command=passthrough)
+    except OSError as exc:
+        _write_outcome(outcome_path, "EXECUTION_FAILED", type(exc).__name__)
+        sys.stderr.write(f"adapter error: {type(exc).__name__}\n")
+        return 127
+    except Exception as exc:
+        _write_outcome(outcome_path, "EXECUTION_FAILED", type(exc).__name__)
+        sys.stderr.write(f"adapter error: {type(exc).__name__}\n")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
