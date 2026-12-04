@@ -32,7 +32,7 @@ read_when:
 | `COCO-BETA-R8` | 意图派发 `task.dispatch`（单写者幂等/CLI 自启/原生 `host_action`）与零轮询事件等待 `project.wait` | M3 | 技术完成（`approved / complete`，候选 `fa105b5`，待人工试用与 `verified`） | 待同步 Issue；2026-12-05 M3 授权（`CoCo-Neon-Design` R8） | [controller.md](../specs/spike/controller.md#coco-beta-r8-意图派发与零轮询事件等待taskdispatch--projectwait) | 见 [项目路线图](../project/roadmap.md) |
 | `COCO-BETA-R9` | 项目交付简报 `project.brief`（证据缺口与人类决定分离）与本地跨家审查回执绑定（`review.record_local`/`evaluate_local`） | M3 | 技术完成（`approved / complete`，候选 `fa105b5`，待人工试用与 `verified`） | 待同步 Issue；2026-12-05 M3 授权（`CoCo-Neon-Design` R9） | [controller.md](../specs/spike/controller.md#coco-beta-r9-项目交付简报与跨家审查来源绑定projectbrief--reviewrecord_local--reviewevaluate_local) | 见 [项目路线图](../project/roadmap.md) |
 | `COCO-BETA-R10` | 资源配置热更新 `resources.update`、预演总览 `resources.overview` 与本机回环资源工作台控制台 `coco-console`（Claude Opus 5.5 UI） | M3 | 技术完成（`approved / complete`，候选 `fa105b5`，待人工试用与 `verified`） | 待同步 Issue；2026-12-05 M3 授权（`CoCo-Neon-Design` R10） | [resource-workbench.md](../specs/spike/resource-workbench.md#coco-beta-r10-热更新资源配置预演总览与本地资源工作台控制台resourcesupdate--resourcesoverview--coco-console) | 见 [项目路线图](../project/roadmap.md) |
-| `COCO-BETA-R11` | 渐进式 GitHub 标准 PR/CI 与原生 Merge Queue 高保障交付及同字节发布 | M4 | 进行中（当前聚焦） | 待同步 Issue；来源 `CoCo-Neon-Design` 交付设计 v3 | 待进入 M4 细化写入 `docs/specs/spike/` | 见 [项目路线图](../project/roadmap.md) |
+| `COCO-BETA-R11` | 渐进式 GitHub 标准 PR/CI、原生 Merge Queue 高保障交付与候选发布门禁 | M4 | 进行中（`approved / in_progress`，当前聚焦） | 待同步 Issue；2026-12-05 M4 授权（`CoCo-Neon-Design` R11） | [remote-delivery.md](../specs/spike/remote-delivery.md#coco-beta-r11-渐进式-github-标准-prci原生队列与候选发布门禁) | 见 [项目路线图](../project/roadmap.md) |
 
 ## 原始需求快照索引（`sources/`）
 
