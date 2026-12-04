@@ -44,7 +44,7 @@ class InProcessDelivery:
         self.home, self.workspace, self.resources = home, workspace, resources
         self.daemon = Daemon(home, resources)
 
-    def cli(self, command, **payload):
+    def cli(self, command, /, **payload):
         return self.daemon.core.execute(command, payload, OPERATOR)
 
     def close(self):

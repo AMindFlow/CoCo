@@ -116,23 +116,27 @@ class ControllerFixture:
     def candidates(self, project):
         return self.query("resources.candidates", project, role="test", config_groups=["g"])
 
-    def plan_chain(self, project, candidates, *, task_id="work"):
+    def plan_chain(self, project, candidates, *, task_id="work", expected_revision=None):
+        if expected_revision is None:
+            expected_revision = self.query("task.get", project, task_id=task_id)["task_revision"]
         return self.write(
             "subagent.plan_chain",
             project,
             task_id=task_id,
-            expected_revision=1,
+            expected_revision=expected_revision,
             config_groups=["g"],
             ordered_option_ids=[candidate["option_id"] for candidate in candidates["candidates"]],
             selection_reason="Use the currently configured order.",
         )["result"]["chain_id"]
 
-    def reserve(self, project, chain_id, model="first", *, task_id="work"):
+    def reserve(self, project, chain_id, model="first", *, task_id="work", expected_revision=None):
+        if expected_revision is None:
+            expected_revision = self.query("task.get", project, task_id=task_id)["task_revision"]
         return self.write(
             "subagent.reserve",
             project,
             task_id=task_id,
-            expected_revision=1,
+            expected_revision=expected_revision,
             chain_id=chain_id,
             requested_model=model,
             requested_effort="high",
