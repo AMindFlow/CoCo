@@ -1,10 +1,11 @@
 """Resource hot-update and read-only overview/route-preview operations for Controller."""
 
 import json
+from pathlib import Path
 
 from .errors import DeliveryError, require
 from .observability import identifier
-from .resources import ResourceError, update_resources
+from .resources import ResourceError, read_resources, update_resources
 from .storage import canonical, digest
 from . import stages
 
@@ -122,8 +123,81 @@ def _sync_snapshot_in_transaction(controller):
     return status
 
 
+def _recover_backup_ref(backup_dir, resolved_source, previous_revision, target_revision):
+    if not backup_dir.is_dir():
+        return None
+    matches = []
+    for entry in backup_dir.iterdir():
+        if not entry.is_dir():
+            continue
+        plan_file = entry / "update-plan.json"
+        if not plan_file.is_file():
+            continue
+        try:
+            plan = json.loads(plan_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if (
+            plan.get("source") == resolved_source
+            and plan.get("previous_configuration_revision") == previous_revision
+            and plan.get("target_configuration_revision") == target_revision
+        ):
+            try:
+                mtime = plan_file.stat().st_mtime_ns
+            except OSError:
+                mtime = 0
+            matches.append((mtime, str(entry)))
+    if not matches:
+        return None
+    matches.sort(reverse=True)
+    return matches[0][1]
+
+
+def _get_update_intent(db, intent_id):
+    row = db.execute(
+        "SELECT data FROM records WHERE scope='authority' AND kind='resource_update_intent' AND id=?",
+        (intent_id,),
+    ).fetchone()
+    return json.loads(row["data"]) if row is not None else None
+
+
+def _clear_update_intent(db, intent_id):
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        db.execute(
+            "DELETE FROM records WHERE scope='authority' AND kind='resource_update_intent' AND id=?",
+            (intent_id,),
+        )
+        db.execute("COMMIT")
+    except BaseException:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
+
+
+def _recovered_result_from_intent(intent, current_disk, backup_dir):
+    applied = bool(intent.get("applied"))
+    backup_ref = None
+    if applied:
+        backup_ref = _recover_backup_ref(
+            backup_dir,
+            intent["source"],
+            intent["previous_configuration_revision"],
+            intent["target_configuration_revision"],
+        )
+    return {
+        "applied": applied,
+        "dry_run": False,
+        "previous_configuration_revision": intent["previous_configuration_revision"],
+        "configuration_revision": intent["target_configuration_revision"],
+        "diff": intent["diff"],
+        "backup_ref": backup_ref,
+        "groups": current_disk["groups"],
+    }
+
+
 def resources_update_apply(controller, p, caller):
-    """Apply resource hot update atomically with CAS, verified backup, and authority event."""
+    """Apply resource hot update atomically with CAS, verified backup, durable intent, and authority event."""
     source, expected_revision, changes, _ = _resolve_update_inputs(controller, p, caller)
     request_id = p.get("request_id")
     require(
@@ -133,8 +207,14 @@ def resources_update_apply(controller, p, caller):
     )
 
     fingerprint = digest({"command": "resources.update", "payload": p})
+    backup_dir = controller.store.root / "config-backups"
+    resolved_source = str(Path(source).expanduser().resolve())
+    intent_id = f"{caller.identity}:{request_id}"
     db = controller.store.db
     in_outer_tx = db.in_transaction
+
+    result = None
+    intent = None
     if not in_outer_tx:
         previous = db.execute(
             "SELECT digest,response FROM commands WHERE caller=? AND request_id=?",
@@ -144,16 +224,99 @@ def resources_update_apply(controller, p, caller):
             require(previous["digest"] == fingerprint, "STATE_CONFLICT", "request_id was used for different input")
             return json.loads(previous["response"])
 
-    try:
-        result = update_resources(
-            source,
-            expected_configuration_revision=expected_revision,
-            changes=changes,
-            backup_dir=controller.store.root / "config-backups",
-            dry_run=False,
-        )
-    except ResourceError as exc:
-        raise DeliveryError(exc.code, str(exc), details=exc.details) from exc
+        existing_intent = _get_update_intent(db, intent_id)
+        if existing_intent is not None:
+            require(
+                existing_intent.get("fingerprint") == fingerprint,
+                "STATE_CONFLICT",
+                "request_id was used for different input",
+            )
+            intent = existing_intent
+            try:
+                current_disk = read_resources(source)
+            except ResourceError as exc:
+                raise DeliveryError(exc.code, str(exc), details=exc.details) from exc
+            if current_disk["configuration_revision"] == intent["target_configuration_revision"]:
+                result = _recovered_result_from_intent(intent, current_disk, backup_dir)
+        else:
+            # Read-only pre-flight validates schema, changes, and CAS before any SQLite or disk write.
+            try:
+                preview = update_resources(
+                    source,
+                    expected_configuration_revision=expected_revision,
+                    changes=changes,
+                    backup_dir=backup_dir,
+                    dry_run=True,
+                )
+            except ResourceError as exc:
+                raise DeliveryError(exc.code, str(exc), details=exc.details) from exc
+
+            intent_payload = {
+                "fingerprint": fingerprint,
+                "source": resolved_source,
+                "previous_configuration_revision": preview["previous_configuration_revision"],
+                "target_configuration_revision": preview["target_configuration_revision"],
+                "diff": preview["diff"],
+                "applied": bool(
+                    preview["diff"]
+                    or preview["target_configuration_revision"] != preview["previous_configuration_revision"]
+                ),
+            }
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                previous = db.execute(
+                    "SELECT digest,response FROM commands WHERE caller=? AND request_id=?",
+                    (caller.identity, request_id),
+                ).fetchone()
+                if previous:
+                    require(previous["digest"] == fingerprint, "STATE_CONFLICT", "request_id was used for different input")
+                    db.execute("COMMIT")
+                    return json.loads(previous["response"])
+                existing_intent = _get_update_intent(db, intent_id)
+                if existing_intent is not None:
+                    require(
+                        existing_intent.get("fingerprint") == fingerprint,
+                        "STATE_CONFLICT",
+                        "request_id was used for different input",
+                    )
+                    intent = existing_intent
+                else:
+                    controller.store.put("authority", "resource_update_intent", intent_id, intent_payload, None)
+                    intent = intent_payload
+                db.execute("COMMIT")
+            except BaseException:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+                raise
+
+    if result is None:
+        try:
+            result = update_resources(
+                source,
+                expected_configuration_revision=expected_revision,
+                changes=changes,
+                backup_dir=backup_dir,
+                dry_run=False,
+            )
+        except ResourceError as exc:
+            if not in_outer_tx and intent is not None:
+                if (
+                    exc.code == "RESOURCE_CONFIG_CONFLICT"
+                    and exc.details.get("actual_configuration_revision") == intent["target_configuration_revision"]
+                ):
+                    try:
+                        current_disk = read_resources(source)
+                    except ResourceError:
+                        current_disk = None
+                    if (
+                        current_disk is not None
+                        and current_disk["configuration_revision"] == intent["target_configuration_revision"]
+                    ):
+                        result = _recovered_result_from_intent(intent, current_disk, backup_dir)
+                if result is None and not exc.details.get("committed"):
+                    _clear_update_intent(db, intent_id)
+            if result is None:
+                raise DeliveryError(exc.code, str(exc), details=exc.details) from exc
 
     if controller.resources is not None:
         if in_outer_tx:
@@ -186,6 +349,10 @@ def resources_update_apply(controller, p, caller):
         ).fetchone()
         if previous:
             require(previous["digest"] == fingerprint, "STATE_CONFLICT", "request_id was used for different input")
+            db.execute(
+                "DELETE FROM records WHERE scope='authority' AND kind='resource_update_intent' AND id=?",
+                (intent_id,),
+            )
             db.execute("COMMIT")
             return json.loads(previous["response"])
         seq = controller.store.event("authority", "resources.updated", event_payload)
@@ -193,6 +360,10 @@ def resources_update_apply(controller, p, caller):
         db.execute(
             "INSERT INTO commands VALUES(?,?,?,?)",
             (caller.identity, request_id, fingerprint, canonical(response)),
+        )
+        db.execute(
+            "DELETE FROM records WHERE scope='authority' AND kind='resource_update_intent' AND id=?",
+            (intent_id,),
         )
         db.execute("COMMIT")
         return response

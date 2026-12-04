@@ -11,10 +11,10 @@ from .context import PLACEHOLDER, task_context
 from .errors import require
 from .home_security import require_private_home
 from .observability import request_secrets
-from .recovery import _transaction
+from .recovery import _SECRET_TEXT, _transaction
 from .runner import redact_text
 from .storage import canonical
-from .workspaces import prepare_workspace, registered_checkout_digest, validate_workspace
+from .workspaces import _branch_ref, prepare_workspace, registered_checkout_digest, validate_workspace, workspace_receipt
 
 
 def require_ready(task, payload):
@@ -61,20 +61,49 @@ def _strings(values):
 
 def prepare_dispatch(core, scope, payload, daemon_managed):
     task, project = core.task(scope, payload["task_id"]), core.project(scope)
-    require_ready(task, payload)
+    wp = payload.get("workspace_prepare")
+    if wp is not None:
+        require(isinstance(wp, dict) and wp.keys() == {"branch", "base_commit"}
+                and all(isinstance(value, str) and value.strip() for value in wp.values()),
+                "INPUT_INVALID", "Workspace preparation requires branch and base_commit")
+    recovered_wp = False
+    if wp is not None and task.get("workspace"):
+        expected_branch = _branch_ref(wp["branch"])
+        require(task.get("worktree_branch") == expected_branch and task.get("worktree_base_commit") == wp["base_commit"],
+                "WORKSPACE_CONFLICT", "Task workspace is already bound to a different branch or base commit")
+        if task["task_revision"] == payload.get("expected_revision", -1) + 1:
+            receipt = workspace_receipt(core.store, scope, task["task_id"], payload["expected_revision"], expected_branch, wp["base_commit"])
+            if receipt is not None:
+                recovered_wp = True
+    if not recovered_wp:
+        require_ready(task, payload)
+    else:
+        require(task["state"] == "READY" and not task.get("pending_change_id"), "STATE_CONFLICT", "Task is not ready")
     require(not any(a["task_id"] == task["task_id"] and stages.attempt_open(a)
                     for a in core.store.find(scope, "attempt")), "STATE_CONFLICT", "Task already has an unresolved attempt")
     require_private_home(core.store.root)
     candidates = core.candidates(task["role"], payload["config_groups"], project=project, task=task,
                                  constraints=payload.get("constraints"))
+    cross = len(candidates["config_groups"]) > 1
+    require(not cross or (payload.get("allow_cross_group") is True and project["policy"].get("allow_cross_group") is True),
+            "PERMISSION_REQUIRED", "Cross-group fallback is not authorized")
     options = {candidate["option_id"]: candidate for candidate in candidates["candidates"]}
-    option_ids = payload.get("ordered_option_ids") or list(options)
-    require(option_ids, "RESOURCE_UNAVAILABLE", "No available role candidates")
-    require(_strings(option_ids) and len(set(option_ids)) == len(option_ids),
-            "INPUT_INVALID", "Unique nonempty option chain required")
+    if "ordered_option_ids" in payload:
+        option_ids = payload["ordered_option_ids"]
+        require(_strings(option_ids) and len(option_ids) > 0 and len(set(option_ids)) == len(option_ids),
+                "INPUT_INVALID", "Unique nonempty option chain required")
+    else:
+        option_ids = list(options)
+        require(option_ids, "RESOURCE_UNAVAILABLE", "No available role candidates")
     require(all(option_id in options for option_id in option_ids),
             "RESOURCE_UNAVAILABLE", "Chain must contain available role candidates")
-    entry = options[option_ids[0]]["entry"]
+    per_candidate = payload.get("max_attempts_per_candidate", 1)
+    require(type(per_candidate) is int and per_candidate > 0, "INPUT_INVALID", "Positive candidate attempt limit required")
+    maximum = payload.get("max_total_attempts", len(option_ids))
+    require(type(maximum) is int and 0 < maximum <= len(option_ids) * per_candidate,
+            "INPUT_INVALID", "Attempt budget must be positive and bounded by chain")
+    option = options[option_ids[0]]
+    entry = option["entry"]
     invocation = payload.get("invocation")
     if invocation is None:
         harness = entry["harness"]
@@ -82,18 +111,26 @@ def prepare_dispatch(core, scope, payload, daemon_managed):
         invocation = ({"mode": "cli", "adapter": adapter, "harness_family": harness} if adapter else
                       {"mode": "native", "tool": "invoke_subagent", "arguments": {"task_id": task["task_id"]},
                        "harness_family": harness})
-    reserve = {"task_id": task["task_id"], "expected_revision": payload["expected_revision"], "invocation": invocation,
+    reserve = {"task_id": task["task_id"], "expected_revision": task["task_revision"], "invocation": invocation,
                "requested_model": entry["model"], "requested_effort": entry.get("effort")}
-    if "workspace_prepare" in payload:
-        wp = payload["workspace_prepare"]
-        require(wp.keys() == {"branch", "base_commit"} and all(isinstance(value, str) for value in wp.values()),
-                "INPUT_INVALID", "Workspace preparation requires branch and base_commit")
-        if not task.get("workspace"):
-            prepare_workspace(core.store, scope, task["task_id"], expected_revision=task["task_revision"],
-                              branch=wp["branch"], base_commit=wp["base_commit"], expected_run_id=payload.get("run_id"))
-            task = core.task(scope, task["task_id"])
+    # Pre-validate invocation shape and task eligibility before any disk worktree creation.
+    probe_context = prepare_context(core, project, task, reserve)
+    probe_chain = {"allow_cross_group": cross, "constraints": candidates["constraints"],
+                   "max_total_attempts": maximum, "max_attempts_per_candidate": per_candidate}
+    core._eligibility(scope, task, probe_chain, option, probe_context["attempt_id"], probe_context["invocation"])
+    if wp is not None and not task.get("workspace"):
+        prepare_workspace(core.store, scope, task["task_id"], expected_revision=task["task_revision"],
+                          branch=wp["branch"], base_commit=wp["base_commit"], expected_run_id=payload.get("run_id"))
+        task = core.task(scope, task["task_id"])
     reserve["expected_revision"] = task["task_revision"]
-    return candidates["candidate_set_id"], option_ids, reserve, prepare_context(core, project, task, reserve), daemon_managed
+    context = prepare_context(core, project, task, reserve)
+    workspace_version = None
+    if context["invocation"]["mode"] == "cli":
+        workspace_version = validate_launch_workspace(core, scope, {
+            "task_id": task["task_id"], "task_revision": task["task_revision"],
+            "attempt_id": context["attempt_id"], "workspace": task.get("workspace", project["workspace"]),
+        })
+    return candidates["candidate_set_id"], option_ids, reserve, context, daemon_managed, workspace_version
 
 
 def launch_payload(scope, attempt, prefix):
@@ -103,7 +140,7 @@ def launch_payload(scope, attempt, prefix):
 
 
 def task_dispatch(core, scope, payload, caller, prepared):
-    candidate_set, option_ids, reserve, context, daemon_managed = prepared
+    candidate_set, option_ids, reserve, context, daemon_managed, _ = prepared
     chain = core.subagent_plan_chain(scope, {"selection_reason": "task.dispatch", **payload,
         "expected_revision": reserve["expected_revision"],
         "ordered_option_ids": option_ids, "source_candidate_set_id": candidate_set}, caller)
@@ -116,10 +153,7 @@ def task_dispatch(core, scope, payload, caller, prepared):
         action = {"action": "native_launch_and_bind", "begin_command": "subagent.begin",
                   "begin_payload": launch_payload(scope, attempt, "dispatch-begin"),
                   "bind_command": "subagent.bind", "context_ref": attempt["context_ref"]}
-    elif daemon_managed:
-        state = "RESERVED_CLI"
     else:
-        validate_launch_workspace(core, scope, attempt)
         attempt = core.subagent_start(scope, launch_payload(scope, attempt, "dispatch-start"), caller)
         state = "STARTING"
     return {"dispatch_id": chain["chain_id"], "task_id": attempt["task_id"], "chain_id": chain["chain_id"],
@@ -135,7 +169,7 @@ def wait_timeout(payload):
 
 def project_wait(core, scope, payload, caller):
     include_authority = payload.get("include_authority", False)
-    require(not (scope == "authority" or include_authority) or caller.role == "operator",
+    require(not (scope == "authority" or bool(include_authority)) or (caller.role == "operator" and not caller.delegated),
             "PERMISSION_REQUIRED", "Authority events require operator access")
     wait_timeout(payload)
     limit = payload.get("limit", 100)
@@ -143,16 +177,25 @@ def project_wait(core, scope, payload, caller):
     filters = [payload.get(key, []) for key in ("event_types", "task_ids", "attempt_ids")]
     require(all(_strings(values) for values in filters), "INPUT_INVALID", "Event filters require string arrays")
     kinds, tasks, attempts = map(set, filters)
-    db = core.store.db
     session_id = payload.get("session_id")
-    with _transaction(db, write=bool(session_id and payload.get("ack_consumed"))):
+    ack_consumed = bool(payload.get("ack_consumed", False))
+    if ack_consumed:
+        require(bool(session_id), "INPUT_INVALID", "ack_consumed requires session_id")
+        require(not (kinds or tasks or attempts), "INPUT_INVALID",
+                "ack_consumed cannot be combined with event filters")
+    db = core.store.db
+    with _transaction(db, write=False):
         session = core._owned_session(scope, session_id, caller) if session_id else None
         cursor = payload.get("after_cursor", session["consumed_cursor"] if session else 0)
         require(type(cursor) is int and cursor >= 0, "INPUT_INVALID", "Nonnegative cursor required")
         scopes = (scope, "authority" if include_authority else scope)
-        first, last = db.execute("SELECT min(seq),max(seq) FROM events WHERE scope IN (?,?)", scopes).fetchone()
-        gap = cursor > 0 and (last is None or cursor > last or
-              (cursor < first and db.execute("SELECT 1 FROM events WHERE seq=?", (cursor,)).fetchone() is None))
+        global_last = db.execute("SELECT max(seq) FROM events").fetchone()[0]
+        last = db.execute("SELECT max(seq) FROM events WHERE scope IN (?,?)", scopes).fetchone()[0]
+        gap = cursor > 0 and (
+            global_last is None
+            or cursor > global_last
+            or db.execute("SELECT 1 FROM events WHERE seq=?", (cursor,)).fetchone() is None
+        )
         events = []
         if not gap:
             for row in db.execute("SELECT seq,kind,data FROM events WHERE scope IN (?,?) AND seq>? ORDER BY seq",
@@ -163,12 +206,15 @@ def project_wait(core, scope, payload, caller):
                     events.append({"seq": row["seq"], "kind": row["kind"], "data": data})
                     if len(events) == limit:
                         break
-        latest = last or 0
-        next_cursor = events[-1]["seq"] if events else latest if gap else cursor
-        if events and session and payload.get("ack_consumed") and next_cursor > session["consumed_cursor"]:
-            core.save(scope, "session", session_id, {**session, "consumed_cursor": next_cursor})
+        latest = max(last or 0, global_last or 0) if gap else (last or 0)
+        next_cursor = events[-1]["seq"] if events else (latest if gap else cursor)
+    if events and session_id and ack_consumed:
+        with _transaction(db, write=True):
+            latest_session = core._owned_session(scope, session_id, caller)
+            if next_cursor > latest_session["consumed_cursor"]:
+                core.save(scope, "session", session_id, {**latest_session, "consumed_cursor": next_cursor})
     return {"scope_id": scope, "events": events, "after_cursor": cursor, "next_cursor": next_cursor,
-            "latest_cursor": latest, "matched": bool(events), "timed_out": not events and not gap,
+            "latest_cursor": max(latest, next_cursor), "matched": bool(events), "timed_out": not events and not gap,
             "gap_detected": gap, "snapshot_required": gap, "stopped": False}
 
 
@@ -177,50 +223,83 @@ _PASSING = {"PASS", "PASS_WITH_MINOR_NOTES"}
 
 
 def _target_sha(value):
-    require(re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", value),
+    require(isinstance(value, str) and bool(re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", value)),
             "INPUT_INVALID", "Provide a full Git commit SHA")
+    return value.lower()
 
 
 def record_local_review(core, scope, payload):
-    _target_sha(payload["target_sha"])
+    target_sha = _target_sha(payload["target_sha"])
     authors, sessions = payload["author_families"], payload["author_sessions"]
     require(_strings(authors) and authors and set(authors) <= _REVIEWERS.keys() and _strings(sessions) and sessions
             and _strings(payload.get("task_ids", [])), "INPUT_INVALID", "Provide author families and sessions")
     reviewer, reviewer_session = payload["reviewer_family"], payload["reviewer_session"]
-    require(payload["independent_readonly"] and reviewer_session not in sessions
+    require(payload["independent_readonly"] is True and reviewer_session not in sessions
             and any(reviewer in _REVIEWERS[author] for author in authors), "CROSS_REVIEW_VIOLATION",
             "Review requires an independent read-only session and an eligible reviewer family")
     require(payload["outcome"] in _PASSING | {"CHANGES_REQUESTED"}, "INPUT_INVALID", "Invalid local review outcome")
     core.store.object_get(scope, payload["evidence_ref"])
     record = {key: value for key, value in payload.items() if key not in {"scope_id", "request_id"}}
+    record["target_sha"] = target_sha
     return core.store.put(scope, "local_review", payload["review_id"], record, None)
 
 
 def _evaluate_reviews(target, reviews, contributions):
-    _target_sha(target)
-    matching = [review for review in reviews if review["target_sha"] == target]
+    target = _target_sha(target)
+    matching = [review for review in reviews if str(review.get("target_sha", "")).lower() == target]
     if contributions is None:
         contributions = {}
         for review in matching:
             scope_authors = contributions.setdefault(review["scope_label"], {})
             for family in review["author_families"]:
-                scope_authors.setdefault(family, [])
+                existing = scope_authors.setdefault(family, [])
+                for sess in review.get("author_sessions", []):
+                    if sess not in existing:
+                        existing.append(sess)
     coverage = []
+    scope_ok = {}
     for label, authors in contributions.items():
         require(isinstance(authors, dict) and authors, "INPUT_INVALID", "Each contribution scope requires authors")
         scope_sessions = set()
         for family, sessions in authors.items():
             require(family in _REVIEWERS and _strings(sessions), "INPUT_INVALID", "Invalid contribution provenance")
             scope_sessions.update(sessions)
+        scope_covered = True
         for family, sessions in authors.items():
-            eligible = [review["review_id"] for review in matching if review["scope_label"] == label
-                        and review["outcome"] in _PASSING and family in review["author_families"]
-                        and review["reviewer_family"] in _REVIEWERS[family]
-                        and review["reviewer_session"] not in scope_sessions
-                        and set(sessions) <= set(review["author_sessions"])]
-            coverage.append({"scope_label": label, "author_family": family, "review_ids": eligible})
-    covered = bool(coverage) and all(item["review_ids"] for item in coverage)
-    return {"target_sha": target, "status": "review_covered" if covered else "review_pending", "coverage": coverage}
+            passing = [
+                review["review_id"] for review in matching if review["scope_label"] == label
+                and review.get("independent_readonly") is True
+                and review["outcome"] in _PASSING
+                and family in review["author_families"]
+                and review["reviewer_family"] in _REVIEWERS[family]
+                and review["reviewer_session"] not in scope_sessions
+                and set(sessions) <= set(review["author_sessions"])
+            ]
+            blocking = [
+                review["review_id"] for review in matching if review["scope_label"] == label
+                and review.get("independent_readonly") is True
+                and review["outcome"] == "CHANGES_REQUESTED"
+                and family in review["author_families"]
+                and review["reviewer_family"] in _REVIEWERS[family]
+                and review["reviewer_session"] not in scope_sessions
+                and (not sessions or bool(set(sessions) & set(review["author_sessions"])))
+            ]
+            item_covered = bool(passing) and not blocking
+            if not item_covered:
+                scope_covered = False
+            coverage.append({
+                "scope_label": label, "author_family": family,
+                "review_ids": passing if item_covered else [],
+                "blocking_review_ids": blocking,
+            })
+        scope_ok[label] = scope_covered
+    covered_scopes = [label for label, ok in scope_ok.items() if ok]
+    pending_scopes = [label for label, ok in scope_ok.items() if not ok]
+    covered = bool(coverage) and not pending_scopes
+    return {
+        "target_sha": target, "status": "review_covered" if covered else "review_pending",
+        "coverage": coverage, "covered_scopes": covered_scopes, "pending_scopes": pending_scopes,
+    }
 
 
 def evaluate_local_review(core, scope, payload):
@@ -240,8 +319,44 @@ def _brief_view(value):
     if isinstance(value, list):
         return [_brief_view(item) for item in value]
     if isinstance(value, str):
-        return redact_text(value, request_secrets.get())
+        cleaned = redact_text(value, request_secrets.get())
+        return _SECRET_TEXT.sub(b"[REDACTED]", cleaned.encode("utf-8", errors="surrogatepass")).decode("utf-8", errors="surrogatepass")
     return value
+
+
+def _resource_summary(core):
+    status = core.resource_status if isinstance(core.resource_status, dict) else {}
+    snapshot = status.get("snapshot") if isinstance(status.get("snapshot"), dict) else None
+    all_attempts = core.store.all("attempt")
+    active_count = sum(1 for _, a in all_attempts if stages.attempt_active(a))
+    queued_count = sum(1 for _, a in all_attempts if a.get("state") == "QUEUED")
+    groups = {}
+    if snapshot is not None:
+        for name, group in (snapshot.get("groups") or {}).items():
+            g_attempts = [a for _, a in all_attempts if a.get("config_group") == name]
+            reserved = sum(1 for a in g_attempts if a.get("state") == "RESERVED")
+            confirmed_active = sum(1 for a in g_attempts if a.get("state") in {"RUNNING", "WAITING_INPUT", "CANCEL_REQUESTED"})
+            unknown_active = sum(1 for a in g_attempts if a.get("state") in {"STARTING", "SUSPECT", "LOST"} and stages.attempt_active(a))
+            queued = sum(1 for a in g_attempts if a.get("state") == "QUEUED")
+            max_c = group.get("maxConcurrent", 0)
+            host_r = group.get("hostReserve", 0)
+            enabled = group.get("enabled", True)
+            eff = group.get("effective_cap", 0 if not enabled else max(0, max_c - host_r))
+            groups[name] = {
+                "enabled": enabled, "maxConcurrent": max_c, "hostReserve": host_r, "effective_cap": eff,
+                "reserved": reserved, "confirmed_active": confirmed_active, "unknown_active": unknown_active,
+                "queued": queued, "available_for_admission": max(0, eff - reserved - confirmed_active - unknown_active),
+                "quota_source": "unknown",
+            }
+    return {
+        "quota_source": "unknown",
+        "loaded": bool(status.get("loaded", snapshot is not None)),
+        "configuration_revision": snapshot.get("configuration_revision") if snapshot else status.get("configuration_revision"),
+        "source_schema": snapshot.get("source_schema") if snapshot else None,
+        "active_attempts": active_count,
+        "queued_attempts": queued_count,
+        "groups": groups,
+    }
 
 
 def project_brief(core, scope, payload):
@@ -268,7 +383,8 @@ def project_brief(core, scope, payload):
             decisions.append({"code": "ORACLE_LEADER_REVIEW_REQUIRED", "oracle_id": oracle["oracle_id"]})
     for task in tasks:
         code = None
-        if task.get("delivery_outcome") == "local_verified_remote_target_pending":
+        if (task.get("delivery_outcome") == "local_verified_remote_target_pending"
+                and task["state"] not in {"DONE", "SUPERSEDED", "CANCELLED"}):
             code = "LOCAL_VERIFIED_REMOTE_PENDING"
         elif task["state"] == "OUTPUT_READY":
             code = "TASK_AWAITING_VERIFICATION"
@@ -315,5 +431,5 @@ def project_brief(core, scope, payload):
             "verified_evidence": {"tasks": [task for task in task_views if task["state"] == "DONE"],
                                   "local_verifications": [record for record in verification_views
                                                           if record["status"] == "PASSED"]},
-            "evidence_gaps": gaps, "pending_decisions": decisions, "resource_summary": {"quota_source": "unknown"},
+            "evidence_gaps": gaps, "pending_decisions": decisions, "resource_summary": _resource_summary(core),
             "cross_review_summary": cross_review, "details": details, "markdown": markdown})

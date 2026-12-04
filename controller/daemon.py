@@ -83,6 +83,15 @@ class Daemon:
         return result
 
     async def project_wait(self, payload, caller):
+        scope = payload.get("scope_id")
+        if isinstance(scope, str) and scope.strip():
+            self.core.authorize(caller, scope, "project.wait")
+            require(
+                not (scope == "authority" or bool(payload.get("include_authority")))
+                or (caller.role == "operator" and not caller.delegated),
+                "PERMISSION_REQUIRED",
+                "Authority events require operator access",
+            )
         validate_command_payload("project.wait", payload)
         timeout = intent.wait_timeout(payload)
         deadline = time.monotonic() + timeout
@@ -104,7 +113,7 @@ class Daemon:
     async def dispatch(self, payload, caller):
         response = self.core.execute("task.dispatch", payload, caller, daemon_managed=True)
         result = response["result"]
-        if result["dispatch_state"] != "RESERVED_CLI":
+        if result["dispatch_state"] != "STARTING" or result["attempt"]["invocation"]["mode"] != "cli":
             return response
         key = (caller.identity, payload["request_id"])
         task = self._dispatch_starts.get(key)
@@ -113,14 +122,17 @@ class Daemon:
             self._dispatch_starts[key] = task
             self.inflight.add(task)
             task.add_done_callback(self.inflight.discard)
-            task.add_done_callback(lambda _: self._dispatch_starts.pop(key))
+            task.add_done_callback(lambda _: self._dispatch_starts.pop(key, None))
         return await asyncio.shield(task)
 
     async def _finish_dispatch(self, scope, key, response, caller):
         result = response["result"]
-        await self.start(intent.launch_payload(scope, result["attempt"], "dispatch-start"), caller)
-        started = {**response, "result": {**result, "dispatch_state": "STARTED",
-                                          "attempt": self.core.attempt(scope, result["attempt_id"])}}
+        attempt = self.core.attempt(scope, result["attempt_id"])
+        if attempt["state"] == "STARTING":
+            await self.launch_attempt(attempt)
+        latest = self.core.attempt(scope, result["attempt_id"])
+        final_state = latest["state"] if latest["state"] in {"SUSPECT", "FAILED", "CANCELLED"} else "STARTED"
+        started = {**response, "result": {**result, "dispatch_state": final_state, "attempt": latest}}
         self.core.store.db.execute("UPDATE commands SET response=? WHERE caller=? AND request_id=?",
                                    (canonical(started), *key))
         return started
@@ -855,6 +867,7 @@ class Daemon:
         def request_stop():
             self.stopping = True
             stop.set()
+            loop.create_task(self._notify_events())
 
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(sig, request_stop)
@@ -867,10 +880,12 @@ class Daemon:
                 for task in done:
                     task.result()
         finally:
+            self.stopping = True
+            await self._notify_events()
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            pending = list(self.jobs.running) + list(self.inflight)
+            pending = list(self.jobs.running) + list(self.inflight) + list(self._wait_connections)
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
             self.core.close()

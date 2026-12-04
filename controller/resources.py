@@ -7,6 +7,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 from tempfile import TemporaryDirectory, mkdtemp
 from threading import RLock
@@ -692,18 +693,20 @@ def _migration_metadata(directory, name, record):
     _sync_dir(directory)
 
 
-@contextmanager
-def _migration_lock(source, backup_dir):
-    if os.name != "posix":
-        raise ResourceError("RESOURCE_MIGRATION_UNSUPPORTED",
-                            "Resource migration requires POSIX private storage and file locking")
-    from fcntl import LOCK_EX, flock
-
+def _ensure_private_backup_dir(backup_dir):
     backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     mode = backup_dir.lstat()
     if not stat.S_ISDIR(mode.st_mode) or mode.st_uid != os.geteuid() or mode.st_mode & 0o077:
         raise ResourceError("RESOURCE_BACKUP_NOT_PRIVATE",
                             "Use a backup directory owned by the Controller user with private permissions")
+
+
+@contextmanager
+def _source_lock(source):
+    if os.name != "posix":
+        raise ResourceError("RESOURCE_MIGRATION_UNSUPPORTED",
+                            "Resource migration requires POSIX private storage and file locking")
+    from fcntl import LOCK_EX, flock
 
     # Use the filesystem's name matching and retain the lock inode across source replacements.
     lock_dir = source.parent / ".coco-resource-migration-locks"
@@ -730,6 +733,16 @@ def _migration_lock(source, backup_dir):
             os.close(lock_fd)
     finally:
         os.close(directory_fd)
+
+
+@contextmanager
+def _migration_lock(source, backup_dir):
+    if os.name != "posix":
+        raise ResourceError("RESOURCE_MIGRATION_UNSUPPORTED",
+                            "Resource migration requires POSIX private storage and file locking")
+    _ensure_private_backup_dir(backup_dir)
+    with _source_lock(source):
+        yield
 
 
 def _source_changed(expected, current):
@@ -1045,8 +1058,21 @@ def update_resources(source, *, expected_configuration_revision, changes, backup
 
     backup = None
     committed = False
+    created_backup_root = False
+
+    def _cleanup_uncommitted_backup():
+        nonlocal backup
+        if not committed and backup is not None:
+            shutil.rmtree(backup, ignore_errors=True)
+            backup = None
+            if created_backup_root:
+                try:
+                    backup_root.rmdir()
+                except OSError:
+                    pass
+
     try:
-        with _migration_lock(resolved_source, backup_root):
+        with _source_lock(resolved_source):
             source_stat = resolved_source.lstat()
             original = _read_bytes(resolved_source)
             current, target, target_bytes, diff = _prepare_resource_update(
@@ -1064,6 +1090,8 @@ def update_resources(source, *, expected_configuration_revision, changes, backup
                     "groups": deepcopy(current["groups"]),
                 }
 
+            created_backup_root = not backup_root.exists()
+            _ensure_private_backup_dir(backup_root)
             backup = Path(mkdtemp(prefix=f"{actual_digest[:12]}-", dir=backup_root))
             _durable_write(backup / "source.json", original)
             if _digest(_read_bytes(backup / "source.json")) != actual_digest:
@@ -1128,6 +1156,7 @@ def update_resources(source, *, expected_configuration_revision, changes, backup
             _migration_metadata(backup, "update-result.json", result)
             return result
     except OSError as exc:
+        _cleanup_uncommitted_backup()
         raise ResourceError(
             "RESOURCE_UPDATE_IO",
             "Resource update filesystem operation failed",
@@ -1135,3 +1164,6 @@ def update_resources(source, *, expected_configuration_revision, changes, backup
             committed=committed,
             backup_ref=str(backup) if backup else None,
         ) from exc
+    except BaseException:
+        _cleanup_uncommitted_backup()
+        raise

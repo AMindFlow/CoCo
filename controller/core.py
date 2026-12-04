@@ -207,7 +207,7 @@ class Controller:
             return execute_resources_update(self, payload, caller)
         if command == "credential.issue":
             require_supported_permission(self.project(scope))
-        refresh = self.resources is not None and (command.startswith(("resources.", "subagent.")) or command in {"session.yield", "task.dispatch"})
+        refresh = self.resources is not None and (command.startswith(("resources.", "subagent.")) or command in {"session.yield", "task.dispatch", "project.brief"})
         if command not in self.handlers:
             if refresh:
                 self.refresh_resources()
@@ -275,6 +275,7 @@ class Controller:
             prepared_context = intent.prepare_context(self, project, task, payload)
         elif command == "task.dispatch":
             prepared = intent.prepare_dispatch(self, scope, payload, daemon_managed)
+            workspace_version = prepared[5]
         if command == "task.submit_result" and RESULT.is_valid(payload.get("manifest")):
             manifest = payload["manifest"]
             outputs = manifest["outputs"]

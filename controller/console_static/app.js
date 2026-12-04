@@ -135,6 +135,7 @@
     RESERVED: '已预留', QUEUED: '排队', SUSPECT: '可疑', LOST: '失联', SUCCEEDED: '已成功', FAILED: '失败',
     DONE: '已完成', OUTPUT_READY: '输出就绪', BLOCKED: '受阻', PENDING: '待派', READY: '就绪',
     DRAFT: '草案', PLANNED: '已计划', PAUSED: '已暂停', COMPLETE: '技术完成', CANCELLED: '已取消',
+    AWAITING_HOST_LAUNCH: '待宿主拉起',
   };
   const STATE_TONE = {
     RUNNING: '', STARTING: 'warn', WAITING_INPUT: 'warn', CANCEL_REQUESTED: 'warn', RESERVED: 'outline',
@@ -370,21 +371,21 @@
     const query = state.projectId ? '?project_id=' + encodeURIComponent(state.projectId) : '';
     try {
       const raw = await api('GET', '/api/snapshot' + query);
-      if (gen !== state.loadGen) return;
+      if (gen !== state.loadGen) return false;
       hideBanner();
       applySnapshot(raw, restart);
       if (!state.projectId && state.projects.length && !state.autoProjectChosen) {
         state.autoProjectChosen = true;
         state.projectId = state.projects[0].id;
         syncUrl();
-        loadSnapshot({ restart });
-        return;
+        return await loadSnapshot({ restart });
       }
       if (DEMO) setLink('demo');
       else if (restart || !loops.size) startLoops();
+      return true;
     } catch (error) {
-      if (gen !== state.loadGen) return;
-      if (error.status === 403) { requireAuth(); return; }
+      if (gen !== state.loadGen) return false;
+      if (error.status === 403) { requireAuth(); return false; }
       setLink('error', '快照读取失败');
       showBanner({
         title: '无法读取资源快照',
@@ -393,6 +394,7 @@
         onAction: () => loadSnapshot({ restart: true }),
         action: '重新读取',
       });
+      return false;
     }
   }
   function applySnapshot(raw, restart) {
@@ -405,9 +407,25 @@
     state.queued = (Array.isArray(ov.queued_attempts) ? ov.queued_attempts : []).map(normAttempt);
     state.projects = listify(ov.projects, 'project_id').map(normProject).filter((p) => p.id);
     state.brief = isObj(snap.brief) ? snap.brief : null;
+    const snapCursors = isObj(snap.cursors) ? snap.cursors : null;
     const snapCursor = pick(snap.cursor, ov.latest_cursor);
-    if (restart || state.cursor === null) state.cursor = snapCursor ?? 0;
-    else if (!isObj(state.cursor) && asInt(snapCursor) !== undefined) state.cursor = Math.max(asInt(state.cursor) ?? 0, asInt(snapCursor));
+    if (snapCursors) {
+      const normalized = {};
+      for (const [k, v] of Object.entries(snapCursors)) {
+        const n = asInt(v);
+        if (n !== undefined) normalized[k] = n;
+      }
+      if (restart || !isObj(state.cursor)) state.cursor = normalized;
+      else {
+        const merged = { ...state.cursor };
+        for (const [k, v] of Object.entries(normalized)) merged[k] = Math.max(asInt(merged[k]) ?? 0, v);
+        state.cursor = merged;
+      }
+    } else if (restart || state.cursor === null) {
+      state.cursor = snapCursor ?? 0;
+    } else if (!isObj(state.cursor) && asInt(snapCursor) !== undefined) {
+      state.cursor = Math.max(asInt(state.cursor) ?? 0, asInt(snapCursor));
+    }
     if (!state.editGroup || !groupByName(state.editGroup)) state.editGroup = state.groups[0] ? state.groups[0].name : '';
     ensureBase();
     renderAll();
@@ -446,6 +464,11 @@
         loop.backoff = 0;
         if (state.link !== 'live') { setLink('live'); hideBanner(); }
         const payload = Array.isArray(result) ? { events: result } : (isObj(result) ? result : {});
+        if (payload.stopped === true) {
+          stopLoops();
+          setLink('error', '守护进程已停止');
+          return;
+        }
         const events = Array.isArray(payload.events) ? payload.events : Array.isArray(payload.items) ? payload.items : [];
         if (payload.gap_detected === true) {
           pushEvents([{ seq: pick(payload.latest_cursor, payload.cursor), kind: 'gap_detected · 重取快照', scope_id: loop.scope }]);
@@ -453,7 +476,7 @@
           return;
         }
         const seqs = events.map((e) => asInt(e && e.seq)).filter((n) => n !== undefined);
-        const next = Math.max(loop.cursor, ...seqs, asInt(pick(payload.cursor, payload.latest_cursor, payload.next_cursor)) ?? 0);
+        const next = Math.max(loop.cursor, ...seqs, asInt(pick(payload.next_cursor, payload.cursor)) ?? 0);
         loop.cursor = next;
         advanceCursor(loop.scope, next);
         if (events.length) { pushEvents(events, loop.scope); scheduleRefresh(); }
@@ -660,6 +683,10 @@
     if (!$('dp-confirm').checked) { status.dataset.tone = 'error'; status.textContent = '请先确认操作员授权。'; return; }
     const req = state.route.request;
     const body = { project_id: req.project_id, task_id: task, role: req.role, config_groups: req.config_groups, request_id: newId('console-dispatch') };
+    if (isObj(state.brief) && Array.isArray(state.brief.tasks)) {
+      const matched = state.brief.tasks.find((t) => t && t.task_id === task);
+      if (matched && Number.isInteger(matched.task_revision)) body.expected_revision = matched.task_revision;
+    }
     const option = $('dp-option').value;
     if (option) body.option_id = option;
     const btn = $('dp-submit');
@@ -668,7 +695,13 @@
     try {
       const result = await api('POST', '/api/dispatch', body);
       const r = isObj(result) ? (isObj(result.result) ? result.result : result) : {};
-      status.textContent = '已提交 · ' + (r.attempt_id ? 'attempt ' + r.attempt_id + ' · ' : '') + (STATE_LABELS[r.state] || r.state || '已受理');
+      const dState = r.dispatch_state || (isObj(r.attempt) ? r.attempt.state : undefined) || r.state;
+      const actionNote = isObj(r.host_action)
+        ? ' · 下一步：宿主执行 ' + (r.host_action.begin_command || 'subagent.begin')
+          + (r.host_action.context_ref ? ' (' + r.host_action.context_ref + ')' : '')
+        : '';
+      status.textContent = '已提交 · ' + (r.attempt_id ? 'attempt ' + r.attempt_id + ' · ' : '')
+        + (STATE_LABELS[dState] || dState || '已受理') + actionNote;
       $('dp-confirm').checked = false;
       scheduleRefresh();
     } catch (error) {
@@ -1083,16 +1116,30 @@
         h('td', null, t.delivery_outcome ? [OUTCOME_LABELS[t.delivery_outcome] || t.delivery_outcome, h('span', { class: 'sub mono' }, t.delivery_outcome)] : h('span', { class: 'diff__none' }, '—'))))
       : h('tr', null, h('td', { colspan: 5, class: 'empty' }, '尚无已提交计划的任务。')));
 
-    const verified = listify(b.verified_evidence, 'evidence_ref');
+    let verified = [];
+    if (isObj(b.verified_evidence) && (Array.isArray(b.verified_evidence.tasks) || Array.isArray(b.verified_evidence.local_verifications))) {
+      for (const v of (Array.isArray(b.verified_evidence.local_verifications) ? b.verified_evidence.local_verifications : [])) {
+        if (isObj(v)) verified.push({ ...v, kind: v.kind || '本地验证' });
+      }
+      for (const t of (Array.isArray(b.verified_evidence.tasks) ? b.verified_evidence.tasks : [])) {
+        if (isObj(t)) verified.push({ ...t, kind: t.kind || '已完成任务' });
+      }
+    } else {
+      verified = listify(b.verified_evidence, 'evidence_ref');
+    }
     fill($('ve-list'), verified.length
       ? verified.map((v) => h('li', { class: 'evidence__item' },
-        h('span', { class: 'evidence__id' }, String(pick(v.verification_id, v.review_id, v.evidence_ref, v.id, '证据'))),
+        h('span', { class: 'evidence__id' }, String(pick(v.verification_id, v.review_id, v.task_id, v.evidence_ref, v.id, '证据'))),
         v.kind ? h('span', { class: 'badge badge--outline' }, v.kind) : h('span'),
         h('span', { class: 'evidence__meta' },
-          [v.task_id ? ['任务 ', h('span', { class: 'mono' }, v.task_id)] : null,
+          [v.task_id && (v.verification_id || v.review_id) ? ['任务 ', h('span', { class: 'mono' }, v.task_id)] : null,
+            v.develop_task_id ? ['开发任务 ', h('span', { class: 'mono' }, v.develop_task_id)] : null,
+            v.test_task_id ? ['  · 测试任务 ', h('span', { class: 'mono' }, v.test_task_id)] : null,
             v.delivery_outcome ? ['  · ', OUTCOME_LABELS[v.delivery_outcome] || v.delivery_outcome] : null,
             v.outcome ? ['  · ', v.outcome] : null,
+            v.status ? ['  · ', v.status] : null,
             v.target_sha ? ['  · SHA ', h('span', { class: 'mono' }, shortSha(v.target_sha))] : null,
+            v.verified_output_ref ? ['  · ', h('span', { class: 'mono' }, v.verified_output_ref)] : null,
             v.evidence_ref && (v.verification_id || v.review_id) ? ['  · ', h('span', { class: 'mono' }, v.evidence_ref)] : null])))
       : h('li', { class: 'all-clear' }, '尚无绑定账本的已验证证据。'));
 
@@ -1210,8 +1257,12 @@
   $('cf-reload').addEventListener('click', async () => {
     const btn = $('cf-reload');
     busy(btn, true);
-    await loadSnapshot({ restart: false });
+    const ok = await loadSnapshot({ restart: false });
     busy(btn, false);
+    if (!ok) {
+      setEdStatus('重读最新配置失败，冲突面板已保留，请检查控制台连接后重试。', 'error');
+      return;
+    }
     rebaseStaged();
     state.conflict = null;
     $('cf-panel').hidden = true;
@@ -1231,6 +1282,8 @@
   $('dp-confirm').addEventListener('change', syncDispatchButton);
   $('dp-submit').addEventListener('click', runDispatch);
   $('dl-project').addEventListener('change', (e) => {
+    stopLoops();
+    clearTimeout(refreshTimer);
     state.projectId = e.target.value;
     state.autoProjectChosen = true;
     state.brief = null;

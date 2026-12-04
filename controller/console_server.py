@@ -391,10 +391,26 @@ class ConsoleServer:
                             brief = None
                         else:
                             raise
+                auth_wait = await self._ipc(
+                    "project.wait",
+                    {"scope_id": "authority", "after_cursor": 0, "timeout_seconds": 0, "limit": 1},
+                )
+                cursors: dict[str, int] = {"authority": int(auth_wait.get("latest_cursor", 0))}
+                if selected_project and brief is not None and selected_project != "authority":
+                    proj_wait = await self._ipc(
+                        "project.wait",
+                        {"scope_id": selected_project, "after_cursor": 0, "timeout_seconds": 0, "limit": 1},
+                    )
+                    cursors[selected_project] = int(proj_wait.get("latest_cursor", 0))
                 await self._send_json(
                     writer,
                     200,
-                    {"overview": overview, "brief": brief, "cursor": overview.get("latest_cursor", 0)},
+                    {
+                        "overview": overview,
+                        "brief": brief,
+                        "cursor": overview.get("latest_cursor", 0),
+                        "cursors": cursors,
+                    },
                     head_only=head_only,
                 )
                 return
