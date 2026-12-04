@@ -60,13 +60,21 @@ COMMAND_CONTRACTS["oracle.register"] = _contract(
     {name: "integer" if name == "expected_revision" else "string" for name in (
         "scope_id", "request_id", "task_id", "expected_revision", "author_attempt_id",
         "content_ref", "review_ref", "oracle_id")},
-    {"run_id": "string"}, reject_unknown=True,
+    {"run_id": "string", "target_task_ids": "array"}, reject_unknown=True,
     legacy_fields={"oracle_content_ref": "content_ref", "expected_task_revision": "expected_revision",
                    "attempt_id": "author_attempt_id"})
 COMMAND_CONTRACTS["verification.local"] = _contract(
     {"scope_id": "string", "request_id": "string", "test_task_id": "string", "develop_task_id": "string"},
     {"run_id": "string", "expected_test_commit": "string", "expected_develop_commit": "string",
      "required_cases": "array", "test_targets": "array", "wall_seconds": "number"}, reject_unknown=True)
+COMMAND_CONTRACTS["oracle.draft"] = _contract(
+    {"scope_id": "string", "request_id": "string", "task_id": "string", "expected_revision": "integer",
+     "author_attempt_id": "string", "content_ref": "string", "oracle_id": "string"},
+    {"run_id": "string", "target_task_ids": "array"}, reject_unknown=True)
+COMMAND_CONTRACTS["oracle.review"] = _contract(
+    {"scope_id": "string", "request_id": "string", "oracle_id": "string", "expected_revision": "integer",
+     "review_ref": "string", "outcome": "string"},
+    {"run_id": "string", "target_task_ids": "array"}, reject_unknown=True)
 COMMAND_CONTRACTS["baseline.confirm"] = _contract(
     {"scope_id": "string", "request_id": "string", "expected_revision": "integer",
      "baseline": "object", "raw_message": "string", "actor_id": "string"},

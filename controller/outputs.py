@@ -1,6 +1,10 @@
-"""Resolve Worker Git output using the task's bound local repository."""
+"""Resolve Worker and Runner Git output using the task's bound worktree."""
+from hashlib import sha256
 import os
+from pathlib import Path
 import re
+import stat
+from tempfile import TemporaryDirectory
 
 from .errors import DeliveryError, require
 from .path_scope import changed_paths
@@ -44,7 +48,7 @@ def validate_git_changes(root, base, commit, owned_paths, *, git=_git, phase_syn
     return names
 
 
-def resolve_git_output(store, project, task, commit):
+def resolve_git_output(store, project, task, commit, *, commit_mode="worker_commit", extra_receipt=None):
     require(isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit),
             "RESULT_GIT_INVALID", "Git output requires a full immutable commit")
     binding = validate_workspace(project, task, allow_advanced=True)
@@ -59,6 +63,133 @@ def resolve_git_output(store, project, task, commit):
     patch_ref = store.object_put(project["project_id"], patch)
     receipt = {"schema_version": 1, "kind": "git_commit", "commit": commit, "base_commit": base,
                "tree": tree, "task_id": task["task_id"], "task_revision": task["task_revision"],
-               "objects": [{"kind": "patch", "ref": patch_ref}]}
+               "commit_mode": commit_mode, "objects": [{"kind": "patch", "ref": patch_ref}], **(extra_receipt or {})}
     return {"kind": "object", "ref": store.object_put(project["project_id"], canonical(receipt)),
             "source_kind": "git_commit", "commit": commit, "required_object_refs": [patch_ref]}
+
+
+def _worktree_status(root):
+    return _git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=no",
+                "--ignore-submodules=none", env_overrides={"GIT_OPTIONAL_LOCKS": "0"}).stdout
+
+
+def _worktree_changes(raw):
+    files, deleted = [], set()
+    entries = iter(raw.split(b"\0")[:-1])
+    try:
+        for entry in entries:
+            status = entry[:2]
+            require(b"U" not in status and status not in {b"AA", b"DD"},
+                    "RESULT_GIT_INVALID", "Worktree has unmerged paths")
+            path = entry[3:].decode("utf-8").rstrip("/")
+            if b"R" in status or b"C" in status:
+                original = next(entries).decode("utf-8").rstrip("/")
+                renamed = b"R" in status
+                files.append({"filename": path, "previous_filename": original, "status": "renamed" if renamed else "copied"})
+                if renamed:
+                    deleted.add(original)
+            elif b"D" in status:
+                files.append({"filename": path, "status": "removed"})
+                deleted.add(path)
+            else:
+                files.append({"filename": path, "status": "added" if status == b"??" else "modified"})
+    except (UnicodeDecodeError, StopIteration) as exc:
+        raise DeliveryError("RESULT_GIT_INVALID", "Worktree changes must have complete UTF-8 paths") from exc
+    return files, deleted
+
+
+def _worktree_file(root, name):
+    path = root / name
+    for parent in path.parents:
+        if parent == root:
+            break
+        require(not parent.is_symlink(), "PR_TREE_MODE_UNSUPPORTED", "Symlinks are unsupported in runner_commit")
+        require(not os.path.lexists(parent / ".git"), "PR_TREE_MODE_UNSUPPORTED",
+                "Submodules or nested Git repositories are unsupported in runner_commit")
+    mode = os.lstat(path).st_mode
+    require(not stat.S_ISLNK(mode), "PR_TREE_MODE_UNSUPPORTED", "Symlinks are unsupported in runner_commit")
+    require(not stat.S_ISDIR(mode) and not os.path.lexists(path / ".git"), "PR_TREE_MODE_UNSUPPORTED",
+            "Submodules or nested Git repositories are unsupported in runner_commit")
+    require(stat.S_ISREG(mode), "PR_TREE_MODE_UNSUPPORTED", "Only ordinary regular files are supported in runner_commit")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        mode = os.fstat(stream.fileno()).st_mode
+        require(stat.S_ISREG(mode), "PR_TREE_MODE_UNSUPPORTED", "Only ordinary regular files are supported in runner_commit")
+        return stream.read(), "100755" if mode & 0o111 else "100644"
+
+
+def commit_worktree_output(store, project, task, attempt):
+    binding = validate_workspace(project, task, allow_advanced=True)
+    root, base, branch, head = Path(binding["workspace"]), binding["base_commit"], binding["branch"], binding["head"]
+    attempt_id = attempt["attempt_id"]
+    harness = attempt.get("option", {}).get("entry", {}).get("harness") or attempt.get("invocation", {}).get("harness_family") or "worker"
+    model = attempt.get("requested_model") or "unknown"
+    author = {"name": f"CoCo Worker ({harness}:{model})", "email": f"worker+{attempt_id}@coco.local",
+              "harness": harness, "model": model}
+    committer = {"name": "CoCo Runner", "email": "runner@coco.local", "identity": "controller-runner"}
+    receipt = {"producer_attempt_id": attempt_id, "author": author, "committer": committer, "signature_status": "unsigned"}
+    task_trailer = f"CoCo-Task-Id: {task['task_id']}"
+    attempt_trailer = f"CoCo-Attempt-Id: {attempt_id}"
+    mode_trailer = "CoCo-Commit-Mode: runner_commit"
+    if head != base:
+        parents = _git_value(root, "show", "-s", "--format=%P", head).split()
+        body = _git_value(root, "show", "-s", "--format=%B", head).splitlines()
+        require(parents == [base] and not _worktree_status(root) and {task_trailer, attempt_trailer, mode_trailer}.issubset(body),
+                "WORKSPACE_HEAD_CHANGED", "Worktree HEAD differs from its pinned base")
+        return resolve_git_output(store, project, task, head, commit_mode="runner_commit", extra_receipt=receipt)
+
+    staged = _git(root, "diff", "--cached", "--name-only", "-z", "--ignore-submodules=none", "--").stdout
+    require(not staged, "RESULT_GIT_INDEX_DIRTY", "Worktree Git index already has staged changes")
+    initial_status = _worktree_status(root)
+    require(initial_status, "RESULT_GIT_EMPTY", "Worktree has no changes to commit")
+    files, deleted = _worktree_changes(initial_status)
+    _, live = changed_paths(task["owned_paths"], files, len(files))
+    snapshots = {}
+    try:
+        for name in sorted(live):
+            content, mode = _worktree_file(root, name)
+            snapshots[name] = (sha256(content).digest(), mode)
+    except OSError as exc:
+        raise DeliveryError("RESULT_GIT_CONCURRENT_MODIFICATION", "Cannot capture a changed worktree file") from exc
+
+    def check_snapshot(name):
+        message = "Worktree changed during proxy commit preparation"
+        try:
+            content, mode = _worktree_file(root, name)
+        except (OSError, DeliveryError) as exc:
+            raise DeliveryError("RESULT_GIT_CONCURRENT_MODIFICATION", message) from exc
+        require((sha256(content).digest(), mode) == snapshots[name], "RESULT_GIT_CONCURRENT_MODIFICATION", message)
+
+    with TemporaryDirectory() as directory:
+        index_env = {"GIT_INDEX_FILE": str(Path(directory) / "index")}
+        _git(root, "read-tree", base, env_overrides=index_env)
+        for name in sorted(deleted):
+            _git(root, "update-index", "--force-remove", "--", name, env_overrides=index_env)
+        for name, (_, mode) in snapshots.items():
+            check_snapshot(name)
+            try:
+                blob = _git_value(root, "hash-object", "-w", "--", str(root / name), env_overrides=index_env)
+            except DeliveryError:
+                check_snapshot(name)
+                raise
+            _git(root, "update-index", "--add", "--cacheinfo", f"{mode},{blob},{name}", env_overrides=index_env)
+        tree = _git_value(root, "write-tree", env_overrides=index_env)
+
+    require(tree != _git_value(root, "rev-parse", base + "^{tree}"), "RESULT_GIT_EMPTY", "Worktree has no changes to commit")
+    require(_worktree_status(root) == initial_status, "RESULT_GIT_CONCURRENT_MODIFICATION",
+            "Worktree changed during proxy commit preparation")
+    for name in snapshots:
+        check_snapshot(name)
+    message = (
+        f"coco(runner-commit): {task['task_id']} attempt {attempt_id}\n\n"
+        f"CoCo-Project-Id: {project['project_id']}\n{task_trailer}\n"
+        f"CoCo-Task-Revision: {task['task_revision']}\n{attempt_trailer}\n{mode_trailer}\n"
+    )
+    commit = _git_value(root, "commit-tree", tree, "-p", base, "--no-gpg-sign", "-m", message, env_overrides={
+        "GIT_AUTHOR_NAME": author["name"], "GIT_AUTHOR_EMAIL": author["email"],
+        "GIT_COMMITTER_NAME": committer["name"], "GIT_COMMITTER_EMAIL": committer["email"],
+    })
+    validate_git_changes(root, base, commit, task["owned_paths"], phase_sync=task.get("phase_sync"))
+    _git(root, "update-ref", branch, commit, base)
+    _git(root, "read-tree", "--reset", commit)
+    return resolve_git_output(store, project, task, commit, commit_mode="runner_commit", extra_receipt=receipt)

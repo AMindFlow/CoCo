@@ -13,8 +13,8 @@ import uuid
 from .command_contracts import enrich_input_invalid, inspect_command_contract, json_type_name, validate_command_payload
 from .cli_protocol import match_terminal_protocol
 from .context import (
-    RULES_SNAPSHOT_KIND, capture_rules_ref, dependency_satisfied, legacy_adopted_rules_ref, task_profile,
-    unlock_ready_tasks,
+    RULES_SNAPSHOT_KIND, capture_rules_ref, dependency_satisfied, legacy_adopted_rules_ref,
+    oracle_context_inputs, task_profile, unlock_ready_tasks,
 )
 from .errors import DeliveryError, require
 from .github_flow import _branch
@@ -87,7 +87,8 @@ class Controller:
             "decision_submit", "credential_issue", "project_register", "project_attach", "baseline_confirm", "plan_commit", "run_start", "run_pause", "run_resume", "run_cancel",
             "subagent_plan_chain", "subagent_reserve", "subagent_begin", "subagent_start", "subagent_bind", "subagent_report_start_failure",
             "subagent_cancel", "subagent_confirm_exit", "subagent_reconcile_suspect", "subagent_waiting", "subagent_resume", "subagent_next_fallback",
-            "task_submit_result", "task_complete", "task_retry", "events_ack", "checkpoint_create", "oracle_register", "object_put",
+            "task_submit_result", "task_complete", "task_retry", "events_ack", "checkpoint_create",
+            "oracle_register", "oracle_draft", "oracle_review", "object_put",
             "resources_observe", "resources_recheck_failure", "harness_observe", "session_bind", "session_yield",
             "change_propose", "change_apply", "feedback_record")}
         self.handlers["project.policy.apply"] = self.project_policy_apply
@@ -282,19 +283,42 @@ class Controller:
                 "task_record_revision": task["revision"], "workspace_binding": registered_checkout_digest(project),
                 "spec_profile_revision": project["spec_profile"]["profile_revision"],
                 "target_branch": project["target_branch"],
-                "context_budget_bytes": context["context_budget_bytes"], "dependencies": context["dependencies"]}
+                "context_budget_bytes": context["context_budget_bytes"], "dependencies": context["dependencies"],
+                "oracle_revision": context["inputs"].get("oracle_revision")}
         if command == "task.submit_result" and RESULT.is_valid(payload.get("manifest")):
             manifest = payload["manifest"]
-            if any(item["kind"] == "git_commit" for item in manifest["outputs"]):
+            outputs = manifest["outputs"]
+            proxy = [item for item in outputs if item["kind"] == "worktree_changes"]
+            if proxy or any(item["kind"] == "git_commit" for item in outputs):
                 attempt = self.attempt(scope, payload["attempt_id"])
                 task, project = self.task(scope, attempt["task_id"]), self.project(scope)
                 require((not caller.delegated and caller.role in {"operator", "leader"}) or caller.task_id == task["task_id"], "PERMISSION_REQUIRED", "Output belongs to another task")
                 require(payload.get("expected_revision") == task["task_revision"], "STATE_CONFLICT", "Task input changed")
+                if proxy:
+                    require(self._result_execution_ended(payload, caller), "STATE_CONFLICT",
+                            "Proxy commit requires confirmed ended execution")
+                    require(not any(a["task_id"] == task["task_id"] and a["attempt_id"] != attempt["attempt_id"]
+                                    and stages.attempt_open(a) for a in self.store.find(scope, "attempt")),
+                            "STATE_CONFLICT", "Another open attempt blocks proxy commit")
                 output_version = (project["epoch"], task["task_id"], task["task_revision"], task["brief_digest"])
-                from .outputs import resolve_git_output
+                from .outputs import commit_worktree_output, resolve_git_output
                 try:
+                    if proxy:
+                        require(all(item["ref"] == "worktree" for item in proxy), "RESULT_GIT_INVALID",
+                                "Proxy commit output must refer to the task worktree")
+                        self._require_result_attempt(scope, payload, caller, task, attempt)
+                        require(self._result_matches_attempt(project, task, attempt, payload, manifest),
+                                "RESULT_INVALID", "Result does not match the active task input or successful execution")
+                        for item in outputs:
+                            if item["kind"] not in {"git_commit", "worktree_changes"}:
+                                require(item["kind"] == "object", "RESULT_GIT_INVALID", "Unsupported result output kind")
+                                self.store.object_get(scope, item["ref"])
                     resolved_outputs = [resolve_git_output(self.store, project, task, item["ref"])
-                                        if item["kind"] == "git_commit" else {"kind": item["kind"], "ref": item["ref"]} for item in manifest["outputs"]]
+                                        if item["kind"] == "git_commit" else {"kind": item["kind"], "ref": item["ref"]} for item in outputs]
+                    if proxy:
+                        proxy_output = commit_worktree_output(self.store, project, task, attempt)
+                        resolved_outputs = [proxy_output if item["kind"] == "worktree_changes" else item
+                                            for item in resolved_outputs]
                 except DeliveryError as exc:
                     output_error = exc.as_dict()
         if command in {"subagent.begin", "subagent.start"}:
@@ -813,17 +837,22 @@ class Controller:
                 oracle_id = task.get("oracle_ref")
                 require(bool(oracle_id), "ORACLE_NOT_READY", "Develop requires a reviewed Oracle")
                 oracle = self.store.get(scope, "oracle", oracle_id)
-                require(oracle.get("task_revision", 1) == task["task_revision"]
-                        or oracle.get("task_input_digest") == changes.oracle_input_digest(task),
-                        "EVIDENCE_STALE", "Oracle belongs to another task input revision")
-                self.store.object_get(scope, oracle["oracle_content_ref"])
-                self.store.object_get(scope, oracle["review"]["evidence_ref"])
-                author = self.attempt(scope, oracle["author_attempt_id"])
-                author_task = self.task(scope, author["task_id"])
-                actual = {**author, "role": author_task["role"], "effective_specs_digest": author_task["effective_specs_digest"],
-                          "execution_handle_ref": canonical(author["handle"]), "launch_plan_ref": author["plan_digest"],
-                          "harness_family": author.get("observed_harness_family")}
-                review_decision = self.store.get(scope, "decision", oracle["review"]["decision_ref"])
+                if (review := oracle.get("review")) and oracle.get("state") not in {"draft", "rejected"} and not oracle.get("blocking_reasons"):
+                    input_digest = changes.oracle_input_digest(task)
+                    if "task_input_digests" in oracle:
+                        current_input = oracle["task_input_digests"].get(task["task_id"]) == input_digest
+                    else:
+                        current_input = (oracle.get("task_revision", 1) == task["task_revision"]
+                                         or oracle.get("task_input_digest") == input_digest)
+                    require(current_input, "EVIDENCE_STALE", "Oracle belongs to another task input revision")
+                    self.store.object_get(scope, oracle["oracle_content_ref"])
+                    self.store.object_get(scope, review["evidence_ref"])
+                    author = self.attempt(scope, oracle["author_attempt_id"])
+                    author_task = self.task(scope, author["task_id"])
+                    actual = {**author, "role": author_task["role"], "effective_specs_digest": author_task["effective_specs_digest"],
+                              "execution_handle_ref": canonical(author["handle"]), "launch_plan_ref": author["plan_digest"],
+                              "harness_family": author.get("observed_harness_family")}
+                    review_decision = self.store.get(scope, "decision", review["decision_ref"])
             validate_oracle(profile, {**task, "effective_specs_snapshot": {"digest": task["effective_specs_digest"]}},
                 oracle, actual, {"attempt_id": attempt_id, "harness_family": self.harness_family(option)},
                 review_decision=review_decision)
@@ -846,6 +875,7 @@ class Controller:
                 and project["target_branch"] == prepared_context["target_branch"]
                 and project["spec_profile"]["profile_revision"] == prepared_context["spec_profile_revision"]
                 and context_budget(project) == prepared_context["context_budget_bytes"]
+                and oracle_context_inputs(self.store, scope, task).get("oracle_revision") == prepared_context["oracle_revision"]
                 and context_dependencies(self.store, scope, task["dependencies"], task) == prepared_context["dependencies"],
                 "STATE_CONFLICT", "Task context inputs changed while preparing the launch plan")
         require(p.get("expected_revision") == task["task_revision"], "STATE_CONFLICT", "Task input revision changed")
@@ -866,8 +896,8 @@ class Controller:
         active = [a for _, a in self.store.all("attempt") if stages.attempt_open(a)]
         require(not any(a["project_id"] == scope and a["task_id"] == task["task_id"] for a in active), "STATE_CONFLICT", "Task already has an unresolved attempt")
         capacity = current["capacity_by_group"][option["config_group"]]["available_for_admission"]
-        waiting = self._eligible_waiters(option["config_group"])
-        state = "RESERVED" if capacity > 0 and not waiting else "QUEUED"
+        has_queued_waiters = any(a["state"] == "QUEUED" for _, a in self._eligible_waiters(option["config_group"]))
+        state = "RESERVED" if capacity > 0 and not has_queued_waiters else "QUEUED"
         observed = self.harness_observation(option)
         attempt = {"attempt_id": attempt_id, "ticket": str(uuid.uuid4()), "project_id": scope, "task_id": task["task_id"],
             "task_revision": task["task_revision"], "task_brief_digest": task["brief_digest"], "chain_id": chain["chain_id"],
@@ -940,9 +970,8 @@ class Controller:
         require(context["attempt_id"] == attempt["attempt_id"] and context["task_brief_digest"] == task["brief_digest"]
                 and context["authority_epoch"] == project["epoch"]
                 and context["dependencies"] == context_dependencies(self.store, scope, task["dependencies"], task)
-                and context["inputs"].get("oracle_object_ref") == (
-                    self.store.get(scope, "oracle", task["oracle_ref"])["oracle_content_ref"] if task.get("oracle_ref") else None
-                ), "EVIDENCE_STALE", "Frozen context no longer matches the task inputs")
+                and context["inputs"].get("oracle_object_ref") == oracle_context_inputs(self.store, scope, task).get("oracle_object_ref"),
+                "EVIDENCE_STALE", "Frozen context no longer matches the task inputs")
         chain = self.store.get(scope, "chain", attempt["chain_id"])
         current = self._eligibility(scope, task, chain, attempt["option"], attempt["attempt_id"], attempt["invocation"])
         waiters, admitted = self._admission_window(attempt["config_group"])
@@ -1173,26 +1202,36 @@ class Controller:
         self.save(scope, "task", task["task_id"], task)
         return self.save(scope, "chain", chain["chain_id"], chain)
 
-    def task_submit_result(self, scope, p, caller, *, resolved_outputs=None, output_error=None):
-        attempt = self.attempt(scope, p["attempt_id"])
-        task = self.task(scope, attempt["task_id"])
+    @staticmethod
+    def _result_execution_ended(p, caller):
+        return p.get("execution_ended") is True and caller.role in {"operator", "leader"} and not caller.delegated
+
+    def _require_result_attempt(self, scope, p, caller, task, attempt):
         require((not caller.delegated and caller.role in {"operator", "leader"}) or caller.task_id == task["task_id"], "PERMISSION_REQUIRED", "Worker is bound to another task")
         require(p.get("expected_revision") == task["task_revision"], "STATE_CONFLICT", "Task input changed")
         require(attempt["state"] in {"RUNNING", "WAITING_INPUT"} or (attempt["state"] == "SUSPECT" and caller.identity == "controller-runner" and not attempt.get("cancel_requested")), "STATE_CONFLICT", "Attempt is not accepting output")
         require(attempt["invocation"]["mode"] != "cli" or not p.get("execution_ended") or caller.identity == "controller-runner",
                 "PERMISSION_REQUIRED", "CLI termination is confirmed by the Runner receipt")
-        manifest = p["manifest"]
-        if not isinstance(manifest, dict):
-            manifest = {"invalid_manifest": manifest}
         require(not task.get("pending_change_id") and attempt["task_revision"] == task["task_revision"]
                 and task.get("current_attempt_id") == attempt["attempt_id"],
                 "EVIDENCE_STALE", "Result does not match the active task input")
         self.require_task_baseline(scope, task)
-        valid = (RESULT.is_valid(manifest) and p.get("exit_code") in (None, 0)
-                 and manifest.get("project_id") == scope and manifest.get("task_id") == task["task_id"]
-                 and manifest.get("attempt_id") == attempt["attempt_id"] and manifest.get("task_revision") == task["task_revision"]
-                 and manifest.get("task_brief_digest") == task["brief_digest"] and manifest.get("authority_epoch") == self.project(scope)["epoch"]
-                 and manifest.get("outcome") == "OUTPUT_READY" and bool(manifest.get("outputs")))
+
+    @staticmethod
+    def _result_matches_attempt(project, task, attempt, p, manifest):
+        return (p.get("exit_code") in (None, 0) and manifest["project_id"] == project["project_id"]
+                and manifest["task_id"] == task["task_id"] and manifest["attempt_id"] == attempt["attempt_id"]
+                and manifest["task_revision"] == task["task_revision"] and manifest["task_brief_digest"] == task["brief_digest"]
+                and manifest["authority_epoch"] == project["epoch"])
+
+    def task_submit_result(self, scope, p, caller, *, resolved_outputs=None, output_error=None):
+        attempt = self.attempt(scope, p["attempt_id"])
+        task = self.task(scope, attempt["task_id"])
+        self._require_result_attempt(scope, p, caller, task, attempt)
+        manifest = p["manifest"]
+        if not isinstance(manifest, dict):
+            manifest = {"invalid_manifest": manifest}
+        valid = RESULT.is_valid(manifest) and self._result_matches_attempt(self.project(scope), task, attempt, p, manifest)
         outputs = resolved_outputs if resolved_outputs is not None else manifest.get("outputs", [])
         valid = valid and output_error is None
         if not isinstance(outputs, list):
@@ -1209,7 +1248,7 @@ class Controller:
             else:
                 valid = False  # Git/remote objects require a trusted adapter before adoption.
         attempt["result_ref"] = self.store.object_put(scope, canonical(manifest))
-        ended = p.get("execution_ended") is True and caller.role in {"operator", "leader"} and not caller.delegated
+        ended = self._result_execution_ended(p, caller)
         attempt.update(state=("SUCCEEDED" if valid else "FAILED") if ended else "RUNNING", terminal_confirmed=ended, exit_code=p.get("exit_code"))
         task["state"] = "OUTPUT_READY" if valid else "BLOCKED"
         task.pop("rules_snapshot_ref", None)
@@ -1260,11 +1299,30 @@ class Controller:
     def verification_local(self, scope, p, caller, *, prepared):
         return local_verification.persist(self, scope, prepared)
 
-    def oracle_register(self, scope, p, caller):
+    def _oracle_target_tasks(self, scope, ids, effective_specs_digest):
+        if not (isinstance(ids, list) and all(isinstance(key, str) and key.strip() for key in ids)):
+            raise DeliveryError(
+                "INPUT_INVALID",
+                "Oracle target_task_ids must contain nonempty task IDs",
+                details={"field_path": "/target_task_ids"},
+            )
+        tasks = [self.task(scope, key) for key in dict.fromkeys(ids)]
+        for task in tasks:
+            require(not task.get("pending_change_id"), "STATE_CONFLICT", "An approved change is waiting for this task")
+            require(not task.get("policy_revalidation"), "EVIDENCE_STALE", "Renew the task's inputs before binding an Oracle")
+            require(task["effective_specs_digest"] == effective_specs_digest, "EVIDENCE_STALE", "Oracle target baseline differs")
+        return tasks
+
+    def _bind_oracle_tasks(self, scope, key, tasks):
+        for task in tasks:
+            if task.get("oracle_ref") != key:
+                task["oracle_ref"] = key
+                self.save(scope, "task", task["task_id"], task)
+
+    def _new_oracle(self, scope, p):
         task = self.task(scope, p["task_id"])
-        require(p.get("expected_revision") == task["task_revision"], "STATE_CONFLICT", "Task inputs changed")
-        require(not task.get("pending_change_id"), "STATE_CONFLICT", "An approved change is waiting for this task")
-        require(not task.get("policy_revalidation"), "EVIDENCE_STALE", "Renew the task's inputs before registering an Oracle")
+        require(p["expected_revision"] == task["task_revision"], "STATE_CONFLICT", "Task inputs changed")
+        tasks = self._oracle_target_tasks(scope, [task["task_id"], *p.get("target_task_ids", [])], task["effective_specs_digest"])
         author = self.attempt(scope, p["author_attempt_id"])
         author_task = self.task(scope, author["task_id"])
         require(author_task["role"] == "test" and author["state"] == "SUCCEEDED"
@@ -1272,29 +1330,77 @@ class Controller:
                 "ORACLE_NOT_READY", "Successful Test author for the current Test input is required")
         require(author_task["effective_specs_digest"] == task["effective_specs_digest"], "EVIDENCE_STALE", "Oracle author baseline differs")
         self.store.object_get(scope, p["content_ref"])
-        self.store.object_get(scope, p["review_ref"])
         result_manifest = json.loads(self.store.object_get(scope, author["result_ref"]))
         require(any(output == {"kind": "object", "ref": p["content_ref"]} for output in result_manifest["outputs"]),
                 "ORACLE_NOT_READY", "Oracle must be an output of the independent author")
-        key = p["oracle_id"]
-        decision_id = "oracle-review:" + key
-        decision = {"decision_id": decision_id, "reviewer_role": "leader", "outcome": "accepted",
-                    "oracle_id": key, "evidence_ref": p["review_ref"], "recorded_by": caller.identity}
-        self.store.put(scope, "decision", decision_id, decision, None)
-        ready = self.store.event(scope, "oracle.ready", {"oracle_id": key, "author_attempt_id": author["attempt_id"]})
         executor = {"execution_handle_ref": canonical(author["handle"]), "requested_model": author["requested_model"],
                     "requested_effort": author["requested_effort"], "configuration_revision": author["configuration_revision"],
                     "launch_plan_ref": author["plan_digest"], "harness_family": author.get("observed_harness_family")}
-        result = self.store.put(scope, "oracle", key, {"oracle_id": key, "task_ids": [task["task_id"]],
-            "task_revision": task["task_revision"], "task_input_digest": changes.oracle_input_digest(task),
+        input_digests = {target["task_id"]: changes.oracle_input_digest(target) for target in tasks}
+        return {"oracle_id": p["oracle_id"], "task_ids": list(input_digests), "task_input_digests": input_digests,
+            "task_revision": task["task_revision"], "task_input_digest": input_digests[task["task_id"]],
             "effective_specs_digest": task["effective_specs_digest"], "profile_revision": task["spec_workflow_profile"]["revision"],
             "author_attempt_id": author["attempt_id"], "executor": executor,
             "oracle_content_ref": p["content_ref"], "oracle_content_sha256": p["content_ref"],
-            "review": {"reviewer_role": "leader", "decision_ref": decision_id, "outcome": "accepted", "evidence_ref": p["review_ref"]},
-            "ready_event_id": ready}, None)
-        task["oracle_ref"] = key
-        self.save(scope, "task", task["task_id"], task)
+            "state": "draft", "blocking_reasons": ["LEADER_REVIEW_REQUIRED"], "review": None, "ready_event_id": None}, tasks
+
+    def _record_oracle_review(self, scope, oracle, review_ref, outcome, caller):
+        if outcome not in {"accepted", "rejected"}:
+            raise DeliveryError(
+                "INPUT_INVALID",
+                "Use an accepted or rejected Oracle review outcome",
+                details={"field_path": "/outcome"},
+            )
+        self.store.object_get(scope, review_ref)
+        key = oracle["oracle_id"]
+        decision_id = "oracle-review:" + key
+        decision = {"decision_id": decision_id, "reviewer_role": "leader", "outcome": outcome,
+                    "oracle_id": key, "evidence_ref": review_ref, "recorded_by": caller.identity}
+        prior = self.store.get(scope, "decision", decision_id)["revision"] if oracle["review"] else None
+        self.store.put(scope, "decision", decision_id, decision, prior)
+        oracle["review"] = {"reviewer_role": "leader", "decision_ref": decision_id,
+                            "outcome": outcome, "evidence_ref": review_ref}
+        if outcome == "accepted":
+            ready = self.store.event(scope, "oracle.ready", {"oracle_id": key, "author_attempt_id": oracle["author_attempt_id"]})
+            oracle.update(state="frozen", blocking_reasons=[], ready_event_id=ready)
+        else:
+            oracle.update(state="rejected", blocking_reasons=["LEADER_REVIEW_REJECTED"], ready_event_id=None)
+
+    def oracle_register(self, scope, p, caller):
+        oracle, tasks = self._new_oracle(scope, p)
+        self._record_oracle_review(scope, oracle, p["review_ref"], "accepted", caller)
+        key = oracle["oracle_id"]
+        result = self.store.put(scope, "oracle", key, oracle, None)
+        self._bind_oracle_tasks(scope, key, tasks)
         return result
+
+    def oracle_draft(self, scope, p, caller):
+        oracle, tasks = self._new_oracle(scope, p)
+        key = oracle["oracle_id"]
+        result = self.store.put(scope, "oracle", key, oracle, None)
+        self._bind_oracle_tasks(scope, key, tasks)
+        self.store.event(scope, "oracle.drafted", {"oracle_id": key, "author_attempt_id": oracle["author_attempt_id"]})
+        return result
+
+    def oracle_review(self, scope, p, caller):
+        require(caller.role in {"operator", "leader"} and not caller.delegated,
+                "PERMISSION_REQUIRED", "Oracle review requires Leader or operator authority")
+        key = p["oracle_id"]
+        oracle = self.store.get(scope, "oracle", key)
+        self.current(oracle, p)
+        tasks = self._oracle_target_tasks(scope, p.get("target_task_ids", []), oracle["effective_specs_digest"])
+        if tasks:
+            input_digests = oracle.setdefault("task_input_digests", {oracle["task_ids"][0]: oracle.get("task_input_digest")})
+            for task in tasks:
+                task_id = task["task_id"]
+                task_digest = changes.oracle_input_digest(task)
+                require(input_digests.get(task_id, task_digest) == task_digest,
+                        "EVIDENCE_STALE", "Oracle belongs to another task input revision")
+                input_digests[task_id] = task_digest
+            oracle["task_ids"] = list(dict.fromkeys([*oracle["task_ids"], *(task["task_id"] for task in tasks)]))
+        self._record_oracle_review(scope, oracle, p["review_ref"], p["outcome"], caller)
+        self._bind_oracle_tasks(scope, key, tasks)
+        return self.save(scope, "oracle", key, oracle)
 
     def object_put(self, scope, p, caller):
         self.project(scope)
@@ -1399,7 +1505,8 @@ class Controller:
                     refs[ref] = "document"
         for oracle in self.store.find(scope, "oracle"):
             refs[oracle["oracle_content_ref"]] = "oracle"
-            refs[oracle["review"]["evidence_ref"]] = "evidence"
+            if review := oracle.get("review"):
+                refs[review["evidence_ref"]] = "evidence"
         for item in p.get("object_refs", []):
             if isinstance(item, dict):
                 if item["digest"] not in task_rules:
