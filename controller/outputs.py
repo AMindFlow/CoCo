@@ -100,10 +100,14 @@ def _worktree_changes(raw):
 
 def _worktree_file(root, name):
     path = root / name
+    require(not (root / ".gitattributes").is_symlink(), "PR_TREE_MODE_UNSUPPORTED",
+            "Symlinked .gitattributes is unsupported in runner_commit")
     for parent in path.parents:
         if parent == root:
             break
         require(not parent.is_symlink(), "PR_TREE_MODE_UNSUPPORTED", "Symlinks are unsupported in runner_commit")
+        require(not (parent / ".gitattributes").is_symlink(), "PR_TREE_MODE_UNSUPPORTED",
+                "Symlinked .gitattributes is unsupported in runner_commit")
         require(not os.path.lexists(parent / ".git"), "PR_TREE_MODE_UNSUPPORTED",
                 "Submodules or nested Git repositories are unsupported in runner_commit")
     mode = os.lstat(path).st_mode
@@ -180,14 +184,20 @@ def commit_worktree_output(store, project, task, attempt):
 
     with TemporaryDirectory() as directory:
         index_env = {"GIT_INDEX_FILE": str(Path(directory) / "index")}
+        attr_env = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
         _git(root, "read-tree", base, env_overrides=index_env)
         for name in sorted(deleted):
             _git(root, "update-index", "--force-remove", "--", name, env_overrides=index_env)
+        if snapshots:
+            attr_raw = _git(root, "check-attr", "-z", "filter", "--", *snapshots, env_overrides=attr_env).stdout.split(b"\0")
+            for index in range(0, len(attr_raw) - 1, 3):
+                require(attr_raw[index + 2] in {b"unspecified", b"unset"},
+                        "PR_TREE_MODE_UNSUPPORTED", "External Git clean filters are unsupported in runner_commit")
         for name in snapshots:
             content, mode = check_snapshot(name)
             blob = _git_value(
-                root, "hash-object", "-w", "--stdin",
-                env_overrides={**index_env, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull},
+                root, "hash-object", "-w", "--stdin", "--path", name,
+                env_overrides={**index_env, **attr_env},
                 input_bytes=content,
             )
             _git(root, "update-index", "--add", "--cacheinfo", f"{mode},{blob},{name}", env_overrides=index_env)

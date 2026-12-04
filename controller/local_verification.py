@@ -207,7 +207,7 @@ def _run(workspace, inputs, settings):
         junit = evidence_dir / "junit.xml"
         targets = settings["test_targets"]
         command = [sys.executable, "-m", "pytest", "-q", "--junitxml=../evidence/junit.xml",
-                   "-o", "cache_dir=../scratch/pytest-cache", "--", *targets]
+                   "-p", "no:cacheprovider", "--", *targets]
         base, test, develop = (inputs[f"{role}_commit"] for role in ("base", "test", "develop"))
         evidence = {"input_order": ["test", "develop"], "combined_tree": None, "command": command,
                     "isolation_mode": "temporary_git_repository", "test_targets": targets,
