@@ -1100,6 +1100,8 @@ def update_resources(source, *, expected_configuration_revision, changes, backup
                                     backup_ref=str(backup))
             metadata = {
                 "source": str(resolved_source),
+                "source_dev": source_stat.st_dev,
+                "source_ino": source_stat.st_ino,
                 "mode": stat.S_IMODE(source_stat.st_mode),
                 "uid": source_stat.st_uid,
                 "gid": source_stat.st_gid,
