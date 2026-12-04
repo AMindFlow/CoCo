@@ -1,0 +1,449 @@
+"""Resource hot-update and read-only overview/route-preview operations for Controller."""
+
+import json
+
+from .errors import DeliveryError, require
+from .observability import identifier
+from .resources import ResourceError, update_resources
+from .storage import canonical, digest
+from . import stages
+
+
+_UPDATE_FIELDS = frozenset({
+    "scope_id",
+    "request_id",
+    "expected_configuration_revision",
+    "changes",
+    "dry_run",
+    "source",
+})
+_OVERVIEW_FIELDS = frozenset({"scope_id", "project_id", "route_preview"})
+_ROUTE_PREVIEW_FIELDS = frozenset({"role", "config_groups", "project_id", "task_id", "constraints"})
+
+
+def _require_authority_operator(p, caller, action):
+    require(
+        caller.role == "operator" and not caller.delegated and p.get("scope_id") == "authority",
+        "PERMISSION_REQUIRED",
+        f"{action} requires non-delegated operator authority",
+    )
+
+
+def _reject_unknown_fields(payload, allowed, prefix=""):
+    unknown = sorted(set(payload.keys()) - allowed)
+    if unknown:
+        paths = [f"{prefix}/{key}" for key in unknown]
+        raise DeliveryError(
+            "INPUT_INVALID",
+            f"Remove unsupported input fields: {paths[0]}",
+            details={"field_path": paths[0], "unknown_fields": paths},
+        )
+
+
+def _latest_cursor(store):
+    row = store.db.execute("SELECT COALESCE(MAX(seq), 0) AS latest FROM events").fetchone()
+    return int(row["latest"]) if row is not None else 0
+
+
+def _resolve_update_inputs(controller, p, caller):
+    _require_authority_operator(p, caller, "Resource updates")
+    _reject_unknown_fields(p, _UPDATE_FIELDS)
+    dry_run = p.get("dry_run", False)
+    require(type(dry_run) is bool, "INPUT_INVALID", "dry_run must be a boolean")
+    expected_revision = p.get("expected_configuration_revision")
+    require(
+        isinstance(expected_revision, str) and bool(expected_revision.strip()),
+        "INPUT_INVALID",
+        "expected_configuration_revision is required",
+    )
+    changes = p.get("changes")
+    require(isinstance(changes, dict), "INPUT_INVALID", "changes must be an object")
+    if "source" in p:
+        source = p["source"]
+        require(isinstance(source, str) and bool(source.strip()), "INPUT_INVALID", "source must be a non-empty string")
+    else:
+        require(controller.resources is not None, "RESOURCE_CONFIG_UNAVAILABLE", "No resource source configured")
+        source = controller.resources.source
+    return source, expected_revision, changes, dry_run
+
+
+def resources_update_preview(controller, p, caller):
+    """Dry-run resource hot update with zero disk or SQLite writes."""
+    source, expected_revision, changes, _ = _resolve_update_inputs(controller, p, caller)
+    if "request_id" in p and p["request_id"] is not None:
+        require(
+            isinstance(p["request_id"], str) and bool(p["request_id"].strip()),
+            "INPUT_INVALID",
+            "request_id must be a non-empty string",
+        )
+    try:
+        result = update_resources(
+            source,
+            expected_configuration_revision=expected_revision,
+            changes=changes,
+            backup_dir=controller.store.root / "config-backups",
+            dry_run=True,
+        )
+    except ResourceError as exc:
+        raise DeliveryError(exc.code, str(exc), details=exc.details) from exc
+    return {
+        "accepted": True,
+        "result": result,
+        "events_cursor": _latest_cursor(controller.store),
+    }
+
+
+def _sync_snapshot_in_transaction(controller):
+    status = controller.resources.reload()
+    if status["loaded"]:
+        key = status["configuration_revision"]
+        pointers = controller.store.find("authority", "resource_source")
+        if not pointers or pointers[0]["configuration_revision"] != key:
+            if not any(
+                record["snapshot"]["configuration_revision"] == key
+                for record in controller.store.find("authority", "resource_snapshot")
+            ):
+                controller.store.put(
+                    "authority",
+                    "resource_snapshot",
+                    key,
+                    {"snapshot": status["snapshot"], "loaded_at": status["last_successful_load_at"]},
+                    None,
+                )
+            controller.store.put(
+                "authority",
+                "resource_source",
+                "current",
+                {"configuration_revision": key},
+                pointers[0]["revision"] if pointers else None,
+            )
+            controller.store.event("authority", "resources.reloaded", {"configuration_revision": key})
+    controller.resource_status = status
+    return status
+
+
+def resources_update_apply(controller, p, caller):
+    """Apply resource hot update atomically with CAS, verified backup, and authority event."""
+    source, expected_revision, changes, _ = _resolve_update_inputs(controller, p, caller)
+    request_id = p.get("request_id")
+    require(
+        isinstance(request_id, str) and bool(request_id.strip()),
+        "INPUT_INVALID",
+        "request_id is required when dry_run is false",
+    )
+
+    fingerprint = digest({"command": "resources.update", "payload": p})
+    db = controller.store.db
+    in_outer_tx = db.in_transaction
+    if not in_outer_tx:
+        previous = db.execute(
+            "SELECT digest,response FROM commands WHERE caller=? AND request_id=?",
+            (caller.identity, request_id),
+        ).fetchone()
+        if previous:
+            require(previous["digest"] == fingerprint, "STATE_CONFLICT", "request_id was used for different input")
+            return json.loads(previous["response"])
+
+    try:
+        result = update_resources(
+            source,
+            expected_configuration_revision=expected_revision,
+            changes=changes,
+            backup_dir=controller.store.root / "config-backups",
+            dry_run=False,
+        )
+    except ResourceError as exc:
+        raise DeliveryError(exc.code, str(exc), details=exc.details) from exc
+
+    if controller.resources is not None:
+        if in_outer_tx:
+            _sync_snapshot_in_transaction(controller)
+        else:
+            controller.refresh_resources()
+
+    event_payload = {
+        "request_id": identifier(request_id),
+        "caller": identifier(caller.identity),
+        "project_id": "authority",
+        "task_id": None,
+        "operation_id": identifier(request_id),
+        "applied": result["applied"],
+        "previous_configuration_revision": result["previous_configuration_revision"],
+        "configuration_revision": result["configuration_revision"],
+        "backup_ref": result["backup_ref"],
+        "diff": result["diff"],
+    }
+
+    if in_outer_tx:
+        controller.store.event("authority", "resources.updated", event_payload)
+        return result
+
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        previous = db.execute(
+            "SELECT digest,response FROM commands WHERE caller=? AND request_id=?",
+            (caller.identity, request_id),
+        ).fetchone()
+        if previous:
+            require(previous["digest"] == fingerprint, "STATE_CONFLICT", "request_id was used for different input")
+            db.execute("COMMIT")
+            return json.loads(previous["response"])
+        seq = controller.store.event("authority", "resources.updated", event_payload)
+        response = {"accepted": True, "result": result, "events_cursor": seq}
+        db.execute(
+            "INSERT INTO commands VALUES(?,?,?,?)",
+            (caller.identity, request_id, fingerprint, canonical(response)),
+        )
+        db.execute("COMMIT")
+        return response
+    except BaseException:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
+
+
+def execute_resources_update(controller, p, caller):
+    """Entrypoint for Controller `resources.update` command (preview or atomic apply)."""
+    _, _, _, dry_run = _resolve_update_inputs(controller, p, caller)
+    if dry_run:
+        return resources_update_preview(controller, p, caller)
+    return resources_update_apply(controller, p, caller)
+
+
+def _sanitize_attempt(attempt):
+    option = attempt.get("option") or {}
+    entry = option.get("entry") if isinstance(option, dict) else {}
+    invocation = attempt.get("invocation") or {}
+    return {
+        "attempt_id": attempt.get("attempt_id"),
+        "project_id": attempt.get("project_id"),
+        "task_id": attempt.get("task_id"),
+        "task_revision": attempt.get("task_revision"),
+        "run_id": attempt.get("run_id"),
+        "config_group": attempt.get("config_group"),
+        "option_id": attempt.get("option_id"),
+        "model": entry.get("model") or attempt.get("requested_model"),
+        "effort": entry.get("effort") or attempt.get("requested_effort"),
+        "harness": entry.get("harness"),
+        "observed_harness_family": attempt.get("observed_harness_family"),
+        "invocation_mode": invocation.get("mode") if isinstance(invocation, dict) else None,
+        "state": attempt.get("state"),
+        "configuration_revision": attempt.get("configuration_revision"),
+        "created_at": attempt.get("created_at"),
+        "began_at": attempt.get("began_at"),
+        "wait_reason": attempt.get("wait_reason"),
+        "cancel_requested": bool(attempt.get("cancel_requested", False)),
+    }
+
+
+def _build_route_preview(controller, preview_request, default_project_id):
+    require(isinstance(preview_request, dict), "INPUT_INVALID", "route_preview must be an object")
+    _reject_unknown_fields(preview_request, _ROUTE_PREVIEW_FIELDS, prefix="/route_preview")
+    role = preview_request.get("role")
+    config_groups = preview_request.get("config_groups")
+    require(isinstance(role, str) and bool(role.strip()), "INPUT_INVALID", "route_preview.role is required")
+    require(config_groups is not None, "INPUT_INVALID", "route_preview.config_groups is required")
+
+    project_id = preview_request.get("project_id") or default_project_id
+    project = None
+    if project_id is not None:
+        require(isinstance(project_id, str) and bool(project_id.strip()), "INPUT_INVALID", "project_id must be a non-empty string")
+        project = controller.project(project_id)
+
+    task = None
+    if preview_request.get("task_id") is not None:
+        task_id = preview_request["task_id"]
+        require(isinstance(task_id, str) and bool(task_id.strip()), "INPUT_INVALID", "task_id must be a non-empty string")
+        require(project is not None, "RESOURCE_SCOPE_INVALID", "Task route preview requires project_id")
+        task = controller.task(project_id, task_id)
+
+    try:
+        res = controller.candidates(
+            role,
+            config_groups,
+            project=project,
+            task=task,
+            constraints=preview_request.get("constraints"),
+            diagnose=True,
+        )
+    except ResourceError as exc:
+        raise DeliveryError(exc.code, str(exc), details=exc.details) from exc
+
+    excluded = []
+    for item in res.get("excluded_candidates") or res.get("unavailable") or []:
+        reason = (
+            item.get("exclusion_reason")
+            or (item["reasons"][0] if item.get("reasons") else None)
+            or item.get("reason")
+            or item.get("basis")
+            or "UNAVAILABLE"
+        )
+        reasons = list(item["reasons"]) if item.get("reasons") else [reason]
+        excluded.append({
+            "option_id": item["option_id"],
+            "config_group": item["config_group"],
+            "role": item["role"],
+            "entry": dict(item["entry"]),
+            "reason": reason,
+            "reasons": reasons,
+            "availability": item.get("availability"),
+            "basis": item.get("basis"),
+        })
+
+    candidates = [
+        {
+            "option_id": item["option_id"],
+            "config_group": item["config_group"],
+            "role": item["role"],
+            "entry": dict(item["entry"]),
+            "availability": item.get("availability"),
+            "basis": item.get("basis"),
+        }
+        for item in res.get("candidates", [])
+    ]
+
+    return {
+        "role": res["role"],
+        "config_groups": res["config_groups"],
+        "constraints": res["constraints"],
+        "configuration_revision": res["configuration_revision"],
+        "policy_revision": res["policy_revision"],
+        "capacity_by_group": res["capacity_by_group"],
+        "candidates": candidates,
+        "excluded": excluded,
+    }
+
+
+def resources_overview(controller, p, caller):
+    """Return read-only resource configuration, live capacity, attempts, projects, and optional route preview."""
+    _require_authority_operator(p, caller, "Resource overview")
+    _reject_unknown_fields(p, _OVERVIEW_FIELDS)
+
+    project_id = p.get("project_id")
+    if project_id is not None:
+        require(isinstance(project_id, str) and bool(project_id.strip()), "INPUT_INVALID", "project_id must be a non-empty string")
+
+    status = None
+    snapshot = None
+    loaded = False
+    if controller.resources is not None:
+        status = controller.resource_status if controller.resource_status is not None else controller.refresh_resources()
+        snapshot = status.get("snapshot") if status else None
+        loaded = bool(status.get("loaded")) if status else False
+
+    all_attempts = controller.store.all("attempt")
+    groups = {}
+    options = []
+
+    if snapshot is not None:
+        for group_name, group_info in snapshot["groups"].items():
+            limit = group_info["maxConcurrent"]
+            host_reserve = group_info.get("hostReserve", 0)
+            group_enabled = group_info.get("enabled", True)
+            effective_cap = group_info.get(
+                "effective_cap",
+                0 if not group_enabled else max(0, limit - host_reserve),
+            )
+
+            group_options = []
+            for role, option_ids in group_info.get("pool", {}).items():
+                diag = controller.resources.diagnose(role, [group_name], snapshot_status=status)
+                by_id = {
+                    item["option_id"]: item
+                    for item in [*diag.get("candidates", []), *diag.get("excluded_candidates", [])]
+                }
+                for option_id in dict.fromkeys(option_ids):
+                    option_meta = snapshot["options"][option_id]
+                    avail_item = by_id[option_id]
+                    is_available = avail_item["availability"] == "EXPECTED_AVAILABLE" and group_enabled
+                    exclusion = avail_item.get("exclusion_reason")
+                    reasons = [] if is_available else [exclusion or avail_item.get("basis") or "UNAVAILABLE"]
+                    opt_view = {
+                        "option_id": option_id,
+                        "config_group": group_name,
+                        "role": role,
+                        "entry": dict(option_meta["entry"]),
+                        "enabled": bool(option_meta["enabled"]),
+                        "group_enabled": bool(group_enabled),
+                        "availability": avail_item["availability"],
+                        "available": is_available,
+                        "basis": avail_item["basis"],
+                        "reasons": reasons,
+                    }
+                    group_options.append(opt_view)
+                    options.append(opt_view)
+
+            if not group_enabled:
+                obs_status = "DISABLED"
+            elif not group_options:
+                obs_status = "UNOBSERVED"
+            elif any(opt["available"] for opt in group_options):
+                obs_status = "EXPECTED_AVAILABLE"
+            elif any(opt["availability"] == "COOLDOWN" for opt in group_options):
+                obs_status = "COOLDOWN"
+            elif all(opt["availability"] == "UNAVAILABLE" for opt in group_options):
+                obs_status = "UNAVAILABLE"
+            else:
+                obs_status = "UNKNOWN"
+
+            group_attempts = [a for _, a in all_attempts if a.get("config_group") == group_name]
+            reserved = sum(a.get("state") == "RESERVED" for a in group_attempts)
+            confirmed_active = sum(
+                a.get("state") in {"RUNNING", "WAITING_INPUT", "CANCEL_REQUESTED"} for a in group_attempts
+            )
+            unknown_active = sum(
+                a.get("state") in {"STARTING", "SUSPECT", "LOST"} and stages.attempt_active(a)
+                for a in group_attempts
+            )
+            queued = sum(a.get("state") == "QUEUED" for a in group_attempts)
+            available_for_admission = max(0, effective_cap - reserved - confirmed_active - unknown_active)
+
+            groups[group_name] = {
+                "maxConcurrent": limit,
+                "hostReserve": host_reserve,
+                "enabled": group_enabled,
+                "effective_cap": effective_cap,
+                "reserved": reserved,
+                "confirmed_active": confirmed_active,
+                "unknown_active": unknown_active,
+                "queued": queued,
+                "available_for_admission": available_for_admission,
+                "observation_status": obs_status,
+                "quota_source": "unknown",
+            }
+
+    active_attempts = [_sanitize_attempt(a) for _, a in all_attempts if stages.attempt_active(a)]
+    queued_attempts = [_sanitize_attempt(a) for _, a in all_attempts if a.get("state") == "QUEUED"]
+    projects = [
+        {
+            "project_id": project["project_id"],
+            "name": project.get("name"),
+            "state": project.get("state"),
+            "control_status": project.get("control_status"),
+            "run_id": stages.run_id(project),
+            "target_branch": project.get("target_branch"),
+        }
+        for _, project in controller.store.all("project")
+    ]
+
+    route_preview = None
+    if p.get("route_preview") is not None:
+        route_preview = _build_route_preview(controller, p["route_preview"], project_id)
+
+    return {
+        "configuration_revision": snapshot["configuration_revision"] if snapshot else None,
+        "source_schema": snapshot["source_schema"] if snapshot else None,
+        "loaded": loaded,
+        "groups": groups,
+        "options": options,
+        "active_attempts": active_attempts,
+        "queued_attempts": queued_attempts,
+        "projects": projects,
+        "latest_cursor": _latest_cursor(controller.store),
+        "route_preview": route_preview,
+    }
+
+
+def execute_resources_overview(controller, p, caller):
+    """Entrypoint for Controller `resources.overview` read-only query."""
+    return resources_overview(controller, p, caller)
