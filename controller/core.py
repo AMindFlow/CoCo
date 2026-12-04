@@ -1,9 +1,11 @@
 """Transactional application commands, shared by CLI and MCP."""
 from collections import deque
 from dataclasses import dataclass
+import fcntl
 import json
 import secrets
 from pathlib import Path
+import sys
 import time
 import uuid
 
@@ -11,6 +13,7 @@ from .cli_protocol import match_terminal_protocol
 from .context import RULES_SNAPSHOT_KIND, capture_rules_ref, legacy_adopted_rules_ref, task_profile
 from .errors import DeliveryError, require
 from .github_flow import _branch
+from .home_security import require_private_home
 from .jobs import PHASE_INTEGRATION_COMMANDS, TASK_WRITE_COMMANDS
 from .observability import correlation, identifier
 from .permissions import permission_view, require_supported_permission
@@ -19,7 +22,7 @@ from .storage import Store, canonical, digest
 from .specs import ACTIVATION_OBSERVATION, validate_profile, validate_oracle
 from .schemas import DEFAULT_CLI_WALL_SECONDS, RESULT, execution_wall_limit, task_attempt_limit, validate_task
 from .workspaces import registered_checkout_digest
-from . import changes, project_policy, stages
+from . import changes, macos_runner, project_policy, stages
 from .planned_handoff import assert_authority, authority_identity
 from .verification import (
     RETRY_DECISION, read_retry_proxy, retry_decision_binding, retry_exit_evidence, retry_transport_digest,
@@ -27,6 +30,21 @@ from .verification import (
 
 ROLES = {"leader", "test", "develop", "integrate"}
 _INPUT_WAIT_REASONS = {"auth", "approval", "clarification"}
+
+
+def suspect_diagnostics(attempt):
+    return {
+        "outcome_class": "UNKNOWN_POSSIBLE_START",
+        "missing_evidence": ["terminal_receipt", "execution_scope_proof"],
+        "remediation_action": "Inspect or isolate the host execution domain and call subagent.reconcile_suspect with stored operator evidence.",
+        "recheck_condition": "Automatic reconciliation resumes if durable exit.json or coalition zero-proof appears; otherwise operator attestation is required.",
+    }
+
+
+def _attempt_view(attempt):
+    if attempt.get("state") == "SUSPECT" and "suspect_diagnostics" not in attempt:
+        return attempt | {"suspect_diagnostics": suspect_diagnostics(attempt)}
+    return attempt
 
 
 @dataclass(frozen=True)
@@ -55,7 +73,7 @@ class Controller:
         self.handlers = {name.replace("_", ".", 1): getattr(self, name) for name in (
             "decision_submit", "credential_issue", "project_register", "project_attach", "baseline_confirm", "plan_commit", "run_start", "run_pause", "run_resume", "run_cancel",
             "subagent_plan_chain", "subagent_reserve", "subagent_begin", "subagent_start", "subagent_bind", "subagent_report_start_failure",
-            "subagent_cancel", "subagent_confirm_exit", "subagent_waiting", "subagent_resume", "subagent_next_fallback",
+            "subagent_cancel", "subagent_confirm_exit", "subagent_reconcile_suspect", "subagent_waiting", "subagent_resume", "subagent_next_fallback",
             "task_submit_result", "task_complete", "task_retry", "events_ack", "checkpoint_create", "oracle_register", "object_put",
             "resources_observe", "resources_recheck_failure", "harness_observe", "session_bind", "session_yield",
             "change_propose", "change_apply", "feedback_record")}
@@ -103,6 +121,9 @@ class Controller:
     def authorize(self, caller, scope, command):
         require(caller.role == "operator" or caller.role in ROLES, "PERMISSION_REQUIRED", "Unknown connection role")
         require(caller.role == "operator" or caller.project_id == scope, "PERMISSION_REQUIRED", "Connection is scoped to another project")
+        if command == "subagent.reconcile_suspect":
+            require(caller.role == "operator" and not caller.delegated, "PERMISSION_REQUIRED",
+                    "Only an operator may reconcile a SUSPECT attempt")
         if command == "resources.recheck_failure":
             require(caller.role == "operator" and scope == "authority" and not caller.delegated,
                     "PERMISSION_REQUIRED", "Resource failure rechecks require operator authority")
@@ -124,6 +145,8 @@ class Controller:
         scope = payload.get("scope_id")
         require(isinstance(scope, str) and bool(scope), "INPUT_INVALID", "Explicit scope_id is required")
         self.authorize(caller, scope, command)
+        if command in {"subagent.reserve", "subagent.begin", "subagent.start"}:
+            require_private_home(self.store.root)
         self.require_mutation_authority(scope, command)
         if command == "credential.issue":
             require_supported_permission(self.project(scope))
@@ -757,7 +780,7 @@ class Controller:
 
     def _require_attempt_budget(self, scope, task, chain):
         prior = [a for a in self.store.find(scope, "attempt") if a["task_id"] == task["task_id"]
-                 and a["task_revision"] == task["task_revision"] and a.get("began_at")]
+                 and a["task_revision"] == task["task_revision"] and a.get("began_at") and not a.get("not_started")]
         chain_limit = chain["max_total_attempts"]
         require(len(prior) < min(task_attempt_limit(task) or chain_limit, chain_limit),
                 "RETRY_EXHAUSTED", "Task or approved chain attempt budget exhausted")
@@ -917,7 +940,58 @@ class Controller:
             task = self.task(scope, attempt["task_id"])
             task["state"] = "BLOCKED"
             self.save(scope, "task", task["task_id"], task)
+        else:
+            attempt["suspect_diagnostics"] = suspect_diagnostics(attempt)
         return self.save(scope, "attempt", attempt["attempt_id"], attempt)
+
+    def subagent_reconcile_suspect(self, scope, p, caller):
+        for field in ("attempt_id", "isolation_attestation", "evidence_ref"):
+            require(isinstance(p.get(field), str) and bool(p[field].strip()), "INPUT_INVALID", f"{field} is required")
+        require(type(p.get("expected_revision")) is int, "INPUT_INVALID", "expected_revision must be an integer")
+        resolution = p.get("resolution")
+        require(resolution in ("confirmed_not_started", "confirmed_terminated"), "INPUT_INVALID", "Invalid SUSPECT resolution")
+        self.store.object_get(scope, p["evidence_ref"])
+        attempt = self.attempt(scope, p["attempt_id"])
+        self.current(attempt, p)
+        require(attempt["state"] == "SUSPECT", "STATE_CONFLICT", "Attempt is not SUSPECT")
+
+        folder = self.store.root / "spool" / attempt["attempt_id"]
+        lock_path = folder / "launch.lock"
+        if lock_path.exists():
+            with lock_path.open("rb") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    raise DeliveryError("OPERATION_UNKNOWN", "Attempt launch lock is still active") from exc
+        if sys.platform == "darwin" and (folder / macos_runner.INTENT).exists() and (folder / macos_runner.SCOPE).exists():
+            launch_scope = json.loads((folder / macos_runner.SCOPE).read_text())
+            if isinstance(launch_scope, dict) and launch_scope.get("boot_session") == macos_runner.boot_session():
+                pid, coalition = launch_scope.get("wrapper_pid"), launch_scope.get("resource_coalition_id")
+                if type(pid) is int and 0 < pid < 2**31 and type(coalition) is int and 0 < coalition < 2**64:
+                    try:
+                        wrapper_alive = macos_runner._resource_coalition(pid) == coalition
+                    except ProcessLookupError:
+                        wrapper_alive = False
+                    require(not wrapper_alive, "OPERATION_UNKNOWN", "Attempt wrapper is still active in its macOS coalition")
+
+        not_started = resolution == "confirmed_not_started"
+        attempt.update(state="FAILED" if not_started else "LOST", terminal_confirmed=True, exit_evidence=p["evidence_ref"],
+                       suspect_resolution={"resolution": resolution, "isolation_attestation": p["isolation_attestation"],
+                                           "evidence_ref": p["evidence_ref"], "resolved_by": caller.identity})
+        if not_started:
+            attempt["not_started"] = True
+        attempt.pop("suspect_diagnostics", None)
+        task = self.task(scope, attempt["task_id"])
+        if task.get("current_attempt_id") == attempt["attempt_id"] and task["state"] == "ACTIVE":
+            task["state"] = "BLOCKED"
+            self.save(scope, "task", task["task_id"], task)
+        result = self.save(scope, "attempt", attempt["attempt_id"], attempt)
+        self.store.event(scope, "subagent.suspect_resolved", {
+            "attempt_id": attempt["attempt_id"], "resolution": resolution, "evidence_ref": p["evidence_ref"],
+            **correlation(scope, p, record=attempt, store=self.store),
+        })
+        self._finish_cancel(scope)
+        return result
 
     def subagent_cancel(self, scope, p, caller):
         attempt = self.attempt(scope, p["attempt_id"])
@@ -996,6 +1070,9 @@ class Controller:
             state = "SUCCEEDED" if succeeded else "FAILED"
             attempt.update(exit_code=p["exit_code"], failure_class=p.get("failure_class", "EXECUTION_FAILED"))
         attempt.update(state="CANCELLED" if cancelled else state, terminal_confirmed=True, exit_evidence=p["evidence_ref"])
+        if p.get("not_started") is True or p.get("failure_class") == "CANCELLED_BEFORE_START":
+            attempt["not_started"] = True
+        attempt.pop("suspect_diagnostics", None)
         if not succeeded or cancelled:
             task["state"] = "BLOCKED"
             self.save(scope, "task", task["task_id"], task)
@@ -1086,7 +1163,9 @@ class Controller:
         require(attempt["state"] in {"FAILED", "CANCELLED", "LOST"} and attempt.get("terminal_confirmed") is True, "OPERATION_UNKNOWN", "Previous execution remains unresolved")
         require((task["state"] == "BLOCKED" or (task["state"] == "READY" and attempt["state"] == "CANCELLED")) and bool(p.get("reason")),
                 "STATE_CONFLICT", "Retry requires a blocked or pre-launch-cancelled task and disposition")
-        require(attempt.get("failure_class") in {"RESULT_INVALID", "EXECUTION_FAILED", "EXECUTION_TIMEOUT"} or attempt["state"] in {"CANCELLED", "LOST"},
+        require(attempt.get("failure_class") in {"RESULT_INVALID", "EXECUTION_FAILED", "EXECUTION_TIMEOUT"}
+                or attempt["state"] in {"CANCELLED", "LOST"}
+                or attempt.get("suspect_resolution", {}).get("resolution") == "confirmed_not_started",
                 "FALLBACK_NOT_ALLOWED", "Resource failures follow the approved fallback protocol")
         chain = self.store.get(scope, "chain", task["current_chain_id"])
         prior = self._require_attempt_budget(scope, task, chain)
@@ -1195,7 +1274,7 @@ class Controller:
         if current_failures:
             terminal_events = self.store.db.execute(
                 "SELECT json_extract(data,'$.operation_id') FROM events WHERE scope=? AND seq>?"
-                " AND kind IN ('subagent.confirm_exit','subagent.report_start_failure','task.submit_result')",
+                " AND kind IN ('subagent.confirm_exit','subagent.report_start_failure','subagent.suspect_resolved','task.submit_result')",
                 (scope, session["consumed_cursor"]),
             )
             require(not any(row[0] in current_failures for row in terminal_events), "ACTIONABLE_WORK",
@@ -1299,7 +1378,8 @@ class Controller:
             from .recovery import _transaction
             with _transaction(self.store.db):
                 return {"project": self.project_view(self.project(scope)),
-                        "tasks": self.store.find(scope, "task"), "attempts": self.store.find(scope, "attempt")}
+                        "tasks": self.store.find(scope, "task"),
+                        "attempts": [_attempt_view(attempt) for attempt in self.store.find(scope, "attempt")]}
         if command == "project.policy.get":
             require(p.keys() == {"scope_id", "policy_revision"}, "INPUT_INVALID", "Provide scope and policy revision")
             return project_policy.get_policy(self.store, scope, p["policy_revision"])
@@ -1309,7 +1389,7 @@ class Controller:
         if command == "subagent.status":
             attempt = self.attempt(scope, p["attempt_id"])
             require((not caller.delegated and caller.role in {"operator", "leader"}) or caller.task_id == attempt["task_id"], "PERMISSION_REQUIRED", "Attempt is outside connection scope")
-            return attempt
+            return _attempt_view(attempt)
         if command in {"resources.candidates", "resources.diagnose"}:
             diagnostic = command == "resources.diagnose"
             require(not diagnostic or caller.role == "operator", "PERMISSION_REQUIRED", "Diagnostics require operator")

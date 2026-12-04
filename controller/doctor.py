@@ -2,6 +2,7 @@
 
 from collections import Counter
 from contextlib import closing
+from pathlib import Path
 import platform
 import sqlite3
 
@@ -9,13 +10,14 @@ from adapters.github import GitHubAdapter, ROLE_PERMISSIONS, role_app_permission
 from adapters.github_auth import InstallationTokenProvider
 
 from .delivery import DeliveryError as GitHubError
+from .home_security import inspect_private_home
 from .permissions import permission_view
 from .resources import READER_VERSIONS, ResourceManager
 from .storage import Store
 
 
 def runtime_info(store):
-    schema = store.db.execute("PRAGMA user_version").fetchone()[0]
+    schema = store.db.execute("PRAGMA user_version").fetchone()[0] if store is not None else None
     return {"python": platform.python_version(), "sqlite": sqlite3.sqlite_version, "database_schema": schema,
             "platform": platform.system(), "permission_mode": "identity", "resource_readers": list(READER_VERSIONS)}
 
@@ -187,17 +189,29 @@ def _github_checks(config, project, verify_remote):
 
 def run_doctor(home, scope, resource_source, last_valid, *, verify_github):
     from .core import Controller
-    resources = None
-    with closing(Store(home)) as store:
-        project = store.get(scope, "project", scope) if scope != "authority" else None
-        observed = {item["harness"]: item for item in store.find("authority", "harness")}
-        if resource_source is not None:
-            resources = ResourceManager(resource_source)
-            if last_valid["snapshot"] is not None:
-                resources.restore(last_valid["snapshot"], last_valid["last_successful_load_at"])
-            Controller.restore_resource_observations(store, resources)
-        runtime = runtime_info(store)
-    checks = list(_resource_checks(resources, observed))
+    home = Path(home)
+    report = inspect_private_home(home)
+    modes = {"actual_mode": report["actual_mode"], "expected_mode": report["expected_mode"]}
+    if report["valid"]:
+        checks = [{"check_id": "authority.home", "status": "VERIFIED", **modes}]
+    else:
+        checks = [_check("authority.home", "BLOCKED", actor="local_operator", reason="HOME_NOT_PRIVATE",
+                         action="Restrict the state directory permissions with chmod 0700 on COCO_HOME.",
+                         verify="Run doctor and confirm authority.home is VERIFIED.", **modes)]
+    resources = ResourceManager(resource_source) if resource_source is not None else None
+    if resources is not None and last_valid is not None and last_valid["snapshot"] is not None:
+        resources.restore(last_valid["snapshot"], last_valid["last_successful_load_at"])
+    project, observed = None, {}
+    if report["valid"] or (not report["is_symlink"] and home.is_dir()):
+        with closing(Store(home)) as store:
+            project = store.get(scope, "project", scope) if scope != "authority" else None
+            observed = {item["harness"]: item for item in store.find("authority", "harness")}
+            if resources is not None:
+                Controller.restore_resource_observations(store, resources)
+            runtime = runtime_info(store)
+    else:
+        runtime = runtime_info(None)
+    checks.extend(_resource_checks(resources, observed))
     if project is not None:
         permission = permission_view(project)
         runtime.update(permission)
@@ -205,7 +219,8 @@ def run_doctor(home, scope, resource_source, last_valid, *, verify_github):
             checks.append(_check("project.permission_mode", "BLOCKED", actor="local_operator",
                 reason=permission["permission_status"], action="Resolve the project permission policy before requesting write access.",
                 verify="Run doctor again and confirm the project is configured for an approved supported mode.", **permission))
-            return {"scope_id": scope, "runtime": runtime, "checks": checks}
-        checks.append({"check_id": "project.permission_mode", "status": "VERIFIED", **permission})
+            verify_github = False
+        else:
+            checks.append({"check_id": "project.permission_mode", "status": "VERIFIED", **permission})
     checks.extend(_github_checks(home / "github-apps.json", project, verify_github))
     return {"scope_id": scope, "runtime": runtime, "checks": checks}

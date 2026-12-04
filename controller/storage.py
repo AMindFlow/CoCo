@@ -80,7 +80,14 @@ def digest(value):
 class Store:
     def __init__(self, root):
         self.root = Path(root)
-        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not self.root.exists() and not self.root.is_symlink():
+            self.root.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                self.root.mkdir(mode=0o700)
+            except FileExistsError:
+                pass  # Preserve the mode chosen by a concurrent creator.
+            else:
+                os.chmod(self.root, 0o700)
         self.db = sqlite3.connect(self.root / "state.sqlite", isolation_level=None)
         self.db.row_factory = sqlite3.Row
         try:
