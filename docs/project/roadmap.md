@@ -19,13 +19,13 @@ read_when:
 | --- | --- | --- | --- | --- |
 | G0 · 治理迁移 | CoCo 开发仓正式采纳 `AMindFlow/managit`（`9f44dbe`）：统一根/局部规则、维度规格映射、双路径交接、修复断链并保持历史证据可查 | 独立迁移分支与提交、原/迁后 `managit check`（迁后 0 错误）、独立 `GPT-6 Astra medium` 静态复核回执 | `docs/specs/spike/controller.md`、`docs/specs/spike/github-baseline.md` | 技术完成（已合入 `feature/controller-v1 @ 8202242`，待最终人审） |
 | M0–M1 · 内测基线与可靠启动 | 固定内测包基线，整改 `0755/0700` 权限前置与启动漏槽、结构化字段级输入错误、`stop/health/--help/Esc` 运维入口 | 0755/0700 正反例、启动与记账间崩溃窗口、输入报错字段路径与恢复不变式均可独立复验；未知写入仍只读对账 | `COCO-BETA-R1`～`R3`（映射 `COCO-CTRL-001/002/004`、`COCO-GH-001/003`） | 技术完成（`feature/controller-v1 @ 28c4fc0`，64 项新契约与全量 586 项测试通过，双向复核 PASS，待人工 `verified`） |
-| M2 · 首次本地端到端交付 | 补齐本地验证终点、独立 Test/Develop 组合验收、macOS Seatbelt 下受控代提交与 `oracle_object_ref` 透传，在真实 Mac 跑通 `textproc` 本地结单 | 无远端环境下独立 Oracle/Tests + Develop 组合交付合规 diff、本地结单回执与负例拦截全部通过，供用户试用（暖环境目标 5 分钟） | `COCO-CTRL-003`、`COCO-CTRL-004`、`COCO-CTRL-006`、`COCO-BETA-R4`～`R7` | 进行中（当前聚焦） |
-| M3 · 意图接口与资源工作台 | 实现 `task.dispatch` / `project.wait` / `project.brief` 与本地资源控制台；支持从单一 `agy` 会话统一调度原生、Codex 与 DSH/本地辅助并热改配置 | 修改资源不打断在飞作业；纯等待 0 轮询；简报清晰展示证据缺项、额度来源与待决定项；跨家审查回执绑定真实作者与候选 SHA | `COCO-CTRL-002`、`COCO-CTRL-004`、`COCO-BETA-R8`～`R10` | 待排期（前置 M2） |
+| M2 · 首次本地端到端交付 | 补齐本地验证终点、独立 Test/Develop 组合验收、macOS Seatbelt 下受控代提交、`oracle_object_ref` 透传与内置 CLI 适配，在真实 Mac 跑通 `textproc` 本地结单 | 无远端环境下独立 Oracle/Tests + Develop 组合交付合规 diff、本地结单回执与负例拦截全部通过，供用户试用（暖环境目标 5 分钟） | `COCO-CTRL-003`、`COCO-CTRL-004`、`COCO-CTRL-006`、`COCO-BETA-R4`～`R7` | 技术完成（`feature/controller-v1 @ 41cc259`，58 项 M2 契约 + 全量 644 项测试通过，实机 `codex exec` `76.11s` `26/26` `completed_local`，双向复核 PASS，待人工试用与 `verified`） |
+| M3 · 意图接口与资源工作台 | 实现 `task.dispatch` / `project.wait` / `project.brief` 与本地资源控制台（Claude Opus 5.5 UI）；支持从单一 `agy` 会话统一调度原生、Codex 与 DSH/本地辅助并热改配置 | 修改资源不打断在飞作业；纯等待 0 轮询；简报清晰展示证据缺项、额度来源与待决定项；跨家审查回执绑定真实作者与候选 SHA | `COCO-CTRL-002`、`COCO-CTRL-004`、`COCO-BETA-R8`～`R10` | 进行中（当前聚焦） |
 | M4 · 远端高保障交付与发布 | 渐进支持普通 PR/CI 与原生 Merge Queue 强保障档；闭环 AC-007/AC-010 与 NFR 验收，在真实测试仓完成同字节 Release | 真实仓库分别验证普通 PR/CI、强审阅与同字节可追溯 Release；最后一次人工试用与目标发布指向同一候选及资产 | `COCO-CTRL-005`～`010`、`COCO-GH-001`～`004`、`COCO-BETA-R11` | 待排期（前置 M3） |
 
 ## 当前聚焦阶段
 
-- **当前阶段**：**M2 · 首次本地端到端交付**（分支 `feature/controller-v1`，派生自已验证的 M0–M1 技术完成基线 `28c4fc0`）；聚焦 `COCO-BETA-R4`～`R7`（本地验证终点、独立 Test/Develop 组合验收、macOS Seatbelt 受控代提交、`oracle_object_ref` 透传与 `textproc` 真实 Mac 本地结单）。
+- **当前阶段**：**M3 · 意图接口与资源工作台**（分支 `feature/controller-v1`，派生自已验证的 M2 技术完成基线 `41cc259`）；聚焦 `COCO-BETA-R8`～`R10`（`task.dispatch`、`project.wait`、`project.brief` 与 Claude Opus 5.5 本地资源工作台控制台 UI），同时保留 M2 `textproc` 本地端到端试用包供随时人工复验（`cd /Users/masterbee/Codesktop/tools/CoCo && .venv/bin/python examples/textproc/run_local_demo.py --codex`）。
 - **规划边界**：每次聚焦 1～3 个高内聚工作包，实质产品改动须在 `docs/specs/spike/` 明确验收条款并经独立 Test 先行编写 Oracle/Tests、Leader 复核后再启动实现；远期阶段（M3–M4）不提前编写推测性实现任务。
 - **阶段同步**：阶段切换后同步更新 [当前状态](current-state.md) 与 [需求总览](../requirements/overview.md)；规格生命周期遵循 [SDD 流程](../workflow/sdd.md)。
 

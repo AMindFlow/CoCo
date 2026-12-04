@@ -28,8 +28,9 @@ read_when:
 | `COCO-BETA-R1` | `0755/0700` 私有目录共用前置检查与启动四崩溃窗口槽位恢复不变式 | M0–M1 | 技术完成（`approved / complete`，候选 `28c4fc0`，待人工 `verified`） | 待同步 Issue；2026-12-05 M0–M1 授权（`CoCo-Neon-Design` R1） | [controller.md](../specs/spike/controller.md#coco-beta-r1-私有目录前置检查与启动崩溃窗口恢复不变式) | 见 [项目路线图](../project/roadmap.md) |
 | `COCO-BETA-R2` | 结构化字段级输入错误、隐私值零回显与按命令只读契约自省（`command.contract`） | M0–M1 | 技术完成（`approved / complete`，候选 `28c4fc0`，待人工 `verified`） | 待同步 Issue；2026-12-05 M0–M1 授权（`CoCo-Neon-Design` R2） | [controller.md](../specs/spike/controller.md#coco-beta-r2-结构化字段级输入错误与按命令契约自省) | 见 [项目路线图](../project/roadmap.md) |
 | `COCO-BETA-R3` | `delivery-mcp --help`、`daemon.health` 无歧义默认范围、`daemon.stop` 受控停机与 `setup` Esc/diff 收敛 | M0–M1 | 技术完成（`approved / complete`，候选 `28c4fc0`，待人工 `verified`） | 待同步 Issue；2026-12-05 M0–M1 授权（`CoCo-Neon-Design` R3） | [controller.md](../specs/spike/controller.md#coco-beta-r3-cli-与-mcp-运维入口收敛)、[github-baseline.md](../specs/spike/github-baseline.md) | 见 [项目路线图](../project/roadmap.md) |
-| `COCO-BETA-R4`～`R7` | 本地验证终点、独立 Test/Develop 组合验收、macOS 受控代提交与 `oracle_object_ref` 透传（`textproc` 本地结单） | M2 | 当前聚焦（规格细化中） | 待同步 Issue；来源 `CoCo-Neon-Design` 交付设计 v3 | 待写入 `docs/specs/spike/controller.md` | 见 [项目路线图](../project/roadmap.md) |
-| `COCO-BETA-R8`～`R11` | 意图接口与资源工作台（M3）、渐进式 GitHub 高保障交付与同字节发布（M4） | M3–M4 | 待排期（前置 M2） | 待同步 Issue；来源 `CoCo-Neon-Design` 交付设计 v3 | 待进入对应阶段前按维度写入 `docs/specs/spike/` | 见 [项目路线图](../project/roadmap.md) |
+| `COCO-BETA-R4`～`R7` | 本地验证终点、独立 Test/Develop 组合验收、macOS 受控代提交、`oracle_object_ref` 透传与内置 CLI 适配（`textproc` 本地结单） | M2 | 技术完成（`approved / complete`，候选 `41cc259`，待人工试用与 `verified`） | 待同步 Issue；2026-12-05 M2 授权（`CoCo-Neon-Design` R4–R7） | [controller.md](../specs/spike/controller.md#coco-beta-r4-本地独立组合验证与本地结单终点tier-1-completed_local) | [textproc 试用套件](../../examples/textproc/README.md)、[项目路线图](../project/roadmap.md) |
+| `COCO-BETA-R8`～`R10` | 意图接口（`task.dispatch` / `project.wait` / `project.brief`）与本地资源工作台控制台 UI | M3 | 当前聚焦（规格细化中） | 待同步 Issue；来源 `CoCo-Neon-Design` 交付设计 v3 | 待写入 `docs/specs/spike/controller.md` | 见 [项目路线图](../project/roadmap.md) |
+| `COCO-BETA-R11` | 渐进式 GitHub 标准 PR/CI 与原生 Merge Queue 高保障交付及同字节发布 | M4 | 待排期（前置 M3） | 待同步 Issue；来源 `CoCo-Neon-Design` 交付设计 v3 | 待进入 M4 前按维度写入 `docs/specs/spike/` | 见 [项目路线图](../project/roadmap.md) |
 
 ## 原始需求快照索引（`sources/`）
 
