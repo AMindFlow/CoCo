@@ -1,4 +1,4 @@
-"""Run a scratch Tier 1 textproc delivery with scripted outputs or Codex."""
+"""Run a scratch Tier 1 textproc delivery with scripted outputs or live Codex."""
 
 import argparse
 import asyncio
@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 from tempfile import mkdtemp
+import time
 
 from controller.core import Caller, Controller
 from controller.errors import DeliveryError
@@ -18,22 +19,82 @@ from controller.workspaces import prepare_workspace
 
 
 SCOPE = "textproc"
-SUITE = '''from textproc import normalize_whitespace
+CASES = [
+    ("slug_words", "slugify('Hello World')", "'hello-world'"),
+    ("slug_punctuation", "slugify(' Hi, world!!! ')", "'hi-world'"),
+    ("slug_unicode", "slugify('CAFÉ 世界')", "'café-世界'"),
+    ("slug_empty", "slugify('')", "''"),
+    ("slug_separators", "slugify('one___two---three')", "'one-two-three'"),
+    ("count_empty", "word_count('')", "0"),
+    ("count_spaces", "word_count('  one \\t two\\nthree ')", "3"),
+    ("count_unicode", "word_count('你好 世界 café')", "3"),
+    ("count_punctuation", "word_count('one,two !')", "2"),
+    ("wrap_empty", "wrap_lines('', 8)", "[]"),
+    ("wrap_exact", "wrap_lines('one two', 7)", "['one two']"),
+    ("wrap_split", "wrap_lines('one two three', 7)", "['one two', 'three']"),
+    ("wrap_long", "wrap_lines('abcdefgh', 3)", "['abc', 'def', 'gh']"),
+    ("wrap_unicode", "wrap_lines('你好 世界', 2)", "['你好', '世界']"),
+    ("normalize_empty", "normalize_whitespace('')", "''"),
+    ("normalize_mixed", "normalize_whitespace(' a\\t b\\n c ')", "'a b c'"),
+    ("normalize_unicode", "normalize_whitespace('a\\u00a0b\\u2003c')", "'a b c'"),
+    ("headings_empty", "extract_headings('')", "[]"),
+    ("headings_levels", "extract_headings('# Title\\ntext\\n## Sub')", "[(1, 'Title'), (2, 'Sub')]"),
+    ("headings_invalid", "extract_headings('#no\\n####### too deep\\nplain')", "[]"),
+    ("headings_unicode", "extract_headings('### 世界')", "[(3, '世界')]"),
+    ("table_empty", "align_table([])", "''"),
+    ("table_rectangle", "align_table([['a', 'bb'], ['ccc', 'd']])", "'a   | bb\\nccc | d '"),
+    ("table_unicode", "align_table([['猫', 'é'], ['ab', '世界']])", "'猫  | é \\nab | 世界'"),
+]
+SUITE = (
+    "import pytest\nfrom textproc import (slugify, word_count, wrap_lines, "
+    "normalize_whitespace, extract_headings, align_table)\n\n"
+    + "\n\n".join(
+        f"def test_{name}():\n    assert {expression} == {expected}"
+        for name, expression, expected in CASES
+    )
+    + "\n\ndef test_wrap_invalid_width():\n"
+    "    with pytest.raises(ValueError):\n        wrap_lines('x', 0)\n"
+    "\ndef test_table_ragged():\n"
+    "    with pytest.raises(ValueError):\n        align_table([['x'], ['y', 'z']])\n"
+)
+IMPLEMENTATION = '''import re
+import textwrap
 
 
-def test_empty():
-    assert normalize_whitespace("") == ""
+def slugify(value: str) -> str:
+    return re.sub(r"[\\W_]+", "-", value.lower(), flags=re.UNICODE).strip("-")
 
 
-def test_mixed_whitespace():
-    assert normalize_whitespace(" a\\t b\\n c ") == "a b c"
+def word_count(value: str) -> int:
+    return len(value.split())
 
 
-def test_unicode_whitespace():
-    assert normalize_whitespace("你好\\u00a0世界") == "你好 世界"
-'''
-IMPLEMENTATION = '''def normalize_whitespace(text: str) -> str:
-    return " ".join(text.split())
+def normalize_whitespace(value: str) -> str:
+    return " ".join(value.split())
+
+
+def wrap_lines(value: str, width: int) -> list[str]:
+    if width <= 0:
+        raise ValueError("width must be positive")
+    return textwrap.wrap(normalize_whitespace(value), width=width)
+
+
+def extract_headings(value: str) -> list[tuple[int, str]]:
+    headings = []
+    for line in value.splitlines():
+        match = re.fullmatch(r"(#{1,6}) +(.+)", line)
+        if match:
+            headings.append((len(match[1]), match[2].strip()))
+    return headings
+
+
+def align_table(rows: list[list[str]]) -> str:
+    if not rows:
+        return ""
+    if any(len(row) != len(rows[0]) for row in rows):
+        raise ValueError("ragged table")
+    widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
+    return "\\n".join(" | ".join(cell.ljust(width) for cell, width in zip(row, widths)) for row in rows)
 '''
 
 
@@ -103,7 +164,7 @@ def scripted_output(call, task_id, path, content, extra_outputs=()):
     return commit, attempt["attempt_id"]
 
 
-async def live_verify(home, resources, call, test_commit, next_request):
+async def live_verify(home, resources, test_commit, next_request):
     from cli.client import request
 
     log = home / "daemon.log"
@@ -121,27 +182,53 @@ async def live_verify(home, resources, call, test_commit, next_request):
                 await asyncio.sleep(0.1)
         bindings = json.loads((home / "connections.json").read_text(encoding="utf-8"))
         token = next(key for key, binding in bindings.items() if binding["role"] == "operator")
-        # Reserve through the Controller so the built-in adapter selects its argv.
-        attempt = reserve(call, "impl", {"mode": "cli", "adapter": "codex_exec"})
 
-        async def send(command, **fields):
-            return await request(command, {"scope_id": SCOPE, "request_id": next_request(), **fields},
-                                 home=home, token=token)
+        async def send(command, *, scope=SCOPE, write=False, **fields):
+            payload = {"scope_id": scope, **fields}
+            if write:
+                payload["request_id"] = next_request()
+            response = await request(command, payload, home=home, token=token)
+            return response["result"] if write else response
 
-        await send("subagent.start", **launch_fields(attempt))
+        probe = await send("harness.probe", scope="authority", harness="codex", family="codex")
+        if not probe.get("found"):
+            raise RuntimeError(f"codex binary not found via harness.probe: {probe}")
+
+        record = await send("task.get", task_id="impl")
+        candidates = await send("resources.candidates", role="develop", task_id="impl", config_groups=["demo"])
+        option = candidates["candidates"][0]
+        chain = await send("subagent.plan_chain", write=True, task_id="impl",
+                           expected_revision=record["task_revision"], config_groups=["demo"],
+                           ordered_option_ids=[option["option_id"]],
+                           selection_reason="Run live Codex Develop attempt via built-in codex_exec adapter.")
+        attempt = await send("subagent.reserve", write=True, task_id="impl",
+                             expected_revision=record["task_revision"], chain_id=chain["chain_id"],
+                             invocation={"mode": "cli", "adapter": "codex_exec", "harness_family": "codex"},
+                             requested_model=option["entry"]["model"], requested_effort=option["entry"]["effort"])
+        await send("subagent.start", write=True, **launch_fields(attempt))
+
         async with asyncio.timeout(310):
             while True:
                 status = await send("subagent.status", attempt_id=attempt["attempt_id"])
                 if status["state"] in {"SUCCEEDED", "FAILED", "CANCELLED", "LOST", "SUSPECT", "WAITING_INPUT"}:
                     if status["state"] != "SUCCEEDED" or status.get("terminal_confirmed") is not True:
-                        raise RuntimeError(f"Codex attempt {attempt['attempt_id']} ended at {status['state']}. See {log}")
+                        raise RuntimeError(
+                            f"Codex attempt {attempt['attempt_id']} ended at {status['state']} "
+                            f"(failure_class={status.get('failure_class')}, result_error={status.get('result_error')}). See {log}"
+                        )
                     break
                 await asyncio.sleep(0.5)
-        develop = call("task.get", task_id="impl")
-        result = await send("verification.local", test_task_id="test", develop_task_id="impl",
-                            expected_test_commit=test_commit, expected_develop_commit=develop["verified_git_commits"][-1],
-                            wall_seconds=30)
-        return result["result"]
+
+        develop = await send("task.get", task_id="impl")
+        output_manifest = json.loads((await send("object.get", object_ref=develop["output_manifest_ref"]))["content"])
+        git_out = next(item for item in output_manifest["outputs"] if item.get("source_kind") == "git_commit")
+        git_receipt = json.loads((await send("object.get", object_ref=git_out["ref"]))["content"])
+
+        evidence = await send("verification.local", write=True, test_task_id="test", develop_task_id="impl",
+                              expected_test_commit=test_commit,
+                              expected_develop_commit=develop["verified_git_commits"][-1], wall_seconds=30)
+        states = {key: (await send("task.get", task_id=key))["state"] for key in ("test", "impl", "summary", "remote")}
+        return evidence, states, probe, git_receipt
     finally:
         if daemon.returncode is None:
             try:
@@ -155,7 +242,12 @@ async def live_verify(home, resources, call, test_commit, next_request):
 
 
 def run(args):
-    root = Path(mkdtemp(prefix="coco-textproc-")).resolve()
+    started = time.monotonic()
+    if args.workdir:
+        root = Path(args.workdir).resolve()
+        root.mkdir(parents=True, exist_ok=True)
+    else:
+        root = Path(mkdtemp(prefix="coco-textproc-")).resolve()
     print(f"Demo workspace and evidence: {root}", file=sys.stderr, flush=True)
     workspace, home = root / "repo", root / "state"
     workspace.mkdir()
@@ -168,7 +260,7 @@ def run(args):
     base = git(workspace, "rev-parse", "HEAD")
     resources = root / "resources.json"
     native = {"harness": "native", "model": "scripted-demo", "effort": "high"}
-    develop = {"harness": "codex_exec", "model": args.model, "effort": "medium"} if args.codex else native
+    develop = {"harness": "codex", "model": args.model, "effort": args.effort} if args.codex else native
     resources.write_text(json.dumps({"demo": {"maxConcurrent": 1, "pool": {"test": [native], "develop": [develop]}}}),
                          encoding="utf-8")
     core = Controller(home, resources)
@@ -185,16 +277,20 @@ def run(args):
         response = core.execute(command, payload, operator)
         return response["result"] if write else response
 
+    closed = False
     try:
         call("project.register", write=True, expected_absent=True, workspace=str(workspace),
              name="Textproc demo", repository_id="local-textproc", target_branch="main")
         baseline = call("baseline.confirm", write=True, expected_revision=0,
-                        baseline={"requirements": ["Collapse whitespace runs into one ASCII space and trim edges."]},
+                        baseline={"requirements": ["Implement textproc utilities satisfying the 26-case Oracle."]},
                         raw_message="Approve the bundled demo baseline.", actor_id=operator.identity)
         call("plan.commit", write=True, expected_revision=0, baseline_ref=baseline["baseline_ref"], tasks=[
-            task("test", "test", "verification", "Author the whitespace normalization tests.", ["tests"]),
-            task("impl", "develop", "change", "Implement normalize_whitespace according to the reviewed Oracle. "
-                 "Only edit textproc/__init__.py.", ["textproc"], **({"max_execution_wall_seconds": 300} if args.codex else {})),
+            task("test", "test", "verification", "Author the 26-case textproc acceptance tests.", ["tests"]),
+            task("impl", "develop", "change",
+                 "Implement slugify, word_count, normalize_whitespace, wrap_lines, extract_headings, and align_table "
+                 "in textproc/__init__.py to satisfy every single assertion in the reviewed Oracle. "
+                 "Edit ONLY textproc/__init__.py. Do NOT create untracked files or run git commit.",
+                 ["textproc"], **({"max_execution_wall_seconds": 300} if args.codex else {})),
             task("summary", "test", "analysis", "Summarize local delivery evidence.", [], dependencies=["impl"]),
             task("remote", "test", "analysis", "Consume remote delivery evidence.", [], dependencies=["impl"], deliver_to="pr"),
         ])
@@ -208,29 +304,56 @@ def run(args):
         test_commit, author = scripted_output(call, "test", "tests/test_textproc.py", SUITE,
                                                [{"kind": "object", "ref": oracle}])
         review = call("object.put", write=True,
-                      content="Reviewed the bundled literal expectations for empty, mixed, and Unicode whitespace.")["object_ref"]
+                      content="Reviewed all 26 literal expectations for textproc.")["object_ref"]
         develop_record = call("task.get", task_id="impl")
-        call("oracle.register", write=True, task_id="impl", expected_revision=develop_record["task_revision"],
-             author_attempt_id=author, content_ref=oracle, review_ref=review, oracle_id="textproc-oracle")
+        call("oracle.register", write=True, task_id="impl", target_task_ids=["test"],
+             expected_revision=develop_record["task_revision"], author_attempt_id=author,
+             content_ref=oracle, review_ref=review, oracle_id="textproc-oracle")
+        probe, git_receipt = None, None
         if args.codex:
-            evidence = asyncio.run(live_verify(home, resources, call, test_commit, next_request))
+            # Close direct SQLite connection before launching deliveryd as the single authority.
+            core.close()
+            closed = True
+            evidence, task_states, probe, git_receipt = asyncio.run(
+                live_verify(home, resources, test_commit, next_request)
+            )
         else:
             commit, _ = scripted_output(call, "impl", "textproc/__init__.py", IMPLEMENTATION)
             evidence = call("verification.local", write=True, test_task_id="test", develop_task_id="impl",
                             expected_test_commit=test_commit, expected_develop_commit=commit, wall_seconds=30)
-        result = {field: evidence[field] for field in ("status", "failure_class", "delivery_outcome",
-                  "closed_task_ids", "passed_cases", "combined_tree", "evidence_ref")}
-        result["task_states"] = {key: call("task.get", task_id=key)["state"] for key in ("test", "impl", "summary", "remote")}
+            task_states = {key: call("task.get", task_id=key)["state"] for key in ("test", "impl", "summary", "remote")}
+        result = {
+            "wall_seconds": round(time.monotonic() - started, 2),
+            "verification_id": evidence["verification_id"],
+            **{field: evidence[field] for field in (
+                "status", "failure_class", "delivery_outcome", "closed_task_ids", "combined_tree", "evidence_ref"
+            )},
+            "passed_count": len(evidence["passed_cases"]),
+            "failed_count": len(evidence["failed_cases"]),
+            "skipped_count": len(evidence["skipped_cases"]),
+            "task_states": task_states,
+        }
+        if probe is not None:
+            result["harness_probe"] = {
+                key: probe[key] for key in ("harness", "version", "adapter", "version_status", "allowed_deliver_to")
+            }
+        if git_receipt is not None:
+            result["runner_commit"] = {
+                key: git_receipt.get(key) for key in ("commit", "commit_mode", "author", "committer", "signature_status")
+            }
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if evidence["delivery_outcome"] == "completed_local" else 1
     finally:
-        core.close()
+        if not closed:
+            core.close()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--codex", action="store_true", help="Use the built-in codex_exec adapter for Develop")
-    parser.add_argument("--model", help="Codex model selected for the live Develop attempt")
+    parser.add_argument("--model", default="gpt-6-astra", help="Codex model selected for the live Develop attempt")
+    parser.add_argument("--effort", default="medium", help="Codex reasoning effort for the live Develop attempt")
+    parser.add_argument("--workdir", help="Optional directory for the scratch demo repository and state")
     args = parser.parse_args()
     if args.codex and (not args.model or not shutil.which("codex") or not find_spec("adapters.cli_harnesses")):
         parser.error("--codex requires --model, the codex CLI, and a CoCo build with the codex_exec adapter")
