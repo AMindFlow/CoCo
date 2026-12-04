@@ -358,7 +358,7 @@ class Daemon:
                                               spec_workspace_binding=registered_checkout_digest(project))
             elif command == "subagent.start":
                 result = await self.start(payload, caller)
-            elif command == "project.policy.apply" or command == "decision.submit" and payload.get("kind") == "project_policy":
+            elif command in {"project.policy.apply", "verification.local"} or command == "decision.submit" and payload.get("kind") == "project_policy":
                 result = await asyncio.to_thread(self.run_policy_command, command, payload, caller)
             else:
                 result = self.core.execute(command, payload, caller)

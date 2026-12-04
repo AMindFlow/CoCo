@@ -9,6 +9,7 @@ from adapters.github import _structured_review_comment
 
 from . import delivery
 from .ci_checkout import _check_id, checkout_binding, checkout_selection, evaluate_checkout
+from .context import dependency_satisfied, unlock_ready_tasks
 from .errors import DeliveryError, require
 from .permissions import bind_report_permissions, require_supported_permission
 from . import pr_sync
@@ -1114,6 +1115,8 @@ class GitHubFlow:
         return {}
 
     def _task_current(self, scope, task):
+        if task.get("completion_tier") == "local":
+            return False
         if task["state"] != "DONE" or not _sha(task.get("completion_review_ref")) or not _sha(task.get("verified_output_ref")):
             return False
         self.store.object_get(scope, task["completion_review_ref"])
@@ -1712,7 +1715,7 @@ class GitHubFlow:
             **{key: val for key, val in pr.items() if key != "integration"},
             **{key: val for key, val in facts.items() if key != "raw"}, "evidence_ref": evidence,
         }, pr["revision"])
-        prerequisites = all(self.store.get(scope, "task", key)["state"] == "DONE" for key in task["dependencies"])
+        prerequisites = all(dependency_satisfied(self.store.get(scope, "task", key), task) for key in task["dependencies"])
         if (
             task["state"] in {"OUTPUT_READY", "VERIFYING"} and task.get("output_manifest_ref")
             and attempt.get("terminal_confirmed") is True and attempt["state"] == "SUCCEEDED"
@@ -1724,12 +1727,7 @@ class GitHubFlow:
                 **task, "state": "DONE", "completion_review_ref": evidence,
                 "verified_output_ref": task["output_manifest_ref"],
             }, task["revision"])
-            for downstream in self.store.find(scope, "task"):
-                if downstream["state"] == "PLANNED" and all(
-                    self.store.get(scope, "task", key)["state"] == "DONE" for key in downstream["dependencies"]
-                ):
-                    self.store.put(scope, "task", downstream["task_id"], {**downstream, "state": "READY"},
-                                   downstream["revision"])
+            unlock_ready_tasks(self.store, scope)
         elif task["state"] == "OUTPUT_READY" and facts["ci"].get("expectation") == "EXPECTED_PENDING_IMPLEMENTATION":
             waiting = facts["ci"]["declaration"]["waiting_on_task_id"]
             self.store.put(scope, "task", task["task_id"], {**task, "state": "VERIFYING", "waiting_on": waiting},

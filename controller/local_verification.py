@@ -1,0 +1,297 @@
+"""Combine independently adopted Git outputs and record actual local pytest evidence."""
+
+import ast
+from importlib.metadata import version
+import json
+import os
+from pathlib import Path, PurePosixPath
+import subprocess
+import sys
+from tempfile import TemporaryDirectory, gettempdir
+from xml.etree import ElementTree
+
+from .context import task_profile, unlock_ready_tasks
+from .errors import DeliveryError, require
+from .schemas import DEFAULT_CLI_WALL_SECONDS
+from .stages import run_id
+from .storage import canonical, digest
+from .workspaces import _COMMIT, _git, _repo, registered_checkout_digest
+
+
+KIND = "local_verification"
+
+
+def _find(store, scope, kind, key):
+    try:
+        return store.get(scope, kind, key)
+    except DeliveryError as error:
+        if error.code != "NOT_FOUND":
+            raise
+        return None
+
+
+def _output(core, scope, task, expected):
+    store = core.store
+    attempt = _find(store, scope, "attempt", task.get("current_attempt_id"))
+    require(attempt and attempt["state"] == "SUCCEEDED" and attempt.get("terminal_confirmed") is True
+            and attempt["task_id"] == task["task_id"] and attempt["task_revision"] == task["task_revision"],
+            "DEPENDENCY_UNSATISFIED", "Each task needs a confirmed successful current attempt")
+    commits = task.get("verified_git_commits", [])
+    require(commits and task.get("output_manifest_ref"), "DEPENDENCY_UNSATISFIED", "Verified Git output is required")
+    require(expected is None or expected == commits[-1], "EVIDENCE_STALE", "Expected Git commit changed")
+    commit = commits[-1]
+    require(_COMMIT.fullmatch(commit), "DEPENDENCY_UNSATISFIED", "Verified Git output needs a full commit ID")
+    manifest = json.loads(store.object_get(scope, task["output_manifest_ref"]))
+    for item in manifest["outputs"]:
+        if item.get("source_kind") == "git_commit" and item["commit"] == commit:
+            receipt = json.loads(store.object_get(scope, item["ref"]))
+            base = receipt.get("base_commit")
+            require(receipt.get("commit") == commit and base and _COMMIT.fullmatch(base),
+                    "DEPENDENCY_UNSATISFIED", "Verified output needs a Git receipt with its base commit")
+            return attempt, commit, base
+    raise DeliveryError("DEPENDENCY_UNSATISFIED", "Verified output is missing its Git receipt")
+
+
+def _oracle(store, scope, project, test, develop):
+    oracle_id = develop.get("oracle_ref")
+    required = task_profile(store, project, develop)["oracle_required_before_delegated_implementation"]
+    require(not test.get("oracle_ref") or test["oracle_ref"] == oracle_id,
+            "ORACLE_NOT_READY", "Test and Develop refer to different Oracles")
+    if not oracle_id:
+        require(not required, "ORACLE_NOT_READY", "Local verification requires a reviewed Oracle")
+        return None
+    oracle = _find(store, scope, "oracle", oracle_id)
+    require(oracle and oracle.get("oracle_content_ref"), "ORACLE_NOT_READY", "Oracle record is missing")
+    if required:
+        review = oracle.get("review", {})
+        decision = _find(store, scope, "decision", review.get("decision_ref"))
+        require(oracle.get("effective_specs_digest") == develop["effective_specs_digest"]
+                and not oracle.get("blocking_reasons") and review.get("outcome") == "accepted"
+                and review.get("reviewer_role") == "leader"
+                and decision and decision.get("outcome") == "accepted" and decision.get("reviewer_role") == "leader"
+                and decision.get("oracle_id") == oracle_id and review.get("evidence_ref") == decision.get("evidence_ref")
+                and review.get("evidence_ref"),
+                "ORACLE_NOT_READY", "Local verification requires an accepted Oracle for the effective specs")
+        store.object_get(scope, review["evidence_ref"])
+    store.object_get(scope, oracle["oracle_content_ref"])
+    return oracle
+
+
+def _settings(payload):
+    for field in ("required_cases", "test_targets"):
+        require(all(isinstance(value, str) and value.strip() and "\0" not in value
+                    for value in payload.get(field, [])), "INPUT_INVALID", f"{field} must contain nonempty strings")
+    targets = payload.get("test_targets", [])
+    for target in targets:
+        path = PurePosixPath(target.split("::", 1)[0])
+        require(not target.startswith("-") and not path.is_absolute() and ".." not in path.parts,
+                "INPUT_INVALID", "Test targets must be repository-relative pytest paths")
+    wall = payload.get("wall_seconds", DEFAULT_CLI_WALL_SECONDS)
+    require(0 < wall < float("inf"), "INPUT_INVALID", "wall_seconds must be finite and positive")
+    return {"required_cases": payload.get("required_cases"), "test_targets": targets, "wall_seconds": wall}
+
+
+def prepare_and_execute(core, scope, payload, caller):
+    settings = _settings(payload)
+    store = core.store
+    project = core.project(scope)
+    test = core.task(scope, payload["test_task_id"])
+    develop = core.task(scope, payload["develop_task_id"])
+    require(test["role"] == "test" and test["state"] in {"OUTPUT_READY", "DONE"}
+            and develop["role"] == "develop" and develop["kind"] == "change"
+            and (develop["state"] == "OUTPUT_READY"
+                 or develop["state"] == "DONE" and develop.get("completion_tier") == "local")
+            and not any(task.get("pending_change_id") or task.get("policy_revalidation") for task in (test, develop)),
+            "DEPENDENCY_UNSATISFIED", "Current independent Test and Develop outputs are required")
+    require(test["baseline_ref"] == develop["baseline_ref"]
+            and test["effective_specs_digest"] == develop["effective_specs_digest"],
+            "DEPENDENCY_UNSATISFIED", "Test and Develop must use the same baseline and effective specs")
+    workspace = Path(project["workspace"]).resolve()
+    test_paths = [(workspace / path).resolve() for path in test["owned_paths"]]
+    develop_paths = [(workspace / path).resolve() for path in develop["owned_paths"]]
+    require(not any(a.is_relative_to(b) or b.is_relative_to(a) for a in test_paths for b in develop_paths),
+            "WRITE_SCOPE_CONFLICT", "Test and Develop ownership must be disjoint")
+    test_attempt, test_commit, base = _output(core, scope, test, payload.get("expected_test_commit"))
+    dev_attempt, dev_commit, dev_base = _output(core, scope, develop, payload.get("expected_develop_commit"))
+    require(base == dev_base, "DEPENDENCY_UNSATISFIED", "Test and Develop outputs must share a Git base")
+    oracle = _oracle(store, scope, project, test, develop)
+    checkout = registered_checkout_digest(project)
+    attempts = (test_attempt, dev_attempt)
+    tasks = (test, develop)
+    inputs = {
+        "run_id": run_id(project), "authority_epoch": project["epoch"], "baseline_ref": develop["baseline_ref"],
+        "test_task_id": test["task_id"], "develop_task_id": develop["task_id"],
+        "test_attempt_id": test_attempt["attempt_id"], "develop_attempt_id": dev_attempt["attempt_id"],
+        "test_output_ref": test["output_manifest_ref"], "develop_output_ref": develop["output_manifest_ref"],
+        "base_commit": base, "test_commit": test_commit, "develop_commit": dev_commit,
+        "effective_specs_digest": develop["effective_specs_digest"],
+        "oracle_id": oracle["oracle_id"] if oracle else None,
+        "oracle_object_ref": oracle["oracle_content_ref"] if oracle else None,
+    }
+    verification_id = digest([checkout, inputs, settings])
+    if _find(store, scope, KIND, verification_id):
+        return verification_id, checkout, tasks, attempts, oracle, None
+    require(develop["state"] == "OUTPUT_READY", "DEPENDENCY_UNSATISFIED", "Develop output must be awaiting verification")
+    evidence = _run(workspace, inputs, settings)
+    return verification_id, checkout, tasks, attempts, oracle, {**inputs, **evidence, "verification_id": verification_id}
+
+
+def _discover(git, base, test, targets):
+    paths = [PurePosixPath(target.split("::", 1)[0]) for target in targets]
+    changed = git("diff", "--name-only", "--no-renames", "--diff-filter=AMT", "-z", base, test, "--").stdout
+    required = set()
+    for raw_path in filter(None, changed.split(b"\0")):
+        path = PurePosixPath(os.fsdecode(raw_path))
+        if path.suffix == ".py" and (not paths or any(path.is_relative_to(target) for target in paths)):
+            source = git("show", f"{test}:{path}").stdout
+            try:
+                tree = ast.parse(source, filename=str(path))
+            except SyntaxError:
+                continue  # Pytest reports invalid source as a collection failure.
+            required.update(node.name for node in ast.walk(tree)
+                            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"))
+    return sorted(required)
+
+
+def _cases(path):
+    passed, failed, skipped = [], [], []
+    if path.is_file():
+        for case in ElementTree.parse(path).iter("testcase"):
+            name = case.attrib["name"]
+            if classname := case.get("classname"):
+                name = f"{classname}::{name}"
+            if case.find("failure") is not None or case.find("error") is not None:
+                failed.append(name)
+            elif case.find("skipped") is not None:
+                skipped.append(name)
+            else:
+                passed.append(name)
+    return passed, failed, skipped
+
+
+def _matches(case, required):
+    name = case.split("[", 1)[0]
+    return case == required or case.endswith(f"::{required}") or name == required or name.endswith(f"::{required}")
+
+
+def _run(workspace, inputs, settings):
+    root, common = _repo(str(workspace))
+    temp_parent = Path(gettempdir()).resolve()
+    require(not temp_parent.is_relative_to(root), "WORKSPACE_CONFLICT",
+            "The temporary directory for local verification must be outside the project checkout")
+    with TemporaryDirectory(prefix="coco-local-verify-", dir=temp_parent) as directory:
+        repo, scratch = Path(directory) / "repo", Path(directory) / "scratch"
+        repo.mkdir()
+        scratch.mkdir()
+        env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ}
+        env.update(HOME=str(scratch), TMPDIR=str(scratch), PYTHONDONTWRITEBYTECODE="1",
+                   PYTHONPYCACHEPREFIX=str(scratch / "pycache"))
+        git_env = {**env, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_OPTIONAL_LOCKS": "0"}
+
+        def git(*args, check=True):
+            return _git(repo, "-c", "user.name=CoCo Local Verification", "-c", "user.email=local-verification@example.invalid",
+                        "-c", "commit.gpgsign=false", *args, env=git_env, check=check)
+
+        junit = scratch / "junit.xml"
+        targets = settings["test_targets"]
+        command = [sys.executable, "-m", "pytest", "-q", f"--junitxml={junit}",
+                   "-o", f"cache_dir={scratch / 'pytest-cache'}", *targets]
+        base, test, develop = (inputs[f"{role}_commit"] for role in ("base", "test", "develop"))
+        evidence = {"input_order": ["test", "develop"], "combined_tree": None, "command": command,
+                    "isolation_mode": "temporary_git_repository", "test_targets": targets,
+                    "wall_seconds": settings["wall_seconds"], "exit_code": None, "stdout": "", "stderr": "",
+                    "tool_versions": {"git": os.fsdecode(git("--version").stdout).strip(),
+                                      "python": sys.version.split()[0], "pytest": version("pytest")},
+                    "passed_cases": [], "failed_cases": [], "skipped_cases": [], "tree_mutated": False}
+        git("init", "--template=", f"--object-format={'sha256' if len(base) == 64 else 'sha1'}")
+        (repo / ".git" / "objects" / "info" / "alternates").write_text(str(common / "objects") + "\n", encoding="utf-8")
+        git("checkout", "--detach", base)
+        required = settings["required_cases"]
+        for commit in (test, develop):
+            merge = git("merge", "--no-edit", "--no-ff", commit, check=False)
+            if merge.returncode:
+                return {**evidence, "status": "FAILED", "failure_class": "COMBINATION_CONFLICT",
+                        "required_cases": required or [], "missing_required_cases": required or [],
+                        "stdout": merge.stdout.decode("utf-8", errors="replace"),
+                        "stderr": merge.stderr.decode("utf-8", errors="replace")}
+        tree = git("rev-parse", "HEAD^{tree}").stdout
+        evidence["combined_tree"] = tree.decode("ascii").strip()
+        if required is None:
+            required = _discover(git, base, test, targets)
+        evidence["required_cases"] = required
+        timed_out = False
+        try:
+            result = subprocess.run(command, cwd=repo, env=env, capture_output=True, timeout=settings["wall_seconds"])
+            evidence["exit_code"] = result.returncode
+        except subprocess.TimeoutExpired as error:
+            result = error
+            timed_out = True
+        evidence.update(stdout=(result.stdout or b"").decode("utf-8", errors="replace"),
+                        stderr=(result.stderr or b"").decode("utf-8", errors="replace"))
+        post_tree = git("rev-parse", "HEAD^{tree}", check=False)
+        status = git("status", "--porcelain=v1", "-z", "--untracked-files=all", check=False)
+        mutated = bool(post_tree.returncode or post_tree.stdout != tree or status.returncode or status.stdout)
+        try:
+            passed, failed, skipped = _cases(junit)
+        except ElementTree.ParseError:
+            passed, failed, skipped = [], [], []
+            if not timed_out and evidence["exit_code"] == 0:
+                failed.append("Invalid pytest JUnit evidence")
+        missing = [case for case in required if not any(_matches(p, case) for p in passed)
+                   or any(_matches(s, case) for s in skipped)]
+        exit_code = evidence["exit_code"]
+        if timed_out:
+            failure = "EXECUTION_TIMEOUT"
+        # Pytest uses exit code 5 specifically for an empty collection.
+        elif failed or (exit_code != 0 and (exit_code != 5 or passed or skipped)):
+            failure = "VERIFICATION_TESTS_FAILED"
+        elif not passed:
+            failure = "VERIFICATION_ZERO_TESTS"
+        elif missing:
+            failure = "VERIFICATION_REQUIRED_CASES_MISSING"
+        elif mutated:
+            failure = "VERIFICATION_TREE_MUTATED"
+        else:
+            failure = None
+        return {**evidence, "status": "FAILED" if failure else "PASSED", "failure_class": failure,
+                "tree_mutated": mutated, "missing_required_cases": missing,
+                "passed_cases": passed, "failed_cases": failed, "skipped_cases": skipped}
+
+
+def persist(core, scope, prepared):
+    verification_id, checkout, tasks, attempts, oracle, evidence = prepared
+    store = core.store
+    existing = _find(store, scope, KIND, verification_id)
+    require(registered_checkout_digest(core.project(scope)) == checkout, "EVIDENCE_STALE",
+            "Project authority, workspace or run changed during local verification")
+    if existing:
+        return existing
+    require(all(_find(store, scope, "task", task["task_id"]) == task for task in tasks)
+            and all(_find(store, scope, "attempt", attempt["attempt_id"]) == attempt for attempt in attempts)
+            and (oracle is None or _find(store, scope, "oracle", oracle["oracle_id"]) == oracle),
+            "EVIDENCE_STALE", "Task, attempt or Oracle changed during local verification")
+    test, develop = tasks
+    closed = []
+    if evidence["status"] != "PASSED":
+        outcome = "evidence_incomplete"
+    elif develop.get("deliver_to", "pr") != "local":
+        outcome = "local_verified_remote_target_pending"
+    else:
+        outcome = "completed_local"
+        closed.append(develop["task_id"])
+        if test.get("deliver_to") == "local" and test["state"] == "OUTPUT_READY":
+            closed.append(test["task_id"])
+    evidence.update(delivery_outcome=outcome, closed_task_ids=closed)
+    evidence_ref = store.object_put(scope, canonical(evidence))
+    verification = {"local_verification_id": verification_id, "local_verification_ref": evidence_ref,
+                    "verified_combined_tree": evidence["combined_tree"], "delivery_outcome": outcome}
+    for task in (develop, test):
+        task_id = task["task_id"]
+        if task_id in closed:
+            store.put(scope, "task", task_id, {**task, **verification, "state": "DONE", "completion_tier": "local",
+                      "completion_review_ref": evidence_ref, "verified_output_ref": task["output_manifest_ref"]}, task["revision"])
+        elif task_id == develop["task_id"] and outcome == "local_verified_remote_target_pending":
+            store.put(scope, "task", task_id, {**task, **verification}, task["revision"])
+    if closed:
+        unlock_ready_tasks(store, scope)
+    return store.put(scope, KIND, verification_id, {**evidence, "evidence_ref": evidence_ref}, None)

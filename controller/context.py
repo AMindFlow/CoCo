@@ -21,7 +21,8 @@ _BRIEF_FIELDS = ("inputs", "requirements", "contracts", "architecture", "protect
                  "target_branch", "issue_ref", "spec_entry_refs", "completion_policy", "outputs", "budget",
                  "resource_policy", "required_capabilities",
                  "feedback_id", "regression_ref", "regression_case_refs", "verification_set_id",
-                 "max_attempts", "max_execution_wall_seconds")
+                 "max_attempts", "max_execution_wall_seconds", "deliver_to",
+                 "accepts_local_dependencies", "minimum_dependency_tier")
 
 
 def context_budget(project):
@@ -30,11 +31,30 @@ def context_budget(project):
     return budget
 
 
-def context_dependencies(store, scope, dependencies):
+def dependency_satisfied(upstream_task, downstream_task):
+    if upstream_task["state"] != "DONE":
+        return False
+    if upstream_task.get("completion_tier") != "local":
+        return True
+    if downstream_task.get("minimum_dependency_tier") == "remote":
+        return False
+    return bool(downstream_task.get("accepts_local_dependencies", downstream_task.get("deliver_to") == "local"))
+
+
+def unlock_ready_tasks(store, scope):
+    for task in store.find(scope, "task"):
+        if task["state"] == "PLANNED" and all(
+            dependency_satisfied(store.get(scope, "task", dep), task) for dep in task["dependencies"]
+        ):
+            store.put(scope, "task", task["task_id"], {**task, "state": "READY"}, task["revision"])
+
+
+def context_dependencies(store, scope, dependencies, downstream_task=None):
     result = []
     for key in dependencies:
         task = store.get(scope, "task", key)
-        require(task["state"] == "DONE", "DEPENDENCY_UNSATISFIED", f"Dependency {key} not done")
+        require(dependency_satisfied(task, downstream_task or {}), "DEPENDENCY_UNSATISFIED",
+                f"Dependency {key} has no completion at the required tier")
         result.append({"task_id": key, "task_revision": task["task_revision"],
                        "output_ref": task.get("verified_output_ref")})
     return result
@@ -97,7 +117,7 @@ def task_context(store, project, task, attempt):
     if task.get("oracle_ref"):
         oracle = store.get(project["project_id"], "oracle", task["oracle_ref"])
         inputs["oracle_object_ref"] = oracle["oracle_content_ref"]
-    dependencies = context_dependencies(store, project["project_id"], task["dependencies"])
+    dependencies = context_dependencies(store, project["project_id"], task["dependencies"], task)
     brief = {key: task[key] for key in _BRIEF_FIELDS if key in task}
     if sync := task.get("phase_sync"):
         brief["phase_sync"] = {key: sync[key] for key in ("head_sha", "phase_commit", "tree", "pr_number")}

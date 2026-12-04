@@ -3,6 +3,7 @@
 import json
 
 from . import stages
+from .context import dependency_satisfied
 from .errors import DeliveryError, require
 from .storage import canonical, digest
 
@@ -13,6 +14,7 @@ _TASK_FIELDS = frozenset({
     "acceptance_criteria", "completion_policy", "required_capabilities", "resource_policy", "budget",
     "outputs", "verification_set_id", "max_attempts", "max_execution_wall_seconds",
     "feedback_id", "regression_ref", "regression_case_refs",
+    "deliver_to", "accepts_local_dependencies", "minimum_dependency_tier",
 })
 _FEEDBACK_CATEGORIES = {"defect", "new_requirement", "oracle_error", "packaging", "question"}
 
@@ -277,7 +279,6 @@ def apply_change(core, scope, p, caller):
             "recorded_by": decision["recorded_by"], "authentication_source": decision["authentication_source"],
             "decision_ref": decision["decision_id"],
         })
-    completed = {key for key, task in current.items() if key not in affected and task["state"] == "DONE"}
     revision_map = {}
     for key in sorted(revised.keys() | retire):
         previous = core.task(scope, key) if key in affected else None
@@ -290,7 +291,9 @@ def apply_change(core, scope, p, caller):
         if previous:
             previous.pop("pending_change_id", None)
         frozen = core.freeze_task(scope, target, task, input_revision=previous["task_revision"] + 1 if previous else 1,
-                                  completed=completed, previous=previous, state="SUPERSEDED" if key in retire else None)
+                                  completed={dep for dep in task["dependencies"] if dep in current and dep not in affected
+                                             and dependency_satisfied(current[dep], task)},
+                                  previous=previous, state="SUPERSEDED" if key in retire else None)
         core.store.put(scope, "task", key, frozen, previous["revision"] if previous else None)
         revision_map[key] = frozen["task_revision"]
     if proposal.get("feedback_id"):

@@ -12,7 +12,10 @@ import uuid
 
 from .command_contracts import enrich_input_invalid, inspect_command_contract, json_type_name, validate_command_payload
 from .cli_protocol import match_terminal_protocol
-from .context import RULES_SNAPSHOT_KIND, capture_rules_ref, legacy_adopted_rules_ref, task_profile
+from .context import (
+    RULES_SNAPSHOT_KIND, capture_rules_ref, dependency_satisfied, legacy_adopted_rules_ref, task_profile,
+    unlock_ready_tasks,
+)
 from .errors import DeliveryError, require
 from .github_flow import _branch
 from .home_security import require_private_home
@@ -24,7 +27,7 @@ from .storage import Store, canonical, digest
 from .specs import ACTIVATION_OBSERVATION, validate_profile, validate_oracle
 from .schemas import DEFAULT_CLI_WALL_SECONDS, RESULT, execution_wall_limit, task_attempt_limit, validate_task
 from .workspaces import registered_checkout_digest
-from . import changes, macos_runner, project_policy, stages
+from . import changes, local_verification, macos_runner, project_policy, stages
 from .planned_handoff import assert_authority, authority_identity
 from .verification import (
     RETRY_DECISION, read_retry_proxy, retry_decision_binding, retry_exit_evidence, retry_transport_digest,
@@ -88,6 +91,7 @@ class Controller:
             "resources_observe", "resources_recheck_failure", "harness_observe", "session_bind", "session_yield",
             "change_propose", "change_apply", "feedback_record")}
         self.handlers["project.policy.apply"] = self.project_policy_apply
+        self.handlers["verification.local"] = self.verification_local
 
     @staticmethod
     def restore_resource_observations(store, resources):
@@ -131,6 +135,11 @@ class Controller:
     def authorize(self, caller, scope, command):
         require(caller.role == "operator" or caller.role in ROLES, "PERMISSION_REQUIRED", "Unknown connection role")
         require(caller.role == "operator" or caller.project_id == scope, "PERMISSION_REQUIRED", "Connection is scoped to another project")
+        if command == "verification.local":
+            require(scope != "authority" and not caller.delegated and caller.role in {"operator", "leader", "integrate"},
+                    "PERMISSION_REQUIRED", "Local verification requires a project coordinator")
+            stages.require_caller_run(self.project(scope), caller)
+            return
         if command == "subagent.reconcile_suspect":
             require(caller.role == "operator" and not caller.delegated, "PERMISSION_REQUIRED",
                     "Only an operator may reconcile a SUSPECT attempt")
@@ -233,7 +242,9 @@ class Controller:
         resolved_outputs, output_error, output_version = None, None, None
         prepared_context = None
         prepared = None
-        if command == "project.policy.apply" or command == "decision.submit" and payload.get("kind") == "project_policy":
+        if command == "verification.local":
+            prepared = local_verification.prepare_and_execute(self, scope, payload, caller)
+        elif command == "project.policy.apply" or command == "decision.submit" and payload.get("kind") == "project_policy":
             prepared = project_policy.prepare(self.store, scope, command,
                 {key: value for key, value in payload.items() if key != "run_id"})
             if command == "project.policy.apply":
@@ -614,6 +625,8 @@ class Controller:
                   "effective_specs_digest": task.get("effective_specs_digest", project["effective_specs_digest"]),
                   "spec_workflow_profile": {"revision": project["spec_profile"]["profile_revision"]},
                   "state": state or ("READY" if set(task["dependencies"]) <= set(completed) else "PLANNED")}
+        if frozen["kind"] == "change":
+            frozen.setdefault("deliver_to", "pr")
         if "previous_run_id" in project:
             frozen["run_id"] = stages.run_id(project)
         snapshot_bytes = self.require_task_baseline(scope, frozen)
@@ -788,7 +801,8 @@ class Controller:
         if task.get("feedback_id") and task["kind"] == "change":
             changes.require_feedback_repair(self, scope, task)
         for dep in task["dependencies"]:
-            require(self.task(scope, dep)["state"] == "DONE", "DEPENDENCY_UNSATISFIED", f"Dependency {dep} not done")
+            require(dependency_satisfied(self.task(scope, dep), task), "DEPENDENCY_UNSATISFIED",
+                    f"Dependency {dep} has no completion at the required tier")
         current = self.candidates(task["role"], [option["config_group"]], project=project, task=task,
                                   constraints=chain.get("constraints"))
         require(option["option_id"] in {c["option_id"] for c in current["candidates"]}, "RESOURCE_UNAVAILABLE", "Option removed or no longer expected available")
@@ -832,7 +846,7 @@ class Controller:
                 and project["target_branch"] == prepared_context["target_branch"]
                 and project["spec_profile"]["profile_revision"] == prepared_context["spec_profile_revision"]
                 and context_budget(project) == prepared_context["context_budget_bytes"]
-                and context_dependencies(self.store, scope, task["dependencies"]) == prepared_context["dependencies"],
+                and context_dependencies(self.store, scope, task["dependencies"], task) == prepared_context["dependencies"],
                 "STATE_CONFLICT", "Task context inputs changed while preparing the launch plan")
         require(p.get("expected_revision") == task["task_revision"], "STATE_CONFLICT", "Task input revision changed")
         require(task["state"] == "READY", "STATE_CONFLICT", "Task is not ready; resolve the recorded failure first")
@@ -925,7 +939,7 @@ class Controller:
         context = json.loads(context_bytes)
         require(context["attempt_id"] == attempt["attempt_id"] and context["task_brief_digest"] == task["brief_digest"]
                 and context["authority_epoch"] == project["epoch"]
-                and context["dependencies"] == context_dependencies(self.store, scope, task["dependencies"])
+                and context["dependencies"] == context_dependencies(self.store, scope, task["dependencies"], task)
                 and context["inputs"].get("oracle_object_ref") == (
                     self.store.get(scope, "oracle", task["oracle_ref"])["oracle_content_ref"] if task.get("oracle_ref") else None
                 ), "EVIDENCE_STALE", "Frozen context no longer matches the task inputs")
@@ -1240,11 +1254,11 @@ class Controller:
         require(not any(a["task_id"] == task["task_id"] and stages.attempt_active(a) for a in self.store.find(scope, "attempt")), "OPERATION_UNKNOWN", "Execution remains active")
         task.update(state="DONE", completion_review_ref=p["review_ref"], verified_output_ref=task["output_manifest_ref"])
         result = self.save(scope, "task", task["task_id"], task)
-        for other in self.store.find(scope, "task"):
-            if other["state"] == "PLANNED" and all(self.task(scope, dep)["state"] == "DONE" for dep in other["dependencies"]):
-                other["state"] = "READY"
-                self.save(scope, "task", other["task_id"], other)
+        unlock_ready_tasks(self.store, scope)
         return result
+
+    def verification_local(self, scope, p, caller, *, prepared):
+        return local_verification.persist(self, scope, prepared)
 
     def oracle_register(self, scope, p, caller):
         task = self.task(scope, p["task_id"])

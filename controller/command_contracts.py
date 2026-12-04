@@ -63,6 +63,10 @@ COMMAND_CONTRACTS["oracle.register"] = _contract(
     {"run_id": "string"}, reject_unknown=True,
     legacy_fields={"oracle_content_ref": "content_ref", "expected_task_revision": "expected_revision",
                    "attempt_id": "author_attempt_id"})
+COMMAND_CONTRACTS["verification.local"] = _contract(
+    {"scope_id": "string", "request_id": "string", "test_task_id": "string", "develop_task_id": "string"},
+    {"run_id": "string", "expected_test_commit": "string", "expected_develop_commit": "string",
+     "required_cases": "array", "test_targets": "array", "wall_seconds": "number"}, reject_unknown=True)
 COMMAND_CONTRACTS["baseline.confirm"] = _contract(
     {"scope_id": "string", "request_id": "string", "expected_revision": "integer",
      "baseline": "object", "raw_message": "string", "actor_id": "string"},
@@ -93,7 +97,9 @@ def validate_command_payload(command, payload):
     for name, meta in contract["fields"].items():
         if name in payload:
             actual = json_type_name(payload[name])
-            if actual != meta["type"] or (meta["type"] == "string" and not payload[name].strip()):
+            expected = meta["type"]
+            if (actual != expected and (expected, actual) != ("number", "integer")
+                    or expected == "string" and not payload[name].strip()):
                 types.append({"field_path": _pointer(name), "expected_type": meta["type"], "actual_type": actual})
     if not (legacy or missing or unknown or types):
         return
