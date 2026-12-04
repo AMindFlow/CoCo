@@ -196,7 +196,8 @@ def run_doctor(home, scope, resource_source, last_valid, *, verify_github):
         checks = [{"check_id": "authority.home", "status": "VERIFIED", **modes}]
     else:
         checks = [_check("authority.home", "BLOCKED", actor="local_operator", reason="HOME_NOT_PRIVATE",
-                         action="Restrict the state directory permissions with chmod 0700 on COCO_HOME.",
+                         action=report["recoverable_action"]
+                         or "Restrict the state directory permissions with chmod 0700 on COCO_HOME.",
                          verify="Run doctor and confirm authority.home is VERIFIED.", **modes)]
     resources = ResourceManager(resource_source) if resource_source is not None else None
     if resources is not None and last_valid is not None and last_valid["snapshot"] is not None:
@@ -222,5 +223,11 @@ def run_doctor(home, scope, resource_source, last_valid, *, verify_github):
             verify_github = False
         else:
             checks.append({"check_id": "project.permission_mode", "status": "VERIFIED", **permission})
-    checks.extend(_github_checks(home / "github-apps.json", project, verify_github))
+    if report["is_symlink"]:
+        checks.append(_check("github.apps", "BLOCKED", actor="local_operator", reason="HOME_NOT_PRIVATE",
+                             action=report["recoverable_action"]
+                             or "Replace the symlink with a local owner-only directory and run chmod 0700 on COCO_HOME.",
+                             verify="Run doctor after replacing the symlinked COCO_HOME with a private 0700 directory."))
+    else:
+        checks.extend(_github_checks(home / "github-apps.json", project, verify_github))
     return {"scope_id": scope, "runtime": runtime, "checks": checks}

@@ -109,7 +109,8 @@ def request_cancel(folder, *, confirm_not_started=False):
     with _launch_lock(folder) as acquired:
         if not acquired:
             return
-        # Any registration or execution trace makes a synthetic exit unsafe.
+        # PROOF_NOT_STARTED rests on _launch_lock serialization + zero DISPATCH_MARKERS
+        # + fsynced cancel fence (empty logs alone never prove non-start if any marker exists).
         if any((folder / name).exists() for name in DISPATCH_MARKERS):
             return
         if any(log.exists() and log.stat().st_size != 0 for log in (folder / "stdout.log", folder / "stderr.log")):
@@ -333,8 +334,8 @@ async def _run_linux_process(process, folder, plan, sensitive, exchange, protoco
 
 
 async def run(folder, *, launchd=False):
-    # A dispatched POSIX wrapper must survive a concurrent cancellation check.
-    with _launch_lock(folder, blocking=not launchd) as acquired:
+    # Any dispatched wrapper (including launchd) must survive a concurrent cancellation check.
+    with _launch_lock(folder, blocking=True) as acquired:
         if acquired:
             await _run_locked(folder, launchd=launchd)
 

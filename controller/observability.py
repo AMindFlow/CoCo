@@ -43,7 +43,7 @@ def public_error(error, fields, *, default_code="INPUT_INVALID"):
         if isinstance(value, dict):
             return {key: "[REDACTED]" if str(key).lower().replace("-", "_") in SENSITIVE_FIELD_NAMES
                     else sanitize(item) for key, item in value.items()}
-        if isinstance(value, list):
+        if isinstance(value, (list, tuple)):
             return [sanitize(item) for item in value]
         if isinstance(value, str):
             return redact_text(value, request_secrets.get())

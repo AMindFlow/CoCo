@@ -44,9 +44,16 @@ project.register project.attach project.status project.policy.apply project.poli
  stage.get stage.list stage.create resume.brief job.status recover.plan recover.github
  database.inspect_schema database.backup workspace.prepare specs.validate specs.snapshot
  setup.github_apps branch.push branch.push.reconcile pr.open pr.open.reconcile pr.refresh
- pr.sync pr.ready pr.ready.reconcile review.request review.request.reconcile
- artifacts.fetch report.submit report.validate candidate.freeze
- promotion.open promotion.open.reconcile
+ pr.sync.prepare pr.ready pr.ready.reconcile pr.integrate pr.integrate.reconcile
+ review.request review.request.reconcile artifacts.fetch report.submit report.validate
+ candidate.freeze candidate.accept candidate.reject
+ candidate.review.open candidate.review.open.reconcile
+ candidate.review.request candidate.review.request.reconcile
+ merge_queue.start merge_queue.advance merge_queue.reconcile
+ verification.prepare verification.observe verification.reconcile verification.retry
+ promotion.open promotion.open.reconcile promotion.prepare promotion.reconcile
+ promotion.apply promotion.apply.reconcile
+ release.approve release.request release.advance release.smoke.observe release.finalize release.status
  handoff.export handoff.import handoff.keygen handoff.prepare handoff.authority recover.apply
 """.split()}
 COMMAND_CONTRACTS["oracle.register"] = _contract(

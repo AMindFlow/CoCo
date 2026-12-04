@@ -1,6 +1,7 @@
 """Transactional application commands, shared by CLI and MCP."""
 from collections import deque
 from dataclasses import dataclass
+from errno import ENOENT, ESRCH
 import fcntl
 import json
 import secrets
@@ -9,7 +10,7 @@ import sys
 import time
 import uuid
 
-from .command_contracts import enrich_input_invalid, inspect_command_contract, validate_command_payload
+from .command_contracts import enrich_input_invalid, inspect_command_contract, json_type_name, validate_command_payload
 from .cli_protocol import match_terminal_protocol
 from .context import RULES_SNAPSHOT_KIND, capture_rules_ref, legacy_adopted_rules_ref, task_profile
 from .errors import DeliveryError, require
@@ -159,11 +160,24 @@ class Controller:
     def _execute(self, command, payload, caller):
         require(isinstance(payload, dict), "INPUT_INVALID", "Payload must be an object")
         scope = payload.get("scope_id")
-        if command == "daemon.health" and "scope_id" not in payload:
+        if command in {"daemon.health", "command.contract"} and "scope_id" not in payload:
             scope = default_health_scope(caller)
             if scope is not None:
                 payload = {**payload, "scope_id": scope}
-        require(isinstance(scope, str) and bool(scope.strip()), "INPUT_INVALID", "Explicit scope_id is required")
+        if not isinstance(scope, str) or not scope.strip():
+            raise DeliveryError(
+                "INPUT_INVALID",
+                "Explicit scope_id is required",
+                details={
+                    "field_path": "/scope_id",
+                    "missing_fields": ["/scope_id"] if "scope_id" not in payload else [],
+                    "type_errors": (
+                        []
+                        if "scope_id" not in payload
+                        else [{"field_path": "/scope_id", "expected_type": "string", "actual_type": json_type_name(scope)}]
+                    ),
+                },
+            )
         self.authorize(caller, scope, command)
         self.require_mutation_authority(scope, command)
         if command in {"subagent.reserve", "subagent.begin", "subagent.start"}:
@@ -987,15 +1001,34 @@ class Controller:
                 except BlockingIOError as exc:
                     raise DeliveryError("OPERATION_UNKNOWN", "Attempt launch lock is still active") from exc
         if sys.platform == "darwin" and (folder / macos_runner.INTENT).exists() and (folder / macos_runner.SCOPE).exists():
-            launch_scope = json.loads((folder / macos_runner.SCOPE).read_text())
-            if isinstance(launch_scope, dict) and launch_scope.get("boot_session") == macos_runner.boot_session():
+            try:
+                launch_scope = json.loads((folder / macos_runner.SCOPE).read_text())
+                current_boot = macos_runner.boot_session()
+            except (OSError, ValueError) as exc:
+                raise DeliveryError("OPERATION_UNKNOWN", "macOS execution scope evidence is unreadable or invalid") from exc
+            if (not isinstance(launch_scope, dict)
+                    or not isinstance(launch_scope.get("boot_session"), str)
+                    or not launch_scope["boot_session"]):
+                raise DeliveryError("OPERATION_UNKNOWN", "macOS execution scope metadata is invalid")
+            if launch_scope["boot_session"] == current_boot:
                 pid, coalition = launch_scope.get("wrapper_pid"), launch_scope.get("resource_coalition_id")
-                if type(pid) is int and 0 < pid < 2**31 and type(coalition) is int and 0 < coalition < 2**64:
-                    try:
-                        wrapper_alive = macos_runner._resource_coalition(pid) == coalition
-                    except ProcessLookupError:
-                        wrapper_alive = False
-                    require(not wrapper_alive, "OPERATION_UNKNOWN", "Attempt wrapper is still active in its macOS coalition")
+                require(type(pid) is int and 0 < pid < 2**31 and type(coalition) is int and 0 < coalition < 2**64,
+                        "OPERATION_UNKNOWN", "macOS execution scope metadata is invalid")
+                try:
+                    wrapper_alive = macos_runner._resource_coalition(pid) == coalition
+                except OSError as exc:
+                    if exc.errno != ESRCH:
+                        raise DeliveryError("OPERATION_UNKNOWN", "macOS wrapper coalition state could not be verified") from exc
+                    wrapper_alive = False
+                require(not wrapper_alive, "OPERATION_UNKNOWN", "Attempt wrapper is still active in its macOS coalition")
+                try:
+                    started, exited = macos_runner._counts(coalition)
+                except OSError as exc:
+                    if exc.errno not in {ESRCH, ENOENT}:
+                        raise DeliveryError("OPERATION_UNKNOWN", "macOS coalition usage state could not be verified") from exc
+                else:
+                    require(started == exited, "OPERATION_UNKNOWN",
+                            "Attempt descendants are still active in its macOS coalition")
 
         not_started = resolution == "confirmed_not_started"
         attempt.update(state="FAILED" if not_started else "LOST", terminal_confirmed=True, exit_evidence=p["evidence_ref"],
@@ -1005,7 +1038,9 @@ class Controller:
             attempt["not_started"] = True
         attempt.pop("suspect_diagnostics", None)
         task = self.task(scope, attempt["task_id"])
-        if task.get("current_attempt_id") == attempt["attempt_id"] and task["state"] == "ACTIVE":
+        if task.get("current_attempt_id") == attempt["attempt_id"] and task["state"] in {"ACTIVE", "OUTPUT_READY"}:
+            for field in ("output_manifest_ref", "required_object_refs", "verified_git_commits", "rules_snapshot_ref"):
+                task.pop(field, None)
             task["state"] = "BLOCKED"
             self.save(scope, "task", task["task_id"], task)
         result = self.save(scope, "attempt", attempt["attempt_id"], attempt)

@@ -13,7 +13,7 @@ import sys
 import time
 import uuid
 
-from .command_contracts import enrich_input_invalid, inspect_command_contract, validate_command_payload
+from .command_contracts import enrich_input_invalid, inspect_command_contract, json_type_name, validate_command_payload
 from .cli_protocol import TERMINAL_RESOURCE_FAILURES, terminal_protocol
 from .core import Caller, Controller, default_health_scope, suspect_diagnostics
 from .errors import DeliveryError, require
@@ -125,9 +125,21 @@ class Daemon:
                     task_override = caller.task_id
             if command == "command.contract":
                 if "scope_id" not in payload:
-                    scope = "authority" if caller.role == "operator" and not caller.project_id else caller.project_id
+                    scope = default_health_scope(caller)
                 if not isinstance(scope, str) or not scope.strip():
-                    raise DeliveryError("INPUT_INVALID", "Supply a non-empty scope_id", details={"field_path": "/scope_id"})
+                    raise DeliveryError(
+                        "INPUT_INVALID",
+                        "Supply a non-empty scope_id",
+                        details={
+                            "field_path": "/scope_id",
+                            "missing_fields": ["/scope_id"] if "scope_id" not in payload else [],
+                            "type_errors": (
+                                []
+                                if "scope_id" not in payload
+                                else [{"field_path": "/scope_id", "expected_type": "string", "actual_type": json_type_name(scope)}]
+                            ),
+                        },
+                    )
                 self.core.authorize(caller, scope, command)
                 validate_command_payload(command, payload)
                 result = inspect_command_contract(payload["command"])
@@ -355,8 +367,16 @@ class Daemon:
             response = {"ok": True, "data": result}
         except (DeliveryError, ValueError, KeyError, TypeError, TimeoutError) as exc:
             if not isinstance(exc, DeliveryError):
-                code = getattr(exc, "code", None) or "INPUT_INVALID"
-                exc = DeliveryError(code, public_error(exc, {})["message"], details=getattr(exc, "details", None))
+                if isinstance(exc, KeyError) and exc.args and isinstance(exc.args[0], str) and identifier(exc.args[0]):
+                    key_ptr = "/" + exc.args[0].replace("~", "~0").replace("/", "~1")
+                    exc = DeliveryError(
+                        "INPUT_INVALID",
+                        f"Supply the missing required fields: {key_ptr}",
+                        details={"field_path": key_ptr, "missing_fields": [key_ptr]},
+                    )
+                else:
+                    code = getattr(exc, "code", None) or "INPUT_INVALID"
+                    exc = DeliveryError(code, public_error(exc, {})["message"], details=getattr(exc, "details", None))
             enrich_input_invalid(exc, command, payload)
             binding = fields(getattr(exc, "details", None))
             response = {"ok": False, "error": public_error(exc, binding)}
@@ -395,10 +415,13 @@ class Daemon:
 
     def _cancel_open_attempts(self, caller):
         for attempt_scope, attempt in self.core.store.all("attempt"):
-            if not stages.attempt_open(attempt):
+            if not stages.attempt_open(attempt) or attempt.get("state") == "SUSPECT":
                 continue
             project = self.core.project(attempt_scope)
-            if project.get("control_status") == "RECOVERY_READ_ONLY":
+            if (
+                project.get("control_status") == "RECOVERY_READ_ONLY"
+                or project.get("authority_status") in {"RELINQUISHED", "RECOVERY_READ_ONLY"}
+            ):
                 continue
             if attempt.get("run_id", stages.INITIAL_RUN_ID) != stages.run_id(project):
                 continue
@@ -504,14 +527,15 @@ class Daemon:
         except DeliveryError as exc:
             if exc.code != "HOME_NOT_PRIVATE":
                 raise
-            folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-            with _launch_lock(folder) as acquired:
-                if acquired and not any((folder / name).exists() for name in DISPATCH_MARKERS):
-                    write_json(folder / "exit.json", {
-                        "attempt_id": attempt["attempt_id"], "exit_code": 127, "failure_class": "EXECUTION_FAILED",
-                        "not_started": True, "terminal_confirmed": True, "terminal_proof": PROOF_NOT_STARTED,
-                        "finished_at": time.time(),
-                    }, sync_directory=True)
+            if not self.home.is_symlink() and self.home.is_dir():
+                folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+                with _launch_lock(folder) as acquired:
+                    if acquired and not any((folder / name).exists() for name in DISPATCH_MARKERS):
+                        write_json(folder / "exit.json", {
+                            "attempt_id": attempt["attempt_id"], "exit_code": 127, "failure_class": "EXECUTION_FAILED",
+                            "not_started": True, "terminal_confirmed": True, "terminal_proof": PROOF_NOT_STARTED,
+                            "finished_at": time.time(),
+                        }, sync_directory=True)
             raise
         project = self.core.project(scope)
         assert_authority(project)

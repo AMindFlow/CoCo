@@ -10,6 +10,7 @@ import sys
 import time
 import uuid
 
+from controller.command_contracts import enrich_input_invalid
 from controller.daemon import default_home
 from controller.errors import DeliveryError
 from controller.home_security import ensure_private_home
@@ -63,6 +64,7 @@ def main():
     parser.add_argument("--request-id")
     args = parser.parse_args()
     command = args.command + ("." + args.action.replace("-", "_") if args.action else "")
+    payload = {}
     try:
         if command == "daemon.start":
             ensure_private_home(args.home)
@@ -142,6 +144,8 @@ def main():
                 result = asyncio.run(request(command, payload, home=args.home))
         print(json.dumps(result, ensure_ascii=False, indent=2))
     except (DeliveryError, OSError, ValueError) as exc:
+        if isinstance(exc, DeliveryError) and exc.code == "INPUT_INVALID":
+            enrich_input_invalid(exc, command, payload if isinstance(payload, dict) else {})
         fields = getattr(exc, "details", {})
         error = {"code": getattr(exc, "code", "IO_ERROR"), "message": str(exc), **fields}
         print(json.dumps({"error": error}, ensure_ascii=False), file=sys.stderr)
