@@ -13,13 +13,13 @@ read_when:
 ## 基线状态
 
 - **默认分支**：`main`（远端仍停留在初始化基线 `6e0c55912ced9e658480e749fce981a1451d932e`，尚无已批准的 CI workflow 基线，禁止直推或未经授权合入）。
-- **活跃开发主分支**：`feature/controller-v1`，已核验开发提交 `34b7200474c21975dc0b11a780be338f6a027614`，关联 draft [PR #1](https://github.com/AMindFlow/CoCo/pull/1)（状态 `approved / in_progress`，内测包 `coco-delivery 0.1.0`）。
-- **治理迁移分支（G0）**：`docs/adopt-managit`，从 `34b7200` 派生于独立工作树，按固定提交 `AMindFlow/managit@9f44dbed89dcd2e51c9badc4871d02ef26b5f4f6`（CLI `0.1.0`）完成文档与工作流治理迁移，不修改运行时代码。
+- **活跃开发主分支**：`feature/controller-v1`，已并入并同步推送 G0 治理基线 `8202242`（原开发提交 `34b7200`、分支交接 `8d05492`），关联 draft [PR #1](https://github.com/AMindFlow/CoCo/pull/1)（状态 `approved / in_progress`，内测包 `coco-delivery 0.1.0`）。
+- **治理迁移基线（G0）**：已完成 `AMindFlow/managit@9f44dbed89dcd2e51c9badc4871d02ef26b5f4f6`（CLI `0.1.0`）迁移、`managit check --root .` 零错误核验及独立 `GPT-6 Astra (medium)` 静态复核（`PASS_WITH_MINOR_NOTES`，0 P0/P1/P2），已合入 `feature/controller-v1`（技术完成，待最终人审）。
 
 ## 阶段焦点
 
-- **G0 收尾**：完成 `managit check --root .` 零错误验证与独立 `GPT-6 Astra (medium)` 静态复核，形成可派生的治理迁移提交。
-- **下一产品焦点（M0–M1）**：基于已复核的治理基线，按 [项目路线图](roadmap.md) 启动内测可靠性整改（`0755/0700` 权限与启动漏槽、结构化输入错误字段、CLI/MCP 运维入口）及后续 `textproc` 本地端到端交付验证。
+- **当前聚焦（M0–M1）**：按 [项目路线图](roadmap.md) 与 [controller.md](../specs/spike/controller.md) / [github-baseline.md](../specs/spike/github-baseline.md) 的 `COCO-BETA-R1`～`R3` 验收合同，推进 `0755/0700` 权限前置与启动崩溃窗口恢复、结构化字段级输入错误与契约自省、`--help`/`daemon.health`/`daemon.stop`/`setup Esc & dry-run diff` 运维入口整改。
+- **下一产品焦点（M2）**：M0–M1 闭环后转入 `textproc` 真实 Mac 本地端到端交付与可试用候选准备。
 
 ## 未决决策与已知风险
 

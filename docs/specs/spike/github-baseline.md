@@ -6,9 +6,9 @@
 
 ## COCO-GH-001 交互式仓库选择与组织建仓确认
 
-- **要求**：管理员可通过方向键、Enter 与输入过滤词选择已认证 `gh` 可见的仓库，或直接输入仓库标识/创建组织仓库；建仓前必须展示完整仓库名与可见性并由操作者确认（对应原 `AC-001`）。
-- **来源**：用户要求将 CoCo 的 GitHub 基线配置做成可随产品交付、可重复运行的通用终端工具，见 [github-baseline-setup/spec.md](github-baseline-setup/spec.md)（GitHub Issue 待同步）；状态 `approved / complete`。
-- **验收**：通过安装后命令的 PTY 真实方向键/Enter/Esc 交互测试，验证选择、过滤、取消与建仓确认；只读预览与取消零写请求。
+- **要求**：管理员可通过方向键、Enter 与输入过滤词选择已认证 `gh` 可见的仓库，或直接输入仓库标识/创建组织仓库；建仓前必须展示完整仓库名与可见性并由操作者确认（对应原 `AC-001`）。交互返回与取消遵循一致语义（`COCO-BETA-R3`）：根菜单（`CoCo GitHub setup`）按 `Esc` 或选 `Cancel` 以退出码 `130` 干净退出且零远端写入；任意子菜单/输入步骤（`pick_repository`、`OWNER/REPO`、`Visibility`、`Integrate GitHub App ID`、`Business check`、`Confirm`）按 `Esc` 返回上一级菜单而非退出或写入，`Ctrl-C` 在任意步骤立即以 `130` 退出且零远端写入。
+- **来源**：用户要求将 CoCo 的 GitHub 基线配置做成可随产品交付、可重复运行的通用终端工具，见 [github-baseline-setup/spec.md](github-baseline-setup/spec.md) 及 2026-12-05 M0–M1 R3 整改授权（GitHub Issue 待同步）；状态 `approved / in_progress`（R3 交互整改进行中）。
+- **验收**：通过真实 POSIX PTY 方向键/Enter/Esc 交互测试，验证根菜单 `Esc` 退出 `130`、子菜单 `Esc` 回上级、选择/过滤/建仓确认，且只读预览与取消均零非 `GET` 远端写请求。
 
 ## COCO-GH-002 默认分支经典保护与原生 Merge Queue 配置
 
@@ -18,9 +18,9 @@
 
 ## COCO-GH-003 预览、回读、幂等重跑与冲突保护
 
-- **要求**：应用前预览方案，应用后回读真实规则；重跑已满足配置的仓库零写入；中途失败按实际状态续补剩余步骤；遇既有不相容保护时保留现状并报差异（对应原 `AC-003`）。
-- **来源**：同上，见 [github-baseline-setup/spec.md](github-baseline-setup/spec.md)；状态 `approved / complete`。
-- **验收**：覆盖干净仓库、重跑零写、现有冲突零写与经典保护已写/队列缺失的部分成功恢复测试。
+- **要求**：应用前预览方案，应用后回读真实规则；重跑已满足配置的仓库零写入；中途失败按实际状态续补剩余步骤；遇既有不相容保护时保留现状并报差异（对应原 `AC-003`）。`Plan.preview()` 与 `--dry-run` 在保留既有预览键的基础上输出结构化 `"diff"`（含 `in_sync`、`classic_protection: {status, missing_checks, preserved_checks}`、`native_queue_ruleset: {status, existing_ruleset_id}`），清晰区分待增项与保留项且零非 `GET` 请求（`COCO-BETA-R3`）。
+- **来源**：同上，见 [github-baseline-setup/spec.md](github-baseline-setup/spec.md) 及 2026-12-05 M0–M1 R3 整改授权；状态 `approved / in_progress`（R3 `--dry-run` 差异整改进行中）。
+- **验收**：覆盖干净仓库、重跑零写、现有冲突零写、部分成功恢复及 `--dry-run` 结构化 `diff` 准确反映缺失与保留检查且零写入测试。
 
 ## COCO-GH-004 随包交付与严格范围边界
 
@@ -31,4 +31,5 @@
 ## 设计决定
 
 - **运行身份分离**：`coco-github-setup` 复用本机已认证 `gh`（固定 `github.com`）作为管理员界面，与 Controller/MCP 的角色 App 运行身份完全分离。
-- **状态保守保留**：尽管本地技术实现已达 `complete`，因真实远端管理写入与原生队列验收仍待人类管理员在获准仓库完成，G0 迁移不将其自动晋升为 `official/` 或 `verified`。
+- **R3 导航与差异兼容**：向导采用显式步骤栈支持子菜单 `Esc` 回退；`Plan.preview()` 增量附加 `"diff"` 字段，保持所有既有字段与 `plan_baseline` 冲突阻断语义不变。
+- **状态保守保留**：真实远端管理写入与原生队列验收仍待人类管理员在获准仓库完成，不自动晋升 `official/` 或 `verified`。
