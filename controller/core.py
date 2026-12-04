@@ -7,6 +7,7 @@ from pathlib import Path
 import time
 import uuid
 
+from .command_contracts import enrich_input_invalid, inspect_command_contract, validate_command_payload
 from .cli_protocol import match_terminal_protocol
 from .context import RULES_SNAPSHOT_KIND, capture_rules_ref, legacy_adopted_rules_ref, task_profile
 from .errors import DeliveryError, require
@@ -120,10 +121,20 @@ class Controller:
             assert_authority(self.project(scope), allow_recovery=command in {"project.attach", "object.put"})
 
     def execute(self, command, payload, caller):
+        try:
+            return self._execute(command, payload, caller)
+        except DeliveryError as error:
+            enrich_input_invalid(error, command, payload)
+            raise
+
+    def _execute(self, command, payload, caller):
         require(isinstance(payload, dict), "INPUT_INVALID", "Payload must be an object")
         scope = payload.get("scope_id")
         require(isinstance(scope, str) and bool(scope), "INPUT_INVALID", "Explicit scope_id is required")
         self.authorize(caller, scope, command)
+        validate_command_payload(command, payload)
+        if command == "command.contract":
+            return inspect_command_contract(payload["command"])
         self.require_mutation_authority(scope, command)
         if command == "credential.issue":
             require_supported_permission(self.project(scope))

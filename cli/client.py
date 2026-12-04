@@ -24,7 +24,7 @@ async def request(command, payload, *, home=None, token=None):
         response = json.loads(await reader.readline())
         if not response["ok"]:
             error = response["error"]
-            fields = {key: error[key] for key in ("project_id", "task_id", "operation_id") if key in error}
+            fields = {key: value for key, value in error.items() if key not in {"code", "message"}}
             raise DeliveryError(error["code"], error["message"], details=fields)
         return response["data"]
     finally:

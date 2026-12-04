@@ -13,6 +13,7 @@ import sys
 import time
 import uuid
 
+from .command_contracts import enrich_input_invalid, inspect_command_contract, validate_command_payload
 from .cli_protocol import TERMINAL_RESOURCE_FAILURES, terminal_protocol
 from .core import Caller, Controller
 from .errors import DeliveryError, require
@@ -110,7 +111,15 @@ class Daemon:
                 observed_scope = scope
                 if caller.delegated:
                     task_override = caller.task_id
-            if command == "metrics.read":
+            if command == "command.contract":
+                if "scope_id" not in payload:
+                    scope = "authority" if caller.role == "operator" and not caller.project_id else caller.project_id
+                if not isinstance(scope, str) or not scope.strip():
+                    raise DeliveryError("INPUT_INVALID", "Supply a non-empty scope_id", details={"field_path": "/scope_id"})
+                self.core.authorize(caller, scope, command)
+                validate_command_payload(command, payload)
+                result = inspect_command_contract(payload["command"])
+            elif command == "metrics.read":
                 require(isinstance(scope, str) and bool(scope.strip()), "INPUT_INVALID", "Explicit scope_id is required")
                 self.core.authorize(caller, scope, command)
                 require(not payload.keys() - {"scope_id", "task_id", "operation_id", "limit"}, "INPUT_INVALID",
@@ -260,7 +269,7 @@ class Daemon:
                         "PERMISSION_REQUIRED", "Private handoff requires an operator connection")
                 if command in {"handoff.authority", "handoff.keygen", "handoff.import"}:
                     require(payload["scope_id"] == "authority", "PERMISSION_REQUIRED", "Key creation and import use authority scope")
-                require("key" not in payload and "password" not in payload, "INPUT_INVALID", "Supply a private key_file reference, never secret bytes")
+                validate_command_payload(command, payload)
                 resource_source = self.core.resources.source if self.core.resources is not None else None
                 if command in {"handoff.authority", "handoff.prepare", "recover.apply"}:
                     result = await asyncio.to_thread(self.run_handoff_job, command, payload, caller, resource_source)
@@ -310,6 +319,9 @@ class Daemon:
             binding = fields(record)
             response = {"ok": True, "data": result}
         except (DeliveryError, ValueError, KeyError, TypeError, TimeoutError) as exc:
+            if not isinstance(exc, DeliveryError):
+                exc = DeliveryError("INPUT_INVALID", public_error(exc, {})["message"])
+            enrich_input_invalid(exc, command, payload)
             binding = fields(getattr(exc, "details", None))
             response = {"ok": False, "error": public_error(exc, binding)}
         except Exception as exc:

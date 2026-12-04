@@ -27,9 +27,9 @@ async def delivery_command(command: str, payload: dict) -> dict:
     Poll doctor jobs with job.status to read the configuration checklist.
     Use metrics.read with an explicit scope_id for recent local request timings.
     """
-    if not os.environ.get("COCO_TOKEN"):
-        raise DeliveryError("AUTH_REQUIRED", "MCP requires an explicitly scoped COCO_TOKEN")
     try:
+        if not os.environ.get("COCO_TOKEN"):
+            raise DeliveryError("AUTH_REQUIRED", "MCP requires an explicitly scoped COCO_TOKEN")
         return await request(command, payload, token=os.environ["COCO_TOKEN"])
     except DeliveryError as error:
         raise ToolError(json.dumps({"code": error.code, "message": str(error), **error.details}, ensure_ascii=False)) from None

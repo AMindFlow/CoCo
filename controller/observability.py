@@ -5,6 +5,7 @@ import json
 import sqlite3
 import sys
 
+from .command_contracts import SENSITIVE_FIELD_NAMES
 from .errors import DeliveryError
 from .runner import redact_text
 
@@ -38,11 +39,25 @@ def correlation(scope, payload, *, record=None, store=None, operation_id=None, t
 
 
 def public_error(error, fields, *, default_code="INPUT_INVALID"):
-    if isinstance(error, (KeyError, TypeError)):
-        message = "Invalid request fields"
+    def sanitize(value):
+        if isinstance(value, dict):
+            return {key: "[REDACTED]" if str(key).lower().replace("-", "_") in SENSITIVE_FIELD_NAMES
+                    else sanitize(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [sanitize(item) for item in value]
+        if isinstance(value, str):
+            return redact_text(value, request_secrets.get())
+        return value
+
+    if not isinstance(error, DeliveryError) and isinstance(error, KeyError):
+        name = error.args[0] if error.args else "payload"
+        message = f"Missing required field: {identifier(name) or 'payload'}"
+    elif not isinstance(error, DeliveryError) and isinstance(error, TypeError):
+        message = "Request field has an unsupported type"
     else:
         message = redact_text(error, request_secrets.get())[:1000]
-    return {"code": getattr(error, "code", default_code), "message": message, **fields}
+    return {**sanitize(getattr(error, "details", {})),
+            "code": getattr(error, "code", default_code), "message": message, **fields}
 
 
 def operation_log(event, fields, **summary):
