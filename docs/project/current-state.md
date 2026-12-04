@@ -13,14 +13,15 @@ read_when:
 ## 基线状态
 
 - **默认分支**：`main`（远端仍停留在初始化基线 `6e0c55912ced9e658480e749fce981a1451d932e`，尚无已批准的 CI workflow 基线，禁止直推或未经授权合入）。
-- **活跃开发主分支**：`feature/controller-v1`，已合并 G0 治理基线 `8202242`、M0–M1 候选 `28c4fc0` 与 M2 技术完成候选 `41cc259`（58 项 M2 新契约 + 全量 644 项测试实测 `631 passed, 13 skipped, 52 subtests passed`，0 失败；实机 Mac `codex exec` `textproc` 端到端 `76.11s` `26/26` `completed_local`；Codex `gpt-6-astra (medium, read-only)` 与 Gemini 4 只读 `research` 双向复核均 `PASS`），关联 draft [PR #1](https://github.com/AMindFlow/CoCo/pull/1)（状态 `approved / in_progress`，内测包 `coco-delivery 0.1.0`）。
+- **活跃开发主分支**：`feature/controller-v1`，已合并 G0（`8202242`）、M0–M1（`28c4fc0`）、M2（`41cc259`）与 M3 技术完成候选 **`fa105b5`**（58 项 M3 新契约 + 全量 702 项测试不设 `PYTHONPATH` 实测 `689 passed, 13 skipped, 52 subtests passed`，0 失败；三家并行实现 `gpt-6.2-sol high` + Gemini 4 + `claude-opus-5-5-high` 严格 CSP 工作台 UI；三路独立异家只读复核——Codex `gpt-6-astra medium` 审 R10 后端 `fa105b5` 与 Claude UI `9b3642a`、Gemini 4 只读 `research` 审 R8/R9 `9b3642a`——全部 `PASS` 零 P0–P3），关联 draft [PR #1](https://github.com/AMindFlow/CoCo/pull/1)（状态 `approved / in_progress`，内测包 `coco-delivery 0.1.0`）。
 - **治理迁移基线（G0）**：已完成 `AMindFlow/managit@9f44dbed89dcd2e51c9badc4871d02ef26b5f4f6`（CLI `0.1.0`）迁移、`managit check --root .` 零错误核验及独立 `GPT-6 Astra (medium)` 静态复核（`PASS_WITH_MINOR_NOTES`，0 P0/P1/P2），已合入 `feature/controller-v1`（技术完成，待最终人审）。
 
 ## 阶段焦点
 
-- **当前聚焦（M3）**：M0–M1（`28c4fc0`）与 M2（`41cc259`，`COCO-BETA-R4`～`R7`）均已技术完成（`approved / complete`，待人工试用与 `verified`）；现按 [项目路线图](roadmap.md) 推进 **M3（`COCO-BETA-R8`～`R10`）**：意图接口（`task.dispatch`、`project.wait`、`project.brief`）与本地资源工作台控制台 UI（Claude Opus 5.5 负责前端审美设计与实现）。
-- **M2 人工试用最短命令**：离线脚本验证 `.venv/bin/python examples/textproc/run_local_demo.py`（约 2 秒，`26/26`）；真机 Mac `codex exec` + `runner_commit` + `verification.local` 端到端试用 `.venv/bin/python examples/textproc/run_local_demo.py --codex`（实测 `76.11s`，`26/26`，`completed_local`）。
-- **下一产品焦点（M4）**：M3 完成后推进 M4（`COCO-BETA-R11`，渐进式 GitHub 标准 PR/CI、原生 Merge Queue 与同字节 Release）。
+- **当前聚焦（M4）**：M0–M1（`28c4fc0`）、M2（`41cc259`）与 M3（`fa105b5`，`COCO-BETA-R8`～`R10`）均已技术完成（`approved / complete`，待人工试用与 `verified`）；现按 [项目路线图](roadmap.md) 推进 **M4（`COCO-BETA-R11`）**：渐进式 GitHub Tier 2 标准 PR/CI、Tier 3 原生 Merge Queue 高保障交付、同字节 Release 与最终人工验收准备。
+- **M2 / M3 人工试用入口**：
+  - M2 `textproc` 本地交付：`.venv/bin/python examples/textproc/run_local_demo.py`（离线 2 秒）或 `.venv/bin/python examples/textproc/run_local_demo.py --codex`（真机 Codex `76.11s`）。
+  - M3 本机资源工作台控制台：`.venv/bin/coco-console --home <COCO_HOME> --project <PROJECT_ID>`（仅限 `127.0.0.1` 回环，终端输出一次性 `/auth?ticket=...` 链接，浏览器 `?demo=1` 支持离线预览）。
 
 ## 未决决策与已知风险
 
@@ -43,5 +44,5 @@ read_when:
 
 - 跨会话即时续作：[主线交接](../.agent/handoff.md) 与特性分支 `docs/.agent/handoffs/<branch-or-workpack>.md`
 - 路线图与需求入口：[项目路线图](roadmap.md)、[需求总览](../requirements/overview.md)
-- 活跃维度规格：`docs/specs/spike/controller.md`、`docs/specs/spike/github-baseline.md`
+- 活跃维度规格：`docs/specs/spike/controller.md`、`docs/specs/spike/resource-workbench.md`、`docs/specs/spike/github-baseline.md`
 - 历史换宿主现场与证据：[接续交接](Continuation_Handoff.md)、[本地运行](Local_Runtime.md)
