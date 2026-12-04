@@ -27,7 +27,7 @@ from .storage import Store, canonical, digest
 from .specs import ACTIVATION_OBSERVATION, validate_profile, validate_oracle
 from .schemas import DEFAULT_CLI_WALL_SECONDS, RESULT, execution_wall_limit, task_attempt_limit, validate_task
 from .workspaces import registered_checkout_digest
-from . import changes, local_verification, macos_runner, project_policy, stages
+from . import changes, intent, local_verification, macos_runner, project_policy, stages
 from .planned_handoff import assert_authority, authority_identity
 from .verification import (
     RETRY_DECISION, read_retry_proxy, retry_decision_binding, retry_exit_evidence, retry_transport_digest,
@@ -93,6 +93,8 @@ class Controller:
             "change_propose", "change_apply", "feedback_record")}
         self.handlers["project.policy.apply"] = self.project_policy_apply
         self.handlers["verification.local"] = self.verification_local
+        self.handlers["task.dispatch"] = self.task_dispatch
+        self.handlers["review.record_local"] = self.review_record_local
 
     @staticmethod
     def restore_resource_observations(store, resources):
@@ -163,14 +165,14 @@ class Controller:
         if command in self.handlers and command != "project.register" and scope != "authority":
             assert_authority(self.project(scope), allow_recovery=command in {"project.attach", "object.put"})
 
-    def execute(self, command, payload, caller):
+    def execute(self, command, payload, caller, *, daemon_managed=False):
         try:
-            return self._execute(command, payload, caller)
+            return self._execute(command, payload, caller, daemon_managed=daemon_managed)
         except DeliveryError as error:
             enrich_input_invalid(error, command, payload)
             raise
 
-    def _execute(self, command, payload, caller):
+    def _execute(self, command, payload, caller, *, daemon_managed=False):
         require(isinstance(payload, dict), "INPUT_INVALID", "Payload must be an object")
         scope = payload.get("scope_id")
         if command in {"daemon.health", "command.contract"} and "scope_id" not in payload:
@@ -192,6 +194,8 @@ class Controller:
                 },
             )
         self.authorize(caller, scope, command)
+        if command in {"task.dispatch", "review.record_local", "review.evaluate_local", "project.brief"}:
+            require(scope != "authority", "PERMISSION_REQUIRED", "Command requires project scope")
         self.require_mutation_authority(scope, command)
         if command in {"subagent.reserve", "subagent.begin", "subagent.start"}:
             require_private_home(self.store.root)
@@ -200,7 +204,7 @@ class Controller:
             return inspect_command_contract(payload["command"])
         if command == "credential.issue":
             require_supported_permission(self.project(scope))
-        refresh = self.resources is not None and (command.startswith(("resources.", "subagent.")) or command == "session.yield")
+        refresh = self.resources is not None and (command.startswith(("resources.", "subagent.")) or command in {"session.yield", "task.dispatch"})
         if command not in self.handlers:
             if refresh:
                 self.refresh_resources()
@@ -263,34 +267,11 @@ class Controller:
             transport = retry_transport_digest(read_retry_proxy(self.store)) if "previous_job_id" in evidence else None
             prepared = (evidence, transport)
         if command == "subagent.reserve":
-            from .context import PLACEHOLDER, task_context
             task, project = self.task(scope, payload["task_id"]), self.project(scope)
-            require(payload.get("expected_revision") == task["task_revision"], "STATE_CONFLICT", "Task input revision changed")
-            require(task["state"] == "READY" and not task.get("pending_change_id"), "STATE_CONFLICT", "Task is not ready")
-            invocation = payload["invocation"]
-            require(isinstance(invocation, dict) and invocation.get("mode") in {"native", "cli"},
-                    "LAUNCH_PLAN_INVALID", "Invocation requires native or cli mode")
-            transport = "native_host"
-            if invocation["mode"] == "cli":
-                from adapters.cli_harnesses import resolve_cli_invocation
-                invocation = resolve_cli_invocation(
-                    invocation,
-                    requested_model=payload.get("requested_model"),
-                    requested_effort=payload.get("requested_effort"),
-                    placeholder=PLACEHOLDER,
-                )
-                transport = "argv_inline" if "adapter" not in invocation and PLACEHOLDER in invocation["argv"] else "env_file"
-            attempt_id = str(uuid.uuid4())
-            context = task_context(self.store, project, task, {"attempt_id": attempt_id,
-                "workspace": task.get("workspace", project["workspace"]), "context_transport": transport})
-            prepared_context = {"attempt_id": attempt_id, "context_transport": transport,
-                "invocation": invocation,
-                "content": canonical(context),
-                "task_record_revision": task["revision"], "workspace_binding": registered_checkout_digest(project),
-                "spec_profile_revision": project["spec_profile"]["profile_revision"],
-                "target_branch": project["target_branch"],
-                "context_budget_bytes": context["context_budget_bytes"], "dependencies": context["dependencies"],
-                "oracle_revision": context["inputs"].get("oracle_revision")}
+            intent.require_ready(task, payload)
+            prepared_context = intent.prepare_context(self, project, task, payload)
+        elif command == "task.dispatch":
+            prepared = intent.prepare_dispatch(self, scope, payload, daemon_managed)
         if command == "task.submit_result" and RESULT.is_valid(payload.get("manifest")):
             manifest = payload["manifest"]
             outputs = manifest["outputs"]
@@ -329,16 +310,7 @@ class Controller:
                     output_error = exc.as_dict()
         if command in {"subagent.begin", "subagent.start"}:
             attempt = self.attempt(scope, payload["attempt_id"])
-            task = self.task(scope, attempt["task_id"])
-            if task["kind"] in {"change", "document"} or task.get("workspace") or (task["role"] == "test" and task["kind"] == "verification"):
-                from .workspaces import validate_workspace
-                prior = [a for a in self.store.find(scope, "attempt") if a["task_id"] == task["task_id"] and a["task_revision"] == task["task_revision"]
-                         and a["attempt_id"] != attempt["attempt_id"] and a.get("began_at")]
-                project = self.project(scope)
-                sync_head = (task.get("phase_sync") or {}).get("head_sha") if not prior else None
-                receipt = validate_workspace(project, task, allow_advanced=bool(prior), initial_head=sync_head)
-                require(attempt["workspace"] == receipt["workspace"], "WORKSPACE_CONFLICT", "Launch plan uses another workspace")
-                workspace_version = (project["workspace"], project["epoch"], task["task_id"], task["revision"])
+            workspace_version = intent.validate_launch_workspace(self, scope, attempt)
         resource_failure = None
         db.execute("BEGIN IMMEDIATE")
         try:
@@ -1570,8 +1542,20 @@ class Controller:
         return self.store.put(scope, "checkpoint", key, {"checkpoint_id": key, "manifest": snapshot,
             "portable_manifest_digest": digest(snapshot)}, None)
 
+    def task_dispatch(self, scope, p, caller, *, prepared):
+        return intent.task_dispatch(self, scope, p, caller, prepared)
+
+    def review_record_local(self, scope, p, caller):
+        return intent.record_local_review(self, scope, p)
+
     def query(self, command, p, caller):
         scope = p["scope_id"]
+        if command == "project.wait":
+            return intent.project_wait(self, scope, p, caller)
+        if command == "review.evaluate_local":
+            return intent.evaluate_local_review(self, scope, p)
+        if command == "project.brief":
+            return intent.project_brief(self, scope, p)
         if command in {"stage.get", "stage.list"}:
             return stages.query(self.store, scope, command, p, caller)
         if command == "resume.brief":

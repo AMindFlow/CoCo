@@ -27,8 +27,8 @@ from .pr_sync import READY, READY_RECONCILE, SYNC
 from .runner import DISPATCH_MARKERS, PROOF_LINUX_TREE_ENDED, PROOF_NOT_STARTED, _launch_lock, request_cancel, write_json
 from .runner import __file__ as runner_file
 from .schemas import DEFAULT_CLI_WALL_SECONDS, execution_wall_limit
-from . import macos_runner, stages
-from .storage import digest
+from . import intent, macos_runner, stages
+from .storage import canonical, digest
 from .jobs import BRANCH_COMMANDS, Jobs
 from .merge_queue import COMMANDS as QUEUE_COMMANDS, validate_queue_payload
 from .release_flow import COMMANDS as RELEASE_COMMANDS
@@ -64,9 +64,66 @@ class Daemon:
         self.children = {}
         self.macos_launches = set()
         self.inflight = set()
+        self._event_cond = asyncio.Condition()
+        self._wait_connections = set()
+        self._dispatch_starts = {}
         self.samples = deque(maxlen=1024)
         self.stopping = False
         self.stop_event = None
+
+    async def _notify_events(self):
+        async with self._event_cond:
+            self._event_cond.notify_all()
+
+    def _submit_job(self, *args, **kwargs):
+        before = self.jobs.running.copy()
+        result = self.jobs.submit(*args, **kwargs)
+        for job in self.jobs.running - before:
+            job.add_done_callback(lambda _: asyncio.create_task(self._notify_events()))
+        return result
+
+    async def project_wait(self, payload, caller):
+        validate_command_payload("project.wait", payload)
+        timeout = intent.wait_timeout(payload)
+        deadline = time.monotonic() + timeout
+        async with self._event_cond:
+            while True:
+                result = self.core.execute("project.wait", {**payload, "timeout_seconds": 0}, caller)
+                if result["matched"] or result["gap_detected"]:
+                    return result
+                if self.stopping:
+                    return {**result, "timed_out": False, "stopped": True}
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return result
+                try:
+                    await asyncio.wait_for(self._event_cond.wait(), min(remaining, 0.25))
+                except TimeoutError:
+                    pass
+
+    async def dispatch(self, payload, caller):
+        response = self.core.execute("task.dispatch", payload, caller, daemon_managed=True)
+        result = response["result"]
+        if result["dispatch_state"] != "RESERVED_CLI":
+            return response
+        key = (caller.identity, payload["request_id"])
+        task = self._dispatch_starts.get(key)
+        if task is None:
+            task = asyncio.create_task(self._finish_dispatch(payload["scope_id"], key, response, caller))
+            self._dispatch_starts[key] = task
+            self.inflight.add(task)
+            task.add_done_callback(self.inflight.discard)
+            task.add_done_callback(lambda _: self._dispatch_starts.pop(key))
+        return await asyncio.shield(task)
+
+    async def _finish_dispatch(self, scope, key, response, caller):
+        result = response["result"]
+        await self.start(intent.launch_payload(scope, result["attempt"], "dispatch-start"), caller)
+        started = {**response, "result": {**result, "dispatch_state": "STARTED",
+                                          "attempt": self.core.attempt(scope, result["attempt_id"])}}
+        self.core.store.db.execute("UPDATE commands SET response=? WHERE caller=? AND request_id=?",
+                                   (canonical(started), *key))
+        return started
 
     async def _run_thread(self, fn, *args):
         task = asyncio.create_task(asyncio.to_thread(fn, *args))
@@ -123,7 +180,7 @@ class Daemon:
                 inferred = default_health_scope(caller)
                 if inferred is not None:
                     payload = {**payload, "scope_id": inferred}
-            if self.stopping and command not in {"daemon.health", "daemon.stop", "subagent.status", "project.status", "job.status"}:
+            if self.stopping and command not in {"daemon.health", "daemon.stop", "subagent.status", "project.status", "job.status", "project.wait"}:
                 raise DeliveryError("DAEMON_STOPPING", "Daemon is stopping and no longer accepting new mutations")
             business = {key: value for key, value in payload.items() if key != "run_id"}
             scope = payload.get("scope_id")
@@ -167,6 +224,7 @@ class Daemon:
                 cancel_running = payload.get("cancel_running", False)
                 require(type(cancel_running) is bool, "INPUT_INVALID", "cancel_running must be a boolean")
                 self.stopping = True
+                await self._notify_events()
                 if cancel_running:
                     self._cancel_open_attempts(caller)
                 if getattr(self, "_server", None) is not None:
@@ -175,6 +233,8 @@ class Daemon:
                 pending = list(self.jobs.running) + list(self.inflight)
                 if pending:
                     await asyncio.gather(*pending, return_exceptions=True)
+                if self._wait_connections:
+                    await asyncio.gather(*self._wait_connections, return_exceptions=True)
                 stop_requested = True
                 result = {"stopped": True, "already_stopped": False}
             elif command == "metrics.read":
@@ -208,7 +268,7 @@ class Daemon:
                         "INPUT_INVALID", "request_id is required")
                 resource_source = self.core.resources.source if self.core.resources is not None else None
                 last_valid = self.core.resource_status
-                result = self.jobs.submit(command, payload, caller,
+                result = self._submit_job(command, payload, caller,
                     lambda: run_doctor(self.home, scope, resource_source, last_valid, verify_github=verify))
             elif command == "database.backup":
                 require(caller.role == "operator" and not caller.delegated and payload.get("scope_id") == "authority",
@@ -217,19 +277,19 @@ class Daemon:
                         and bool(payload["request_id"].strip()), "INPUT_INVALID", "An explicit backup request ID is required")
                 from .storage import backup_database
                 backup_id = digest([caller.identity, payload["request_id"]])
-                result = self.jobs.submit(command, payload, caller, lambda: backup_database(self.home, backup_id))
+                result = self._submit_job(command, payload, caller, lambda: backup_database(self.home, backup_id))
             elif command == "recover.github":
                 require(caller.role == "operator" and not caller.delegated,
                         "PERMISSION_REQUIRED", "GitHub-only recovery requires operator authority")
                 from .recovery_github import recover_from_github, validate_github_recovery
                 validate_github_recovery(payload)
-                result = self.jobs.submit(command, payload, caller, lambda: recover_from_github(self.home, payload, caller))
+                result = self._submit_job(command, payload, caller, lambda: recover_from_github(self.home, payload, caller))
             elif command == stages.CREATE:
                 stages.validate_create(payload)
                 self.core.authorize(caller, scope, command)
                 require(scope != "authority" and caller.role in {"operator", "leader"} and not caller.delegated,
                         "PERMISSION_REQUIRED", "Stage creation requires a project coordinator")
-                result = self.jobs.submit(command, payload, caller, lambda job_id: stages.create(self.home, payload, caller, job_id))
+                result = self._submit_job(command, payload, caller, lambda job_id: stages.create(self.home, payload, caller, job_id))
             elif command == "workspace.prepare":
                 self.core.authorize(caller, payload["scope_id"], command)
                 assert_authority(self.core.project(payload["scope_id"]))
@@ -243,7 +303,7 @@ class Daemon:
                             base_commit=payload["base_commit"], expected_run_id=payload.get("run_id"))
                     finally:
                         store.close()
-                result = self.jobs.submit(command, payload, caller, prepare)
+                result = self._submit_job(command, payload, caller, prepare)
             elif command in BRANCH_COMMANDS:
                 from .git_push import run_branch_push, run_branch_push_reconcile, validate_branch_payload
                 reconcile = command == "branch.push.reconcile"
@@ -257,7 +317,7 @@ class Daemon:
                     require(caller.task_id == task["task_id"] and caller.role == task["role"],
                             "PERMISSION_REQUIRED", "Worker can operate only on its own task branch")
                 work = run_branch_push_reconcile if reconcile else run_branch_push
-                result = self.jobs.submit(command, payload, caller, lambda: work(self.home, business, caller))
+                result = self._submit_job(command, payload, caller, lambda: work(self.home, business, caller))
             elif command in SERIAL_COMMANDS | {"promotion.open", "promotion.open.reconcile"}:
                 from .github_runtime import run_github
                 if command in SERIAL_COMMANDS:
@@ -270,7 +330,7 @@ class Daemon:
                 self.core.authorize(caller, scope, command)
                 require(scope != "authority", "PERMISSION_REQUIRED", "Protected integration requires a project scope")
                 self.require_github_authority(scope)
-                result = self.jobs.submit(command, payload, caller, lambda: run_github(self.home, command, business, caller))
+                result = self._submit_job(command, payload, caller, lambda: run_github(self.home, command, business, caller))
             elif command in QUEUE_COMMANDS:
                 from .github_runtime import run_github
                 validate_queue_payload(command, business)
@@ -278,7 +338,7 @@ class Daemon:
                 self.core.authorize(caller, scope, command)
                 require(scope != "authority", "PERMISSION_REQUIRED", "Native merge queue requires a project scope")
                 self.require_github_authority(scope)
-                result = self.jobs.submit(command, payload, caller, lambda: run_github(self.home, command, business, caller))
+                result = self._submit_job(command, payload, caller, lambda: run_github(self.home, command, business, caller))
             elif command in VERIFICATION_COMMANDS:
                 from .github_runtime import run_github
                 validate_verification_payload(command, business)
@@ -291,7 +351,7 @@ class Daemon:
                     require(isinstance(payload.get("run_id"), str) and payload["run_id"],
                             "INPUT_INVALID", "Provide the current run ID for verification retry")
                 self.require_github_authority(scope)
-                result = self.jobs.submit(command, payload, caller, lambda: run_github(self.home, command, business, caller))
+                result = self._submit_job(command, payload, caller, lambda: run_github(self.home, command, business, caller))
             elif command in {"pr.open", "pr.open.reconcile", "pr.refresh", SYNC, READY, READY_RECONCILE,
                              "review.request", "review.request.reconcile",
                              "artifacts.fetch", "report.submit", "report.validate", "candidate.freeze"
@@ -319,7 +379,7 @@ class Daemon:
                         require(caller.role == "test", "PERMISSION_REQUIRED", "Only the bound Test role can mark its PR ready")
                 work = lambda: run_github(self.home, command, business, caller)
                 result = (await self._run_thread(work) if command in {"report.validate", "release.status"}
-                          else self.jobs.submit(command, payload, caller, work))
+                          else self._submit_job(command, payload, caller, work))
             elif command in {"handoff.authority", "handoff.prepare", "recover.apply",
                              "handoff.keygen", "handoff.export", "handoff.import"}:
                 self.core.authorize(caller, payload["scope_id"], command)
@@ -332,7 +392,7 @@ class Daemon:
                 if command in {"handoff.authority", "handoff.prepare", "recover.apply"}:
                     result = await self._run_thread(self.run_handoff_job, command, payload, caller, resource_source)
                 else:
-                    result = self.jobs.submit(command, payload, caller,
+                    result = self._submit_job(command, payload, caller,
                         lambda: self.run_handoff_job(command, payload, caller, resource_source))
             elif command == "setup.github_apps":
                 require(caller.role == "operator" and payload["scope_id"] == "authority", "PERMISSION_REQUIRED", "Setup requires operator authority")
@@ -349,7 +409,7 @@ class Daemon:
                 require(caller.role == "operator" and payload["scope_id"] == "authority", "PERMISSION_REQUIRED", "Only operator may explicitly migrate resources")
                 require(self.core.resources is not None, "RESOURCE_CONFIG_UNAVAILABLE", "No resource source")
                 from .resources import apply_migration
-                result = self.jobs.submit(command, payload, caller, lambda: apply_migration(payload.get("source", self.core.resources.source),
+                result = self._submit_job(command, payload, caller, lambda: apply_migration(payload.get("source", self.core.resources.source),
                     expected_source_digest=payload["expected_source_digest"], backup_dir=self.home / "config-backups", to=payload.get("to", 1)))
             elif command in {"specs.validate", "specs.snapshot"}:
                 scope = payload["scope_id"]
@@ -360,19 +420,26 @@ class Daemon:
                 from .git_inputs import validate_git_specs, snapshot_git_specs
                 if command == "specs.validate":
                     work = lambda: validate_git_specs(project["workspace"], project["spec_profile"], payload["dimensions"], payload["commit"])
-                    result = self.jobs.submit(command, payload, caller, work)
+                    result = self._submit_job(command, payload, caller, work)
                 else:
                     from .workspaces import registered_checkout_digest
                     decisions = {d["decision_id"]: d for d in self.core.store.find(scope, "decision")}
                     work = lambda: snapshot_git_specs(project["workspace"], project["spec_profile"], payload["dimensions"], payload["official_commit"], payload["changes"], decisions)
-                    result = self.jobs.submit(command, payload, caller, work,
+                    result = self._submit_job(command, payload, caller, work,
                                               spec_workspace_binding=registered_checkout_digest(project))
+            elif command == "project.wait":
+                self._wait_connections.add(asyncio.current_task())
+                result = await self.project_wait(payload, caller)
+            elif command == "task.dispatch":
+                result = await self.dispatch(payload, caller)
             elif command == "subagent.start":
                 result = await self.start(payload, caller)
             elif command in {"project.policy.apply", "verification.local"} or command == "decision.submit" and payload.get("kind") == "project_policy":
                 result = await self._run_thread(self.run_policy_command, command, payload, caller)
             else:
                 result = self.core.execute(command, payload, caller)
+            if command != "project.wait":
+                await self._notify_events()
             record = result.get("result", result) if isinstance(result, dict) else None
             binding = fields(record)
             response = {"ok": True, "data": result}
@@ -421,6 +488,7 @@ class Daemon:
                 writer.close()
                 await writer.wait_closed()
             finally:
+                self._wait_connections.discard(asyncio.current_task())
                 if stop_requested and self.stop_event is not None:
                     self.stop_event.set()
 
@@ -464,7 +532,7 @@ class Daemon:
 
     def submit_resource_probe(self, command, payload, caller, option_ids):
         status = self.core.resource_status or {}
-        return self.jobs.submit(command, payload, caller, lambda: self.resource_probes.collect(
+        return self._submit_job(command, payload, caller, lambda: self.resource_probes.collect(
             payload["configuration_revision"], status.get("snapshot"), option_ids, payload.get("binding_revision")))
 
     async def maintain_resource_probes(self):
@@ -617,6 +685,8 @@ class Daemon:
     async def reconcile_loop(self, changed):
         while True:
             changed.clear()
+            db = self.core.store.db
+            cursor = db.execute("SELECT max(seq) FROM events").fetchone()[0]
             self.children = {attempt_id: child for attempt_id, child in self.children.items() if child.poll() is None}
             if self.core.resources is not None:
                 self.core.refresh_resources()
@@ -637,6 +707,8 @@ class Daemon:
                     if isinstance(receipt, dict) and receipt.get("terminal_proof") == PROOF_NOT_STARTED:
                         continue
                     self.quarantine(scope, self.core.attempt(scope, attempt["attempt_id"]), public_error(exc, {})["message"])
+            if db.execute("SELECT max(seq) FROM events").fetchone()[0] != cursor:
+                await self._notify_events()
             try:
                 await asyncio.wait_for(changed.wait(), timeout=0.2)
             except TimeoutError:

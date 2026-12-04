@@ -88,6 +88,32 @@ COMMAND_CONTRACTS["harness.probe"] = _contract(
     reject_unknown=True,
 )
 
+COMMAND_CONTRACTS.update({
+    "task.dispatch": _contract(
+        {"scope_id": "string", "request_id": "string", "task_id": "string",
+         "expected_revision": "integer", "config_groups": "array"},
+        {"run_id": "string", "workspace_prepare": "object", "ordered_option_ids": "array",
+         "constraints": "object", "allow_cross_group": "boolean", "selection_reason": "string",
+         "max_attempts_per_candidate": "integer", "max_total_attempts": "integer", "invocation": "object"},
+        reject_unknown=True),
+    "project.wait": _contract(
+        {"scope_id": "string"},
+        {"after_cursor": "integer", "session_id": "string", "timeout_seconds": "number",
+         "limit": "integer", "event_types": "array", "task_ids": "array", "attempt_ids": "array",
+         "include_authority": "boolean", "ack_consumed": "boolean"}, reject_unknown=True),
+    "review.record_local": _contract(
+        {**dict.fromkeys(("scope_id", "request_id", "review_id", "target_sha", "scope_label",
+                          "reviewer_family", "reviewer_model", "reviewer_effort", "reviewer_session",
+                          "outcome", "evidence_ref"), "string"),
+         "author_families": "array", "author_sessions": "array", "independent_readonly": "boolean"},
+        {"run_id": "string", "task_ids": "array", "invocation_source": "string"}, reject_unknown=True),
+    "review.evaluate_local": _contract(
+        {"scope_id": "string", "target_sha": "string"}, {"contributions": "object"}, reject_unknown=True),
+    "project.brief": _contract(
+        {"scope_id": "string"},
+        {"include_details": "boolean", "target_sha": "string", "contributions": "object"}, reject_unknown=True),
+})
+
 
 def _pointer(name):
     return "/" + str(name).replace("~", "~0").replace("/", "~1")

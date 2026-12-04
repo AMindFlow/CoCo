@@ -54,6 +54,36 @@ async def delivery_events_read(project_id: str, cursor: int | None = None, limit
     return await delivery_command("events.read", payload)
 
 
+@server.tool()
+async def delivery_task_dispatch(project_id: str, request_id: str, task_id: str, expected_revision: int,
+                                 config_groups: list[str], run_id: str | None = None,
+                                 workspace_prepare: dict | None = None, ordered_option_ids: list[str] | None = None,
+                                 constraints: dict | None = None, allow_cross_group: bool | None = None,
+                                 selection_reason: str | None = None, max_attempts_per_candidate: int | None = None,
+                                 max_total_attempts: int | None = None, invocation: dict | None = None) -> dict:
+    """Prepare and dispatch a task using the approved resource pool."""
+    payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
+    return await delivery_command("task.dispatch", {"scope_id": project_id, **payload})
+
+
+@server.tool()
+async def delivery_project_wait(project_id: str, after_cursor: int | None = None, session_id: str | None = None,
+                                timeout_seconds: float = 30.0, limit: int = 100, event_types: list[str] | None = None,
+                                task_ids: list[str] | None = None, attempt_ids: list[str] | None = None,
+                                include_authority: bool = False, ack_consumed: bool = False) -> dict:
+    """Wait for matching durable events or a cursor gap."""
+    payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
+    return await delivery_command("project.wait", {"scope_id": project_id, **payload})
+
+
+@server.tool()
+async def delivery_project_brief(project_id: str, include_details: bool = False, target_sha: str | None = None,
+                                 contributions: dict | None = None) -> dict:
+    """Read the project's evidence, open gaps, and pending decisions."""
+    payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
+    return await delivery_command("project.brief", {"scope_id": project_id, **payload})
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="delivery-mcp", description=__doc__)
     parser.parse_args(argv)
