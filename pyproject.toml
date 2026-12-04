@@ -17,15 +17,17 @@ deliveryctl = "cli.main:main"
 coco-github-setup = "cli.github_setup:main"
 deliveryd = "controller.daemon:main"
 delivery-mcp = "mcp_facade:main"
+coco-console = "controller.console_server:main"
 
 [tool.setuptools]
 py-modules = ["mcp_facade"]
-packages = ["controller", "controller.skills", "cli", "adapters"]
+packages = ["controller", "controller.console_static", "controller.skills", "cli", "adapters"]
 package-dir = {"controller.skills" = "skills"}
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
 [tool.setuptools.package-data]
+"controller.console_static" = ["*.html", "*.css", "*.js"]
 "controller.skills" = ["*.md", "roles/*.md", "procedures/*.md"]
 "adapters" = ["codex-review-v1.schema.json", "codex-review-v1.prompt.md"]

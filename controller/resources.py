@@ -150,13 +150,36 @@ def _normalize_resources(data, source_file_digest):
         if type(limit) is not int or limit < 0:
             raise _invalid(_pointer(group_pointer, "maxConcurrent"),
                            "maxConcurrent must be a non-negative integer")
+        group_enabled = raw_group.get("enabled", True)
+        if type(group_enabled) is not bool:
+            raise _invalid(_pointer(group_pointer, "enabled"), "enabled must be a boolean")
+        host_reserve = raw_group.get("hostReserve", 0)
+        if type(host_reserve) is not int or host_reserve < 0:
+            raise _invalid(_pointer(group_pointer, "hostReserve"),
+                           "hostReserve must be a non-negative integer")
+        if host_reserve > limit:
+            raise _invalid(_pointer(group_pointer, "hostReserve"),
+                           "hostReserve must not exceed maxConcurrent")
+        effective_cap = 0 if not group_enabled else max(0, limit - host_reserve)
         pool = raw_group.get("pool")
         pool_pointer = _pointer(group_pointer, "pool")
         if not isinstance(pool, dict):
             raise _invalid(pool_pointer, "pool must be an object")
-        _unknown_fields(raw_group, {"maxConcurrent", "pool"}, group_pointer, diagnostics)
-        groups[group] = {"maxConcurrent": limit, "pool": {}}
-        semantic_groups[group] = {"maxConcurrent": limit, "pool": {}}
+        _unknown_fields(raw_group, {"maxConcurrent", "pool", "enabled", "hostReserve"}, group_pointer, diagnostics)
+        groups[group] = {
+            "maxConcurrent": limit,
+            "hostReserve": host_reserve,
+            "enabled": group_enabled,
+            "effective_cap": effective_cap,
+            "pool": {},
+        }
+        semantic_groups[group] = {
+            "maxConcurrent": limit,
+            "hostReserve": host_reserve,
+            "enabled": group_enabled,
+            "effective_cap": effective_cap,
+            "pool": {},
+        }
         for role, raw_entries in pool.items():
             role_pointer = _pointer(pool_pointer, role)
             if not _name(role) or not isinstance(raw_entries, list):
@@ -460,12 +483,18 @@ class ResourceManager:
             results, excluded = [], []
             now = _text_time(self._clock())
             for group in config_groups:
-                pool = snapshot["groups"][group]["pool"]
+                group_info = snapshot["groups"][group]
+                group_enabled = group_info.get("enabled", True)
+                pool = group_info["pool"]
                 for option_id in dict.fromkeys(pool.get(role, [])):
                     option = snapshot["options"][option_id]
                     values = {"option_id": option_id, **option["entry"]}
                     item, _ = self._availability(option, now)
-                    if any(values[key] not in allowed for key, allowed in constraints.items()):
+                    if not group_enabled:
+                        item["availability"] = "UNAVAILABLE"
+                        item["basis"] = "GROUP_DISABLED"
+                        item["exclusion_reason"] = "GROUP_DISABLED"
+                    elif any(values[key] not in allowed for key, allowed in constraints.items()):
                         item["exclusion_reason"] = "TASK_CONSTRAINT"
                     elif item["availability"] == "EXPECTED_AVAILABLE":
                         results.append(item)
@@ -483,7 +512,17 @@ class ResourceManager:
                 "semantic_digest": snapshot["semantic_digest"], "source_schema": snapshot["source_schema"],
                 "policy_revision": policy_revision, "probe_revision": _revision(basis),
                 "capacity_by_group": {
-                    group: {"maxConcurrent": snapshot["groups"][group]["maxConcurrent"]}
+                    group: {
+                        "maxConcurrent": snapshot["groups"][group]["maxConcurrent"],
+                        "hostReserve": snapshot["groups"][group].get("hostReserve", 0),
+                        "enabled": snapshot["groups"][group].get("enabled", True),
+                        "effective_cap": snapshot["groups"][group].get(
+                            "effective_cap",
+                            0 if not snapshot["groups"][group].get("enabled", True)
+                            else max(0, snapshot["groups"][group]["maxConcurrent"]
+                                     - snapshot["groups"][group].get("hostReserve", 0)),
+                        ),
+                    }
                     for group in config_groups
                 },
                 "candidates": results,
@@ -782,3 +821,317 @@ def apply_migration(source, *, expected_source_digest, backup_dir, to=1):
         if error is exc:
             raise
         raise error from exc
+
+
+_GROUP_MUTABLE_FIELDS = frozenset({"maxConcurrent", "hostReserve", "enabled"})
+_OPTION_MUTABLE_FIELDS = frozenset({"enabled"})
+
+
+def _validate_update_changes(changes):
+    if not isinstance(changes, dict) or not changes:
+        raise ResourceError("RESOURCE_CONFIG_INVALID", "changes must be a non-empty object")
+    unknown_top = set(changes.keys()) - {"groups", "options"}
+    if unknown_top:
+        raise ResourceError(
+            "RESOURCE_CONFIG_INVALID",
+            "changes may only contain 'groups' and 'options'",
+            pointer=_pointer("", sorted(unknown_top)[0]),
+        )
+    group_changes = changes.get("groups")
+    option_changes = changes.get("options")
+    if group_changes is not None and not isinstance(group_changes, dict):
+        raise ResourceError("RESOURCE_CONFIG_INVALID", "changes.groups must be an object", pointer="/groups")
+    if option_changes is not None and not isinstance(option_changes, dict):
+        raise ResourceError("RESOURCE_CONFIG_INVALID", "changes.options must be an object", pointer="/options")
+    if not group_changes and not option_changes:
+        raise ResourceError("RESOURCE_CONFIG_INVALID", "Provide at least one group or option change")
+
+    for group_name, patch in (group_changes or {}).items():
+        group_ptr = _pointer("/groups", group_name)
+        if not _name(group_name) or not isinstance(patch, dict) or not patch:
+            raise ResourceError("RESOURCE_CONFIG_INVALID", "Group change must be a non-empty object", pointer=group_ptr)
+        unknown_fields = set(patch.keys()) - _GROUP_MUTABLE_FIELDS
+        if unknown_fields:
+            raise ResourceError(
+                "RESOURCE_CONFIG_INVALID",
+                "Unsupported group update field",
+                pointer=_pointer(group_ptr, sorted(unknown_fields)[0]),
+            )
+        if "maxConcurrent" in patch:
+            value = patch["maxConcurrent"]
+            if type(value) is not int or value < 0:
+                raise ResourceError(
+                    "RESOURCE_CONFIG_INVALID",
+                    "maxConcurrent must be a non-negative integer",
+                    pointer=_pointer(group_ptr, "maxConcurrent"),
+                )
+        if "hostReserve" in patch:
+            value = patch["hostReserve"]
+            if type(value) is not int or value < 0:
+                raise ResourceError(
+                    "RESOURCE_CONFIG_INVALID",
+                    "hostReserve must be a non-negative integer",
+                    pointer=_pointer(group_ptr, "hostReserve"),
+                )
+        if "enabled" in patch and type(patch["enabled"]) is not bool:
+            raise ResourceError(
+                "RESOURCE_CONFIG_INVALID",
+                "enabled must be a boolean",
+                pointer=_pointer(group_ptr, "enabled"),
+            )
+
+    for option_id, patch in (option_changes or {}).items():
+        option_ptr = _pointer("/options", option_id)
+        if not _name(option_id) or not isinstance(patch, dict) or not patch:
+            raise ResourceError("RESOURCE_CONFIG_INVALID", "Option change must be a non-empty object", pointer=option_ptr)
+        unknown_fields = set(patch.keys()) - _OPTION_MUTABLE_FIELDS
+        if unknown_fields:
+            raise ResourceError(
+                "RESOURCE_CONFIG_INVALID",
+                "Unsupported option update field",
+                pointer=_pointer(option_ptr, sorted(unknown_fields)[0]),
+            )
+        if "enabled" not in patch or type(patch["enabled"]) is not bool:
+            raise ResourceError(
+                "RESOURCE_CONFIG_INVALID",
+                "Option enabled must be a boolean",
+                pointer=_pointer(option_ptr, "enabled"),
+            )
+
+
+def _conflict_diff(current, changes, expected_configuration_revision):
+    diff = []
+    group_root = "/groups" if current["source_schema"] == 1 else ""
+    raw_groups = current["raw"]["groups"] if current["source_schema"] == 1 else current["raw"]
+    for group_name, patch in (changes.get("groups") or {}).items():
+        if group_name not in current["groups"]:
+            continue
+        group_ptr = _pointer(group_root, group_name)
+        raw_group = raw_groups[group_name]
+        for field in ("maxConcurrent", "hostReserve", "enabled"):
+            if field in patch:
+                default_val = 0 if field == "hostReserve" else (True if field == "enabled" else None)
+                before_val = raw_group.get(field, default_val)
+                after_val = patch[field]
+                if before_val != after_val:
+                    diff.append({"path": _pointer(group_ptr, field), "before": before_val, "after": after_val})
+    for option_id, patch in (changes.get("options") or {}).items():
+        option = current["options"].get(option_id)
+        if option is None or "enabled" not in patch:
+            continue
+        after_val = patch["enabled"]
+        if option["enabled"] != after_val:
+            diff.append({
+                "path": _pointer(option["source_pointer"], "enabled"),
+                "before": option["enabled"],
+                "after": after_val,
+            })
+    if not diff:
+        diff.append({
+            "path": "/configuration_revision",
+            "before": expected_configuration_revision,
+            "after": current["configuration_revision"],
+        })
+    return diff
+
+
+def _prepare_resource_update(original, expected_configuration_revision, changes):
+    current = _parse_resources(original)
+    if current["configuration_revision"] != expected_configuration_revision:
+        raise ResourceError(
+            "RESOURCE_CONFIG_CONFLICT",
+            "Resource configuration changed on disk",
+            expected_configuration_revision=expected_configuration_revision,
+            actual_configuration_revision=current["configuration_revision"],
+            diff=_conflict_diff(current, changes, expected_configuration_revision),
+            current_groups=deepcopy(current["groups"]),
+        )
+
+    mutated = deepcopy(current["raw"])
+    group_root = "/groups" if current["source_schema"] == 1 else ""
+    raw_groups = mutated["groups"] if current["source_schema"] == 1 else mutated
+    orig_groups = current["raw"]["groups"] if current["source_schema"] == 1 else current["raw"]
+    diff = []
+
+    for group_name, patch in (changes.get("groups") or {}).items():
+        group_ptr = _pointer(group_root, group_name)
+        if group_name not in current["groups"]:
+            raise ResourceError(
+                "RESOURCE_CONFIG_INVALID",
+                f"Unknown configuration group: {group_name}",
+                pointer=group_ptr,
+            )
+        raw_group = raw_groups[group_name]
+        orig_group = orig_groups[group_name]
+        for field in ("maxConcurrent", "hostReserve", "enabled"):
+            if field in patch:
+                default_val = 0 if field == "hostReserve" else (True if field == "enabled" else None)
+                before_val = orig_group.get(field, default_val)
+                after_val = patch[field]
+                raw_group[field] = after_val
+                if before_val != after_val or field not in orig_group:
+                    diff.append({"path": _pointer(group_ptr, field), "before": before_val, "after": after_val})
+
+    for option_id, patch in (changes.get("options") or {}).items():
+        option = current["options"].get(option_id)
+        if option is None:
+            raise ResourceError(
+                "RESOURCE_CONFIG_INVALID",
+                f"Unknown resource option: {option_id}",
+                pointer=_pointer("/options", option_id),
+            )
+        group_name = option["config_group"]
+        role = option["role"]
+        entry = option["entry"]
+        after_val = patch["enabled"]
+        role_ptr = _pointer(_pointer(_pointer(group_root, group_name), "pool"), role)
+        raw_entries = raw_groups[group_name]["pool"][role]
+        orig_entries = orig_groups[group_name]["pool"][role]
+        matched = False
+        for index, raw_entry in enumerate(raw_entries):
+            if all(raw_entry.get(key) == entry[key] for key in ENTRY_KEYS):
+                matched = True
+                orig_entry = orig_entries[index]
+                before_val = orig_entry.get("enabled", True)
+                raw_entry["enabled"] = after_val
+                if before_val != after_val or "enabled" not in orig_entry:
+                    diff.append({
+                        "path": _pointer(_pointer(role_ptr, index), "enabled"),
+                        "before": before_val,
+                        "after": after_val,
+                    })
+        if not matched:
+            raise ResourceError(
+                "RESOURCE_CONFIG_INVALID",
+                f"Unable to locate resource option entry: {option_id}",
+                pointer=_pointer("/options", option_id),
+            )
+
+    target_bytes = (json.dumps(mutated, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+    target = _parse_resources(target_bytes)
+    return current, target, target_bytes, diff
+
+
+def update_resources(source, *, expected_configuration_revision, changes, backup_dir=None, dry_run=False):
+    """Preview or atomically apply hot updates to orchestrator.json with CAS and backup."""
+    if type(dry_run) is not bool:
+        raise ResourceError("RESOURCE_CONFIG_INVALID", "dry_run must be a boolean")
+    if not isinstance(expected_configuration_revision, str) or not expected_configuration_revision.strip():
+        raise ResourceError("RESOURCE_CONFIG_INVALID", "expected_configuration_revision is required")
+    _validate_update_changes(changes)
+
+    source_path = Path(source).expanduser()
+    # Read-only pre-flight check avoids creating lock/backup dirs on dry_run, invalid changes, or stale CAS.
+    pre_original = _read_bytes(source_path)
+    pre_current, pre_target, _, pre_diff = _prepare_resource_update(
+        pre_original, expected_configuration_revision, changes,
+    )
+    if dry_run:
+        return {
+            "applied": False,
+            "dry_run": True,
+            "previous_configuration_revision": pre_current["configuration_revision"],
+            "target_configuration_revision": pre_target["configuration_revision"],
+            "diff": pre_diff,
+            "groups": deepcopy(pre_target["groups"]),
+        }
+
+    resolved_source = source_path.resolve()
+    if backup_dir is None:
+        raise ResourceError("RESOURCE_BACKUP_NOT_PRIVATE", "Provide a private backup directory")
+    backup_root = Path(backup_dir).expanduser()
+    if backup_root.resolve() == resolved_source.parent:
+        raise ResourceError("RESOURCE_BACKUP_NOT_PRIVATE", "Use a separate private backup directory")
+
+    backup = None
+    committed = False
+    try:
+        with _migration_lock(resolved_source, backup_root):
+            source_stat = resolved_source.lstat()
+            original = _read_bytes(resolved_source)
+            current, target, target_bytes, diff = _prepare_resource_update(
+                original, expected_configuration_revision, changes,
+            )
+            actual_digest = current["source_file_digest"]
+            if not diff and target["configuration_revision"] == current["configuration_revision"]:
+                return {
+                    "applied": False,
+                    "dry_run": False,
+                    "previous_configuration_revision": current["configuration_revision"],
+                    "configuration_revision": current["configuration_revision"],
+                    "diff": [],
+                    "backup_ref": None,
+                    "groups": deepcopy(current["groups"]),
+                }
+
+            backup = Path(mkdtemp(prefix=f"{actual_digest[:12]}-", dir=backup_root))
+            _durable_write(backup / "source.json", original)
+            if _digest(_read_bytes(backup / "source.json")) != actual_digest:
+                raise ResourceError("RESOURCE_BACKUP_INVALID", "Resource backup verification failed",
+                                    backup_ref=str(backup))
+            metadata = {
+                "source": str(resolved_source),
+                "mode": stat.S_IMODE(source_stat.st_mode),
+                "uid": source_stat.st_uid,
+                "gid": source_stat.st_gid,
+                "mtime_ns": source_stat.st_mtime_ns,
+                "atime_ns": source_stat.st_atime_ns,
+                "previous_configuration_revision": current["configuration_revision"],
+                "target_configuration_revision": target["configuration_revision"],
+                "diff": diff,
+            }
+            _migration_metadata(backup, "update-plan.json", metadata)
+            _sync_dir(backup_root)
+            _sync_dir(backup_root.parent)
+
+            with TemporaryDirectory(prefix=".coco-update-", dir=resolved_source.parent) as staging:
+                staged = Path(staging) / resolved_source.name
+                _durable_write(staged, target_bytes)
+                with staged.open("rb") as stream:
+                    fd = stream.fileno()
+                    staged_stat = os.fstat(fd)
+                    if (staged_stat.st_uid, staged_stat.st_gid) != (source_stat.st_uid, source_stat.st_gid):
+                        os.fchown(fd, source_stat.st_uid, source_stat.st_gid)
+                    os.fchmod(fd, stat.S_IMODE(source_stat.st_mode))
+                    os.fsync(fd)
+                latest_bytes = _read_bytes(resolved_source)
+                latest_stat = resolved_source.lstat()
+                if _digest(latest_bytes) != actual_digest or _file_identity(latest_stat) != _file_identity(source_stat):
+                    latest = _parse_resources(latest_bytes)
+                    raise ResourceError(
+                        "RESOURCE_CONFIG_CONFLICT",
+                        "Resource configuration changed on disk",
+                        expected_configuration_revision=expected_configuration_revision,
+                        actual_configuration_revision=latest["configuration_revision"],
+                        diff=_conflict_diff(latest, changes, expected_configuration_revision),
+                        current_groups=deepcopy(latest["groups"]),
+                    )
+                os.replace(staged, resolved_source)
+                committed = True
+            _sync_dir(resolved_source.parent)
+            verified = read_resources(resolved_source)
+            if verified["source_file_digest"] != target["source_file_digest"]:
+                raise ResourceError(
+                    "RESOURCE_UPDATE_VERIFY_FAILED",
+                    "Committed resource source changed before verification",
+                    source_file_digest=verified["source_file_digest"],
+                )
+            result = {
+                "applied": True,
+                "dry_run": False,
+                "previous_configuration_revision": current["configuration_revision"],
+                "configuration_revision": target["configuration_revision"],
+                "diff": diff,
+                "backup_ref": str(backup),
+                "groups": deepcopy(target["groups"]),
+            }
+            _migration_metadata(backup, "update-result.json", result)
+            return result
+    except OSError as exc:
+        raise ResourceError(
+            "RESOURCE_UPDATE_IO",
+            "Resource update filesystem operation failed",
+            reason=exc.strerror,
+            committed=committed,
+            backup_ref=str(backup) if backup else None,
+        ) from exc
