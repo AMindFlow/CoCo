@@ -112,6 +112,12 @@ COMMAND_CONTRACTS.update({
     "project.brief": _contract(
         {"scope_id": "string"},
         {"include_details": "boolean", "target_sha": "string", "contributions": "object"}, reject_unknown=True),
+    "resources.update": _contract(
+        {"scope_id": "string", "expected_configuration_revision": "string", "changes": "object"},
+        {"request_id": "string", "dry_run": "boolean", "source": "string"}, reject_unknown=True),
+    "resources.overview": _contract(
+        {"scope_id": "string"},
+        {"project_id": "string", "route_preview": "object"}, reject_unknown=True),
 })
 
 

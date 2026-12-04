@@ -59,7 +59,7 @@ class ControllerFixture:
             caller or self.leader(project),
         )
 
-    def query(self, command, project, *, caller=None, **payload):
+    def query(self, command, project, /, *, caller=None, **payload):
         return self.controller.execute(
             command, {"scope_id": project, **payload}, caller or self.leader(project)
         )

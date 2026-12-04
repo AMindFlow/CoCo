@@ -149,9 +149,9 @@ class Controller:
         if command == "resources.recheck_failure":
             require(caller.role == "operator" and scope == "authority" and not caller.delegated,
                     "PERMISSION_REQUIRED", "Resource failure rechecks require operator authority")
-        if command == "harness.probe":
+        if command in {"harness.probe", "resources.update", "resources.overview"}:
             require(caller.role == "operator" and scope == "authority" and not caller.delegated,
-                    "PERMISSION_REQUIRED", "Harness probes require operator authority")
+                    "PERMISSION_REQUIRED", f"{command} requires operator authority")
         if caller.role == "integrate" and not caller.delegated and command in PHASE_INTEGRATION_COMMANDS:
             stages.require_caller_run(self.project(scope), caller)
             return
@@ -202,6 +202,9 @@ class Controller:
         validate_command_payload(command, payload)
         if command == "command.contract":
             return inspect_command_contract(payload["command"])
+        if command == "resources.update":
+            from .resource_ops import execute_resources_update
+            return execute_resources_update(self, payload, caller)
         if command == "credential.issue":
             require_supported_permission(self.project(scope))
         refresh = self.resources is not None and (command.startswith(("resources.", "subagent.")) or command in {"session.yield", "task.dispatch"})
@@ -754,7 +757,7 @@ class Controller:
                       "unknown_active": sum(a["state"] in {"STARTING", "SUSPECT", "LOST"} and stages.attempt_active(a) for a in attempts),
                       "queued": sum(a["state"] == "QUEUED" for a in attempts)}
             info.update(counts)
-            info["available_for_admission"] = max(0, info["maxConcurrent"] - sum(counts[k] for k in ("reserved", "confirmed_active", "unknown_active")))
+            info["available_for_admission"] = max(0, info.get("effective_cap", info["maxConcurrent"]) - sum(counts[k] for k in ("reserved", "confirmed_active", "unknown_active")))
         return result
 
     def _capacity_scope(self):
@@ -921,7 +924,8 @@ class Controller:
         waiters = self._eligible_waiters(group)
         if not waiters:
             return waiters, set()
-        limit = self.resource_status["snapshot"]["groups"][group]["maxConcurrent"]
+        group_info = self.resource_status["snapshot"]["groups"][group]
+        limit = group_info.get("effective_cap", group_info["maxConcurrent"])
         active = sum(a["config_group"] == group and a["state"] != "RESERVED" and stages.attempt_active(a)
                      for _, a in self.store.all("attempt"))
         return waiters, {a["attempt_id"] for _, a in waiters[:max(0, limit - active)]}
@@ -1651,6 +1655,9 @@ class Controller:
                     "PERMISSION_REQUIRED", "Harness probes require operator authority")
             from adapters.cli_harnesses import probe_harness
             return probe_harness(p["harness"], binary=p.get("binary"), family=p.get("family"))
+        if command == "resources.overview":
+            from .resource_ops import execute_resources_overview
+            return execute_resources_overview(self, p, caller)
         if command == "daemon.health":
             from .doctor import runtime_info
             return runtime_info(self.store)

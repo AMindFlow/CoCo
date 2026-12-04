@@ -431,6 +431,16 @@ class ConsoleServer:
                     await self._send_json(writer, 405, {"code": "METHOD_NOT_ALLOWED", "message": "Use POST"})
                     return
                 data = self._parse_json_object(body)
+                if "project_id" in data and "scope_id" not in data:
+                    data["scope_id"] = data.pop("project_id")
+                data.pop("role", None)
+                if "option_id" in data and "ordered_option_ids" not in data:
+                    option_id = data.pop("option_id")
+                    if option_id:
+                        data["ordered_option_ids"] = [option_id]
+                if "expected_revision" not in data and isinstance(data.get("scope_id"), str) and isinstance(data.get("task_id"), str):
+                    task_rec = await self._ipc("task.get", {"scope_id": data["scope_id"], "task_id": data["task_id"]})
+                    data["expected_revision"] = task_rec["task_revision"]
                 result = await self._ipc("task.dispatch", data)
                 await self._send_json(writer, 200, result)
                 return
