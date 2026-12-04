@@ -18,9 +18,14 @@ import time
 if __package__:
     from . import macos_runner
     from .cli_protocol import terminal_protocol
+    from adapters.cli_harnesses import ADAPTERS, ADAPTER_FAILURE_CLASSES
 else:
+    _ROOT = str(Path(__file__).resolve().parent.parent)
+    if not sys.path or sys.path[0] != _ROOT:
+        sys.path.insert(0, _ROOT)
     import macos_runner
     from cli_protocol import terminal_protocol
+    from adapters.cli_harnesses import ADAPTERS, ADAPTER_FAILURE_CLASSES
 
 
 _REDACTED = b"[REDACTED]"
@@ -294,6 +299,22 @@ async def _supervise_linux(process, folder, wall_seconds):
     return None, 0
 
 
+def _read_adapter_failure(folder, plan):
+    if plan.get("adapter") not in ADAPTERS:
+        return None
+    path = folder / "adapter-outcome.json"
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    failure_class = data.get("failure_class")
+    return failure_class if isinstance(failure_class, str) and failure_class in ADAPTER_FAILURE_CLASSES else None
+
+
 async def _run_linux_process(process, folder, plan, sensitive, exchange, protocol):
     terminal = protocol.Terminal() if protocol is not None else None
     stdout = asyncio.create_task(drain(process.stdout, folder / "stdout.log", plan["log_limit"], sensitive,
@@ -321,6 +342,10 @@ async def _run_linux_process(process, folder, plan, sensitive, exchange, protoco
     if (ended and not failure and process.returncode > 0 and stdout in done and terminal is not None
             and terminal.valid and terminal.failure and not (folder / "cancel").exists()):
         outcome["failure_class"] = terminal.failure
+    if (ended and not failure and not outcome.get("failure_class") and process.returncode > 0
+            and not (folder / "cancel").exists()):
+        if adapter_failure := _read_adapter_failure(folder, plan):
+            outcome["failure_class"] = adapter_failure
     if exchange and ended:
         if not failure and process.returncode == 0 and not (folder / "cancel").exists():
             try:
@@ -497,6 +522,10 @@ async def _run_locked(folder, *, launchd):
                 group_ended = True
                 break
             await asyncio.sleep(0.02)
+    if (not outcome.get("failure_class") and process.returncode is not None and process.returncode > 0
+            and not (folder / "cancel").exists()):
+        if adapter_failure := _read_adapter_failure(folder, plan):
+            outcome["failure_class"] = adapter_failure
     record_exit({"exit_code": process.returncode, "terminal_confirmed": group_ended,
                  "finished_at": time.time(), **outcome})
 

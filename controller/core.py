@@ -147,6 +147,9 @@ class Controller:
         if command == "resources.recheck_failure":
             require(caller.role == "operator" and scope == "authority" and not caller.delegated,
                     "PERMISSION_REQUIRED", "Resource failure rechecks require operator authority")
+        if command == "harness.probe":
+            require(caller.role == "operator" and scope == "authority" and not caller.delegated,
+                    "PERMISSION_REQUIRED", "Harness probes require operator authority")
         if caller.role == "integrate" and not caller.delegated and command in PHASE_INTEGRATION_COMMANDS:
             stages.require_caller_run(self.project(scope), caller)
             return
@@ -269,16 +272,19 @@ class Controller:
                     "LAUNCH_PLAN_INVALID", "Invocation requires native or cli mode")
             transport = "native_host"
             if invocation["mode"] == "cli":
-                argv = invocation.get("argv")
-                require(isinstance(argv, list) and argv and all(isinstance(arg, str) and arg for arg in argv),
-                        "LAUNCH_PLAN_INVALID", "CLI requires explicit argv")
-                require(argv.count(PLACEHOLDER) <= 1, "LAUNCH_PLAN_INVALID", "CLI can inject the task context only once")
-                transport = "argv_inline" if PLACEHOLDER in argv else "env_file"
-                require(argv[0] != PLACEHOLDER, "LAUNCH_PLAN_INVALID", "Context placeholder cannot be the executable")
+                from adapters.cli_harnesses import resolve_cli_invocation
+                invocation = resolve_cli_invocation(
+                    invocation,
+                    requested_model=payload.get("requested_model"),
+                    requested_effort=payload.get("requested_effort"),
+                    placeholder=PLACEHOLDER,
+                )
+                transport = "argv_inline" if "adapter" not in invocation and PLACEHOLDER in invocation["argv"] else "env_file"
             attempt_id = str(uuid.uuid4())
             context = task_context(self.store, project, task, {"attempt_id": attempt_id,
                 "workspace": task.get("workspace", project["workspace"]), "context_transport": transport})
             prepared_context = {"attempt_id": attempt_id, "context_transport": transport,
+                "invocation": invocation,
                 "content": canonical(context),
                 "task_record_revision": task["revision"], "workspace_binding": registered_checkout_digest(project),
                 "spec_profile_revision": project["spec_profile"]["profile_revision"],
@@ -883,7 +889,7 @@ class Controller:
         chain = self.store.get(scope, "chain", p["chain_id"])
         require(chain["task_id"] == task["task_id"] and chain["task_revision"] == task["task_revision"], "STATE_CONFLICT", "Chain is bound to another task revision")
         option = chain["options"][chain["cursor"]]
-        invocation = p["invocation"]
+        invocation = prepared_context.get("invocation", p["invocation"])
         if invocation["mode"] == "native":
             require(isinstance(invocation.get("arguments"), dict) and bool(invocation.get("tool")), "LAUNCH_PLAN_INVALID", "Native tool and arguments required")
         require(p.get("requested_model") == option["entry"]["model"] and p.get("requested_effort") == option["entry"].get("effort"), "LAUNCH_PLAN_INVALID", "Requested model/effort must match approved option")
@@ -1620,6 +1626,11 @@ class Controller:
             require(p.keys() == {"scope_id"}, "INPUT_INVALID", "The database inspection uses the local authority database")
             from .storage import inspect_database
             return inspect_database(self.store.root)
+        if command == "harness.probe":
+            require(caller.role == "operator" and scope == "authority" and not caller.delegated,
+                    "PERMISSION_REQUIRED", "Harness probes require operator authority")
+            from adapters.cli_harnesses import probe_harness
+            return probe_harness(p["harness"], binary=p.get("binary"), family=p.get("family"))
         if command == "daemon.health":
             from .doctor import runtime_info
             return runtime_info(self.store)

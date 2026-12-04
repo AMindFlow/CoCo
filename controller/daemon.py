@@ -13,6 +13,7 @@ import sys
 import time
 import uuid
 
+from adapters.cli_harnesses import ADAPTERS
 from .command_contracts import enrich_input_invalid, inspect_command_contract, json_type_name, validate_command_payload
 from .cli_protocol import TERMINAL_RESOURCE_FAILURES, terminal_protocol
 from .core import Caller, Controller, default_health_scope, suspect_diagnostics
@@ -557,6 +558,8 @@ class Daemon:
         protocol = terminal_protocol(protocol_id)
         if protocol is not None and protocol.matches(self.core.harness_observation(attempt["option"]), argv):
             plan["terminal_protocol"] = protocol_id
+        if adapter := attempt["invocation"].get("adapter"):
+            plan["adapter"] = adapter
         write_json(folder / "plan.json", plan)
         stage = {"run_id": attempt["run_id"]} if "run_id" in attempt else {}
         credential = self.core.execute("credential.issue", {"scope_id": scope, **stage, "request_id": "worker-token:" + attempt["attempt_id"],
@@ -727,11 +730,15 @@ class Daemon:
             return
         cancelled = attempt["state"] == "CANCEL_REQUESTED" or attempt.get("cancel_requested")
         failure = exit_info.get("failure_class", "EXECUTION_FAILED")
+        trusted_adapter = attempt["invocation"].get("adapter") in ADAPTERS
         if failure in TERMINAL_RESOURCE_FAILURES:
             if cancelled:
                 failure = "CANCELLED"
-            elif not (sys.platform == "linux" and terminal_protocol(attempt.get("terminal_protocol")) is not None
-                      and exit_info.get("terminal_proof") == PROOF_LINUX_TREE_ENDED and exit_info["exit_code"] > 0):
+            elif not (exit_info["exit_code"] > 0 and (
+                trusted_adapter
+                or (sys.platform == "linux" and terminal_protocol(attempt.get("terminal_protocol")) is not None
+                    and exit_info.get("terminal_proof") == PROOF_LINUX_TREE_ENDED)
+            )):
                 failure = "EXECUTION_FAILED"
         if exit_info["exit_code"] == 0 and not exit_info.get("failure_class") and not cancelled:
             manifest = {}

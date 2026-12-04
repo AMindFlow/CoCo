@@ -82,6 +82,10 @@ COMMAND_CONTRACTS["baseline.confirm"] = _contract(
      "baseline_ref": "string", "run_id": "string", "approval_ref": "string"})
 COMMAND_CONTRACTS["command.contract"] = _contract(
     {"command": "string"}, {"scope_id": "string"}, reject_unknown=True)
+COMMAND_CONTRACTS["harness.probe"] = _contract(
+    {"scope_id": "string", "harness": "string"},
+    {"binary": "string", "family": "string"},
+)
 
 
 def _pointer(name):
