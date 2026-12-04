@@ -89,8 +89,9 @@ deliveryctl project status --payload '{"scope_id":"项目ID"}'
 | `subagent.waiting` | attempt record revision、`reason`（`auth`、`approval` 或 `clarification`）、本项目 `request_ref` 和明确 `unblock_condition`。等待期间保留名额 |
 | `subagent.resume` | 同一 native attempt 的记录版本、`handle` 和 `wait_request_ref`，以及项目内 `host_event_ref`。Leader 或 operator 登记实际宿主事件 |
 | `object.put` | content 文本；返回不可变 object_ref |
-| `task.submit_result` | task_revision；D.5 manifest、attempt_id；Worker 自报结束不释放名额 |
-| `oracle.register` | task_revision；真实 Test 作者 attempt、其输出对象、Leader 审阅对象；记录 ready 事件 |
+| `task.submit_result` | task_revision、D.5 manifest、attempt_id。`git_commit` 核验现有提交。`worktree_changes` 引用 `worktree`，由 Runner 或具权限的调用者确认执行结束后受控代提交。Worker 自报结束不释放名额。 |
+| `oracle.register` / `oracle.draft` | task_revision、真实 Test 作者 attempt 及其输出对象，可用 `target_task_ids` 绑定同一规格快照下的任务。`register` 同时记录 Leader 审阅并冻结 Oracle。 |
+| `oracle.review` | Oracle 记录版本、本项目审阅对象及 `accepted` 或 `rejected`。仅非委托 Leader 或 operator 可提交，接受后向绑定的 Test 与 Develop 任务透传 Oracle 对象引用、ID 和版本。 |
 | `task.complete` | task record revision；analysis/document 的输出审阅对象；change 不接受聊天完成声明 |
 | `task.retry` | task record revision、reason；确认上次终态后在原执行链与预算内重试业务失败 |
 | `branch.push` | task record revision、task_id、可选完整 expected_commit；将当前任务提交显式推到绑定的远端分支 |

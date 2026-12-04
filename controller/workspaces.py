@@ -16,14 +16,16 @@ _COMMIT = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _INTENT = "workspace_intent"
 
 
-def _git(path, *arguments, check=True):
+def _git(path, *arguments, check=True, env_overrides=None, input_bytes=None):
     # Git repository and index overrides from the authority process cannot select
     # the repository for a different project. Do not dispatch checkout hooks.
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env["GIT_TERMINAL_PROMPT"] = "0"
+    if env_overrides:
+        env.update(env_overrides)
     result = subprocess.run(
         ["git", "--no-replace-objects", "-C", str(path), "-c", f"core.hooksPath={os.devnull}", *arguments],
-        capture_output=True, env=env, check=False,
+        capture_output=True, env=env, check=False, input=input_bytes,
     )
     if check and result.returncode:
         raise DeliveryError(
@@ -33,8 +35,8 @@ def _git(path, *arguments, check=True):
     return result
 
 
-def _git_value(path, *arguments):
-    return os.fsdecode(_git(path, *arguments).stdout).removesuffix("\n")
+def _git_value(path, *arguments, **kwargs):
+    return os.fsdecode(_git(path, *arguments, **kwargs).stdout).removesuffix("\n")
 
 
 def registered_checkout_digest(project):

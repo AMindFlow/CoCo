@@ -78,6 +78,16 @@ def task_profile(store, project, task):
     return store.get(project["project_id"], "project_profile", revision)["profile"]
 
 
+def oracle_context_inputs(store, scope, task):
+    if oracle_id := task.get("oracle_ref"):
+        oracle = store.get(scope, "oracle", oracle_id)
+        if (oracle.get("state") not in {"draft", "rejected"} and not oracle.get("blocking_reasons")
+                and oracle.get("effective_specs_digest") == task["effective_specs_digest"]):
+            return {"oracle_object_ref": oracle["oracle_content_ref"], "oracle_id": oracle["oracle_id"],
+                    "oracle_revision": oracle["revision"]}
+    return {}
+
+
 def task_context(store, project, task, attempt):
     budget = context_budget(project)
     role = task["role"]
@@ -94,9 +104,7 @@ def task_context(store, project, task, attempt):
         inputs["instruction_source_commit"] = source.commit
         instructions = [{**ref, "content": source[ref["path"]]} for ref in
                         resolve_instruction_refs(task_profile(store, project, task), source, task["owned_paths"])]
-    if task.get("oracle_ref"):
-        oracle = store.get(project["project_id"], "oracle", task["oracle_ref"])
-        inputs["oracle_object_ref"] = oracle["oracle_content_ref"]
+    inputs.update(oracle_context_inputs(store, project["project_id"], task))
     dependencies = context_dependencies(store, project["project_id"], task["dependencies"])
     brief = {key: task[key] for key in _BRIEF_FIELDS if key in task}
     if sync := task.get("phase_sync"):
