@@ -350,6 +350,10 @@ async def _run_locked(folder, *, launchd):
             write_json(folder / "exit.json", {"attempt_id": folder.name, "exit_code": -signal.SIGTERM,
                 "failure_class": "CANCELLED_BEFORE_START", "not_started": True, "terminal_confirmed": False,
                 "macos_scope": scope}, sync_directory=True)
+        elif (folder / "runner-dispatch.json").exists():
+            write_json(folder / "exit.json", {"attempt_id": folder.name, "exit_code": -signal.SIGTERM,
+                "failure_class": "CANCELLED_BEFORE_START", "not_started": True, "terminal_confirmed": True,
+                "terminal_proof": PROOF_NOT_STARTED, "finished_at": time.time()}, sync_directory=True)
         return
     if scope:
         try:
