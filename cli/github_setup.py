@@ -186,21 +186,22 @@ def pick_target():
             return target, None
 
 
-def _configuration(args):
+def _configuration(args, *, force_prompt=False):
     while True:
-        if args.gate_app is None:
+        prompt_gate = force_prompt or args.gate_app is None
+        if prompt_gate:
             gate_app = int(_prompt_line("Integrate GitHub App ID: ", allow_back=True).strip())
         else:
             gate_app = args.gate_app
         if gate_app < 1:
             raise SetupError("The Integrate GitHub App ID must be positive.")
-        checks = list(args.check)
+        checks = [] if force_prompt else list(args.check)
         if not checks:
             try:
                 while value := _prompt_line("Business check CONTEXT=APP_ID (Enter finishes): ", allow_back=True).strip():
                     checks.append(value)
             except _StepBack:
-                if args.gate_app is None:
+                if prompt_gate:
                     continue
                 raise
         pairs = [parse_check(check) for check in checks]
@@ -271,6 +272,7 @@ def main():
         actor = gh("user")["login"]
         gate_prefix = args.gate_prefix
         has_config_prompt = args.gate_app is None or not args.check
+        force_config_prompt = False
         name = visibility = None
         checks = gate_app = None
         step = "target" if wizard else "config"
@@ -282,8 +284,9 @@ def main():
                 step = "config"
             elif step == "config":
                 try:
-                    checks, gate_app = _configuration(args)
+                    checks, gate_app = _configuration(args, force_prompt=force_config_prompt)
                 except _StepBack:
+                    force_config_prompt = False
                     if wizard:
                         step = "target"
                         continue
@@ -303,7 +306,8 @@ def main():
                         print("GitHub readback matches the baseline.")
                     return
                 except _StepBack:
-                    if has_config_prompt:
+                    if has_config_prompt or tty:
+                        force_config_prompt = not has_config_prompt
                         step = "config"
                     elif wizard:
                         step = "target"

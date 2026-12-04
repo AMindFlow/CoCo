@@ -346,13 +346,10 @@ async def _run_locked(folder, *, launchd):
         return
     scope = macos_runner.bind_scope(folder, write_json) if launchd else None
     if (folder / "cancel").exists():
-        outcome = {"attempt_id": folder.name, "exit_code": -signal.SIGTERM,
-                   "failure_class": "CANCELLED_BEFORE_START", "not_started": True, "terminal_confirmed": scope is None}
-        if scope is None:
-            outcome["terminal_proof"] = PROOF_NOT_STARTED
-        else:
-            outcome["macos_scope"] = scope
-        write_json(folder / "exit.json", outcome, sync_directory=True)
+        if scope:
+            write_json(folder / "exit.json", {"attempt_id": folder.name, "exit_code": -signal.SIGTERM,
+                "failure_class": "CANCELLED_BEFORE_START", "not_started": True, "terminal_confirmed": False,
+                "macos_scope": scope}, sync_directory=True)
         return
     if scope:
         try:

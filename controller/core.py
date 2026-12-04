@@ -165,12 +165,12 @@ class Controller:
                 payload = {**payload, "scope_id": scope}
         require(isinstance(scope, str) and bool(scope.strip()), "INPUT_INVALID", "Explicit scope_id is required")
         self.authorize(caller, scope, command)
+        self.require_mutation_authority(scope, command)
         if command in {"subagent.reserve", "subagent.begin", "subagent.start"}:
             require_private_home(self.store.root)
         validate_command_payload(command, payload)
         if command == "command.contract":
             return inspect_command_contract(payload["command"])
-        self.require_mutation_authority(scope, command)
         if command == "credential.issue":
             require_supported_permission(self.project(scope))
         refresh = self.resources is not None and (command.startswith(("resources.", "subagent.")) or command == "session.yield")

@@ -147,6 +147,11 @@ class Daemon:
                 self.stopping = True
                 if cancel_running:
                     self._cancel_open_attempts(caller)
+                if getattr(self, "_server", None) is not None:
+                    self._server.close()
+                (self.home / "delivery.sock").unlink(missing_ok=True)
+                if self.jobs.running:
+                    await asyncio.gather(*list(self.jobs.running), return_exceptions=True)
                 stop_requested = True
                 result = {"stopped": True, "already_stopped": False}
             elif command == "metrics.read":
@@ -350,7 +355,8 @@ class Daemon:
             response = {"ok": True, "data": result}
         except (DeliveryError, ValueError, KeyError, TypeError, TimeoutError) as exc:
             if not isinstance(exc, DeliveryError):
-                exc = DeliveryError("INPUT_INVALID", public_error(exc, {})["message"])
+                code = getattr(exc, "code", None) or "INPUT_INVALID"
+                exc = DeliveryError(code, public_error(exc, {})["message"], details=getattr(exc, "details", None))
             enrich_input_invalid(exc, command, payload)
             binding = fields(getattr(exc, "details", None))
             response = {"ok": False, "error": public_error(exc, binding)}
@@ -376,12 +382,16 @@ class Daemon:
             if binding["project_id"] is not None:
                 self.samples.append({**binding, **summary})
             operation_log("ipc.operation", binding, **summary)
-        writer.write(json.dumps(response).encode() + b"\n")
-        await writer.drain()
-        writer.close()
-        await writer.wait_closed()
-        if stop_requested and self.stop_event is not None:
-            self.stop_event.set()
+        try:
+            writer.write(json.dumps(response).encode() + b"\n")
+            await writer.drain()
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            finally:
+                if stop_requested and self.stop_event is not None:
+                    self.stop_event.set()
 
     def _cancel_open_attempts(self, caller):
         for attempt_scope, attempt in self.core.store.all("attempt"):
@@ -723,6 +733,7 @@ class Daemon:
         if socket.exists():
             socket.unlink()
         server = await asyncio.start_unix_server(self.handle, path=str(socket), limit=MAX_FRAME)
+        self._server = server
         socket.chmod(0o600)
         stop = asyncio.Event()
         self.stop_event = stop
