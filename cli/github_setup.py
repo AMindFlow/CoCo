@@ -3,17 +3,89 @@ import argparse
 import json
 import sys
 
-from prompt_toolkit import Application, prompt
-from prompt_toolkit.buffer import Buffer
-from prompt_toolkit.key_binding import KeyBindings
-from prompt_toolkit.layout import BufferControl, FormattedTextControl, HSplit, Layout, Window
-from prompt_toolkit.shortcuts import choice
-
 from .github_baseline import SetupError, apply_baseline, gh, parse_check, plan_baseline, repository_name
+
+
+class _StepBack(Exception):
+    pass
+
+
+def _choose(title, options, *, default=None, allow_back=False):
+    from prompt_toolkit import Application
+    from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.layout import FormattedTextControl, HSplit, Layout, Window
+
+    selected = next((index for index, (value, _) in enumerate(options) if value == default), 0)
+    keys = KeyBindings()
+
+    def rows():
+        return [
+            ("reverse" if index == selected else "", f"{'> ' if index == selected else '  '}{label}\n")
+            for index, (_, label) in enumerate(options)
+        ]
+
+    @keys.add("up")
+    def up(_):
+        nonlocal selected
+        selected = max(0, selected - 1)
+
+    @keys.add("down")
+    def down(_):
+        nonlocal selected
+        selected = min(selected + 1, len(options) - 1)
+
+    @keys.add("enter")
+    def enter(event):
+        event.app.exit(result=options[selected][0])
+
+    @keys.add("escape", eager=True)
+    def escape(event):
+        event.app.exit(exception=_StepBack() if allow_back else KeyboardInterrupt())
+
+    @keys.add("c-c")
+    def cancel(event):
+        event.app.exit(exception=KeyboardInterrupt())
+
+    @keys.add("c-d")
+    def eof(event):
+        event.app.exit(exception=EOFError())
+
+    hint = "↑ ↓ move · Enter select · Esc back" if allow_back else "↑ ↓ move · Enter select · Esc cancel"
+    header = Window(FormattedTextControl(f"{title} · {hint}"), height=1)
+    body = Window(FormattedTextControl(rows, focusable=True), height=len(options), wrap_lines=False)
+    app = Application(layout=Layout(HSplit([header, body]), focused_element=body), key_bindings=keys)
+    app.ttimeoutlen = 0.05
+    app.timeoutlen = 0.05
+    return app.run()
+
+
+def _prompt_line(message, *, allow_back=True):
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.key_binding import KeyBindings
+
+    keys = KeyBindings()
+
+    @keys.add("escape", eager=True)
+    def back(event):
+        event.app.exit(exception=_StepBack() if allow_back else KeyboardInterrupt())
+
+    @keys.add("c-c")
+    def cancel(event):
+        event.app.exit(exception=KeyboardInterrupt())
+
+    session = PromptSession(key_bindings=keys)
+    session.app.ttimeoutlen = 0.05
+    session.app.timeoutlen = 0.05
+    return session.prompt(message)
 
 
 def pick_repository(names):
     """Filter by typing, then select directly with Up, Down and Enter."""
+    from prompt_toolkit import Application
+    from prompt_toolkit.buffer import Buffer
+    from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.layout import BufferControl, FormattedTextControl, HSplit, Layout, Window
+
     if not names:
         raise SetupError("No administrable organization repositories found. Enter OWNER/REPO directly or create one.")
     selected = 0
@@ -56,62 +128,89 @@ def pick_repository(names):
         if filtered:
             event.app.exit(result=filtered[selected])
 
-    @keys.add("escape")
+    @keys.add("escape", eager=True)
+    def back(event):
+        event.app.exit(exception=_StepBack())
+
     @keys.add("c-c")
     def cancel(event):
-        event.app.exit(exception=KeyboardInterrupt)
+        event.app.exit(exception=KeyboardInterrupt())
 
-    title = Window(FormattedTextControl("Select repository · type to filter · ↑ ↓ move · Enter select · Esc cancel"), height=1)
+    title = Window(FormattedTextControl("Select repository · type to filter · ↑ ↓ move · Enter select · Esc back"), height=1)
     field = Window(BufferControl(buffer=search), height=1)
     results = Window(FormattedTextControl(rows), height=height, wrap_lines=False)
-    return Application(layout=Layout(HSplit([title, field, results]), focused_element=field),
-                       key_bindings=keys).run()
+    app = Application(layout=Layout(HSplit([title, field, results]), focused_element=field),
+                      key_bindings=keys)
+    app.ttimeoutlen = 0.05
+    app.timeoutlen = 0.05
+    return app.run()
 
 
 def pick_target():
-    action = choice("CoCo GitHub setup", options=[
-        ("browse", "Search my administrable organization repositories"),
-        ("enter", "Enter an existing OWNER/REPO"),
-        ("create", "Create a new organization repository"),
-        ("cancel", "Cancel"),
-    ])
-    if action == "cancel":
-        raise KeyboardInterrupt
-    if action == "browse":
-        visible = gh("user/repos?sort=full_name&per_page=100", pages=True)
-        eligible = sorted(repo["full_name"] for repo in visible if repo.get("permissions", {}).get("admin")
-                          and repo["owner"]["type"] == "Organization" and not repo["archived"])
-        if eligible:
-            return pick_repository(eligible), None
-        print("No administrable organization repositories found in the list.")
-    target = repository_name(prompt("OWNER/REPO: ").strip())
-    if action == "create":
-        visibility = choice("Visibility", options=[("private", "Private · native queue requires Enterprise Cloud"),
-                                                  ("public", "Public"), ("cancel", "Cancel")])
-        if visibility == "cancel":
+    while True:
+        action = _choose("CoCo GitHub setup", options=[
+            ("browse", "Search my administrable organization repositories"),
+            ("enter", "Enter an existing OWNER/REPO"),
+            ("create", "Create a new organization repository"),
+            ("cancel", "Cancel"),
+        ], allow_back=False)
+        if action == "cancel":
             raise KeyboardInterrupt
-        return target, visibility
-    return target, None
+        if action == "browse":
+            visible = gh("user/repos?sort=full_name&per_page=100", pages=True)
+            eligible = sorted(repo["full_name"] for repo in visible if repo.get("permissions", {}).get("admin")
+                              and repo["owner"]["type"] == "Organization" and not repo["archived"])
+            if eligible:
+                try:
+                    return pick_repository(eligible), None
+                except _StepBack:
+                    continue
+            print("No administrable organization repositories found in the list.")
+        while True:
+            try:
+                target = repository_name(_prompt_line("OWNER/REPO: ", allow_back=True).strip())
+            except _StepBack:
+                break
+            if action == "create":
+                try:
+                    visibility = _choose("Visibility", options=[
+                        ("private", "Private · native queue requires Enterprise Cloud"),
+                        ("public", "Public"),
+                        ("cancel", "Cancel"),
+                    ], allow_back=True)
+                except _StepBack:
+                    continue
+                if visibility == "cancel":
+                    raise KeyboardInterrupt
+                return target, visibility
+            return target, None
 
 
 def _configuration(args):
-    gate_app = args.gate_app
-    if gate_app is None:
-        gate_app = int(prompt("Integrate GitHub App ID: ").strip())
-    if gate_app < 1:
-        raise SetupError("The Integrate GitHub App ID must be positive.")
-    checks = list(args.check)
-    if not checks:
-        while value := prompt("Business check CONTEXT=APP_ID (Enter finishes): ").strip():
-            checks.append(value)
-    pairs = [parse_check(check) for check in checks]
-    if not pairs or len({name for name, _ in pairs}) != len(pairs):
-        raise SetupError("Provide at least one business check and use distinct names.")
-    return pairs, gate_app
+    while True:
+        if args.gate_app is None:
+            gate_app = int(_prompt_line("Integrate GitHub App ID: ", allow_back=True).strip())
+        else:
+            gate_app = args.gate_app
+        if gate_app < 1:
+            raise SetupError("The Integrate GitHub App ID must be positive.")
+        checks = list(args.check)
+        if not checks:
+            try:
+                while value := _prompt_line("Business check CONTEXT=APP_ID (Enter finishes): ", allow_back=True).strip():
+                    checks.append(value)
+            except _StepBack:
+                if args.gate_app is None:
+                    continue
+                raise
+        pairs = [parse_check(check) for check in checks]
+        if not pairs or len({name for name, _ in pairs}) != len(pairs):
+            raise SetupError("Provide at least one business check and use distinct names.")
+        return pairs, gate_app
 
 
 def _confirm(message):
-    if choice(message, options=[("cancel", "Cancel"), ("apply", "Confirm")], default="cancel") != "apply":
+    if _choose(message, options=[("cancel", "Cancel"), ("apply", "Confirm")], default="cancel", allow_back=True) != "apply":
         raise KeyboardInterrupt
 
 
@@ -170,22 +269,46 @@ def main():
 
     try:
         actor = gh("user")["login"]
-        if wizard:
-            name, visibility = pick_target()
-        else:
-            name, visibility = repository_name(args.repo or args.create), args.visibility
-        checks, gate_app = _configuration(args)
         gate_prefix = args.gate_prefix
-        if visibility and not _create_repository(name, visibility, checks, gate_prefix, gate_app, actor, apply):
-            return
-        plan = plan_baseline(name, checks, gate_prefix, gate_app)
-        print(json.dumps({"actor": actor, **plan.preview()}, indent=2, ensure_ascii=False))
-        if apply and plan.operations:
-            _confirm(f"Apply only to {plan.name} · refs/heads/{plan.branch} · as {actor}?")
-            apply_baseline(plan, checks, gate_prefix, gate_app, actor)
-            print(f"Verified both protection layers for {plan.name} · refs/heads/{plan.branch}")
-        elif tty and not plan.operations:
-            print("GitHub readback matches the baseline.")
+        has_config_prompt = args.gate_app is None or not args.check
+        name = visibility = None
+        checks = gate_app = None
+        step = "target" if wizard else "config"
+        if not wizard:
+            name, visibility = repository_name(args.repo or args.create), args.visibility
+        while True:
+            if step == "target":
+                name, visibility = pick_target()
+                step = "config"
+            elif step == "config":
+                try:
+                    checks, gate_app = _configuration(args)
+                except _StepBack:
+                    if wizard:
+                        step = "target"
+                        continue
+                    raise KeyboardInterrupt
+                step = "apply"
+            else:
+                try:
+                    if visibility and not _create_repository(name, visibility, checks, gate_prefix, gate_app, actor, apply):
+                        return
+                    plan = plan_baseline(name, checks, gate_prefix, gate_app)
+                    print(json.dumps({"actor": actor, **plan.preview()}, indent=2, ensure_ascii=False))
+                    if apply and plan.operations:
+                        _confirm(f"Apply only to {plan.name} · refs/heads/{plan.branch} · as {actor}?")
+                        apply_baseline(plan, checks, gate_prefix, gate_app, actor)
+                        print(f"Verified both protection layers for {plan.name} · refs/heads/{plan.branch}")
+                    elif tty and not plan.operations:
+                        print("GitHub readback matches the baseline.")
+                    return
+                except _StepBack:
+                    if has_config_prompt:
+                        step = "config"
+                    elif wizard:
+                        step = "target"
+                    else:
+                        raise KeyboardInterrupt
     except (KeyboardInterrupt, EOFError):
         print("Cancelled.", file=sys.stderr)
         raise SystemExit(130) from None
