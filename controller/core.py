@@ -58,6 +58,14 @@ class Caller:
     run_id: str | None = None
 
 
+def default_health_scope(caller):
+    if caller.role == "operator" and not caller.project_id:
+        return "authority"
+    if isinstance(caller.project_id, str) and caller.project_id.strip():
+        return caller.project_id
+    return None
+
+
 class Controller:
     def __init__(self, state_dir, resource_source=None):
         self.store = Store(state_dir)
@@ -151,7 +159,11 @@ class Controller:
     def _execute(self, command, payload, caller):
         require(isinstance(payload, dict), "INPUT_INVALID", "Payload must be an object")
         scope = payload.get("scope_id")
-        require(isinstance(scope, str) and bool(scope), "INPUT_INVALID", "Explicit scope_id is required")
+        if command == "daemon.health" and "scope_id" not in payload:
+            scope = default_health_scope(caller)
+            if scope is not None:
+                payload = {**payload, "scope_id": scope}
+        require(isinstance(scope, str) and bool(scope.strip()), "INPUT_INVALID", "Explicit scope_id is required")
         self.authorize(caller, scope, command)
         if command in {"subagent.reserve", "subagent.begin", "subagent.start"}:
             require_private_home(self.store.root)

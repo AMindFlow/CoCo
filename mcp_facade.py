@@ -1,4 +1,5 @@
 """Official MCP SDK facade. Disconnecting it cannot stop deliveryd."""
+import argparse
 import json
 import os
 
@@ -53,7 +54,9 @@ async def delivery_events_read(project_id: str, cursor: int | None = None, limit
     return await delivery_command("events.read", payload)
 
 
-def main():
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="delivery-mcp", description=__doc__)
+    parser.parse_args(argv)
     server.run(transport="stdio")
 
 

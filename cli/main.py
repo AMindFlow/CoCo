@@ -1,6 +1,7 @@
 """deliveryctl: JSON command interface to the one local authority."""
 import argparse
 import asyncio
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,36 @@ from controller.daemon import default_home
 from controller.errors import DeliveryError
 from controller.home_security import ensure_private_home
 from .client import request
+
+
+def _daemon_lock_held(home):
+    lock = Path(home) / "daemon.lock"
+    try:
+        stream = lock.open("r")
+    except FileNotFoundError:
+        return False
+    with stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(stream, fcntl.LOCK_UN)
+        return False
+
+
+def _validate_stop_payload(payload):
+    if not isinstance(payload, dict):
+        raise DeliveryError("INPUT_INVALID", "Payload must be an object")
+    if payload.keys() - {"scope_id", "cancel_running"}:
+        raise DeliveryError("INPUT_INVALID", "Unexpected daemon.stop input")
+    if "scope_id" in payload:
+        scope = payload["scope_id"]
+        if not isinstance(scope, str) or not scope.strip():
+            raise DeliveryError("INPUT_INVALID", "Explicit scope_id must be 'authority'")
+        if scope != "authority":
+            raise DeliveryError("PERMISSION_REQUIRED", "Stopping the daemon requires authority scope")
+    if "cancel_running" in payload and type(payload["cancel_running"]) is not bool:
+        raise DeliveryError("INPUT_INVALID", "cancel_running must be a boolean")
 
 
 def main():
@@ -53,6 +84,35 @@ def main():
                         time.sleep(0.05)
                 else:
                     raise DeliveryError("DAEMON_START_UNKNOWN", "Daemon readiness unknown; inspect daemon.log before retrying")
+        elif command == "daemon.stop":
+            raw = Path(args.payload[1:]).read_text() if args.payload.startswith("@") else args.payload
+            payload = json.loads(raw)
+            if not isinstance(payload, dict):
+                raise DeliveryError("INPUT_INVALID", "Payload must be an object")
+            sock = args.home / "delivery.sock"
+            if not sock.exists() and not _daemon_lock_held(args.home):
+                _validate_stop_payload(payload)
+                result = {"stopped": True, "already_stopped": True}
+            else:
+                try:
+                    result = asyncio.run(request("daemon.stop", payload, home=args.home))
+                except (FileNotFoundError, ConnectionRefusedError):
+                    if _daemon_lock_held(args.home):
+                        raise
+                    _validate_stop_payload(payload)
+                    result = {"stopped": True, "already_stopped": True}
+                else:
+                    if result.get("already_stopped") is False:
+                        deadline = time.monotonic() + 5.0
+                        while time.monotonic() < deadline:
+                            if not sock.exists() and not _daemon_lock_held(args.home):
+                                break
+                            time.sleep(0.025)
+                        else:
+                            raise DeliveryError(
+                                "DAEMON_STOP_TIMEOUT",
+                                "Daemon did not release socket and lock within 5 seconds",
+                            )
         else:
             raw = Path(args.payload[1:]).read_text() if args.payload.startswith("@") else args.payload
             payload = json.loads(raw)

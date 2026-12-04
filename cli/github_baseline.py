@@ -190,12 +190,31 @@ class Plan:
         classic = classic_payload(self.checks)
         queue = next((rule["parameters"] for rule in self.active_rules if rule["type"] == "merge_queue"),
                      ruleset["rules"][1]["parameters"])
+        existing = _classic_checks(self.protection)
+        missing = [{"context": name, "app_id": app} for name, app in sorted(self.missing_checks)]
+        preserved = [{"context": name, "app_id": app} for name, app in sorted(existing.items())]
+        classic_status = (
+            "create" if self.protection is None else "update" if self.missing_checks else "unchanged"
+        )
+        queue_status = "create" if self.ruleset_id is None else "unchanged"
         return {"repository": self.name, "repository_id": self.repo_id,
                 "ref": f"refs/heads/{self.branch}", "required_checks": self.checks,
                 "enforce_admins": classic["enforce_admins"], "allow_force_pushes": classic["allow_force_pushes"],
                 "allow_deletions": classic["allow_deletions"], "require_pull_request": True,
                 "github_approvals_required": ruleset["rules"][0]["parameters"]["required_approving_review_count"],
-                "bypass_actors": ruleset["bypass_actors"], "merge_queue": queue, "operations": self.operations}
+                "bypass_actors": ruleset["bypass_actors"], "merge_queue": queue, "operations": self.operations,
+                "diff": {
+                    "in_sync": not self.operations,
+                    "classic_protection": {
+                        "status": classic_status,
+                        "missing_checks": missing,
+                        "preserved_checks": preserved,
+                    },
+                    "native_queue_ruleset": {
+                        "status": queue_status,
+                        "existing_ruleset_id": self.ruleset_id,
+                    },
+                }}
 
 
 def _eligible(repo):

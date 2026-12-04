@@ -15,7 +15,7 @@ import uuid
 
 from .command_contracts import enrich_input_invalid, inspect_command_contract, validate_command_payload
 from .cli_protocol import TERMINAL_RESOURCE_FAILURES, terminal_protocol
-from .core import Caller, Controller, suspect_diagnostics
+from .core import Caller, Controller, default_health_scope, suspect_diagnostics
 from .errors import DeliveryError, require
 from .github_flow import CANDIDATE_REVIEW_COMMANDS, validate_candidate_review_action
 from .home_security import ensure_private_home, require_private_home
@@ -63,6 +63,8 @@ class Daemon:
         self.children = {}
         self.macos_launches = set()
         self.samples = deque(maxlen=1024)
+        self.stopping = False
+        self.stop_event = None
 
     def caller(self, token):
         bindings = json.loads(self.credentials.read_text())
@@ -90,6 +92,7 @@ class Daemon:
         token_context = None
         observed_scope, task_override, command, payload = None, None, None, {}
         failure_type = None
+        stop_requested = False
 
         def fields(record=None):
             return correlation(observed_scope, payload if observed_scope else {}, record=record,
@@ -106,8 +109,16 @@ class Daemon:
             command, payload = request["command"], request["payload"]
             require(isinstance(command, str) and isinstance(payload, dict), "INPUT_INVALID",
                     "A command and object payload are required")
+            if command == "daemon.health" and "scope_id" not in payload:
+                inferred = default_health_scope(caller)
+                if inferred is not None:
+                    payload = {**payload, "scope_id": inferred}
+            if self.stopping and command not in {"daemon.health", "daemon.stop", "subagent.status", "project.status", "job.status"}:
+                raise DeliveryError("DAEMON_STOPPING", "Daemon is stopping and no longer accepting new mutations")
             business = {key: value for key, value in payload.items() if key != "run_id"}
             scope = payload.get("scope_id")
+            if command == "daemon.stop" and "scope_id" not in payload and caller.role == "operator" and not caller.delegated:
+                scope = "authority"
             if isinstance(scope, str) and (caller.role == "operator" or caller.project_id == scope):
                 observed_scope = scope
                 if caller.delegated:
@@ -120,6 +131,24 @@ class Daemon:
                 self.core.authorize(caller, scope, command)
                 validate_command_payload(command, payload)
                 result = inspect_command_contract(payload["command"])
+            elif command == "daemon.stop":
+                require(caller.role == "operator" and not caller.delegated,
+                        "PERMISSION_REQUIRED", "Stopping the daemon requires operator authority")
+                require(not payload.keys() - {"scope_id", "cancel_running"},
+                        "INPUT_INVALID", "Unexpected daemon.stop input")
+                if "scope_id" in payload:
+                    raw_scope = payload["scope_id"]
+                    require(isinstance(raw_scope, str) and bool(raw_scope.strip()),
+                            "INPUT_INVALID", "Explicit scope_id must be 'authority'")
+                    require(raw_scope == "authority",
+                            "PERMISSION_REQUIRED", "Stopping the daemon requires authority scope")
+                cancel_running = payload.get("cancel_running", False)
+                require(type(cancel_running) is bool, "INPUT_INVALID", "cancel_running must be a boolean")
+                self.stopping = True
+                if cancel_running:
+                    self._cancel_open_attempts(caller)
+                stop_requested = True
+                result = {"stopped": True, "already_stopped": False}
             elif command == "metrics.read":
                 require(isinstance(scope, str) and bool(scope.strip()), "INPUT_INVALID", "Explicit scope_id is required")
                 self.core.authorize(caller, scope, command)
@@ -351,6 +380,38 @@ class Daemon:
         await writer.drain()
         writer.close()
         await writer.wait_closed()
+        if stop_requested and self.stop_event is not None:
+            self.stop_event.set()
+
+    def _cancel_open_attempts(self, caller):
+        for attempt_scope, attempt in self.core.store.all("attempt"):
+            if not stages.attempt_open(attempt):
+                continue
+            project = self.core.project(attempt_scope)
+            if project.get("control_status") == "RECOVERY_READ_ONLY":
+                continue
+            if attempt.get("run_id", stages.INITIAL_RUN_ID) != stages.run_id(project):
+                continue
+            stage = {"run_id": attempt["run_id"]} if "run_id" in attempt else {}
+            updated = self.core.execute(
+                "subagent.cancel",
+                {
+                    "scope_id": attempt_scope,
+                    **stage,
+                    "request_id": f"daemon-stop-cancel:{attempt['attempt_id']}:{attempt['revision']}",
+                    "attempt_id": attempt["attempt_id"],
+                    "expected_revision": attempt["revision"],
+                },
+                caller,
+            )["result"]
+            if updated["invocation"]["mode"] == "cli" and updated["state"] == "CANCEL_REQUESTED":
+                folder = self.home / "spool" / updated["attempt_id"]
+                request_cancel(
+                    folder,
+                    confirm_not_started=updated.get("delegated_start") is True
+                    and not updated.get("handle")
+                    and not updated.get("reconciliation_error"),
+                )
 
     def require_github_authority(self, scope):
         project = self.core.project(scope)
@@ -376,7 +437,7 @@ class Daemon:
             else:
                 last_error = None
                 snapshot = (self.core.resource_status or {}).get("snapshot")
-                if bindings and snapshot is not None:
+                if not self.stopping and bindings and snapshot is not None:
                     if payload := due_probe(self.core.store, snapshot, bindings, time.time()):
                         self.submit_resource_probe(AUTO_PROBE, payload, caller, payload["option_ids"])
             await asyncio.sleep(CONFIG_CHECK_SECONDS)
@@ -550,7 +611,7 @@ class Daemon:
 
     async def reconcile_attempt(self, scope, attempt):
         folder = self.home / "spool" / attempt["attempt_id"]
-        if attempt.get("delegated_start") and attempt["state"] == "STARTING" and not (folder / "receipt.json").exists():
+        if not self.stopping and attempt.get("delegated_start") and attempt["state"] == "STARTING" and not (folder / "receipt.json").exists():
             await self.launch_attempt(attempt)
             attempt = self.core.attempt(scope, attempt["attempt_id"])
         if attempt["state"] == "CANCEL_REQUESTED" or attempt.get("cancel_requested"):
@@ -664,9 +725,15 @@ class Daemon:
         server = await asyncio.start_unix_server(self.handle, path=str(socket), limit=MAX_FRAME)
         socket.chmod(0o600)
         stop = asyncio.Event()
+        self.stop_event = stop
         loop = asyncio.get_running_loop()
+
+        def request_stop():
+            self.stopping = True
+            stop.set()
+
         for sig in (signal.SIGTERM, signal.SIGINT):
-            loop.add_signal_handler(sig, stop.set)
+            loop.add_signal_handler(sig, request_stop)
         tasks = [asyncio.create_task(self.reconcile()), asyncio.create_task(stop.wait())]
         if self.core.resources is not None:
             tasks.append(asyncio.create_task(self.maintain_resource_probes()))
