@@ -87,7 +87,7 @@ class Daemon:
         if isinstance(scope, str) and scope.strip():
             self.core.authorize(caller, scope, "project.wait")
             require(
-                not (scope == "authority" or bool(payload.get("include_authority")))
+                not (scope == "authority" or payload.get("include_authority") is True)
                 or (caller.role == "operator" and not caller.delegated),
                 "PERMISSION_REQUIRED",
                 "Authority events require operator access",
@@ -115,6 +115,8 @@ class Daemon:
         result = response["result"]
         if result["dispatch_state"] != "STARTING" or result["attempt"]["invocation"]["mode"] != "cli":
             return response
+        if result["attempt"].get("run_id", stages.INITIAL_RUN_ID) != stages.run_id(self.core.project(payload["scope_id"])):
+            return response
         key = (caller.identity, payload["request_id"])
         task = self._dispatch_starts.get(key)
         if task is None:
@@ -131,7 +133,7 @@ class Daemon:
         if attempt["state"] == "STARTING":
             await self.launch_attempt(attempt)
         latest = self.core.attempt(scope, result["attempt_id"])
-        final_state = latest["state"] if latest["state"] in {"SUSPECT", "FAILED", "CANCELLED"} else "STARTED"
+        final_state = latest["state"] if latest["state"] in {"SUSPECT", "FAILED", "CANCELLED", "LOST"} else "STARTED"
         started = {**response, "result": {**result, "dispatch_state": final_state, "attempt": latest}}
         self.core.store.db.execute("UPDATE commands SET response=? WHERE caller=? AND request_id=?",
                                    (canonical(started), *key))

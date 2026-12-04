@@ -1025,7 +1025,7 @@ def _prepare_resource_update(original, expected_configuration_revision, changes)
     return current, target, target_bytes, diff
 
 
-def update_resources(source, *, expected_configuration_revision, changes, backup_dir=None, dry_run=False):
+def update_resources(source, *, expected_configuration_revision, changes, backup_dir=None, dry_run=False, operation_id=None):
     """Preview or atomically apply hot updates to orchestrator.json with CAS and backup."""
     if type(dry_run) is not bool:
         raise ResourceError("RESOURCE_CONFIG_INVALID", "dry_run must be a boolean")
@@ -1062,9 +1062,10 @@ def update_resources(source, *, expected_configuration_revision, changes, backup
 
     def _cleanup_uncommitted_backup():
         nonlocal backup
-        if not committed and backup is not None:
-            shutil.rmtree(backup, ignore_errors=True)
-            backup = None
+        if not committed:
+            if backup is not None:
+                shutil.rmtree(backup, ignore_errors=True)
+                backup = None
             if created_backup_root:
                 try:
                     backup_root.rmdir()
@@ -1108,6 +1109,8 @@ def update_resources(source, *, expected_configuration_revision, changes, backup
                 "target_configuration_revision": target["configuration_revision"],
                 "diff": diff,
             }
+            if operation_id is not None:
+                metadata["operation_id"] = operation_id
             _migration_metadata(backup, "update-plan.json", metadata)
             _sync_dir(backup_root)
             _sync_dir(backup_root.parent)
@@ -1153,7 +1156,8 @@ def update_resources(source, *, expected_configuration_revision, changes, backup
                 "backup_ref": str(backup),
                 "groups": deepcopy(target["groups"]),
             }
-            _migration_metadata(backup, "update-result.json", result)
+            result_record = {**result, "operation_id": operation_id} if operation_id is not None else result
+            _migration_metadata(backup, "update-result.json", result_record)
             return result
     except OSError as exc:
         _cleanup_uncommitted_backup()

@@ -123,34 +123,81 @@ def _sync_snapshot_in_transaction(controller):
     return status
 
 
-def _recover_backup_ref(backup_dir, resolved_source, previous_revision, target_revision):
+def _scan_backup_evidence(backup_dir, intent, intent_id):
+    """Inspect backup metadata for durable completion proof of this update operation."""
     if not backup_dir.is_dir():
-        return None
-    matches = []
+        return None, None, False
+    resolved_source = intent["source"]
+    prev_rev = intent["previous_configuration_revision"]
+    target_rev = intent["target_configuration_revision"]
+
+    completed_results = []
+    own_plans = []
+    subsequent_saw_target = False
+
     for entry in backup_dir.iterdir():
         if not entry.is_dir():
             continue
+        plan = None
         plan_file = entry / "update-plan.json"
-        if not plan_file.is_file():
-            continue
-        try:
-            plan = json.loads(plan_file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if (
-            plan.get("source") == resolved_source
-            and plan.get("previous_configuration_revision") == previous_revision
-            and plan.get("target_configuration_revision") == target_revision
-        ):
+        if plan_file.is_file():
+            try:
+                plan = json.loads(plan_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                plan = None
+        result_data = None
+        result_file = entry / "update-result.json"
+        if result_file.is_file():
+            try:
+                result_data = json.loads(result_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                result_data = None
+
+        is_own_plan = False
+        if isinstance(plan, dict) and plan.get("source") == resolved_source:
+            if plan.get("operation_id") == intent_id:
+                is_own_plan = True
+            elif (
+                plan.get("operation_id") is None
+                and plan.get("previous_configuration_revision") == prev_rev
+                and plan.get("target_configuration_revision") == target_rev
+            ):
+                is_own_plan = True
+            if plan.get("previous_configuration_revision") == target_rev and plan.get("operation_id") != intent_id:
+                subsequent_saw_target = True
+
+        if is_own_plan:
             try:
                 mtime = plan_file.stat().st_mtime_ns
             except OSError:
                 mtime = 0
-            matches.append((mtime, str(entry)))
-    if not matches:
-        return None
-    matches.sort(reverse=True)
-    return matches[0][1]
+            own_plans.append((mtime, str(entry)))
+
+        if isinstance(result_data, dict):
+            exact_op = result_data.get("operation_id") == intent_id
+            matched_revs = (
+                is_own_plan
+                and result_data.get("previous_configuration_revision") == prev_rev
+                and result_data.get("configuration_revision") == target_rev
+            )
+            if exact_op or matched_revs:
+                try:
+                    mtime = result_file.stat().st_mtime_ns
+                except OSError:
+                    mtime = 0
+                cleaned = {k: v for k, v in result_data.items() if k != "operation_id"}
+                cleaned.setdefault("backup_ref", str(entry))
+                completed_results.append((1 if exact_op else 0, mtime, cleaned))
+
+    best_result = None
+    if completed_results:
+        completed_results.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        best_result = completed_results[0][2]
+    best_plan_ref = None
+    if own_plans:
+        own_plans.sort(reverse=True)
+        best_plan_ref = own_plans[0][1]
+    return best_result, best_plan_ref, subsequent_saw_target
 
 
 def _get_update_intent(db, intent_id):
@@ -175,25 +222,51 @@ def _clear_update_intent(db, intent_id):
         raise
 
 
-def _recovered_result_from_intent(intent, current_disk, backup_dir):
+def _find_completed_update_result(controller, backup_dir, intent, intent_id, current_disk):
+    """Recover the exact original update result if durable evidence proves this intent applied."""
+    durable_result, own_plan_ref, subsequent_saw_target = _scan_backup_evidence(backup_dir, intent, intent_id)
+    if durable_result is not None:
+        return durable_result
+
+    target_rev = intent["target_configuration_revision"]
+    disk_at_target = current_disk is not None and current_disk.get("configuration_revision") == target_rev
     applied = bool(intent.get("applied"))
-    backup_ref = None
-    if applied:
-        backup_ref = _recover_backup_ref(
-            backup_dir,
-            intent["source"],
-            intent["previous_configuration_revision"],
-            intent["target_configuration_revision"],
+    if not applied:
+        if disk_at_target:
+            return {
+                "applied": False,
+                "dry_run": False,
+                "previous_configuration_revision": intent["previous_configuration_revision"],
+                "configuration_revision": target_rev,
+                "diff": intent["diff"],
+                "backup_ref": None,
+                "groups": current_disk["groups"],
+            }
+        return None
+
+    snapshot_saw_target = False
+    if own_plan_ref is not None and not disk_at_target and not subsequent_saw_target:
+        snapshot_saw_target = any(
+            record.get("snapshot", {}).get("configuration_revision") == target_rev
+            for record in controller.store.find("authority", "resource_snapshot")
         )
-    return {
-        "applied": applied,
-        "dry_run": False,
-        "previous_configuration_revision": intent["previous_configuration_revision"],
-        "configuration_revision": intent["target_configuration_revision"],
-        "diff": intent["diff"],
-        "backup_ref": backup_ref,
-        "groups": current_disk["groups"],
-    }
+
+    if disk_at_target or (own_plan_ref is not None and (subsequent_saw_target or snapshot_saw_target)):
+        groups = (
+            current_disk["groups"]
+            if disk_at_target and current_disk is not None
+            else intent.get("groups", {})
+        )
+        return {
+            "applied": True,
+            "dry_run": False,
+            "previous_configuration_revision": intent["previous_configuration_revision"],
+            "configuration_revision": target_rev,
+            "diff": intent["diff"],
+            "backup_ref": own_plan_ref,
+            "groups": groups,
+        }
+    return None
 
 
 def resources_update_apply(controller, p, caller):
@@ -234,10 +307,9 @@ def resources_update_apply(controller, p, caller):
             intent = existing_intent
             try:
                 current_disk = read_resources(source)
-            except ResourceError as exc:
-                raise DeliveryError(exc.code, str(exc), details=exc.details) from exc
-            if current_disk["configuration_revision"] == intent["target_configuration_revision"]:
-                result = _recovered_result_from_intent(intent, current_disk, backup_dir)
+            except ResourceError:
+                current_disk = None
+            result = _find_completed_update_result(controller, backup_dir, intent, intent_id, current_disk)
         else:
             # Read-only pre-flight validates schema, changes, and CAS before any SQLite or disk write.
             try:
@@ -253,10 +325,12 @@ def resources_update_apply(controller, p, caller):
 
             intent_payload = {
                 "fingerprint": fingerprint,
+                "operation_id": intent_id,
                 "source": resolved_source,
                 "previous_configuration_revision": preview["previous_configuration_revision"],
                 "target_configuration_revision": preview["target_configuration_revision"],
                 "diff": preview["diff"],
+                "groups": preview["groups"],
                 "applied": bool(
                     preview["diff"]
                     or preview["target_configuration_revision"] != preview["previous_configuration_revision"]
@@ -297,22 +371,15 @@ def resources_update_apply(controller, p, caller):
                 changes=changes,
                 backup_dir=backup_dir,
                 dry_run=False,
+                operation_id=None if in_outer_tx else intent_id,
             )
         except ResourceError as exc:
             if not in_outer_tx and intent is not None:
-                if (
-                    exc.code == "RESOURCE_CONFIG_CONFLICT"
-                    and exc.details.get("actual_configuration_revision") == intent["target_configuration_revision"]
-                ):
-                    try:
-                        current_disk = read_resources(source)
-                    except ResourceError:
-                        current_disk = None
-                    if (
-                        current_disk is not None
-                        and current_disk["configuration_revision"] == intent["target_configuration_revision"]
-                    ):
-                        result = _recovered_result_from_intent(intent, current_disk, backup_dir)
+                try:
+                    current_disk = read_resources(source)
+                except ResourceError:
+                    current_disk = None
+                result = _find_completed_update_result(controller, backup_dir, intent, intent_id, current_disk)
                 if result is None and not exc.details.get("committed"):
                     _clear_update_intent(db, intent_id)
             if result is None:

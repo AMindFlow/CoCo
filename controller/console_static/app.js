@@ -683,7 +683,10 @@
     if (!$('dp-confirm').checked) { status.dataset.tone = 'error'; status.textContent = '请先确认操作员授权。'; return; }
     const req = state.route.request;
     const body = { project_id: req.project_id, task_id: task, role: req.role, config_groups: req.config_groups, request_id: newId('console-dispatch') };
-    if (isObj(state.brief) && Array.isArray(state.brief.tasks)) {
+    const briefProject = isObj(state.brief) && isObj(state.brief.project_summary)
+      ? state.brief.project_summary.project_id
+      : null;
+    if (briefProject && briefProject === req.project_id && Array.isArray(state.brief.tasks)) {
       const matched = state.brief.tasks.find((t) => t && t.task_id === task);
       if (matched && Number.isInteger(matched.task_revision)) body.expected_revision = matched.task_revision;
     }

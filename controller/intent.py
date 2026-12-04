@@ -72,7 +72,17 @@ def prepare_dispatch(core, scope, payload, daemon_managed):
         require(task.get("worktree_branch") == expected_branch and task.get("worktree_base_commit") == wp["base_commit"],
                 "WORKSPACE_CONFLICT", "Task workspace is already bound to a different branch or base commit")
         if task["task_revision"] == payload.get("expected_revision", -1) + 1:
-            receipt = workspace_receipt(core.store, scope, task["task_id"], payload["expected_revision"], expected_branch, wp["base_commit"])
+            receipt = workspace_receipt(
+                core.store,
+                scope,
+                {
+                    "task_id": task["task_id"],
+                    "expected_revision": payload["expected_revision"],
+                    "branch": expected_branch,
+                    "base_commit": wp["base_commit"],
+                },
+                stages.run_id(project),
+            )
             if receipt is not None:
                 recovered_wp = True
     if not recovered_wp:
@@ -115,9 +125,14 @@ def prepare_dispatch(core, scope, payload, daemon_managed):
                "requested_model": entry["model"], "requested_effort": entry.get("effort")}
     # Pre-validate invocation shape and task eligibility before any disk worktree creation.
     probe_context = prepare_context(core, project, task, reserve)
+    probe_inv = probe_context["invocation"]
+    if probe_inv["mode"] == "native":
+        require(isinstance(probe_inv.get("tool"), str) and bool(probe_inv.get("tool"))
+                and isinstance(probe_inv.get("arguments"), dict),
+                "LAUNCH_PLAN_INVALID", "Native invocation requires tool and arguments")
     probe_chain = {"allow_cross_group": cross, "constraints": candidates["constraints"],
                    "max_total_attempts": maximum, "max_attempts_per_candidate": per_candidate}
-    core._eligibility(scope, task, probe_chain, option, probe_context["attempt_id"], probe_context["invocation"])
+    core._eligibility(scope, task, probe_chain, option, probe_context["attempt_id"], probe_inv)
     if wp is not None and not task.get("workspace"):
         prepare_workspace(core.store, scope, task["task_id"], expected_revision=task["task_revision"],
                           branch=wp["branch"], base_commit=wp["base_commit"], expected_run_id=payload.get("run_id"))
