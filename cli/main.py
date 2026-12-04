@@ -11,6 +11,7 @@ import uuid
 
 from controller.daemon import default_home
 from controller.errors import DeliveryError
+from controller.home_security import ensure_private_home
 from .client import request
 
 
@@ -33,7 +34,7 @@ def main():
     command = args.command + ("." + args.action.replace("-", "_") if args.action else "")
     try:
         if command == "daemon.start":
-            args.home.mkdir(parents=True, exist_ok=True, mode=0o700)
+            ensure_private_home(args.home)
             try:
                 result = asyncio.run(request("daemon.health", {"scope_id": "authority"}, home=args.home))
             except (FileNotFoundError, ConnectionRefusedError):

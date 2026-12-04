@@ -15,14 +15,15 @@ import uuid
 
 from .command_contracts import enrich_input_invalid, inspect_command_contract, validate_command_payload
 from .cli_protocol import TERMINAL_RESOURCE_FAILURES, terminal_protocol
-from .core import Caller, Controller
+from .core import Caller, Controller, suspect_diagnostics
 from .errors import DeliveryError, require
 from .github_flow import CANDIDATE_REVIEW_COMMANDS, validate_candidate_review_action
+from .home_security import ensure_private_home, require_private_home
 from .observability import correlation, identifier, operation_log, public_error, request_secrets
 from .permissions import require_supported_permission
 from .planned_handoff import assert_authority, authority_home_binding
 from .pr_sync import READY, READY_RECONCILE, SYNC
-from .runner import PROOF_LINUX_TREE_ENDED, PROOF_NOT_STARTED, request_cancel, write_json
+from .runner import DISPATCH_MARKERS, PROOF_LINUX_TREE_ENDED, PROOF_NOT_STARTED, _launch_lock, request_cancel, write_json
 from .runner import __file__ as runner_file
 from .schemas import DEFAULT_CLI_WALL_SECONDS, execution_wall_limit
 from . import macos_runner, stages
@@ -44,7 +45,7 @@ def default_home():
 class Daemon:
     def __init__(self, home, resources=None):
         self.home = Path(home)
-        self.home.mkdir(parents=True, exist_ok=True, mode=0o700)
+        ensure_private_home(self.home)
         self.lock = (self.home / "daemon.lock").open("a")
         try:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -59,7 +60,7 @@ class Daemon:
         self.core = Controller(home, resources)
         self.jobs = Jobs(self.core)
         self.resource_probes = ProbeAdapter(self.home, resources)
-        self.children = set()
+        self.children = {}
         self.macos_launches = set()
         self.samples = deque(maxlen=1024)
 
@@ -324,6 +325,8 @@ class Daemon:
             enrich_input_invalid(exc, command, payload)
             binding = fields(getattr(exc, "details", None))
             response = {"ok": False, "error": public_error(exc, binding)}
+            if getattr(exc, "code", None) == "HOME_NOT_PRIVATE":
+                response["error"].update(exc.details)
         except Exception as exc:
             binding = fields()
             failure_type = type(exc).__name__
@@ -420,8 +423,25 @@ class Daemon:
         from .context import PLACEHOLDER
         scope = attempt["project_id"]
         folder = self.home / "spool" / attempt["attempt_id"]
-        if any((folder / name).exists() for name in ("receipt.json", "cancel", "exit.json", macos_runner.INTENT)) or attempt["state"] != "STARTING" or attempt.get("cancel_requested"):
-            return {"attempt_id": attempt["attempt_id"], "state": attempt["state"]}
+        status = {"attempt_id": attempt["attempt_id"], "state": attempt["state"]}
+        launch_blockers = (*DISPATCH_MARKERS, "cancel")
+        if (attempt["state"] != "STARTING" or attempt.get("cancel_requested")
+                or any((folder / name).exists() for name in launch_blockers)):
+            return status
+        try:
+            require_private_home(self.home)
+        except DeliveryError as exc:
+            if exc.code != "HOME_NOT_PRIVATE":
+                raise
+            folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with _launch_lock(folder) as acquired:
+                if acquired and not any((folder / name).exists() for name in DISPATCH_MARKERS):
+                    write_json(folder / "exit.json", {
+                        "attempt_id": attempt["attempt_id"], "exit_code": 127, "failure_class": "EXECUTION_FAILED",
+                        "not_started": True, "terminal_confirmed": True, "terminal_proof": PROOF_NOT_STARTED,
+                        "finished_at": time.time(),
+                    }, sync_directory=True)
+            raise
         project = self.core.project(scope)
         assert_authority(project)
         stages.require_current_run(project, attempt.get("run_id", stages.INITIAL_RUN_ID))
@@ -453,7 +473,10 @@ class Daemon:
         if sys.platform == "darwin":
             self.macos_launches.add(attempt["attempt_id"])
             try:
-                intent = macos_runner.prepare(folder, [*argv, "--launchd"], write_json, controller_binding=binding)
+                with _launch_lock(folder) as acquired:
+                    if not acquired or any((folder / name).exists() for name in launch_blockers):
+                        return status
+                    intent = macos_runner.prepare(folder, [*argv, "--launchd"], write_json, controller_binding=binding)
                 await asyncio.to_thread(macos_runner.launch, folder, intent, env)
             except OSError:
                 latest = self.core.attempt(scope, attempt["attempt_id"])
@@ -461,13 +484,19 @@ class Daemon:
                     self.quarantine(scope, latest, "macOS launchd dispatch remains unconfirmed")
             finally:
                 self.macos_launches.discard(attempt["attempt_id"])
-            return {"attempt_id": attempt["attempt_id"], "state": "STARTING"}
+            return status
+        with _launch_lock(folder) as acquired:
+            if not acquired or any((folder / name).exists() for name in launch_blockers):
+                return status
+            write_json(folder / "runner-dispatch.json", {
+                "attempt_id": attempt["attempt_id"], "dispatched_at": time.time(),
+            }, sync_directory=True)
         # The wrapper owns its lifetime after launch. An asyncio subprocess
         # transport can kill its child when the daemon's loop shuts down.
         process = subprocess.Popen(argv, env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        self.children.add(process)
-        return {"attempt_id": attempt["attempt_id"], "state": "STARTING"}
+        self.children[attempt["attempt_id"]] = process
+        return status
 
     async def reconcile(self):
         if self.core.resources is None:
@@ -480,7 +509,7 @@ class Daemon:
     async def reconcile_loop(self, changed):
         while True:
             changed.clear()
-            self.children = {child for child in self.children if child.poll() is None}
+            self.children = {attempt_id: child for attempt_id, child in self.children.items() if child.poll() is None}
             if self.core.resources is not None:
                 self.core.refresh_resources()
             for scope, attempt in self.core.store.all("attempt"):
@@ -491,6 +520,13 @@ class Daemon:
                 except (ValueError, OSError, KeyError, TypeError) as exc:
                     if (getattr(exc, "code", None) == "STATE_CONFLICT"
                             or attempt.get("run_id", stages.INITIAL_RUN_ID) != stages.run_id(self.core.project(scope))):
+                        continue
+                    exit_path = self.home / "spool" / attempt["attempt_id"] / "exit.json"
+                    try:
+                        receipt = json.loads(exit_path.read_text())
+                    except (OSError, ValueError):
+                        receipt = None
+                    if isinstance(receipt, dict) and receipt.get("terminal_proof") == PROOF_NOT_STARTED:
                         continue
                     self.quarantine(scope, self.core.attempt(scope, attempt["attempt_id"]), public_error(exc, {})["message"])
             try:
@@ -503,7 +539,7 @@ class Daemon:
             return
         self.core.store.db.execute("BEGIN IMMEDIATE")
         try:
-            attempt.update(state="SUSPECT", reconciliation_error=reason)
+            attempt.update(state="SUSPECT", reconciliation_error=reason, suspect_diagnostics=suspect_diagnostics(attempt))
             self.core.store.put(scope, "attempt", attempt["attempt_id"], attempt, attempt["revision"])
             binding = correlation(scope, {}, record=attempt)
             self.core.store.event(scope, "attempt.suspect", {"attempt_id": attempt["attempt_id"], "reason": reason, **binding})
@@ -553,6 +589,11 @@ class Daemon:
             elif not exit_path.exists():
                 if (folder / macos_runner.INTENT).exists() and attempt["attempt_id"] not in self.macos_launches:
                     self.quarantine(scope, attempt, "macOS launchd dispatch remains unconfirmed")
+                elif sys.platform != "darwin" and (folder / "runner-dispatch.json").exists():
+                    child = self.children.get(attempt["attempt_id"])
+                    if ((child is None or child.poll() is not None)
+                            and not exit_path.exists() and not (folder / "receipt.json").exists()):
+                        self.quarantine(scope, attempt, "Runner dispatch remains unconfirmed")
                 return
         missing_receipt = not exit_path.exists()
         exit_info = None if missing_receipt else json.loads(exit_path.read_text())
@@ -572,11 +613,15 @@ class Daemon:
                 if exit_info is macos_runner.WRAPPER_ACTIVE:
                     return
                 attempt = self.core.attempt(scope, attempt["attempt_id"])
+                if not stages.attempt_active(attempt):
+                    return
                 confirmed = exit_info is not None
             else:
                 confirmed = (confirmed and exit_info.get("terminal_proof") == PROOF_NOT_STARTED
                              and exit_info.get("attempt_id") == attempt["attempt_id"]
-                             and exit_info.get("failure_class") == "CANCELLED_BEFORE_START")
+                             and exit_info.get("failure_class") in {
+                                 "CANCELLED_BEFORE_START", "EXECUTION_FAILED", "START_NOT_CREATED", "CONTEXT_INPUT_INVALID",
+                             })
         if not confirmed:
             self.quarantine(scope, attempt, "Process tree termination remains unconfirmed")
             return
@@ -605,9 +650,11 @@ class Daemon:
                 "attempt_id": attempt["attempt_id"], "expected_revision": task["task_revision"], "manifest": manifest,
                 "execution_ended": True, "exit_code": exit_info["exit_code"]}, caller)
         else:
+            non_start = {"not_started": True} if (exit_info.get("not_started") is True
+                        or exit_info.get("terminal_proof") == PROOF_NOT_STARTED) else {}
             self.core.execute("subagent.confirm_exit", {"scope_id": scope, **stage, "request_id": "exit-" + attempt["attempt_id"],
                 "attempt_id": attempt["attempt_id"], "expected_revision": attempt["revision"], "exit_code": exit_info["exit_code"],
-                "evidence_ref": str(folder / "exit.json"), "failure_class": failure}, caller)
+                "evidence_ref": str(folder / "exit.json"), "failure_class": failure, **non_start}, caller)
 
     async def serve(self):
         socket = self.home / "delivery.sock"

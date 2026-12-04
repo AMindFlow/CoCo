@@ -26,6 +26,8 @@ else:
 _REDACTED = b"[REDACTED]"
 PROOF_NOT_STARTED = "not_started"
 PROOF_LINUX_TREE_ENDED = "linux_subreaper"
+DISPATCH_MARKERS = (macos_runner.INTENT, "runner-dispatch.json", "receipt.json", "child.json", "child.tmp",
+                    "heartbeat.json", macos_runner.SCOPE, "result.json", "exit.json")
 _LINUX_WAIT_ALL = 0x40000000  # Linux __WALL includes clone children.
 _URL_CREDENTIALS = re.compile(rb"(?i)(\b(?:https?|ssh)://)[^/@\s]+(@)")
 _NAMED_CREDENTIAL = re.compile(rb"""(?ix)
@@ -73,10 +75,10 @@ def write_json(path, value, *, sync_directory=False):
 
 
 @contextmanager
-def _launch_lock(folder):
+def _launch_lock(folder, *, blocking=False):
     with (folder / "launch.lock").open("a") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             yield False
         else:
@@ -108,10 +110,9 @@ def request_cancel(folder, *, confirm_not_started=False):
         if not acquired:
             return
         # Any registration or execution trace makes a synthetic exit unsafe.
-        if any((folder / name).exists() for name in (
-            "receipt.json", "child.json", "child.tmp", "heartbeat.json",
-            "stdout.log", "stderr.log", "result.json", "exit.json", macos_runner.INTENT,
-        )):
+        if any((folder / name).exists() for name in DISPATCH_MARKERS):
+            return
+        if any(log.exists() and log.stat().st_size != 0 for log in (folder / "stdout.log", folder / "stderr.log")):
             return
         # A prior daemon may have stopped after creating the marker.
         with marker.open("rb") as file:
@@ -119,7 +120,7 @@ def request_cancel(folder, *, confirm_not_started=False):
         _sync_spool(folder)
         write_json(folder / "exit.json", {
             "attempt_id": folder.name, "exit_code": -signal.SIGTERM,
-            "failure_class": "CANCELLED_BEFORE_START", "terminal_confirmed": True,
+            "failure_class": "CANCELLED_BEFORE_START", "not_started": True, "terminal_confirmed": True,
             "terminal_proof": PROOF_NOT_STARTED, "finished_at": time.time(),
         }, sync_directory=True)
 
@@ -332,7 +333,8 @@ async def _run_linux_process(process, folder, plan, sensitive, exchange, protoco
 
 
 async def run(folder, *, launchd=False):
-    with _launch_lock(folder) as acquired:
+    # A dispatched POSIX wrapper must survive a concurrent cancellation check.
+    with _launch_lock(folder, blocking=not launchd) as acquired:
         if acquired:
             await _run_locked(folder, launchd=launchd)
 
@@ -344,10 +346,13 @@ async def _run_locked(folder, *, launchd):
         return
     scope = macos_runner.bind_scope(folder, write_json) if launchd else None
     if (folder / "cancel").exists():
-        if scope:
-            write_json(folder / "exit.json", {"attempt_id": folder.name, "exit_code": -signal.SIGTERM,
-                "failure_class": "CANCELLED_BEFORE_START", "terminal_confirmed": False,
-                "macos_scope": scope}, sync_directory=True)
+        outcome = {"attempt_id": folder.name, "exit_code": -signal.SIGTERM,
+                   "failure_class": "CANCELLED_BEFORE_START", "not_started": True, "terminal_confirmed": scope is None}
+        if scope is None:
+            outcome["terminal_proof"] = PROOF_NOT_STARTED
+        else:
+            outcome["macos_scope"] = scope
+        write_json(folder / "exit.json", outcome, sync_directory=True)
         return
     if scope:
         try:
