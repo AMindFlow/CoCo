@@ -1,3 +1,10 @@
+---
+summary: 保留 CoCo v1.0 历史功能切片的原始批准记录与 AC-001 至 AC-010 范围映射（现由 spike/controller.md 承接）。
+read_when:
+  - 回查 controller-v1 历史批准原文、批准日期与受限授权范围
+  - 核对原 AC-001 至 AC-010 与维度规格 COCO-CTRL 条目的对应关系
+---
+
 # CoCo v1.0 实现
 
 - Review: approved

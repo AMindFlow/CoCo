@@ -1,3 +1,10 @@
+---
+summary: 保留 CoCo v1.0 切片的 T001-T008 任务状态及已核验的演示仓、CI、Review 与回归测试历史证据。
+read_when:
+  - 回查 controller-v1 各阶段任务完成情况与既有测试/CI/演示仓证据
+  - 核对历史归档提交、NFR 量测结果或待闭合的演示仓项
+---
+
 # 实施任务
 
 2026-12-02 换 Harness 的最新现场、未验归档和待批准事项见[接续交接](../../../project/Continuation_Handoff.md)；本清单保留各切片既有证据。

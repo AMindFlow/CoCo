@@ -1,26 +1,27 @@
 ---
-summary: Protects security, privacy, external-service, and production-configuration boundaries.
+summary: 保护安全、隐私、外部服务调用与生产配置边界，并路由至 CoCo 权限与人工硬门槛规范。
 read_when:
-  - changing authentication, authorization, permissions, credentials, or secret handling
-  - changing user-data exposure, privacy behavior, telemetry, or analytics
-  - adding external services or changing network, deployment, or production configuration
+  - 修改认证、鉴权、权限、凭据或密钥处理逻辑
+  - 修改用户数据暴露面、隐私行为、遥测或统计分析
+  - 引入外部服务或修改网络、部署与生产环境配置
 ---
 
-# Security Boundaries
+# 安全边界规范
 
-## Rules
+## 规则
 
-- Do not add, expose, print, commit, or move secrets.
-- Do not introduce new external services, network calls, telemetry, analytics, or third-party integrations without explicit approval.
-- Do not weaken authentication, authorization, validation, escaping, rate limiting, auditability, or permission checks.
-- Classify auth, secrets, user data, financial data, file deletion, migrations, and production config as high-risk.
-- Prefer explicit allowlists and least-privilege access boundaries over broad permissions.
+- 严禁新增、暴露、打印、提交或转移任何密钥与敏感凭据。
+- 未经明确批准，不引入新的外部服务、网络调用、遥测、统计分析或第三方集成。
+- 不得削弱认证、鉴权、输入校验、转义、限流、可审计性或权限检查。
+- 凡涉及认证、密钥、用户数据、财务数据、删除用户自有数据/持久化存储/生产文件或任务范围外的文件、破坏性或不可逆数据迁移或生产配置的改动，均归类为[高风险变更](validation.md)。
+- 优先采用显式白名单与最小权限边界，避免宽泛授权。
+- 涉及 CoCo 的审批来源防伪、角色凭据分离、SQLite/socket 权限边界、单仓 Review 触发与 GitHub 管理员配置清单时，必须先阅读权威文档 [权限与人工硬门槛](../../workflow/security.md)。
 
-## Completion Evidence Additions
+## 完成证据补充
 
-When this file applies, report:
+适用本规范时，交付报告中须补充：
 
-- security boundary touched
-- approval status for new external behavior
-- validation or manual review performed
-- residual security risk
+- 触及的安全边界
+- 新增外部行为或权限变更的审批状态
+- 已执行的验证或人工安全复核结果
+- 残余安全风险

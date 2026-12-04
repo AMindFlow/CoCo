@@ -1,3 +1,10 @@
+---
+summary: 提供 CoCo v1.0 实施基线的职责分界、并发与资源契约、独立 PR 推进路径及 M0-M4 实施顺序。
+read_when:
+  - 核对 CoCo v1.0 Leader 与 Controller 的职责分界或并发资源契约
+  - 查验独立 Test/Develop PR 推进路径或原实施阶段退出条件
+---
+
 # 多 Agent 软件交付系统：实现交接
 
 版本：1.0｜日期：2026-11-30

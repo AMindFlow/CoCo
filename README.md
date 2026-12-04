@@ -17,9 +17,8 @@ CoCo 由角色 Skill、独立运行的本地 Controller、CLI/MCP 和 Harness �
 
 ## 开发入口
 
-- **换 Harness 接手请先读[接续交接](docs/project/Continuation_Handoff.md)**：最新事实、归档源码、脱敏证据与必须停住的事项。
-
-- [实现交接](docs/project/Implementation_Handoff.md) 提供启动步骤、职责分工与里程碑。
-- [需求规格](docs/project/Multi_Agent_Delivery_Requirements.md) 定义产品范围、行为和验收条件。
-- [系统设计](docs/project/Multi_Agent_Delivery_Design.md) 定义组件、状态协议、工程门禁与恢复策略。
-- [开发规则](AGENTS.md) 说明在本仓库工作的约定。
+- **项目基线与跨会话续作**：先读[跨会话交接](docs/.agent/handoff.md)（特性分支见 `docs/.agent/handoffs/`）与[当前状态](docs/project/current-state.md)；长期范围见[项目概述](docs/project/overview.md)与[项目路线图](docs/project/roadmap.md)。
+- **历史换宿主快照**：[2026-12-02 接续交接](docs/project/Continuation_Handoff.md)（归档源码、脱敏证据与历史停点）。
+- **需求与规格入口**：[需求总览](docs/requirements/overview.md)、[规格目录规则](docs/specs/AGENTS.md)。
+- **v1.0 设计基线**：[实现交接](docs/project/Implementation_Handoff.md)、[需求规格](docs/project/Multi_Agent_Delivery_Requirements.md)、[系统设计](docs/project/Multi_Agent_Delivery_Design.md)。
+- **开发规则**：[AGENTS.md](AGENTS.md)（按 `managit` 治理基线路由 `docs/workflow/` 与 `docs/.agent/conventions/`）。

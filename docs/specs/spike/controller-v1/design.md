@@ -1,3 +1,10 @@
+---
+summary: 保留 CoCo v1.0 切片的前置 Oracle、CLI 适配、同机重启、策略修订、Review 兼容与 Candidate 最终比较验证合同。
+read_when:
+  - 查阅 AC-001 至 AC-010 的前置 Oracle、独立验收合同与故障边界
+  - 核对 Review 兼容方案、结构化 findings 处置或受控恢复批准边界
+---
+
 # 实现与验证合同
 
 ## 架构

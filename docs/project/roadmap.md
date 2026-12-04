@@ -1,0 +1,35 @@
+---
+summary: 记录 CoCo 基于已确认 v1.0 基线与内测交付规划的阶段路线图、交付物、退出条件与未决决策。
+read_when:
+  - 确认 CoCo 当前所处里程碑阶段、验收退出条件或阶段切换时机
+  - 排期后续工作包或核对阶段与需求/规格的归属关系
+  - 调整远期规划、里程碑顺序或记录待拍板的规划决策
+---
+
+# 项目路线图（Roadmap）
+
+## 愿景与最终目标
+
+- 长期定位、范围边界与技术基线以 [项目概述](overview.md) 为单一事实来源；v1.0 产品需求与系统架构基线见 [需求规格](Multi_Agent_Delivery_Requirements.md) 与 [系统设计](Multi_Agent_Delivery_Design.md)。
+- **核心交付目标**：先完成 CoCo 仓库自身向 `managit` 治理基线的迁移，再按“内测可靠性整改 → 首次本地端到端闭环 → 意图接口与跨宿主资源工作台 → 远端高保障交付与发布”的顺序推进可人工试用、可真实复验的 CoCo v1.0 交付。
+
+## 阶段进度表
+
+| 阶段 | 阶段目标与关键交付物 | 验收退出条件 | 关联需求 / 规格 | 状态 |
+| --- | --- | --- | --- | --- |
+| G0 · 治理迁移 | CoCo 开发仓正式采纳 `AMindFlow/managit`（`9f44dbe`）：统一根/局部规则、维度规格映射、双路径交接、修复断链并保持历史证据可查 | 独立迁移分支与提交、原/迁后 `managit check`（迁后 0 错误）、独立 `GPT-6 Astra medium` 静态复核回执 | `docs/specs/spike/controller.md`、`docs/specs/spike/github-baseline.md` | 进行中（本分支收尾待人审） |
+| M0–M1 · 内测基线与可靠启动 | 固定内测包基线，整改 `0755/0700` 权限前置与启动漏槽、结构化字段级输入错误、`stop/health/--help/Esc` 运维入口 | 0755/0700 正反例、启动与记账间崩溃窗口、输入报错字段路径与恢复不变式均可独立复验；未知写入仍只读对账 | `COCO-CTRL-001`、`COCO-CTRL-002`、`COCO-CTRL-004`（待细化整改 spike） | 下一聚焦阶段 |
+| M2 · 首次本地端到端交付 | 补齐本地验证终点、独立 Test/Develop 组合验收、macOS Seatbelt 下受控代提交与 `oracle_object_ref` 透传，在真实 Mac 跑通 `textproc` 本地结单 | 无远端环境下独立 Oracle/Tests + Develop 组合交付合规 diff、本地结单回执与负例拦截全部通过，供用户试用（暖环境目标 5 分钟） | `COCO-CTRL-003`、`COCO-CTRL-004`、`COCO-CTRL-006` | 待排期（前置 M0–M1） |
+| M3 · 意图接口与资源工作台 | 实现 `task.dispatch` / `project.wait` / `project.brief` 与本地资源控制台；支持从单一 `agy` 会话统一调度原生、Codex 与 DSH/本地辅助并热改配置 | 修改资源不打断在飞作业；纯等待 0 轮询；简报清晰展示证据缺项、额度来源与待决定项；跨家审查回执绑定真实作者与候选 SHA | `COCO-CTRL-002`、`COCO-CTRL-004` | 待排期（前置 M2） |
+| M4 · 远端高保障交付与发布 | 渐进支持普通 PR/CI 与原生 Merge Queue 强保障档；闭环 AC-007/AC-010 与 NFR 验收，在真实测试仓完成同字节 Release | 真实仓库分别验证普通 PR/CI、强审阅与同字节可追溯 Release；最后一次人工试用与目标发布指向同一候选及资产 | `COCO-CTRL-005`～`010`、`COCO-GH-001`～`004` | 待排期（前置 M3） |
+
+## 当前聚焦阶段
+
+- **当前阶段**：**G0 · 治理迁移**（分支 `docs/adopt-managit`，派生自 `feature/controller-v1@34b7200`）；治理复核完成后即转入 **M0–M1** 产品整改。
+- **规划边界**：每次聚焦 1～3 个高内聚工作包，实质产品改动须在 `docs/specs/spike/` 明确验收条款并经独立 Test 先行编写 Oracle/Tests、Leader 复核后再启动实现；远期阶段（M3–M4）不提前编写推测性实现任务。
+- **阶段同步**：阶段切换后同步更新 [当前状态](current-state.md) 与 [需求总览](../requirements/overview.md)；规格生命周期遵循 [SDD 流程](../workflow/sdd.md)。
+
+## 未决规划决策
+
+- **主分支合并策略**：`feature/controller-v1`（[PR #1](https://github.com/AMindFlow/CoCo/pull/1)）与 `docs/adopt-managit` 如何合入 `feature/controller-v1` 或 `main`，须待人工审阅确认（当前无 `main` 合并授权）。
+- **既有演示仓遗留项**：Codex 演示仓 PR #2 的 `UNKNOWN` 补偿推送、DSH Candidate 冻结后的晋升与 AC-010 固定 Prompt 平台能力核验，仍需人类在具体证据与权限确认后拍板。

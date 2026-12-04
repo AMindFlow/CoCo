@@ -1,3 +1,10 @@
+---
+summary: 定义 CoCo v1.0 的逻辑架构、状态机、本地 Controller 协议、资源调度、GitHub 闭环、角色规范与 SDD 接入设计。
+read_when:
+  - 实现或排障 Controller 状态机、资源调度、CLI/MCP 协议或恢复机制
+  - 核对 GitHub 工程闭环、Candidate 门禁、角色规范或下游 SDD 接入合同
+---
+
 # 多 Agent 软件交付系统设计
 
 版本：1.0｜日期：2026-11-30｜适用基线：[需求规格](Multi_Agent_Delivery_Requirements.md)

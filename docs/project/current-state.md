@@ -1,0 +1,46 @@
+---
+summary: 记录 CoCo 当前开发基线、阶段焦点、待决授权边界、已知风险与验证入口，日常续作指向活跃 handoff。
+read_when:
+  - 了解 CoCo 当前所处阶段、活跃分支/PR 基线或阶段性风险
+  - 查找 CoCo 当前已确认的文档检查、构建或测试命令入口
+  - 阶段或里程碑切换后同步项目现状基线
+---
+
+# 当前状态
+
+> 本文件按阶段/里程碑缓更新，不复述 [项目概述](overview.md) 中的长期信息。日常在途断点与直接下一步请先读活跃交接文档（主线见 [跨会话交接](../.agent/handoff.md)，特性分支/并行 worktree 见 `docs/.agent/handoffs/<branch-or-workpack>.md`；2026-12-02 历史换宿主快照留存于 [接续交接](Continuation_Handoff.md)）。
+
+## 基线状态
+
+- **默认分支**：`main`（远端仍停留在初始化基线 `6e0c55912ced9e658480e749fce981a1451d932e`，尚无已批准的 CI workflow 基线，禁止直推或未经授权合入）。
+- **活跃开发主分支**：`feature/controller-v1`，已核验开发提交 `34b7200474c21975dc0b11a780be338f6a027614`，关联 draft [PR #1](https://github.com/AMindFlow/CoCo/pull/1)（状态 `approved / in_progress`，内测包 `coco-delivery 0.1.0`）。
+- **治理迁移分支（G0）**：`docs/adopt-managit`，从 `34b7200` 派生于独立工作树，按固定提交 `AMindFlow/managit@9f44dbed89dcd2e51c9badc4871d02ef26b5f4f6`（CLI `0.1.0`）完成文档与工作流治理迁移，不修改运行时代码。
+
+## 阶段焦点
+
+- **G0 收尾**：完成 `managit check --root .` 零错误验证与独立 `GPT-6 Astra (medium)` 静态复核，形成可派生的治理迁移提交。
+- **下一产品焦点（M0–M1）**：基于已复核的治理基线，按 [项目路线图](roadmap.md) 启动内测可靠性整改（`0755/0700` 权限与启动漏槽、结构化输入错误字段、CLI/MCP 运维入口）及后续 `textproc` 本地端到端交付验证。
+
+## 未决决策与已知风险
+
+- **严格保留既有授权边界**（详见 [接续交接](Continuation_Handoff.md) 与 [权限与人工硬门槛](../workflow/security.md)）：
+  - 无 `main` 合并、tag、Release、分支保护或凭据权限变更授权；`verified` 仅由人类设置。
+  - `CoCo-demo-codex` PR #2 存在 1 个 `UNKNOWN` 推送作业，补偿推送仍待明确批准，**严禁重推或清空 `UNKNOWN`**。
+  - `CoCo-demo-dsh` Candidate PR #3 可继续既定只读/冻结准备，晋升 `main` 与发布需另行授权；历史已消费的一次性恢复批准不可重放。
+  - AC-010 结构化 Codex Review 机器块与固定 Prompt 平台能力尚未在真实服务确认，结构化模式继续阻断；触发评论仅发 `@codex review` 与操作标记。
+  - 历史归档引用 `archive/handoff-20261202/*` 仅作源码保全，不得批量合入。
+- **规范迁移边界**：CoCo 自身采用 `managit` 治理与产品运行时 `controller/specs.py`（`dimension-sdd-v1`）保持分开版本化，本阶段未改动运行时解析器或存量夹具；`docs/requirements/overview.md` 尚待同步正式 GitHub Issue 编号。
+- **未闭合产品验收**：NFR 完整验收、跨 boot 无零证路径、物理双设备/休眠/断网恢复、Windows daemon 与真实签名同字节 Release 尚未闭合。
+
+## 验证入口
+
+- **文档防漂移检查**：`managit check --root .`（推送前须 0 错误；历史长基线文档的 150 行软预算告警单列）
+- **本地单元测试与集成回归**：`.venv/bin/python -m pytest -q`（远端 CI：`.github/workflows/test.yml` 的 `controller-tests` / `behavior` + `checkout-evidence`，双平台 Linux/macOS）
+- **可选本地性能量测**：`python -m pytest -q -s tests/measure_local_performance.py --tb=short`（默认 CI 不收集）
+
+## 下一步建议阅读
+
+- 跨会话即时续作：[主线交接](../.agent/handoff.md) 与特性分支 `docs/.agent/handoffs/<branch-or-workpack>.md`
+- 路线图与需求入口：[项目路线图](roadmap.md)、[需求总览](../requirements/overview.md)
+- 活跃维度规格：`docs/specs/spike/controller.md`、`docs/specs/spike/github-baseline.md`
+- 历史换宿主现场与证据：[接续交接](Continuation_Handoff.md)、[本地运行](Local_Runtime.md)

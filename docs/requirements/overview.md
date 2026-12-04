@@ -1,0 +1,38 @@
+---
+summary: 汇总 CoCo 活跃需求登记、维度规格映射、批准来源状态及原始需求基线材料索引。
+read_when:
+  - 新增、梳理、拆分或追溯 CoCo 需求、批准记录与 GitHub Issue
+  - 查找需求编号与维度规格、历史切片或原始基线文档的对应关系
+  - 检索 docs/requirements/sources/ 下的不可变原始需求快照
+---
+
+# 需求总览
+
+> 本文件作为 CoCo 完整需求登记与原始输入索引。具体要求与验收条件以 `docs/specs/` 对应维度规格为准；阶段规划见 [项目路线图](../project/roadmap.md)，流程见 [SDD 流程](../workflow/sdd.md)。历史上 v1.0 需求未逐条建独立 GitHub Issue，当前以 [PR #1](https://github.com/AMindFlow/CoCo/pull/1) 与原切片批准记录为权威来源，Issue 编号标记为“待同步”，进度与优先级后续按 `managit` 路由到 GitHub Issues / Projects。
+
+## 需求登记表
+
+| 需求 / 规格编号 | 概要 | 所属阶段 | 状态 | GitHub Issue / 批准来源 | 关联规格 | 原始材料 / 证据 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `COCO-CTRL-001` | 项目隔离、版本 CAS、幂等、合法状态机与事务恢复（原 `AC-001`） | v1.0（M1） | 进行中（`approved / in_progress`） | 待同步 Issue；2026-11-30 v1.0 基线批准 / [PR #1](https://github.com/AMindFlow/CoCo/pull/1) | [controller.md](../specs/spike/controller.md#coco-ctrl-001-项目隔离状态机与事务恢复) | [原切片](../specs/spike/controller-v1/spec.md)、[需求规格](../project/Multi_Agent_Delivery_Requirements.md) |
+| `COCO-CTRL-002` | 配置兼容、原子容量、启动不确定性、有界 fallback 与无损迁移（原 `AC-002`） | v1.0（M0–M1/M3） | 进行中（`approved / in_progress`） | 待同步 Issue；2026-11-30 v1.0 基线批准 / [PR #1](https://github.com/AMindFlow/CoCo/pull/1) | [controller.md](../specs/spike/controller.md#coco-ctrl-002-资源配置并发容量与有界回退) | [原切片](../specs/spike/controller-v1/spec.md)、[系统设计](../project/Multi_Agent_Delivery_Design.md) |
+| `COCO-CTRL-003` | 局部规则、固定规格快照、Oracle 前置、独立 PR 与上下文预算（原 `AC-003`） | v1.0（M1–M2） | 进行中（`approved / in_progress`） | 待同步 Issue；2026-11-30 v1.0 基线批准 / [PR #1](https://github.com/AMindFlow/CoCo/pull/1) | [controller.md](../specs/spike/controller.md#coco-ctrl-003-项目规则规格快照与-oracle-前置) | [原切片](../specs/spike/controller-v1/spec.md) |
+| `COCO-CTRL-004` | 独立 daemon、CLI/MCP 双接口、受控进程/重启恢复与持续协调（原 `AC-004`） | v1.0（M1–M3） | 进行中（`approved / in_progress`） | 待同步 Issue；2026-11-30 与 2026-12-02 同机重启提案 `1fc75921` 批准 | [controller.md](../specs/spike/controller.md#coco-ctrl-004-本地服务双接口受控进程与恢复) | [原切片](../specs/spike/controller-v1/spec.md)、[验证合同](../specs/spike/controller-v1/design.md) |
+| `COCO-CTRL-005` | GitHub 角色身份、版本化证据、独立 PR、Candidate 门禁与报告（原 `AC-005`） | v1.0（M4） | 进行中（`approved / in_progress`） | 待同步 Issue；2026-11-30 与 2026-12-01 Review 兼容方案批准 | [controller.md](../specs/spike/controller.md#coco-ctrl-005-github-工程闭环与-candidate-门禁) | [原切片](../specs/spike/controller-v1/spec.md)、[验证合同](../specs/spike/controller-v1/design.md) |
+| `COCO-CTRL-006` | 反馈先补测、候选绑定批准、同字节发布、闭合恢复与只读接管（原 `AC-006`） | v1.0（M2/M4） | 进行中（`approved / in_progress`） | 待同步 Issue；2026-11-30 v1.0 基线批准 / [PR #1](https://github.com/AMindFlow/CoCo/pull/1) | [controller.md](../specs/spike/controller.md#coco-ctrl-006-验收反馈同字节发布与便携交接) | [原切片](../specs/spike/controller-v1/spec.md)、[交接证据](../project/handoff/2026-12-02/README.md) |
+| `COCO-CTRL-007` | Codex Desktop 与 DSH Desktop 独立真实微型交付验收（原 `AC-007`） | v1.0（M4） | 进行中（`approved / in_progress`） | 待同步 Issue；2026-12-01 用户追加 Desktop 验收批准 | [controller.md](../specs/spike/controller.md#coco-ctrl-007-双-desktop-真实微型交付验收) | [原切片](../specs/spike/controller-v1/spec.md)、[任务清单](../specs/spike/controller-v1/tasks.md) |
+| `COCO-CTRL-008` | 同项目暂停收束后修订策略或 Spec Profile revision（原 `AC-008`） | v1.0（M3–M4） | 进行中（`approved / in_progress`） | 待同步 Issue；2026-12-01 用户确认 `5e2c275` 合同边界 | [controller.md](../specs/spike/controller.md#coco-ctrl-008-同项目策略与-profile-修订) | [原切片](../specs/spike/controller-v1/spec.md)、[验证合同](../specs/spike/controller-v1/design.md) |
+| `COCO-CTRL-009` | 同项目终态后按新阶段标识与受保护目标另建 `DRAFT` run（原 `AC-009`） | v1.0（M4） | 进行中（`approved / in_progress`） | 待同步 Issue；2026-12-01 用户确认 `5e2c275` 合同边界 | [controller.md](../specs/spike/controller.md#coco-ctrl-009-同项目多阶段-run-切换) | [原切片](../specs/spike/controller-v1/spec.md)、[验证合同](../specs/spike/controller-v1/design.md) |
+| `COCO-CTRL-010` | 固定格式 Review findings 解析、单轮反馈/复核与 Leader 裁定（原 `AC-010`） | v1.0（M4） | 进行中（`approved / in_progress`，真实服务阻断） | 待同步 Issue；2026-12-01 侧会话 `01a23008` 确认 | [controller.md](../specs/spike/controller.md#coco-ctrl-010-结构化-review-findings-与单轮处置) | [原切片](../specs/spike/controller-v1/spec.md)、[验证合同](../specs/spike/controller-v1/design.md) |
+| `COCO-GH-001`～`004` | 随包交付的 `coco-github-setup` 交互式 GitHub 仓库基线保护与原生队列配置工具 | v1.0（M4） | 技术完成待远端人验（`approved / complete`） | 待同步 Issue；用户要求做成随包可重复终端工具 | [github-baseline.md](../specs/spike/github-baseline.md) | [原切片](../specs/spike/github-baseline-setup/spec.md)、[原设计](../specs/spike/github-baseline-setup/design.md) |
+| `COCO-BETA-TBD` | Neon 内测整改项（R1–R11：可靠启动、`0755` 预检、字段级报错、本地结单、意图接口与资源控制台） | M0–M3 | 待拆解确认 `spike/` 规格 | 待同步 Issue；来源 `CoCo-Neon-Design` 交付设计 v3 | 待在 M0–M1 开工前按维度写入 `docs/specs/spike/` | 见 [项目路线图](../project/roadmap.md) |
+
+## 原始需求快照索引（`sources/`）
+
+`docs/requirements/sources/` 用于保存后续新增的不可变原始需求材料，默认不整目录读取，仅在命中索引时按需查阅。CoCo 既有 v1.0 权威基线与 2026-12-02 交接证据保留在原有路径以维系历史引用：
+
+| 文件 | 来源与日期 | 适用范围 | 备注 |
+| --- | --- | --- | --- |
+| [Multi_Agent_Delivery_Requirements.md](../project/Multi_Agent_Delivery_Requirements.md) | CoCo v1.0 需求基线（2026-11-30） | 产品范围、MUST/SHOULD 与验收口径 | 保留原路径；仅补受管 frontmatter |
+| [Multi_Agent_Delivery_Design.md](../project/Multi_Agent_Delivery_Design.md) | CoCo v1.0 系统设计基线（2026-11-30） | 架构、状态机、协议与工程门禁 | 保留原路径；仅补受管 frontmatter |
+| [Continuation_Handoff.md](../project/Continuation_Handoff.md) | 换宿主交接快照（2026-12-02） | 历史演示仓状态、归档清单与授权边界 | 只读历史快照，配 [证据目录](../project/handoff/2026-12-02/README.md) |

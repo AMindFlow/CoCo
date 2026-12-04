@@ -1,3 +1,9 @@
+---
+summary: 保留 coco-github-setup 历史功能切片的批准依据与 AC-001 至 AC-004 原始规格（现由 spike/github-baseline.md 承接）。
+read_when:
+  - 回查 github-baseline-setup 原始批准依据与 AC-001 至 AC-004 定义
+---
+
 # GitHub 基线配置
 
 Review: approved

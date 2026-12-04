@@ -7,6 +7,8 @@ read_when:
 
 # CoCo 接续交接（2026-12-02）
 
+> **历史快照说明**：自 `docs/adopt-managit` 治理迁移起，持续性的跨会话交接已迁至主线 [docs/.agent/handoff.md](../.agent/handoff.md) 与分支 `docs/.agent/handoffs/`，阶段基线见 [current-state.md](current-state.md)；本文件作为 2026-12-02 换宿主现场与授权边界的历史快照只读保留，不再叠加新进度。
+
 本文件保留换宿主时的交接快照；项目仍为 `approved / in_progress`，不是产品完成报告。2026-12-02 用户通知 Codex 额度重置并明确恢复开发；DSH Desktop 因 Mac 锁屏暂不操作，先推进其他部分。可拆卸、用户可扩展 Harness 的方向仍有效，源码及证据归档保留。没有新 main 合并、tag、Release、保护或权限变更授权；未知外部写入只读对账。
 
 ## 新 Harness 启动提示词

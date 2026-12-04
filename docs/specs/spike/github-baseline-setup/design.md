@@ -1,3 +1,9 @@
+---
+summary: 保留 coco-github-setup 的独立管理员界面设计、GitHub 保护回读计划与 PTY/API 判定依据。
+read_when:
+  - 查阅 coco-github-setup 的实现架构与 PTY/API 验证判定依据
+---
+
 # GitHub 基线配置设计
 
 以独立安装命令 `coco-github-setup` 提供管理员界面，与 Controller/MCP 的运行身份分离。使用本机已经认证的 `gh`，GitHub API 固定为 github.com。仓库选择读取已认证用户的分页仓库列表。新仓库通过组织仓库 API 初始化默认分支。

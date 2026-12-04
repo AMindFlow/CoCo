@@ -1,45 +1,46 @@
 ---
-summary: Routes Git state changes to canonical command-safety, message, history, push, and conflict rules.
+summary: 将分支策略、两段式推送/合入门禁、PR Review 与 Merge Policy 降级链路路由至权威 GitHub Flow 规范，并补充代理操作安全约束。
 read_when:
-  - staging, committing, tagging, rebasing, cherry-picking, force-pushing, or resolving Git conflicts
-  - writing commit, merge, squash, release, or hotfix messages
-  - changing repository history, tags, remotes, or pushed state through Git commands
+  - 创建、命名、切换、合并或删除分支，或规划 PR 拆分、PR Review 与合入
+  - 暂存、提交、编写提交信息，或执行变基、遴选、推送、强推与冲突处理
+  - 通过 Git 命令修改仓库历史、远端引用或清理/还原工作区改动
 ---
 
-# Git Operating Convention
+# Git 操作规范
 
-## Canonical Source
+## 权威来源
 
-Read `docs/workflow/git.md` before Git command work that changes repository state or before writing commit, merge, squash, release, or hotfix messages. Do not use this wrapper as the source of commit-format or Git-operation policy.
+执行分支管理、分支命名、编写提交信息或推进 PR / 审阅 / 合入流程前，先阅读权威工作流文档 [docs/workflow/git.md](../../workflow/git.md)（其规定分支策略、两段式推送/合入门禁、worktree 并行开发、可配置 PR Review 与 Merge Policy 降级链路）。本文件是面向代理的操作安全约束与路由包装，不替代权威流程政策。
 
-Read `docs/workflow/vcs.md` as well when the Git operation affects branch flow, release flow, hotfix flow, or protected branches.
+## 适用范围
 
-Use `vcs.md` to decide what should happen; use this file to execute it safely with Git.
+本规范适用于以下任务：
 
-## When This Applies
+- 创建、命名、切换、合并或删除分支，以及规划 PR 拆分与按 Merge Policy 推进合入
+- 暂存文件、创建提交或编写提交信息（含交接文档独立提交）
+- 打标签、合并、变基（rebase）、遴选（cherry-pick）或解决 Git 冲突
+- 推送、强推或变更远端引用
+- 重置（reset）、清理（clean）、还原（restore）或丢弃工作区改动
 
-This convention applies when the task involves:
+## 代理规则
 
-- staging files or creating commits
-- writing commit, merge, squash, revert, release, or hotfix messages
-- tagging releases
-- merging, rebasing, cherry-picking, or resolving Git conflicts
-- pushing, force-pushing, or changing remote refs
-- resetting, cleaning, restoring, or discarding changes
+- 仅做只读状态检查（如 `git status`、`git diff`、`git log`）且不涉及分支决策、提交或状态变更时，无需加载 [docs/workflow/git.md](../../workflow/git.md)。
+- 执行分支切换或历史变更前，先检查当前分支与工作区状态；涉及用户未提交改动时遵循 [workspace.md](workspace.md)。
+- 严禁直推或强推 `main`；任何破坏性或改写共享历史的操作前必须先向用户确认。
+- 遇到合并或变基冲突时，除非预期语义在代码或规格中完全明确，否则先停止并向用户报告冲突再处理。
+- 执行 PR 审阅时，严格遵循 [docs/workflow/git.md](../../workflow/git.md) 中配置的审阅方式与降级链路：
+  - 等待在线 Review 结果时，优先使用运行环境支持的定时唤醒/后台通知机制，避免结束当前回合导致流程中断；若不支持定时唤醒，优先由子代理承担等待；若无子代理机制，则由当前代理直接等待直至收到结果或触发 10/20 分钟进入本地异家降级审查；总计 30 分钟仍未取得有效独立审查时停止自动重试并保持阻断，仅在获得明确人工豁免后方可继续。
+  - 降级到本地 CLI、独立子代理或外部代理审查时，遵守 [validation.md](validation.md) 的会话与上下文隔离边界，如实报告实际审查来源。
+- 严格执行两段式门禁：
+  - **推送前**：优先在本地同步 `origin/main` 并跑通 `managit check` 与相关测试；普通 `git push` 前按 [handoff.md](handoff.md) 通过单独提交（`docs: update handoff for <short-sha>`）更新对应交接路径，最终合入前收口推送则先移除分支临时交接文件且不再重建。
+  - **合入前**：按当前 `Merge Policy` 只读探测远端能力（例如通过 `git remote get-url origin` 及只读 `gh api` 检查是否启用 Merge Queue）。若目标要求的高层能力不可用，先报告阻塞，**仅在存在针对该具体降级路径的明确、可追溯人工授权时**方可按获批的 `L2`/`L3` 降级执行，并确保必需检查基于最新 `main` 通过。
 
-## Agent Rules
+## 完成证据补充
 
-- Do not read `docs/workflow/git.md` for a read-only status check unless the task also involves Git state changes or Git message writing.
-- Ask before destructive or history-rewriting operations.
-- Stop and report conflicts before resolving unless intended semantics are clear from code or docs.
+适用本规范时，交付报告中须补充：
 
-## Completion Evidence Additions
-
-When this file applies, report:
-
-- staged files or commit hash when created
-- commit message used or proposed
-- branch before and after the operation
-- Git commands run
-- validation run after Git changes
-- any user changes preserved or intentionally left unstaged
+- 操作前后的分支与基线提交（源/目标分支或 SHA）
+- 已暂存文件或新创建的提交哈希及提交信息
+- 实际执行的 Git 命令
+- Git 变更后执行的验证结果（含实际采用的 PR 审阅方式与 Merge Policy 执行路径）
+- 已保留或刻意未暂存的用户改动、跳过操作或未决冲突
