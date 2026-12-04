@@ -303,11 +303,21 @@ def _read_adapter_failure(folder, plan):
     if plan.get("adapter") not in ADAPTERS:
         return None
     path = folder / "adapter-outcome.json"
-    if not path.is_file():
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
         return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        with os.fdopen(fd, "rb") as stream:
+            st = os.fstat(stream.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or not (0 < st.st_size <= 65536):
+                return None
+            raw = stream.read(65537)
+        if len(raw) > 65536:
+            return None
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeError, ValueError, TypeError, RecursionError):
         return None
     if not isinstance(data, dict):
         return None

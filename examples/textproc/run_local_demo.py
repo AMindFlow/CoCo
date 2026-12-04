@@ -181,7 +181,9 @@ async def live_verify(home, resources, test_commit, next_request):
                     raise RuntimeError(f"deliveryd exited. See {log}")
                 await asyncio.sleep(0.1)
         bindings = json.loads((home / "connections.json").read_text(encoding="utf-8"))
-        token = next(key for key, binding in bindings.items() if binding["role"] == "operator")
+        token = next((key for key, binding in bindings.items() if binding["role"] == "operator"), None)
+        if token is None:
+            raise RuntimeError(f"Operator credential missing in {home / 'connections.json'}")
 
         async def send(command, *, scope=SCOPE, write=False, **fields):
             payload = {"scope_id": scope, **fields}
@@ -221,7 +223,9 @@ async def live_verify(home, resources, test_commit, next_request):
 
         develop = await send("task.get", task_id="impl")
         output_manifest = json.loads((await send("object.get", object_ref=develop["output_manifest_ref"]))["content"])
-        git_out = next(item for item in output_manifest["outputs"] if item.get("source_kind") == "git_commit")
+        git_out = next((item for item in output_manifest["outputs"] if item.get("source_kind") == "git_commit"), None)
+        if git_out is None:
+            raise RuntimeError(f"Missing git_commit output in manifest for impl: {output_manifest}")
         git_receipt = json.loads((await send("object.get", object_ref=git_out["ref"]))["content"])
 
         evidence = await send("verification.local", write=True, test_task_id="test", develop_task_id="impl",
@@ -235,16 +239,24 @@ async def live_verify(home, resources, test_commit, next_request):
                 if token is not None:
                     await asyncio.wait_for(request("daemon.stop", {"cancel_running": True}, home=home, token=token), 5)
                     await asyncio.wait_for(daemon.wait(), 5)
+            except (OSError, TimeoutError, DeliveryError):
+                pass
             finally:
                 if daemon.returncode is None:
                     daemon.terminate()
-                    await daemon.wait()
+                    try:
+                        await asyncio.wait_for(daemon.wait(), 3)
+                    except TimeoutError:
+                        daemon.kill()
+                        await daemon.wait()
 
 
 def run(args):
     started = time.monotonic()
     if args.workdir:
         root = Path(args.workdir).resolve()
+        if (root / "repo").exists() or (root / "state").exists():
+            raise SystemExit(f"Provide a fresh or empty --workdir path (already initialized: {root})")
         root.mkdir(parents=True, exist_ok=True)
     else:
         root = Path(mkdtemp(prefix="coco-textproc-")).resolve()

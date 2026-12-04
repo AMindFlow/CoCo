@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
+from .context import dependency_satisfied
 from .errors import DeliveryError, require
 from .recovery import (
     _REMOTE_OPERATION_KINDS, _check_scope, _frontier, _manifest, _sha, _transaction, plan_recovery,
@@ -37,6 +38,8 @@ _RUNTIME_TASK_FIELDS = {
 }
 _RESULT_TASK_FIELDS = {
     "completion_review_ref", "verified_output_ref", "output_manifest_ref", "required_object_refs", "result_ref", "rules_snapshot_ref",
+    "completion_tier", "delivery_outcome", "local_verification_id", "local_verification_ref",
+    "verified_combined_tree", "verified_git_commits",
 }
 
 
@@ -444,6 +447,7 @@ def _observe_target_resources(resource_manager, tasks):
 
 def _restore_tasks(store, project_id, tasks, kept_rules, checkpoint_id):
     rebuilt = []
+    kept_tasks = {task["task_id"]: task for task in tasks if task["task_id"] in kept_rules}
     for task in tasks:
         identifier = task["task_id"]
         if task["state"] in {"CANCELLED", "SUPERSEDED"}:
@@ -455,7 +459,11 @@ def _restore_tasks(store, project_id, tasks, kept_rules, checkpoint_id):
             data["rules_snapshot_ref"] = kept_rules[identifier]
         elif not pending_policy:
             rebuilt.append(identifier)
-            data["state"] = "READY" if all(dep in kept_rules for dep in data["dependencies"]) else "PLANNED"
+            data["state"] = (
+                "READY"
+                if all(dep in kept_tasks and dependency_satisfied(kept_tasks[dep], data) for dep in data["dependencies"])
+                else "PLANNED"
+            )
             data["task_revision"] += 1
             data["brief_digest"] = digest({
                 "previous_brief_digest": task["brief_digest"], "task_revision": data["task_revision"],

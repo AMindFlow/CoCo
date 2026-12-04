@@ -85,6 +85,7 @@ COMMAND_CONTRACTS["command.contract"] = _contract(
 COMMAND_CONTRACTS["harness.probe"] = _contract(
     {"scope_id": "string", "harness": "string"},
     {"binary": "string", "family": "string"},
+    reject_unknown=True,
 )
 
 

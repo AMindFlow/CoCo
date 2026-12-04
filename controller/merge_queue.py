@@ -5,6 +5,7 @@ import re
 
 from . import delivery
 from .ci_checkout import checkout_binding, checkout_selection, evaluate_checkout
+from .context import dependency_satisfied
 from .errors import DeliveryError, require
 from .github_flow import GitHubFlow, _gate_error, _require_branch, _required_text, _sha, _write_transaction
 from .observability import correlation
@@ -139,7 +140,7 @@ class MergeQueueFlow:
             attempt = lookup["attempt"]
             require(task["state"] in {"OUTPUT_READY", "VERIFYING"} and task.get("output_manifest_ref")
                     and attempt.get("terminal_confirmed") and attempt["state"] == "SUCCEEDED"
-                    and all(self.store.get(scope, "task", dep)["state"] == "DONE" for dep in task["dependencies"]),
+                    and all(dependency_satisfied(self.store.get(scope, "task", dep), task) for dep in task["dependencies"]),
                     "DEPENDENCY_UNSATISFIED", "Require a verified task attempt and completed integration dependencies")
             github = self.github._policy(project)
             require(github.get("pre_review_context", "head") == "head",

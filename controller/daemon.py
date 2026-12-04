@@ -63,9 +63,18 @@ class Daemon:
         self.resource_probes = ProbeAdapter(self.home, resources)
         self.children = {}
         self.macos_launches = set()
+        self.inflight = set()
         self.samples = deque(maxlen=1024)
         self.stopping = False
         self.stop_event = None
+
+    async def _run_thread(self, fn, *args):
+        task = asyncio.create_task(asyncio.to_thread(fn, *args))
+        self.inflight.add(task)
+        try:
+            return await task
+        finally:
+            self.inflight.discard(task)
 
     def caller(self, token):
         bindings = json.loads(self.credentials.read_text())
@@ -163,8 +172,9 @@ class Daemon:
                 if getattr(self, "_server", None) is not None:
                     self._server.close()
                 (self.home / "delivery.sock").unlink(missing_ok=True)
-                if self.jobs.running:
-                    await asyncio.gather(*list(self.jobs.running), return_exceptions=True)
+                pending = list(self.jobs.running) + list(self.inflight)
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
                 stop_requested = True
                 result = {"stopped": True, "already_stopped": False}
             elif command == "metrics.read":
@@ -308,7 +318,7 @@ class Daemon:
                     if command in {READY, READY_RECONCILE}:
                         require(caller.role == "test", "PERMISSION_REQUIRED", "Only the bound Test role can mark its PR ready")
                 work = lambda: run_github(self.home, command, business, caller)
-                result = (await asyncio.to_thread(work) if command in {"report.validate", "release.status"}
+                result = (await self._run_thread(work) if command in {"report.validate", "release.status"}
                           else self.jobs.submit(command, payload, caller, work))
             elif command in {"handoff.authority", "handoff.prepare", "recover.apply",
                              "handoff.keygen", "handoff.export", "handoff.import"}:
@@ -320,7 +330,7 @@ class Daemon:
                 validate_command_payload(command, payload)
                 resource_source = self.core.resources.source if self.core.resources is not None else None
                 if command in {"handoff.authority", "handoff.prepare", "recover.apply"}:
-                    result = await asyncio.to_thread(self.run_handoff_job, command, payload, caller, resource_source)
+                    result = await self._run_thread(self.run_handoff_job, command, payload, caller, resource_source)
                 else:
                     result = self.jobs.submit(command, payload, caller,
                         lambda: self.run_handoff_job(command, payload, caller, resource_source))
@@ -360,7 +370,7 @@ class Daemon:
             elif command == "subagent.start":
                 result = await self.start(payload, caller)
             elif command in {"project.policy.apply", "verification.local"} or command == "decision.submit" and payload.get("kind") == "project_policy":
-                result = await asyncio.to_thread(self.run_policy_command, command, payload, caller)
+                result = await self._run_thread(self.run_policy_command, command, payload, caller)
             else:
                 result = self.core.execute(command, payload, caller)
             record = result.get("result", result) if isinstance(result, dict) else None
@@ -788,8 +798,9 @@ class Daemon:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            if self.jobs.running:
-                await asyncio.gather(*self.jobs.running)
+            pending = list(self.jobs.running) + list(self.inflight)
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
             self.core.close()
             socket.unlink(missing_ok=True)
             self.lock.close()

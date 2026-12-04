@@ -973,10 +973,12 @@ class Controller:
         require(len(context_bytes) <= context_budget(project), "CONTEXT_BUDGET_EXCEEDED",
                 "Frozen task context exceeds the current context budget")
         context = json.loads(context_bytes)
+        oracle_inputs = oracle_context_inputs(self.store, scope, task)
         require(context["attempt_id"] == attempt["attempt_id"] and context["task_brief_digest"] == task["brief_digest"]
                 and context["authority_epoch"] == project["epoch"]
                 and context["dependencies"] == context_dependencies(self.store, scope, task["dependencies"], task)
-                and context["inputs"].get("oracle_object_ref") == oracle_context_inputs(self.store, scope, task).get("oracle_object_ref"),
+                and {k: context["inputs"].get(k) for k in ("oracle_id", "oracle_object_ref", "oracle_revision")}
+                == {k: oracle_inputs.get(k) for k in ("oracle_id", "oracle_object_ref", "oracle_revision")},
                 "EVIDENCE_STALE", "Frozen context no longer matches the task inputs")
         chain = self.store.get(scope, "chain", attempt["chain_id"])
         current = self._eligibility(scope, task, chain, attempt["option"], attempt["attempt_id"], attempt["invocation"])
@@ -1280,7 +1282,7 @@ class Controller:
         require(attempt["state"] in {"FAILED", "CANCELLED", "LOST"} and attempt.get("terminal_confirmed") is True, "OPERATION_UNKNOWN", "Previous execution remains unresolved")
         require((task["state"] == "BLOCKED" or (task["state"] == "READY" and attempt["state"] == "CANCELLED")) and bool(p.get("reason")),
                 "STATE_CONFLICT", "Retry requires a blocked or pre-launch-cancelled task and disposition")
-        require(attempt.get("failure_class") in {"RESULT_INVALID", "EXECUTION_FAILED", "EXECUTION_TIMEOUT"}
+        require(attempt.get("failure_class") in {"RESULT_INVALID", "EXECUTION_FAILED", "EXECUTION_TIMEOUT", "PERMISSION_BLOCKED"}
                 or attempt["state"] in {"CANCELLED", "LOST"}
                 or attempt.get("suspect_resolution", {}).get("resolution") == "confirmed_not_started",
                 "FALLBACK_NOT_ALLOWED", "Resource failures follow the approved fallback protocol")
@@ -1295,9 +1297,14 @@ class Controller:
         self.current(task, p)
         require(task["kind"] in {"analysis", "document"}, "DEPENDENCY_UNSATISFIED", "This task kind requires independent execution/integration evidence")
         require(task["state"] == "OUTPUT_READY" and bool(p.get("review_ref")), "DEPENDENCY_UNSATISFIED", "Reviewed output required")
+        deps = [self.task(scope, dep) for dep in task["dependencies"]]
+        require(all(dependency_satisfied(dep, task) for dep in deps),
+                "DEPENDENCY_UNSATISFIED", "Task dependencies have not completed at the required tier")
         self.store.object_get(scope, p["review_ref"])
         require(not any(a["task_id"] == task["task_id"] and stages.attempt_active(a) for a in self.store.find(scope, "attempt")), "OPERATION_UNKNOWN", "Execution remains active")
         task.update(state="DONE", completion_review_ref=p["review_ref"], verified_output_ref=task["output_manifest_ref"])
+        if task.get("deliver_to") == "local" or any(dep.get("completion_tier") == "local" for dep in deps):
+            task.update(completion_tier="local", delivery_outcome="completed_local")
         result = self.save(scope, "task", task["task_id"], task)
         unlock_ready_tasks(self.store, scope)
         return result
@@ -1394,9 +1401,37 @@ class Controller:
         key = p["oracle_id"]
         oracle = self.store.get(scope, "oracle", key)
         self.current(oracle, p)
-        tasks = self._oracle_target_tasks(scope, p.get("target_task_ids", []), oracle["effective_specs_digest"])
+        require(oracle.get("state") == "draft", "STATE_CONFLICT", "Only a draft Oracle can be reviewed")
+        outcome = p["outcome"]
+        if outcome not in {"accepted", "rejected"}:
+            raise DeliveryError(
+                "INPUT_INVALID",
+                "Use an accepted or rejected Oracle review outcome",
+                details={"field_path": "/outcome"},
+            )
+        extra_ids = p.get("target_task_ids", [])
+        if outcome == "rejected" and extra_ids:
+            raise DeliveryError(
+                "INPUT_INVALID",
+                "Rejected Oracle review cannot bind additional target tasks",
+                details={"field_path": "/target_task_ids"},
+            )
+        author = self.attempt(scope, oracle["author_attempt_id"])
+        author_task = self.task(scope, author["task_id"])
+        require(author_task["role"] == "test" and author["state"] == "SUCCEEDED"
+                and author_task["task_revision"] == author["task_revision"]
+                and not author_task.get("policy_revalidation")
+                and author_task["effective_specs_digest"] == oracle["effective_specs_digest"],
+                "EVIDENCE_STALE", "Oracle author attempt is no longer current for the effective specs")
+        existing_tasks = self._oracle_target_tasks(scope, oracle.get("task_ids", []), oracle["effective_specs_digest"])
+        input_digests = oracle.setdefault("task_input_digests", {oracle["task_ids"][0]: oracle.get("task_input_digest")})
+        for task in existing_tasks:
+            task_id = task["task_id"]
+            task_digest = changes.oracle_input_digest(task)
+            require(input_digests.get(task_id, task_digest) == task_digest,
+                    "EVIDENCE_STALE", "Oracle belongs to another task input revision")
+        tasks = self._oracle_target_tasks(scope, extra_ids, oracle["effective_specs_digest"]) if outcome == "accepted" else []
         if tasks:
-            input_digests = oracle.setdefault("task_input_digests", {oracle["task_ids"][0]: oracle.get("task_input_digest")})
             for task in tasks:
                 task_id = task["task_id"]
                 task_digest = changes.oracle_input_digest(task)
@@ -1404,8 +1439,9 @@ class Controller:
                         "EVIDENCE_STALE", "Oracle belongs to another task input revision")
                 input_digests[task_id] = task_digest
             oracle["task_ids"] = list(dict.fromkeys([*oracle["task_ids"], *(task["task_id"] for task in tasks)]))
-        self._record_oracle_review(scope, oracle, p["review_ref"], p["outcome"], caller)
-        self._bind_oracle_tasks(scope, key, tasks)
+        self._record_oracle_review(scope, oracle, p["review_ref"], outcome, caller)
+        if outcome == "accepted":
+            self._bind_oracle_tasks(scope, key, tasks)
         return self.save(scope, "oracle", key, oracle)
 
     def object_put(self, scope, p, caller):

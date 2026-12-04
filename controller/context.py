@@ -101,7 +101,10 @@ def task_profile(store, project, task):
 def oracle_context_inputs(store, scope, task):
     if oracle_id := task.get("oracle_ref"):
         oracle = store.get(scope, "oracle", oracle_id)
-        if (oracle.get("state") not in {"draft", "rejected"} and not oracle.get("blocking_reasons")
+        task_ids = oracle.get("task_ids")
+        bound = task_ids is None or task["task_id"] in task_ids
+        if (bound and not task.get("policy_revalidation")
+                and oracle.get("state") not in {"draft", "rejected"} and not oracle.get("blocking_reasons")
                 and oracle.get("effective_specs_digest") == task["effective_specs_digest"]):
             return {"oracle_object_ref": oracle["oracle_content_ref"], "oracle_id": oracle["oracle_id"],
                     "oracle_revision": oracle["revision"]}

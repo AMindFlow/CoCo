@@ -1,6 +1,7 @@
 """Combine independently adopted Git outputs and record actual local pytest evidence."""
 
 import ast
+from hashlib import sha256
 from importlib.metadata import version
 import json
 import os
@@ -62,8 +63,11 @@ def _oracle(store, scope, project, test, develop):
         return None
     oracle = _find(store, scope, "oracle", oracle_id)
     require(oracle and oracle.get("oracle_content_ref"), "ORACLE_NOT_READY", "Oracle record is missing")
+    require(oracle.get("state") not in {"draft", "rejected"}
+            and develop["task_id"] in oracle.get("task_ids", []),
+            "ORACLE_NOT_READY", "Local verification requires an accepted Oracle bound to the Develop task")
     if required:
-        review = oracle.get("review", {})
+        review = oracle.get("review") or {}
         decision = _find(store, scope, "decision", review.get("decision_ref"))
         require(oracle.get("effective_specs_digest") == develop["effective_specs_digest"]
                 and not oracle.get("blocking_reasons") and review.get("outcome") == "accepted"
@@ -78,16 +82,21 @@ def _oracle(store, scope, project, test, develop):
 
 
 def _settings(payload):
+    if "required_cases" in payload and payload["required_cases"] is not None:
+        require(isinstance(payload["required_cases"], list) and len(payload["required_cases"]) > 0,
+                "INPUT_INVALID", "required_cases must be a non-empty list when supplied")
     for field in ("required_cases", "test_targets"):
-        require(all(isinstance(value, str) and value.strip() and "\0" not in value
-                    for value in payload.get(field, [])), "INPUT_INVALID", f"{field} must contain nonempty strings")
+        values = payload.get(field)
+        if values is not None:
+            require(all(isinstance(value, str) and value.strip() and "\0" not in value for value in values),
+                    "INPUT_INVALID", f"{field} must contain nonempty strings")
     targets = payload.get("test_targets", [])
     for target in targets:
         path = PurePosixPath(target.split("::", 1)[0])
         require(not target.startswith("-") and not path.is_absolute() and ".." not in path.parts,
                 "INPUT_INVALID", "Test targets must be repository-relative pytest paths")
     wall = payload.get("wall_seconds", DEFAULT_CLI_WALL_SECONDS)
-    require(0 < wall < float("inf"), "INPUT_INVALID", "wall_seconds must be finite and positive")
+    require(0 < wall <= 86400, "INPUT_INVALID", "wall_seconds must be finite, positive and at most 86400")
     return {"required_cases": payload.get("required_cases"), "test_targets": targets, "wall_seconds": wall}
 
 
@@ -180,9 +189,12 @@ def _run(workspace, inputs, settings):
     require(not temp_parent.is_relative_to(root), "WORKSPACE_CONFLICT",
             "The temporary directory for local verification must be outside the project checkout")
     with TemporaryDirectory(prefix="coco-local-verify-", dir=temp_parent) as directory:
-        repo, scratch = Path(directory) / "repo", Path(directory) / "scratch"
+        repo = Path(directory) / "repo"
+        scratch = Path(directory) / "scratch"
+        evidence_dir = Path(directory) / "evidence"
         repo.mkdir()
         scratch.mkdir()
+        evidence_dir.mkdir()
         env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ}
         env.update(HOME=str(scratch), TMPDIR=str(scratch), PYTHONDONTWRITEBYTECODE="1",
                    PYTHONPYCACHEPREFIX=str(scratch / "pycache"))
@@ -192,10 +204,10 @@ def _run(workspace, inputs, settings):
             return _git(repo, "-c", "user.name=CoCo Local Verification", "-c", "user.email=local-verification@example.invalid",
                         "-c", "commit.gpgsign=false", *args, env=git_env, check=check)
 
-        junit = scratch / "junit.xml"
+        junit = evidence_dir / "junit.xml"
         targets = settings["test_targets"]
-        command = [sys.executable, "-m", "pytest", "-q", f"--junitxml={junit}",
-                   "-o", f"cache_dir={scratch / 'pytest-cache'}", *targets]
+        command = [sys.executable, "-m", "pytest", "-q", "--junitxml=../evidence/junit.xml",
+                   "-o", "cache_dir=../scratch/pytest-cache", "--", *targets]
         base, test, develop = (inputs[f"{role}_commit"] for role in ("base", "test", "develop"))
         evidence = {"input_order": ["test", "develop"], "combined_tree": None, "command": command,
                     "isolation_mode": "temporary_git_repository", "test_targets": targets,
@@ -281,8 +293,17 @@ def persist(core, scope, prepared):
         closed.append(develop["task_id"])
         if test.get("deliver_to") == "local" and test["state"] == "OUTPUT_READY":
             closed.append(test["task_id"])
-    evidence.update(delivery_outcome=outcome, closed_task_ids=closed)
-    evidence_ref = store.object_put(scope, canonical(evidence))
+    evidence.update(
+        delivery_outcome=outcome,
+        closed_task_ids=closed,
+        stdout_sha256=sha256(evidence.get("stdout", "").encode("utf-8")).hexdigest(),
+        stderr_sha256=sha256(evidence.get("stderr", "").encode("utf-8")).hexdigest(),
+    )
+    portable_evidence = {
+        key: value for key, value in evidence.items()
+        if key not in {"authority_epoch", "stdout", "stderr"}
+    }
+    evidence_ref = store.object_put(scope, canonical(portable_evidence))
     verification = {"local_verification_id": verification_id, "local_verification_ref": evidence_ref,
                     "verified_combined_tree": evidence["combined_tree"], "delivery_outcome": outcome}
     for task in (develop, test):
@@ -295,3 +316,18 @@ def persist(core, scope, prepared):
     if closed:
         unlock_ready_tasks(store, scope)
     return store.put(scope, KIND, verification_id, {**evidence, "evidence_ref": evidence_ref}, None)
+
+
+def local_verification_evidence_metadata(value):
+    """Validate local verification evidence and normalize the host interpreter entry for portability checks."""
+    if (not isinstance(value, dict)
+            or value.get("isolation_mode") != "temporary_git_repository"
+            or "verification_id" not in value
+            or "combined_tree" not in value):
+        return None
+    command = value.get("command")
+    if (not isinstance(command, list) or len(command) < 4
+            or command[1:4] != ["-m", "pytest", "-q"]
+            or not isinstance(command[0], str) or not command[0].strip()):
+        return None
+    return {**value, "command": ["python", *command[1:]]}

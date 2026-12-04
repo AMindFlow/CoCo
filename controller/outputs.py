@@ -128,14 +128,31 @@ def commit_worktree_output(store, project, task, attempt):
               "harness": harness, "model": model}
     committer = {"name": "CoCo Runner", "email": "runner@coco.local", "identity": "controller-runner"}
     receipt = {"producer_attempt_id": attempt_id, "author": author, "committer": committer, "signature_status": "unsigned"}
+    project_trailer = f"CoCo-Project-Id: {project['project_id']}"
     task_trailer = f"CoCo-Task-Id: {task['task_id']}"
+    revision_trailer = f"CoCo-Task-Revision: {task['task_revision']}"
     attempt_trailer = f"CoCo-Attempt-Id: {attempt_id}"
     mode_trailer = "CoCo-Commit-Mode: runner_commit"
+    required_trailers = {project_trailer, task_trailer, revision_trailer, attempt_trailer, mode_trailer}
     if head != base:
         parents = _git_value(root, "show", "-s", "--format=%P", head).split()
         body = _git_value(root, "show", "-s", "--format=%B", head).splitlines()
-        require(parents == [base] and not _worktree_status(root) and {task_trailer, attempt_trailer, mode_trailer}.issubset(body),
+        identities = _git_value(root, "show", "-s", "--format=%an%x00%ae%x00%cn%x00%ce", head).split("\0")
+        expected_identities = [author["name"], author["email"], committer["name"], committer["email"]]
+        require(parents == [base] and required_trailers.issubset(body) and identities == expected_identities,
                 "WORKSPACE_HEAD_CHANGED", "Worktree HEAD differs from its pinned base")
+        if _worktree_status(root):
+            with TemporaryDirectory() as directory:
+                temp_index_env = {"GIT_INDEX_FILE": str(Path(directory) / "index")}
+                _git(root, "read-tree", head, env_overrides=temp_index_env)
+                clean_against_head = not _git(
+                    root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=no",
+                    "--ignore-submodules=none", env_overrides={**temp_index_env, "GIT_OPTIONAL_LOCKS": "0"},
+                ).stdout
+            index_at_base = _git_value(root, "write-tree") == _git_value(root, "rev-parse", base + "^{tree}")
+            if clean_against_head and index_at_base:
+                _git(root, "read-tree", "--reset", head)
+        require(not _worktree_status(root), "WORKSPACE_HEAD_CHANGED", "Worktree HEAD differs from its pinned base")
         return resolve_git_output(store, project, task, head, commit_mode="runner_commit", extra_receipt=receipt)
 
     staged = _git(root, "diff", "--cached", "--name-only", "-z", "--ignore-submodules=none", "--").stdout
@@ -159,19 +176,20 @@ def commit_worktree_output(store, project, task, attempt):
         except (OSError, DeliveryError) as exc:
             raise DeliveryError("RESULT_GIT_CONCURRENT_MODIFICATION", message) from exc
         require((sha256(content).digest(), mode) == snapshots[name], "RESULT_GIT_CONCURRENT_MODIFICATION", message)
+        return content, mode
 
     with TemporaryDirectory() as directory:
         index_env = {"GIT_INDEX_FILE": str(Path(directory) / "index")}
         _git(root, "read-tree", base, env_overrides=index_env)
         for name in sorted(deleted):
             _git(root, "update-index", "--force-remove", "--", name, env_overrides=index_env)
-        for name, (_, mode) in snapshots.items():
-            check_snapshot(name)
-            try:
-                blob = _git_value(root, "hash-object", "-w", "--", str(root / name), env_overrides=index_env)
-            except DeliveryError:
-                check_snapshot(name)
-                raise
+        for name in snapshots:
+            content, mode = check_snapshot(name)
+            blob = _git_value(
+                root, "hash-object", "-w", "--stdin",
+                env_overrides={**index_env, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull},
+                input_bytes=content,
+            )
             _git(root, "update-index", "--add", "--cacheinfo", f"{mode},{blob},{name}", env_overrides=index_env)
         tree = _git_value(root, "write-tree", env_overrides=index_env)
 
@@ -182,8 +200,8 @@ def commit_worktree_output(store, project, task, attempt):
         check_snapshot(name)
     message = (
         f"coco(runner-commit): {task['task_id']} attempt {attempt_id}\n\n"
-        f"CoCo-Project-Id: {project['project_id']}\n{task_trailer}\n"
-        f"CoCo-Task-Revision: {task['task_revision']}\n{attempt_trailer}\n{mode_trailer}\n"
+        f"{project_trailer}\n{task_trailer}\n"
+        f"{revision_trailer}\n{attempt_trailer}\n{mode_trailer}\n"
     )
     commit = _git_value(root, "commit-tree", tree, "-p", base, "--no-gpg-sign", "-m", message, env_overrides={
         "GIT_AUTHOR_NAME": author["name"], "GIT_AUTHOR_EMAIL": author["email"],

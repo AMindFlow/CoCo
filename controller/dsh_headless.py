@@ -45,9 +45,12 @@ class Terminal:
                 self.valid = False
             return
         if kind == "final":
+            if session != self.session_id:
+                self.valid = False
+                return
             self.final = True
             reason = event.get("reason")
-            if session == self.session_id and isinstance(reason, dict) and reason.get("kind") == "error":
+            if isinstance(reason, dict) and reason.get("kind") == "error":
                 error = reason.get("error")
                 code = error.get("code") if isinstance(error, dict) else None
                 if isinstance(code, str):

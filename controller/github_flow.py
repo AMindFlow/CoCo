@@ -1723,8 +1723,9 @@ class GitHubFlow:
             and facts["review"]["status"] == "PASS" and facts["output_matches_head"] and prerequisites
         ):
             self.store.object_get(scope, task["output_manifest_ref"])
+            updated_task = {k: v for k, v in task.items() if k not in {"completion_tier", "delivery_outcome"}}
             self.store.put(scope, "task", task["task_id"], {
-                **task, "state": "DONE", "completion_review_ref": evidence,
+                **updated_task, "state": "DONE", "completion_review_ref": evidence,
                 "verified_output_ref": task["output_manifest_ref"],
             }, task["revision"])
             unlock_ready_tasks(self.store, scope)

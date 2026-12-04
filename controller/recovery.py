@@ -15,8 +15,9 @@ from urllib.parse import urlsplit, urlunsplit
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from .context import RULES_SNAPSHOT_KIND, rules_snapshot_binding, rules_snapshot_metadata
+from .context import RULES_SNAPSHOT_KIND, dependency_satisfied, rules_snapshot_binding, rules_snapshot_metadata
 from .errors import DeliveryError
+from .local_verification import local_verification_evidence_metadata
 from .permissions import permission_view
 from . import stages
 from .storage import canonical, digest
@@ -30,7 +31,7 @@ _PORTABLE_KINDS = frozenset({
     "acceptance", "release", "remote_fact", "report", "verification_set", "evidence",
     "baseline", "contract", "historical_attempt", "spec_snapshot", "github_pr", "artifact",
     "candidate_control", "candidate_review", "promotion", "promotion_pull", "spec_activation", "change", "feedback", "branch_push", "merge_queue",
-    "project_policy", "project_profile", "candidate_policy_stale",
+    "project_policy", "project_profile", "candidate_policy_stale", "local_verification",
     stages.STAGE, stages.ARCHIVE, stages.RECEIPT,
 })
 _ARCHIVED_KINDS = (_PORTABLE_KINDS - {"project", "project_policy", "project_profile", stages.STAGE, stages.ARCHIVE,
@@ -60,6 +61,7 @@ _OBJECT_FIELDS = {
     "candidate_review_ref": "evidence", "integration_ref": "evidence",
     "smoke_evidence_ref": "evidence", "smoke_observation_ref": "evidence", "workflow_smoke_ref": "evidence",
     "stage_protection_ref": "evidence", "exit_evidence_ref": "evidence",
+    "local_verification_ref": "evidence",
 }
 _CHECKPOINT_REFS = (
     "object_refs", "required_private_inputs", "source_commits", "evidence_refs", "acceptance_refs",
@@ -319,6 +321,10 @@ def _portable_object(project_ids, data, kind):
             return False
     if kind == "pr_sync_history" and not isinstance(content, dict):
         return False
+    if kind == "evidence" and isinstance(content, dict):
+        lv_meta = local_verification_evidence_metadata(content)
+        if lv_meta is not None:
+            return _portable(lv_meta, project_ids) == lv_meta
     # Content-addressed objects cannot be rewritten with their original hash.
     return _portable(content, project_ids) == content
 
@@ -398,6 +404,9 @@ def _portable_record(store, project_id, kind, identifier, value, project_ids, mi
             return _OMIT
         value = {"checkpoint_id": identifier, "object_refs": manifest.get("object_refs", []),
                  "manifest": manifest, "portable_manifest_digest": digest(manifest)}
+    elif (kind == "local_verification" and isinstance(value, dict)
+          and isinstance(value.get("command"), list) and value["command"][1:4] == ["-m", "pytest", "-q"]):
+        value = {**value, "command": ["python", *value["command"][1:]]}
     cleaned = _portable(value, project_ids)
     if cleaned is not _OMIT and kind in {"approval", "acceptance"}:
         cleaned["requires_reconfirmation"] = True
@@ -866,7 +875,10 @@ def _task_plan(snapshot, current, available, get_object):
                             "ref": task.get("rules_snapshot_ref"), "reason": "TASK_RULES_UNAVAILABLE"})
             continue
         awaiting[task_id] = set(task.get("dependencies", []))
-    while ready := {task_id for task_id, dependencies in awaiting.items() if dependencies <= keep}:
+    while ready := {
+        task_id for task_id, dependencies in awaiting.items()
+        if dependencies <= keep and all(dependency_satisfied(frontier[dep], frontier[task_id]) for dep in dependencies)
+    }:
         keep.update(ready)
         for task_id in ready:
             del awaiting[task_id]

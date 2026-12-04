@@ -3,6 +3,7 @@
 import json
 
 from . import delivery
+from .context import dependency_satisfied
 from .errors import DeliveryError, require
 from .github_flow import GitHubFlow, _gate_error, _require_branch, _required_text, _sha, _write_transaction
 from .permissions import require_supported_permission
@@ -125,7 +126,7 @@ class SerialIntegration:
             task, pr, attempt = (lookup[key] for key in ("task", "pr", "attempt"))
             require(task["state"] in {"OUTPUT_READY", "VERIFYING"} and task.get("output_manifest_ref")
                     and attempt.get("terminal_confirmed") and attempt["state"] == "SUCCEEDED"
-                    and all(self.store.get(scope, "task", dep)["state"] == "DONE" for dep in task["dependencies"]),
+                    and all(dependency_satisfied(self.store.get(scope, "task", dep), task) for dep in task["dependencies"]),
                     "DEPENDENCY_UNSATISFIED", "The current attempt and all integration prerequisites must be complete")
             policy = self.github._policy(project)
             target = _require_branch(project["target_branch"])

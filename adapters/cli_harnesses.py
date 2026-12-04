@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -91,22 +92,53 @@ def _git_env() -> dict[str, str]:
     return env
 
 
-def _run_probe_cmd(argv: list[str], *, timeout: float) -> tuple[int, str]:
+def _kill_probe_group(pid: int) -> None:
     try:
-        completed = subprocess.run(
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _run_probe_cmd(argv: list[str], *, timeout: float) -> tuple[int, str]:
+    probe_env = {
+        **_safe_env(),
+        "HTTP_PROXY": "http://127.0.0.1:1",
+        "HTTPS_PROXY": "http://127.0.0.1:1",
+        "ALL_PROXY": "http://127.0.0.1:1",
+        "NO_PROXY": "",
+        "CODEX_OFFLINE": "1",
+    }
+    try:
+        proc = subprocess.Popen(
             argv,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            env=_safe_env(),
-            timeout=max(0.1, timeout),
-            check=False,
+            env=probe_env,
+            start_new_session=True,
         )
-    except (subprocess.TimeoutExpired, OSError):
+    except OSError:
         return -1, ""
-    combined = "\n".join(part for part in (completed.stdout, completed.stderr) if part)
-    return completed.returncode, combined
+    try:
+        stdout, stderr = proc.communicate(timeout=max(0.1, timeout))
+    except subprocess.TimeoutExpired:
+        _kill_probe_group(proc.pid)
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        try:
+            proc.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            pass
+        return -1, ""
+    finally:
+        _kill_probe_group(proc.pid)
+    combined = "\n".join(part for part in (stdout, stderr) if part)
+    return proc.returncode, combined
 
 
 def _extract_capabilities(help_text: str) -> list[str]:
@@ -532,8 +564,8 @@ def _run_codex_exec(
         _write_outcome(outcome_path, classified or "EXECUTION_FAILED", f"codex_exec exited with status {completed.returncode}")
         return completed.returncode if completed.returncode > 0 else 1
 
-    if turn_failed:
-        _write_outcome(outcome_path, classified or "EXECUTION_FAILED", "codex_exec reported turn.failed")
+    if turn_failed or classified in {"RESOURCE_AUTH", "RESOURCE_TRANSIENT", "PERMISSION_BLOCKED"}:
+        _write_outcome(outcome_path, classified or "EXECUTION_FAILED", "codex_exec reported a blocking failure event")
         return 1
 
     if not turn_completed:
@@ -598,10 +630,14 @@ def _run_dsh_headless(
             continue
         kind = event.get("type")
         if kind == "text":
+            if "sessionId" in event and terminal.session_id is not None and event.get("sessionId") != terminal.session_id:
+                continue
             chunk = event.get("text") if isinstance(event.get("text"), str) else event.get("content")
             if isinstance(chunk, str) and chunk:
                 text_chunks.append(chunk)
         elif kind == "final":
+            if terminal.session_id is None or event.get("sessionId") != terminal.session_id:
+                continue
             reason = event.get("reason")
             if isinstance(reason, dict):
                 if reason.get("kind") == "completed":
