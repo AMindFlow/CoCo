@@ -68,7 +68,7 @@ class LocalDelivery:
             env=env,
         )
 
-    def cli(self, command, **payload):
+    def cli(self, command, /, **payload):
         result = self.cli_process(command, payload)
         assert result.returncode == 0, result.stderr
         return json.loads(result.stdout)
