@@ -64,6 +64,7 @@
     </dl>
 
     <p id="load-diagnostic" class="callout callout--warn" hidden></p>
+    <div id="res-guide" class="guide-slot" role="status" aria-live="polite" hidden></div>
 
     <div class="layout">
       <div class="stack">
@@ -100,12 +101,12 @@
 
         <article class="card" aria-labelledby="profile-title">
           <header class="card__head">
-            <div><h2 id="profile-title">模型档位</h2><small>宿主 · 模型 · 推理档；开关仅暂存，经差异预览后原子应用</small></div>
+            <div><h2 id="profile-title">模型档位</h2><small>模型 · 推理档 · 宿主 · 本机可用性；开关仅暂存，经差异预览后原子应用</small></div>
             <span id="staged-count" class="badge badge--bloom" hidden></span>
           </header>
           <div class="table-wrap">
             <table class="tbl">
-              <thead><tr><th scope="col">条目</th><th scope="col">宿主 / 模型 / 推理档</th><th scope="col">角色</th><th scope="col">资源组</th><th scope="col">受管派发</th></tr></thead>
+              <thead><tr><th scope="col">模型 · 推理档</th><th scope="col">宿主 · 可用性</th><th scope="col">角色</th><th scope="col">资源组</th><th scope="col">受管派发</th></tr></thead>
               <tbody id="profile-body"><tr><td colspan="5" class="empty">正在读取模型档位…</td></tr></tbody>
             </table>
           </div>
@@ -167,7 +168,7 @@
               <button id="ed-apply" class="btn btn--primary" type="button" disabled>原子应用到新启动</button>
               <button id="ed-reset" class="btn btn--ghost" type="button">清除暂存</button>
             </div>
-            <p id="ed-status" class="status-text" aria-live="polite"></p>
+            <div id="ed-status" class="status-text" aria-live="polite"></div>
             <p class="note">在飞 attempt 保留其冻结的 option、configuration_revision 与 context_ref；降低上限或停用只影响新预留、重试与排队准入，不会中断或释放正在运行的 Worker。</p>
             <button id="demo-external" class="btn btn--ghost btn--small demo-only" type="button" hidden>演示：模拟外部编辑 orchestrator.json</button>
           </form>
@@ -240,6 +241,8 @@
         </div>
       </article>
 
+      <div id="dl-next" class="guide-slot" role="status" aria-live="polite" hidden></div>
+
       <div class="split" role="group" aria-label="证据缺口与人的决定（严格分离）">
         <article class="card card--gaps" aria-labelledby="gap-title">
           <header class="card__head">
@@ -259,6 +262,14 @@
 
       <div class="layout layout--delivery">
         <div class="stack">
+          <article id="vf-card" class="card card--failed" aria-labelledby="vf-title" hidden>
+            <header class="card__head">
+              <div><h2 id="vf-title">失败的本地验证</h2><small>verification.local · 失败用例与实际执行命令，无需查询 SQLite</small></div>
+              <span id="vf-count" class="badge badge--alert"></span>
+            </header>
+            <ul id="vf-list" class="vfails"></ul>
+          </article>
+
           <article class="card" aria-labelledby="tk-title">
             <header class="card__head">
               <div><h2 id="tk-title">任务与证据覆盖</h2><small>deliver_to · completion_tier · delivery_outcome</small></div>
