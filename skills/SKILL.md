@@ -72,13 +72,14 @@ deliveryctl --home "$COCO_HOME" task.dispatch \
   --payload '{"scope_id":"demo","request_id":"disp-oracle-1","task_id":"t-oracle","expected_revision":1,"config_groups":["default"],"workspace_prepare":{"branch":"coco/t-oracle","base_commit":"<base_sha>"}}'
 deliveryctl --home "$COCO_HOME" task.dispatch \
   --payload '{"scope_id":"demo","request_id":"disp-test-1","task_id":"t-test","expected_revision":1,"config_groups":["default"],"workspace_prepare":{"branch":"coco/t-test","base_commit":"<base_sha>"}}'
-# 等待 Test 完成并提交结果后，写入 Oracle 原文与 Leader 审阅对象，冻结 Oracle：
-deliveryctl --home "$COCO_HOME" object.put \
-  --payload '{"scope_id":"demo","request_id":"obj-oracle-1","content":"Independent behavioral oracle..."}'
+# 等待 t-oracle 完成并提交结果后，通过 task.get 读取其产出清单中的 <oracle_content_ref>，
+# 再由 Leader 写入审阅意见对象 <review_ref> 并调用 oracle.register 冻结 Oracle：
+deliveryctl --home "$COCO_HOME" task.get \
+  --payload '{"scope_id":"demo","task_id":"t-oracle"}'
 deliveryctl --home "$COCO_HOME" object.put \
   --payload '{"scope_id":"demo","request_id":"obj-review-1","content":"Leader reviewed and approved oracle."}'
 deliveryctl --home "$COCO_HOME" oracle.register \
-  --payload '{"scope_id":"demo","request_id":"oracle-reg-1","task_id":"t-oracle","expected_revision":1,"author_attempt_id":"<oracle_attempt_id>","oracle_id":"oracle-v1","content_ref":"<oracle_content_ref>","review_ref":"<review_ref>","target_task_ids":["t-dev"]}'
+  --payload '{"scope_id":"demo","request_id":"oracle-reg-1","task_id":"t-oracle","expected_revision":1,"author_attempt_id":"<oracle_attempt_id>","oracle_id":"oracle-v1","content_ref":"<oracle_content_ref_from_t_oracle_manifest>","review_ref":"<review_ref>","target_task_ids":["t-dev"]}'
 
 # 6. 派发独立 Develop 任务（自动注入已冻结的 oracle_object_ref），完成后组合验证
 deliveryctl --home "$COCO_HOME" task.dispatch \

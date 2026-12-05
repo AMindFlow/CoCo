@@ -465,10 +465,22 @@ class Daemon:
                 result = await self.start(payload, caller)
             elif command == "resources.bootstrap_local":
                 from .resource_ops import probe_local_harnesses, resolve_bootstrap_targets
-                self.core.authorize(caller, payload.get("scope_id"), command)
-                targets, _, _, _ = resolve_bootstrap_targets(self.core, payload.get("scope_id"), business, caller)
-                preprobed = await self._run_thread(probe_local_harnesses, targets)
-                result = self.core.execute(command, business, caller, preprobed=preprobed)
+                if not isinstance(scope, str) or not scope.strip():
+                    result = self.core.execute(command, payload, caller)
+                else:
+                    self.core.authorize(caller, scope, command)
+                    validate_command_payload(command, payload)
+                    previous = self.core.store.db.execute(
+                        "SELECT 1 FROM commands WHERE caller=? AND request_id=?",
+                        (caller.identity, payload["request_id"]),
+                    ).fetchone()
+                    preprobed = None
+                    if previous is None:
+                        if self.core.resources is not None:
+                            self.core.refresh_resources()
+                        targets, _, _, _ = resolve_bootstrap_targets(self.core, scope, payload, caller)
+                        preprobed = await self._run_thread(probe_local_harnesses, targets)
+                    result = self.core.execute(command, payload, caller, preprobed=preprobed)
             elif command in {"project.policy.apply", "verification.local"} or command == "decision.submit" and payload.get("kind") == "project_policy":
                 result = await self._run_thread(self.run_policy_command, command, payload, caller)
             else:
