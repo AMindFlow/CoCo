@@ -1080,6 +1080,26 @@ def test_r22_p2_03_project_brief_resolves_git_oracle_preview_and_scrubs_secrets(
     assert FAKE_ORACLE_SECRET not in json.dumps(brief_details, ensure_ascii=False)
 
 
+def test_r22_p2_03_oracle_preview_scrubs_crlf_escaped_and_long_credentials(m7_delivery):
+    from controller.intent import _resolve_oracle_preview
+
+    p = m7_delivery
+    store = p.h.controller.store
+    marker = "SYNTHETIC_LEAK_MARKER_9981"
+    payloads = [
+        f'{{"password":"{marker}\r\nnext line',
+        f'{{"password":"it\'s \\"{marker}',
+        f'{{"token":"{marker}' + ("x" * 5200) + '"}',
+        f"{{'secret':'a\\'b {marker}\r\n",
+    ]
+    for content in payloads:
+        ref = store.object_put(p.scope, content.encode("utf-8"))
+        doc_ref, preview = _resolve_oracle_preview(store, p.scope, {"oracle_content_ref": ref})
+        assert doc_ref == ref
+        assert preview is not None and marker not in preview, (content[:60], preview)
+        assert "[REDACTED]" in preview, (content[:60], preview)
+
+
 # --- 4. R23 P2-02: Non-Polluting TEST_RUNNER_UNAVAILABLE Hint ---
 
 

@@ -596,9 +596,16 @@ def _eligible_verify_test_task(store, scope, tasks, dev_task, attempt_by_id):
 _UNTERMINATED_SECRET_RE = re.compile(
     r'(?i)(["\']?(?:password|passwd|secret|client_secret|token|coco_token|github_token|gh_token|'
     r'access_token|api_key|private_key|access_key|authorization|bearer|credential)["\']?'
-    r'\s*[:=]\s*)(["\'])([^\r\n"\']*)$',
+    r'\s*[:=]\s*)(?:"((?:\\.|[^"\r\n])*)(?=\r?$)|\'((?:\\.|[^\'\r\n])*)(?=\r?$))',
     re.MULTILINE,
 )
+
+
+def _scrub_unterminated_secrets(text):
+    return _UNTERMINATED_SECRET_RE.sub(
+        lambda match: match.group(1) + ('"' if match.group(2) is not None else "'") + "[REDACTED]",
+        text,
+    )
 
 
 def _resolve_oracle_preview(store, scope, oracle, *, max_chars=600):
@@ -628,7 +635,7 @@ def _resolve_oracle_preview(store, scope, oracle, *, max_chars=600):
                         return document_ref, None
                     break
     text = doc_raw.decode("utf-8", errors="replace")
-    scrubbed = _UNTERMINATED_SECRET_RE.sub(r"\1\2[REDACTED]", _brief_view(text)).strip()
+    scrubbed = _scrub_unterminated_secrets(_brief_view(text)).strip()
     if len(scrubbed) > max_chars:
         preview = scrubbed[:max_chars].rstrip() + "..."
     else:
