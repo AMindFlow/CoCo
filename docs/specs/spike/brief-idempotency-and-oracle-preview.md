@@ -20,7 +20,7 @@ read_when:
      - 在状态未变化时重复读取 `project.brief` 或重复执行同一推荐命令，生成完全一致的 `request_id`，严格保持幂等重放，绝不新开第二个 Worker。
   3. `VERIFY_LOCAL` 的 `request_id` 确定性编码 `scope_id`、`test_task_id`、`develop_task_id` 与双方最新已验证提交前缀，避免首轮失败→重试通过→二轮验证复用 `"verify-1"` 触发 `STATE_CONFLICT`；其余 `next_actions` 写命令同样按实体 ID 与目标 revision 确定性构造。
 - **验收标准**：新建本地项目执行完整两轮交付 + 至少 1 次原生 `task.retry` 修复，每次**原样执行** `project.brief` 推荐的 `DISPATCH_TASK` 与 `VERIFY_LOCAL` 命令：**0 次 `STATE_CONFLICT`，0 次人工修改 `request_id`**；同一状态重复提交同一 `DISPATCH_TASK` 命令触发幂等重放且不产生第二个 attempt。
-- **来源**：2026-12-06 六轮外部用户盲测反馈 P2-01；状态 `approved / in_progress`。
+- **来源**：2026-12-06 六轮外部用户盲测反馈 P2-01；状态 `approved / complete`（候选 `6a747b2`）。
 
 ## COCO-BETA-R33 多文件提交精准 Oracle 预览消歧、显式 `document_path` 与文档对齐（关闭六轮 P2-02、P2-03 与示例对齐）
 
@@ -34,4 +34,4 @@ read_when:
   3. **可追溯元数据与控制台展示**：`project.brief(include_details=True)` 的 `details.oracles[*]` 附加 `oracle_document_path`（解析自 git patch 时的选中相对路径）以及当存在多个 Markdown 候选时的 `oracle_candidate_paths`；`coco-console`（`controller/console_static/app.js`）以纯文本节点展示选中文档路径，严守零 XSS / 严格 CSP。
   4. **文档时点与首跑示例统一（关闭 P2-02 与示例差异）**：`skills/common.md` 与 Beta 7 `README.md` 准确声明 `delivery-mcp` 在未提供 `COCO_TOKEN` 时允许标准 MCP stdio `initialize` 握手并在所有工具调用阶段 fail-closed 拒绝（`AUTH_REQUIRED`，零越权读取）；`skills/SKILL.md` 首跑速查配置与 `README.md` 统一采用 `local` 组与 `codex_exec` harness 示例。
 - **验收标准**：复现六轮真实场景（V1 提交 `docs/oracle-v1.md`，V2 提交同时包含完全相同的 `docs/oracle-v1.md` 与新增 `docs/oracle-v2.md`），**无需传入额外参数**，`project.brief(include_details=True)` 与控制台 `/api/snapshot` 中 `oracle-v1` 展示 `# V1 ...`（`oracle_document_path="docs/oracle-v1.md"`），`oracle-v2` 准确展示 `# V2 ...`（`oracle_document_path="docs/oracle-v2.md"`）且即使文件名不含版本号（如 `docs/a-spec.md` 与 `docs/b-spec.md`）仍能借历史正文去重选对 V2；显式 `document_path` 可精准覆盖且非法路径报 `INPUT_INVALID /document_path`。
-- **来源**：2026-12-06 六轮外部用户盲测反馈 P2-02、P2-03 与体验建议；状态 `approved / in_progress`。
+- **来源**：2026-12-06 六轮外部用户盲测反馈 P2-02、P2-03 与体验建议；状态 `approved / complete`（候选 `6a747b2`）。
