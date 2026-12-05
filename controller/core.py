@@ -1729,7 +1729,17 @@ class Controller:
         return self.save(scope, "session", session["session_id"], session)
 
     def session_yield(self, scope, p, caller):
-        _require_command_fields(p, session_id="string", expected_revision="integer")
+        provided_types = {
+            field: expected
+            for field, expected in (
+                ("waiting_on", "array"),
+                ("resume_trigger", "string"),
+                ("next_action", "string"),
+                ("run_id", "string"),
+            )
+            if field in p
+        }
+        _require_command_fields(p, session_id="string", expected_revision="integer", **provided_types)
         session = self._owned_session(scope, p["session_id"], caller)
         self.current(session, p)
         tasks = {task["task_id"]: task for task in self.store.find(scope, "task")}

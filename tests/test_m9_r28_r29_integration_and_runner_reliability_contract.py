@@ -471,14 +471,21 @@ def test_r29_hardening_missing_receipt_scrubs_bare_secrets_rejects_hardlinks_and
     outside = tmp_path / "hardlink-secret.json"
     outside.write_text(json.dumps({"stage": "HARDLINK_SHOULD_NOT_BE_READ", "error": "secret"}))
     os.link(outside, folder / "runner-fault.json")
-    # 2) > 64 KiB runner-stderr.log must preserve the bounded tail and scrub bare secrets.
-    padding = ("A" * 1000 + "\n") * 80
+    # 2) > 64 KiB runner-stderr.log must drop the cut partial first line (so `password=SECRET`
+    # straddling the 64 KiB boundary cannot leak SECRET), preserve complete tail lines, and scrub bare secrets.
+    split_secret = "SPLIT_BOUNDARY_PASSWORD_VALUE_999"
     tail_line = f"FATAL_TAIL_MARKER bare={bare_ghp} key={bare_sk}\n"
-    (folder / "runner-stderr.log").write_text(padding + tail_line, encoding="utf-8")
+    pad_after_split = 65536 - len(f"{split_secret}\n") - len(tail_line)
+    suffix = f"{split_secret}\n" + ("B" * (pad_after_split - 1) + "\n") + tail_line
+    assert len(suffix.encode("utf-8")) == 65536
+    padding = ("A" * 4096) + "password="
+    # Place `password=` strictly before the 64 KiB tail cut and `split_secret` at byte 0 of the tail.
+    (folder / "runner-stderr.log").write_text(padding + suffix, encoding="utf-8")
 
     status, diagnostic = _lost(lost_project)
     assert "HARDLINK_SHOULD_NOT_BE_READ" not in diagnostic
     assert "HARDLINK_SHOULD_NOT_BE_READ" not in status["error"]
+    assert split_secret not in diagnostic and split_secret not in status["error"]
     assert "FATAL_TAIL_MARKER" in diagnostic, diagnostic
     assert "FATAL_TAIL_MARKER" in status["error"], status
     assert bare_ghp not in diagnostic and bare_ghp not in status["error"]

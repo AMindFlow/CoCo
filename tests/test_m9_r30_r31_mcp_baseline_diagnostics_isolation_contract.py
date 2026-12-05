@@ -1364,6 +1364,27 @@ def test_r30_hardening_mcp_rejects_empty_home_and_session_yield_contract_and_ope
         )
     assert exc_info.value.code == "PERMISSION_REQUIRED"
 
+    with pytest.raises(DeliveryError) as yield_type_exc:
+        m9_delivery.call(
+            "session.yield",
+            {
+                "scope_id": m9_delivery.scope,
+                "request_id": "bad-yield-type",
+                "session_id": "sess-1",
+                "expected_revision": 1,
+                "waiting_on": 42,
+                "resume_trigger": "msg",
+                "next_action": "continue",
+            },
+            caller=m9_delivery.h.leader(m9_delivery.scope),
+        )
+    assert yield_type_exc.value.code == "INPUT_INVALID"
+    assert yield_type_exc.value.details.get("field_path") == "/waiting_on"
+    assert any(
+        err.get("field_path") == "/waiting_on" and err.get("expected_type") == "array"
+        for err in yield_type_exc.value.details.get("type_errors", [])
+    ), yield_type_exc.value.details
+
 
 def test_r31_hardening_local_verification_isolation_stays_portable_for_handoff_and_recover(m9_delivery, tmp_path):
     from controller.recovery import export_project, import_project, plan_recovery

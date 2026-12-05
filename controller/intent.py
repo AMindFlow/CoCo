@@ -1804,7 +1804,7 @@ def project_brief(core, scope, payload):
     task_views = [_fields(task, "task_id", "role", "kind", "state", "task_revision", "deliver_to",
                           "delivery_outcome", "completion_tier", "verified_output_ref", "completion_review_ref")
                   for task in tasks]
-    attempts_by_id = {attempt["attempt_id"]: attempt for attempt in attempts}
+    attempts_by_id = {attempt["attempt_id"]: attempt for attempt in attempts if "attempt_id" in attempt}
     for task, view in zip(tasks, task_views):
         if task.get("state") == "BLOCKED":
             attempt = attempts_by_id.get(task.get("current_attempt_id"), {})

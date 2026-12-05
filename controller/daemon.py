@@ -63,13 +63,21 @@ def _read_runner_diagnostic(path, *, tail=False):
                 if not tail:
                     return b""
                 stream.seek(max(0, info.st_size - _RUNNER_DIAGNOSTIC_LIMIT))
-                return stream.read(_RUNNER_DIAGNOSTIC_LIMIT)
+                chunk = stream.read(_RUNNER_DIAGNOSTIC_LIMIT)
+                # Drop the initial partial line so truncation inside `password=...`
+                # cannot strip the credential label while leaving the secret value intact.
+                newline = chunk.find(b"\n")
+                return chunk[newline + 1:] if newline != -1 else b""
             data = stream.read(_RUNNER_DIAGNOSTIC_LIMIT + 1)
     except OSError:
         return b""
     if len(data) <= _RUNNER_DIAGNOSTIC_LIMIT:
         return data
-    return data[-_RUNNER_DIAGNOSTIC_LIMIT:] if tail else b""
+    if not tail:
+        return b""
+    chunk = data[-_RUNNER_DIAGNOSTIC_LIMIT:]
+    newline = chunk.find(b"\n")
+    return chunk[newline + 1:] if newline != -1 else b""
 
 
 class Daemon:
