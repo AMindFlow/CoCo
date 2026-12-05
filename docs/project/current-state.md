@@ -13,12 +13,12 @@ read_when:
 ## 基线状态
 
 - **默认分支**：`main`（远端仍停留在初始化基线 `6e0c55912ced9e658480e749fce981a1451d932e`，尚无已批准的 CI workflow 基线，禁止直推或未经授权合入）。
-- **活跃开发主分支**：`feature/controller-v1`，已合并 G0（`8202242`）、M0–M1（`28c4fc0`）、M2（`41cc259`）、M3（`fa105b5`）、M4（`c1bf8f6`）、M5（`39d5c31`）、M6（`a65ef2f`）与 **M7（Beta 4）技术完成候选 `a9d1352`**（基于三轮外部用户盲测 P0-01/P1-01/P1-02/P2-01～05 全量闭环：33 项 M7 契约 + 全量 905 项测试不设 `PYTHONPATH` 实测 **`892 passed, 13 skipped, 52 subtests passed in 824.32s`**，0 失败、0 警告；三模型并行实现 `gpt-6.2-sol high` + Gemini 4 + `claude-opus-5-5-high` 控制台 UI；双向异家只读复核——Gemini 4 `research` 与 Codex `gpt-6-astra medium`——全部收敛 **`PASS`** 0 P0–P3），关联 draft [PR #1](https://github.com/AMindFlow/CoCo/pull/1)（状态 `approved / complete`，Beta 4 试用包 `coco-delivery 0.1.0` 洁净室自检并交付四轮盲测）。
+- **活跃开发主分支**：`feature/controller-v1`，已合并 G0（`8202242`）、M0–M1（`28c4fc0`）、M2（`41cc259`）、M3（`fa105b5`）、M4（`c1bf8f6`）、M5（`39d5c31`）、M6（`a65ef2f`）、M7（`a9d1352`）与 **M8（Beta 5）技术完成候选 `1f6b030`**（基于四轮外部用户盲测 P1-01/P1-02/P2-01～03 与体验项全量闭环：52 项 M8 契约 + 全量 957 项测试不设 `PYTHONPATH` 实测 **`944 passed, 13 skipped, 52 subtests passed in 893.41s`**，0 失败、0 警告；三模型并行实现 `gpt-6.2-sol high` + `gpt-6-astra medium` + Gemini 4 + `claude-opus-5-5-high` 控制台 UI；双向异家只读复核收敛，最终提交 `1f6b030` `PASS` 0 P0–P3），关联 draft [PR #1](https://github.com/AMindFlow/CoCo/pull/1)（状态 `approved / complete`，Beta 5 试用包 `coco-delivery 0.1.0` 洁净室自检并交付五轮盲测）。
 - **治理迁移基线（G0）**：已完成 `AMindFlow/managit@9f44dbed89dcd2e51c9badc4871d02ef26b5f4f6`（CLI `0.1.0`）迁移、`managit check --root .` 零错误核验及独立 `GPT-6 Astra (medium)` 静态复核（`PASS_WITH_MINOR_NOTES`，0 P0/P1/P2），已合入 `feature/controller-v1`（技术完成，待最终人审）。
 
 ## 阶段焦点
 
-- **当前聚焦（Beta 4 四轮盲测与人工验收门禁）**：G0 与 **M0–M7（`COCO-BETA-R1`～`R23`）** 已全部达成技术完成（`approved / complete`，最终代码候选 **`a9d1352`**）；全面关闭三轮盲测全部反馈（同工作区重试 `runner_commit` 接收与线性安全溯源、`workspace.prepare` 本地前置确定 `FAILED`、`change.*`/`decision.submit`/`feedback.*` 公开契约与同项目二轮迭代、`COMPLETE_ORACLE_TASK`/本地完成态/活动与脱敏 Oracle 预览、无污染 `pytest` 恢复提示与 `COCO_HOME/tmp` 隔离），准备打包隔离 Beta 4 试用包（`/tmp/coco-trial-bundle-v4`）并交付四轮盲测，等待试用反馈与人类专属拍板（`verified`、`main` 合并档位、`CoCo-demo-codex` PR #2 历史 `UNKNOWN` 处置与正式 Release）。
+- **当前聚焦（Beta 5 五轮盲测与人工验收门禁）**：G0 与 **M0–M8（`COCO-BETA-R1`～`R27`）** 已全部达成技术完成（`approved / complete`，最终代码候选 **`1f6b030`**）；全面关闭四轮盲测全部反馈（原生 `task.retry` 冻结修复上下文与 Prompt 自动透传、代码任务零 Git 产出 fail-closed 与一致恢复入口、`change.propose` `edits` 嵌套契约与三态示例、实时流式日志与心跳分层活动语义、`daemon.health`/`doctor`/`RESOURCE_GROUP_UNKNOWN` 资源来源透明化、零 `.pyc` 交付卫生、Markdown 优先 Oracle 预览与 `verification.materialize_local` 可运行交付物化），准备打包隔离 Beta 5 试用包（`/tmp/coco-trial-bundle-v5`）并交付五轮盲测，等待试用反馈与人类专属拍板（`verified`、`main` 合并档位、`CoCo-demo-codex` PR #2 历史 `UNKNOWN` 处置与正式 Release）。
 - **M2 / M3 / M4 人工试用入口**：
   - M2 `textproc` 本地交付：`.venv/bin/python examples/textproc/run_local_demo.py`（离线 2 秒）或 `.venv/bin/python examples/textproc/run_local_demo.py --codex`（真机 Codex `76.11s`）。
   - M3 本机资源工作台控制台：`.venv/bin/coco-console --home <COCO_HOME> --project <PROJECT_ID>`（仅限 `127.0.0.1` 回环，终端输出一次性 `/auth?ticket=...` 链接，浏览器 `?demo=1` 支持离线预览）。
@@ -45,5 +45,5 @@ read_when:
 
 - 跨会话即时续作：[主线交接](../.agent/handoff.md) 与特性分支 `docs/.agent/handoffs/<branch-or-workpack>.md`
 - 路线图与需求入口：[项目路线图](roadmap.md)、[需求总览](../requirements/overview.md)
-- 活跃维度规格：`docs/specs/spike/controller.md`、`docs/specs/spike/resource-workbench.md`、`docs/specs/spike/remote-delivery.md`、`docs/specs/spike/onboarding-and-usability.md`、`docs/specs/spike/github-baseline.md`
+- 活跃维度规格：`docs/specs/spike/controller.md`、`docs/specs/spike/resource-workbench.md`、`docs/specs/spike/remote-delivery.md`、`docs/specs/spike/onboarding-and-usability.md`、`docs/specs/spike/retry-observability-and-delivery.md`、`docs/specs/spike/github-baseline.md`
 - 历史换宿主现场与证据：[接续交接](Continuation_Handoff.md)、[本地运行](Local_Runtime.md)
