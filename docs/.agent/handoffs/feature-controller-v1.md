@@ -1,8 +1,8 @@
 ---
-summary: 保存 feature/controller-v1 分支在 M9（Beta 6 五轮外部盲测 2 P1 + 3 P2 + 2 体验项全量收敛）技术完成、双向异家审查收敛并同步远端的跨会话交接状态。
+summary: 保存 feature/controller-v1 分支在 M10（Beta 7 六轮外部盲测 3 项 P2 与首跑示例统一全量收敛）技术完成、双向异家审查收敛并同步远端的跨会话交接状态。
 read_when:
-  - 在 feature/controller-v1 分支检视 Beta 6 六轮盲测反馈、进行人工 verified 签收或拍板 main 晋升
-  - 核对 M9 候选 da3eec4 的 50 项 M9 契约、全量 1,009 项测试（996 passed, 13 skipped）与双向异家只读复核回执
+  - 在 feature/controller-v1 分支检视 Beta 7 七轮盲测反馈、进行人工 verified 签收或拍板 main 晋升
+  - 核对 M10 候选 6a747b2 的 18 项 M10 契约、全量 1,027 项测试（1,014 passed, 13 skipped）与双向异家只读复核回执
 ---
 
 # 跨会话交接文档
@@ -12,31 +12,30 @@ read_when:
 ## 基线信息
 
 - **当前分支**：`feature/controller-v1`
-- **关联工作提交**：`6ded237`（M9 代码候选 `da3eec4` + M9 治理文档与路线图同步 `6ded237`）
-- **关联 Issue / PR / 规格**：[PR #1](https://github.com/AMindFlow/CoCo/pull/1)、[integration-runner-mcp-hardening.md](../../specs/spike/integration-runner-mcp-hardening.md)、[retry-observability-and-delivery.md](../../specs/spike/retry-observability-and-delivery.md)、[onboarding-and-usability.md](../../specs/spike/onboarding-and-usability.md)、[remote-delivery.md](../../specs/spike/remote-delivery.md)、[resource-workbench.md](../../specs/spike/resource-workbench.md)、[controller.md](../../specs/spike/controller.md)
-- **Checkpoint 来源**：手工提炼（M9 / Beta 6 阶段闭环）
-- **更新时间**：`2026-12-06 04:15`
+- **关联工作提交**：`cf18761`（M10 代码候选 `6a747b2` + M10 治理文档与路线图同步 `cf18761`）
+- **关联 Issue / PR / 规格**：[PR #1](https://github.com/AMindFlow/CoCo/pull/1)、[brief-idempotency-and-oracle-preview.md](../../specs/spike/brief-idempotency-and-oracle-preview.md)、[integration-runner-mcp-hardening.md](../../specs/spike/integration-runner-mcp-hardening.md)、[retry-observability-and-delivery.md](../../specs/spike/retry-observability-and-delivery.md)、[onboarding-and-usability.md](../../specs/spike/onboarding-and-usability.md)、[controller.md](../../specs/spike/controller.md)
+- **Checkpoint 来源**：手工提炼（M10 / Beta 7 阶段闭环）
+- **更新时间**：`2026-12-06 05:50`
 
 ## 即时接手
 
 - **已完成进展（全部达到 `approved / complete`，待人工 `verified`）**：
-  - **G0～M8（`COCO-BETA-R1`～`R27`）**：已全部技术完成并同步至 `origin/feature/controller-v1`（五轮盲测 0 P0、1,636 passed、5 份不可变回执，并暴露 2 P1 + 3 P2 + 2 体验项转入 M9）。
-  - **M9 / Beta 6（`COCO-BETA-R28`～`R31`，闭环五轮外部用户盲测全部反馈）**：代码候选 **`da3eec4`**（规格 `842d9f9` + 独立 Oracle `6b9a476` + 三轨并行实现 `1460cee` + 双向异家审查加固 `639265d` / `e28eac6` / `da3eec4`）：
-    - **独立契约 Oracle 与加固用例（50 项用例）**：`tests/test_m9_r28_r29_integration_and_runner_reliability_contract.py`（22 项，Codex `gpt-6-astra medium` + 加固用例）与 `tests/test_m9_r30_r31_mcp_baseline_diagnostics_isolation_contract.py`（28 项，Gemini 4，含真实 `LocalDelivery` + stdio MCP JSON-RPC、二轮基线对齐防呆、`handoff.export`/`recover.plan` 便携性与 `PR_TREE_MODE_UNSUPPORTED` 路径回归）。
-    - **三轨独占 worktree 并行实现与审查收敛至 `da3eec4`**：
-      1. Codex `gpt-6.2-sol (high)`（Track A1）：`controller/runner.py` 捕获 macOS XNU zombie 导致的 `killpg` `PermissionError`、超时/取消退化直杀 `process.kill()` 并加 5s 回收上限、新增 `stage` 阶段脱敏 `runner-fault.json`、裸密钥脱敏与 `main()` 脱敏退出；`controller/macos_runner.py` 配置私有 `StandardErrorPath`（`runner-stderr.log`）；`controller/daemon.py` 在 `missing_receipt` `LOST` 路径以 `O_NOFOLLOW` + `st_nlink == 1` + 丢弃首条残行的 64 KiB 尾部读取并脱敏持久化 `diagnostic_ref` 与可读 `error`；`controller/core.py` 补齐 `credential.issue` operator 权限前置与 `session.yield` 结构化字段类型校验。
-      2. Codex `gpt-6-astra (medium)`（Track A2）：`controller/intent.py` 基于 `git cherry <target_head> <commit>` 计算目标分支感知的无冲突跨轮 `recommended_integration_commands`、`project.brief` 自动推断二轮共享 `base_commit` 与非冲突分支名 `coco/<task_id>-r{rev}`、`task.dispatch` 派发前拦截错基线（`DEPENDENCY_UNSATISFIED`）、首屏 `RETRY_BLOCKED_TASK` 与任务 `last_error` 透传 `result_error`/`diagnostic_ref` 并防悬空凭据标签破坏 JSON；`controller/context.py` 保留 pytest 收集/导入/语法根因行；`controller/local_verification.py` 输出结构化 `isolation` 与 `required_cases_mode` 且便携对象剥离宿主绝对路径，保持 `handoff.export`/`recover.plan` 零违规；`controller/outputs.py` 在 `PR_TREE_MODE_UNSUPPORTED` 中显式指明冲突路径。
-      3. Gemini 4（Track B + 审查收敛）：`mcp_facade.py` 支持 `--home <PATH>`（拒绝空值、覆盖 `COCO_HOME` 并严格保留 `COCO_TOKEN` 鉴权与作用域隔离）；`controller/command_contracts.py` 为 `credential.issue`/`session.bind`/`session.yield` 补齐完整公开契约与示例，精确描述 `verification.local` 的 AST `test_*` 自动发现语义；同步更新 `skills/{common.md,roles/leader.md,roles/test.md}` 与 `adapters/cli_harnesses.py` 的 Worker Runner 提交/`$TMPDIR`/禁符号链接指引。
-    - **双向独立异家只读交叉审查收敛（绑定确切候选 `da3eec4`）**：
-      - Gemini 4 只读 `research` 审 Codex Track A1+A2（`1460cee`）：2 P1 + 3 P2 + 3 P3 全部在 `639265d` 收敛并通过新增回归测试。
-      - Codex `gpt-6-astra (medium, read-only)` 审 Gemini Track B（`1460cee`）及加固提交（`639265d` → `e28eac6` → **`da3eec4`**）：全部发现逐一关闭，最终复审 **`da3eec4`** 为 **`PASS`**（0 findings）。
-    - **全量回归实测**：主工作区不设 `PYTHONPATH` 运行 `.venv/bin/python -m pytest -q`（候选 **`da3eec4`**）实测 **`996 passed, 13 skipped, 52 subtests passed in 961.37s`**（0 失败、0 警告）。
+  - **G0～M9（`COCO-BETA-R1`～`R31`）**：已全部技术完成并同步至 `origin/feature/controller-v1`（六轮 `envlint` 盲测 0 P0、0 P1、200 passed、3 份不可变回执、跨轮零冲突集成、MCP 3 只读+3 负例全绿，并暴露 3 项 P2 与 1 项示例不一致转入 M10）。
+  - **M10 / Beta 7（`COCO-BETA-R32`～`R33`，闭环六轮外部用户盲测全部剩余 P2）**：代码候选 **`6a747b2`**（规格 `3332de0` + 独立 Oracle `df737ad` + 两轨并行实现 `6918c2e` + 双向异家审查加固 `986fd42` / `6a747b2`）：
+    - **独立契约 Oracle 与加固用例（18 项用例）**：`tests/test_m10_r32_r33_brief_idempotency_and_oracle_preview_contract.py`（Gemini 独立编写 EXPECTED_RED 并补全加固回归，覆盖两轮+重试原样执行 `project.brief` 派发与验收命令 0 冲突、重复提交幂等重放、跨 stage `run_id` 隔离、V1/V2 共存多文件 `git_commit` Oracle 4 级消歧、显式 `document_path` 绑定与非法/删除文件/空回执拦截、`README.md` 降权、严格 CSP Node 控制台纯文本渲染与 `skills/` 文档一致性）。
+    - **两轨并行实现与审查收敛至 `6a747b2`**：
+      1. Codex `gpt-6.2-sol (high)` + `gpt-6-astra (medium)`（Track A）：`controller/intent.py` 将 `project.brief` 全部 `next_actions` 写命令统一经 `_brief_request_id` 绑定 `scope`、`run_id`、实体 ID、`f"r{rev}"` 及规范化 payload 摘要；`_extract_patch_sections` 过滤 `/dev/null` 已删文件；`_resolve_oracle_document` 实现显式 `oracle_document_path` → `oracle_id`/`task_id` 词元亲和 → 既有更早 Oracle 已展示正文哈希去重（含纯文本原始 Oracle）→ `oracle` 优先与 `_GENERIC_DOC_STEMS`（`README.md` 等）降权 4 级消歧，并严格使非 Markdown 多 patch 预览限定在返回的 `document_ref` 内；`controller/core.py` 与 `controller/command_contracts.py` 新增可选 `document_path` 字段、严格 POSIX 相对路径与 `git_commit` 非删除文件存在性校验。
+      2. Gemini 4（Track B + 审查收敛）：`controller/console_static/{app.js,styles.css}` 以纯文本节点展示 `oracle_document_path` 并加 `overflow-wrap: anywhere` 长路径换行保护（零 XSS / 严格 CSP）；`skills/SKILL.md` 统一首跑示例为 `local` 组与 `codex_exec` harness；`skills/common.md` 准确说明缺 `COCO_TOKEN` 时 MCP `initialize` 可建立而所有工具调用 fail-closed 拒绝（`AUTH_REQUIRED`）。
+    - **双向独立异家只读交叉审查收敛（绑定确切候选 `6a747b2`）**：
+      - Gemini 4 只读 `research` 审 Codex Track A（`6918c2e`）：2 P1 + 4 P2 + 4 P3 全部在 `986fd42` 收敛并补齐加固测试。
+      - Codex `gpt-6-astra (medium, read-only)` 审 Track B（`6918c2e`）及加固链（`986fd42` → **`6a747b2`**）：CSS 换行 P2、纯文本原始 Oracle 去重哈希与非 Markdown 多 patch 追溯性全部关闭，最终复审 **`6a747b2`** 为 **`PASS`**（0 findings）。
+    - **全量回归实测**：主工作区不设 `PYTHONPATH` 运行 `.venv/bin/python -m pytest -q`（候选 **`6a747b2`**）实测 **`1014 passed, 13 skipped, 52 subtests passed in 975.05s`**（0 失败、0 警告）。
 - **下一步直接动作**：
-  1. 构建隔离非可编辑 wheel 试用包 Beta 6（`/tmp/coco-trial-bundle-v6`）并执行完整洁净室端到端自检，随后通过远程 Codex CLI（`--remote`）发起六轮盲测（工作区隔离在已备份清空的 `CoCo-deprecated` 新建子目录内）。
-  2. 收集六轮盲测报告：若 Codex 判定已达“可由人类进行实际核验”标准则提前收尾汇报；否则按授权上限继续推进至多 3 轮开发-测试循环。
+  1. 构建隔离非可编辑 wheel 试用包 Beta 7（`/tmp/coco-trial-bundle-v7`）并执行洁净室端到端自检，随后通过远程 Codex CLI（`--remote`）发起第 7 轮盲测（在 `CoCo-deprecated` 下自建独立子目录 `./beta7-cronkit`）。
+  2. 若 Codex 判定已达“可由人类进行实际核验”标准（YES），即提前收尾并向人类项目负责人汇报验收证据与待拍板事项；否则可在剩余 1 轮预算内继续收口。
 - **验证入口**：
   - 文档治理检查：`managit check --root .`（0 错误，5 历史长基线软告警）
-  - 全量测试套件：`.venv/bin/python -m pytest -q`（1,009 项收集：`996 passed, 13 skipped, 52 subtests passed`，0 失败、0 警告）
+  - 全量测试套件：`.venv/bin/python -m pytest -q`（1,027 项收集：`1014 passed, 13 skipped, 52 subtests passed`，0 失败、0 警告）
 
 ## 未决风险与阻塞
 
