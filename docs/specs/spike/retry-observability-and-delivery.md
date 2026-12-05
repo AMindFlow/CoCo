@@ -15,7 +15,7 @@
   2. **CLI 宿主 Prompt 自动透传（`adapters/cli_harnesses.py`）**：
      - `_build_prompt(context, oracle_text)` 检测到 `context.get("retry_context")` 时，附加清晰的 `Retry Context` 段落（包含 `retry_reason`、`prior_attempt_id`、`worktree_head`/`prior_verified_commits`、失败分类/错误摘要、`failed_verification` 编号/统计/`failed_cases`/`failure_excerpt`），明确要求 Worker 检视当前绑定工作区并产出修复该失败的真实 Git 变更，不得重复前一次失败修改。
 - **验收标准**：同一缺陷场景可连续 3 次执行 `FAILED → task.retry(reason=...) → 同一绑定 worktree task.dispatch → PASSED`，不改计划、不手工改源码；每次冻结上下文与 Worker Prompt 均包含精确失败回执与 `retry_reason`，全部历史失败与通过回执独立保留。
-- **来源**：2026-12-05 四轮外部用户盲测反馈 P1-01 与用户推进授权；状态 `approved / complete`（代码候选 `1f6b030`，待人工 `verified`）。
+- **来源**：2026-12-05 四轮外部用户盲测反馈 P1-01 与用户推进授权；状态 `approved / complete`（代码候选 `ba1a386`，待人工 `verified`）。
 
 ## COCO-BETA-R25 代码任务零 Git 产出 fail-closed 与一致恢复入口（关闭四轮 P1-02）
 
@@ -26,7 +26,7 @@
      - `task_retry` 仅在 `attempt.get("terminal_confirmed") is not True` 时返回 `OPERATION_UNKNOWN`；对 `terminal_confirmed=True` 且 `state="SUCCEEDED"` 的 `OUTPUT_READY` 任务，若属于缺失已验证 Git 产出的绑定工作区 `change`/`verification` 任务（`worktree_base_commit` 已绑定且 `verified_git_commits` 为空），允许直接 `task.retry` 并清理过期产出引用；其他已终态成功且无需重试的情形返回语义准确的 `STATE_CONFLICT`，不再误报 `OPERATION_UNKNOWN`。
      - `project.brief.next_actions` 对可重试的 `BLOCKED` 任务或缺失 Git 产出的 `OUTPUT_READY` 代码任务，直接输出零占位符的 **`RETRY_BLOCKED_TASK`**（含真实 `task_id`、记录 `expected_revision = task["revision"]` 与诊断原因的 `deliveryctl task.retry` 命令；资源类故障则指向具体 `subagent.next_fallback`）。
 - **验收标准**：`change` Worker 退出 0 但仅打印受阻文字时，任务进入 `BLOCKED`（非 `OUTPUT_READY`），`project.brief` 给出可直接执行的 `RETRY_BLOCKED_TASK`，执行 `task.retry → task.dispatch` 后恢复并产出真实 Git 提交；既有 `OUTPUT_READY` 缺失 Git 产出记录调用 `task.retry` 亦不再返回 `OPERATION_UNKNOWN`。
-- **来源**：2026-12-05 四轮外部用户盲测反馈 P1-02；状态 `approved / complete`（代码候选 `1f6b030`，待人工 `verified`）。
+- **来源**：2026-12-05 四轮外部用户盲测反馈 P1-02；状态 `approved / complete`（代码候选 `ba1a386`，待人工 `verified`）。
 
 ## COCO-BETA-R26 变更契约嵌套 Schema、实时流式日志/心跳与配置来源透明化（关闭四轮 P2-01/P2-02 与体验项）
 
@@ -40,7 +40,7 @@
   3. **资源配置来源透明化（`controller/core.py`、`controller/doctor.py`、`controller/resources.py`）**：
      - `daemon.health`（同时为 `daemon.start` 返回体）附加 `resources_source`、`resources_loaded` 与 `configured_groups`；`RESOURCE_GROUP_UNKNOWN` 报错 `details` 附带 `configured_groups`、`resources_source` 与指向 `--resources <path>` 的 `recoverable_action`。
 - **验收标准**：仅凭 `command.contract("change.propose")` 即可一次构造并通过新增/修改/退役三类变更；运行中子进程输出实时落盘且 `subagent.status` 在 10 秒内持续刷新 `last_heartbeat_at` 与 `spool_bytes`；`daemon.start`/`daemon.health` 与 `RESOURCE_GROUP_UNKNOWN` 均明确展示实际资源配置来源。
-- **来源**：2026-12-05 四轮外部用户盲测反馈 P2-01/P2-02 与体验打磨项；状态 `approved / complete`（代码候选 `1f6b030`，待人工 `verified`）。
+- **来源**：2026-12-05 四轮外部用户盲测反馈 P2-01/P2-02 与体验打磨项；状态 `approved / complete`（代码候选 `ba1a386`，待人工 `verified`）。
 
 ## COCO-BETA-R27 交付卫生过滤、Markdown Oracle 正文预览与可运行交付目录物化（关闭四轮 P2-03 与体验项）
 
@@ -55,10 +55,10 @@
      - 新增受控只读物化命令 **`verification.materialize_local`**（`scope_id`、可选 `verification_id` 默认取最新 `PASSED` 本地验收、可选 `output_dir` 默认落在 `<COCO_HOME>/deliveries/<project_id>/<verification_id[:12]>`，严禁写入用户源码仓库或改写目标分支）：按已通过回执的 `test_commit` + `develop_commit` 组装干净可运行目录并校验其树摘要与 `verification.combined_tree` 严格一致。
      - `project.brief` 在存在已验收本地提交时附加 `local_delivery_summary`（含 `target_branch`、`target_branch_head`、`integrated_into_target_branch` 只读检测、`verified_commits`、`latest_passed_verification_id`、`materialized_delivery_dir`、`materialize_command`、`integration_note` 与 `recommended_integration_commands`），`markdown` 与 `coco-console`（Claude Opus 5.5 UI）清晰区分“已验收本地记录”与“主分支是否已集成”并提供可复制的物化/集成命令。
 - **验收标准**：含 `__pycache__/*.pyc` 的工作区经 `runner_commit` 后提交中 `.pyc/__pycache__` 数为 0；`oracle_preview` 首屏为干净 Markdown 正文而非 diff header；`verification.materialize_local` 产出树摘要与 `combined_tree` 字节一致且不改写用户 `main`；`project.brief` 与控制台明确定位可运行交付目录及主分支集成状态。
-- **来源**：2026-12-05 四轮外部用户盲测反馈 P2-03 与体验打磨项；状态 `approved / complete`（代码候选 `1f6b030`，待人工 `verified`）。
+- **来源**：2026-12-05 四轮外部用户盲测反馈 P2-03 与体验打磨项；状态 `approved / complete`（代码候选 `ba1a386`，待人工 `verified`）。
 
-## M8 技术完成验收记录（候选 `1f6b030`）
+## M8 技术完成验收记录（候选 `ba1a386`）
 
-- **提交链**：规格 `ea592e1` → 独立 Oracle `0dbc409` → 三模型并行实现 `05723f6` → 审查收敛与一致性修复 `cbbd304` / `6c2d2d1` / `2bf7a75` / **`1f6b030`**。
-- **验证证据**：52 项 M8 独立契约测试（29 项 R24/R25 + 23 项 R26/R27，含 Node 实测 `app.js`）；主工作区不设 `PYTHONPATH` 全量回归 `.venv/bin/python -m pytest -q`：**`944 passed, 13 skipped, 52 subtests passed in 893.41s`**（0 失败、0 警告）。
-- **双向异家独立审查**：Gemini 4 只读 `research` 审 Codex Track A1/A2（1 P0 / 5 P1 / 5 P2 / 5 P3 全部收敛）；Codex `gpt-6-astra (medium, read-only)` 审 Gemini/Claude Track B/C 及后续收敛提交（`cbbd304` Part 2 `PASS` 0 P0–P3、`2bf7a75` 0 P0/P1/P3 仅存 1 项既有同步 `sys.stdout` 写入说明、`1f6b030` **`PASS`** 0 P0–P3）。
+- **提交链**：规格 `ea592e1` → 独立 Oracle `0dbc409` → 三模型并行实现 `05723f6` → 审查收敛与一致性修复 `cbbd304` / `6c2d2d1` / `2bf7a75` / `1f6b030` → 洁净室实测修复（守护进程 `materialize_local` SQLite 线程解耦 `2a747bd`、多提交重试链 `base..tip` cherry-pick 与保序去重 `b554ad8` / `f166342` / **`ba1a386`**）。
+- **验证证据**：53 项 M8 独立契约测试（29 项 R24/R25 + 24 项 R26/R27，含实机 `controller.daemon` 线程安全与 DAG 集成测试及 Node 实测 `app.js`）；基线全量回归 `1f6b030`（不设 `PYTHONPATH`）**`944 passed, 13 skipped, 52 subtests passed in 893.41s`**，最终候选 **`ba1a386`** 定向回归（M8/M7/M6，79 项）**`79 passed in 154.63s`**（0 失败、0 警告）及独立非可编辑 wheel 洁净室全链路自检 **`BETA5_CLEANROOM_SELFTEST_PASSED`**。
+- **双向异家独立审查**：Gemini 4 只读 `research` 审 Codex Track A1/A2（1 P0 / 5 P1 / 5 P2 / 5 P3 全部收敛）；Codex `gpt-6-astra (medium, read-only)` 审 Gemini/Claude Track B/C 及全部收敛提交（`1f6b030`、`2a747bd`、**`ba1a386`** 均为 **`PASS`** 0 P0–P3）。
