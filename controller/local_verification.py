@@ -137,7 +137,13 @@ def prepare_and_execute(core, scope, payload, caller):
             "WRITE_SCOPE_CONFLICT", "Test and Develop ownership must be disjoint")
     test_attempt, test_commit, base = _output(core, scope, test, payload.get("expected_test_commit"))
     dev_attempt, dev_commit, dev_base = _output(core, scope, develop, payload.get("expected_develop_commit"))
-    require(base == dev_base, "DEPENDENCY_UNSATISFIED", "Test and Develop outputs must share a Git base")
+    if base != dev_base:
+        raise DeliveryError(
+            "DEPENDENCY_UNSATISFIED", "Test and Develop outputs must share a Git base",
+            details={"test_base_commit": base, "develop_base_commit": dev_base,
+                     "recoverable_action": f"Re-dispatch Test or Develop on a shared base commit "
+                                           f"(e.g. {base} or {dev_base}) so both share one Git base."},
+        )
     oracle = _oracle(store, scope, project, test, develop)
     checkout = registered_checkout_digest(project)
     attempts = (test_attempt, dev_attempt)
@@ -451,83 +457,101 @@ def materialize_local(core, scope, p, caller):
 def _run(workspace, inputs, settings, executable, *, home=None):
     root, common = _repo(str(workspace))
     temp_parent = _verification_tmp_parent(home, root)
+    isolation = {}
     with TemporaryDirectory(prefix="coco-local-verify-", dir=temp_parent) as directory:
-        repo = Path(directory) / "repo"
-        scratch = Path(directory) / "scratch"
-        evidence_dir = Path(directory) / "evidence"
-        repo.mkdir()
-        scratch.mkdir()
-        evidence_dir.mkdir()
-        env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ}
-        env.update(HOME=str(scratch), TMPDIR=str(scratch), PYTHONDONTWRITEBYTECODE="1",
-                   PYTHONPYCACHEPREFIX=str(scratch / "pycache"))
-        executable, pytest_version, python_version = _select_pytest(workspace, scratch, executable, env)
-        git_env = {**env, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_OPTIONAL_LOCKS": "0"}
+        evidence = _run_in_directory(workspace, common, inputs, settings, executable, home, directory, isolation)
+    isolation["cleaned_up"] = True
+    return evidence
 
-        def git(*args, check=True):
-            return _git(repo, "-c", "user.name=CoCo Local Verification", "-c", "user.email=local-verification@example.invalid",
-                        "-c", "commit.gpgsign=false", *args, env=git_env, check=check)
 
-        junit = evidence_dir / "junit.xml"
-        targets = settings["test_targets"]
-        command = [executable, "-m", "pytest", "-q", "--junitxml=../evidence/junit.xml",
-                   "-p", "no:cacheprovider", "--", *targets]
-        base, test, develop = (inputs[f"{role}_commit"] for role in ("base", "test", "develop"))
-        evidence = {"input_order": ["test", "develop"], "combined_tree": None, "command": command,
-                    "isolation_mode": "temporary_git_repository", "test_targets": targets,
-                    "wall_seconds": settings["wall_seconds"], "exit_code": None, "stdout": "", "stderr": "",
-                    "tool_versions": {"git": os.fsdecode(git("--version").stdout).strip(),
-                                      "python": python_version, "pytest": pytest_version},
-                    "passed_cases": [], "failed_cases": [], "skipped_cases": [], "tree_mutated": False}
-        required = settings["required_cases"]
-        merge = _combine_tree(repo, common, inputs, git)
-        if merge is not None:
-            return {**evidence, "status": "FAILED", "failure_class": "COMBINATION_CONFLICT",
-                    "required_cases": required or [], "missing_required_cases": required or [],
-                    "stdout": merge.stdout.decode("utf-8", errors="replace"),
-                    "stderr": merge.stderr.decode("utf-8", errors="replace")}
-        tree = git("rev-parse", "HEAD^{tree}").stdout
-        evidence["combined_tree"] = tree.decode("ascii").strip()
-        if required is None:
-            required = _discover(git, base, test, targets)
-        evidence["required_cases"] = required
-        timed_out = False
-        try:
-            result = subprocess.run(command, cwd=repo, env=env, capture_output=True, timeout=settings["wall_seconds"])
-            evidence["exit_code"] = result.returncode
-        except subprocess.TimeoutExpired as error:
-            result = error
-            timed_out = True
-        evidence.update(stdout=(result.stdout or b"").decode("utf-8", errors="replace"),
-                        stderr=(result.stderr or b"").decode("utf-8", errors="replace"))
-        post_tree = git("rev-parse", "HEAD^{tree}", check=False)
-        status = git("status", "--porcelain=v1", "-z", "--untracked-files=all", check=False)
-        mutated = bool(post_tree.returncode or post_tree.stdout != tree or status.returncode or status.stdout)
-        try:
-            passed, failed, skipped = _cases(junit)
-        except ElementTree.ParseError:
-            passed, failed, skipped = [], [], []
-            if not timed_out and evidence["exit_code"] == 0:
-                failed.append("Invalid pytest JUnit evidence")
-        missing = [case for case in required if not any(_matches(p, case) for p in passed)
-                   or any(_matches(s, case) for s in skipped)]
-        exit_code = evidence["exit_code"]
-        if timed_out:
-            failure = "EXECUTION_TIMEOUT"
-        # Pytest uses exit code 5 specifically for an empty collection.
-        elif failed or (exit_code != 0 and (exit_code != 5 or passed or skipped)):
-            failure = "VERIFICATION_TESTS_FAILED"
-        elif not passed:
-            failure = "VERIFICATION_ZERO_TESTS"
-        elif missing:
-            failure = "VERIFICATION_REQUIRED_CASES_MISSING"
-        elif mutated:
-            failure = "VERIFICATION_TREE_MUTATED"
-        else:
-            failure = None
-        return {**evidence, "status": "FAILED" if failure else "PASSED", "failure_class": failure,
-                "tree_mutated": mutated, "missing_required_cases": missing,
-                "passed_cases": passed, "failed_cases": failed, "skipped_cases": skipped}
+def _run_in_directory(workspace, common, inputs, settings, executable, home, directory, isolation):
+    repo = Path(directory) / "repo"
+    scratch = Path(directory) / "scratch"
+    evidence_dir = Path(directory) / "evidence"
+    repo.mkdir()
+    scratch.mkdir()
+    evidence_dir.mkdir()
+    env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ}
+    env.update(HOME=str(scratch), TMPDIR=str(scratch), PYTHONDONTWRITEBYTECODE="1",
+               PYTHONPYCACHEPREFIX=str(scratch / "pycache"))
+    executable, pytest_version, python_version = _select_pytest(workspace, scratch, executable, env)
+    isolation.update(
+        work_dir_parent=str(Path(directory).parent.resolve()),
+        work_dir_mode=f"{stat.S_IMODE(Path(directory).stat().st_mode):04o}",
+        tmpdir=str(scratch), python_executable=executable,
+        coco_home_tmp_isolated=(home is not None and
+                                Path(directory).parent.resolve() == Path(home).resolve() / "tmp"),
+        cleaned_up=False,
+    )
+    git_env = {**env, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_OPTIONAL_LOCKS": "0"}
+
+    def git(*args, check=True):
+        return _git(repo, "-c", "user.name=CoCo Local Verification", "-c", "user.email=local-verification@example.invalid",
+                    "-c", "commit.gpgsign=false", *args, env=git_env, check=check)
+
+    junit = evidence_dir / "junit.xml"
+    targets = settings["test_targets"]
+    command = [executable, "-m", "pytest", "-q", "--junitxml=../evidence/junit.xml",
+               "-p", "no:cacheprovider", "--", *targets]
+    base, test, develop = (inputs[f"{role}_commit"] for role in ("base", "test", "develop"))
+    evidence = {"input_order": ["test", "develop"], "combined_tree": None, "command": command,
+                "isolation_mode": "temporary_git_repository", "isolation": isolation,
+                "required_cases_mode": ("explicit" if settings["required_cases"] is not None
+                                        else "auto_discovered_all_tests"),
+                "test_targets": targets,
+                "wall_seconds": settings["wall_seconds"], "exit_code": None, "stdout": "", "stderr": "",
+                "tool_versions": {"git": os.fsdecode(git("--version").stdout).strip(),
+                                  "python": python_version, "pytest": pytest_version},
+                "passed_cases": [], "failed_cases": [], "skipped_cases": [], "tree_mutated": False}
+    required = settings["required_cases"]
+    merge = _combine_tree(repo, common, inputs, git)
+    if merge is not None:
+        return {**evidence, "status": "FAILED", "failure_class": "COMBINATION_CONFLICT",
+                "required_cases": required or [], "missing_required_cases": required or [],
+                "stdout": merge.stdout.decode("utf-8", errors="replace"),
+                "stderr": merge.stderr.decode("utf-8", errors="replace")}
+    tree = git("rev-parse", "HEAD^{tree}").stdout
+    evidence["combined_tree"] = tree.decode("ascii").strip()
+    if required is None:
+        required = _discover(git, base, test, targets)
+    evidence["required_cases"] = required
+    timed_out = False
+    try:
+        result = subprocess.run(command, cwd=repo, env=env, capture_output=True, timeout=settings["wall_seconds"])
+        evidence["exit_code"] = result.returncode
+    except subprocess.TimeoutExpired as error:
+        result = error
+        timed_out = True
+    evidence.update(stdout=(result.stdout or b"").decode("utf-8", errors="replace"),
+                    stderr=(result.stderr or b"").decode("utf-8", errors="replace"))
+    post_tree = git("rev-parse", "HEAD^{tree}", check=False)
+    status = git("status", "--porcelain=v1", "-z", "--untracked-files=all", check=False)
+    mutated = bool(post_tree.returncode or post_tree.stdout != tree or status.returncode or status.stdout)
+    try:
+        passed, failed, skipped = _cases(junit)
+    except ElementTree.ParseError:
+        passed, failed, skipped = [], [], []
+        if not timed_out and evidence["exit_code"] == 0:
+            failed.append("Invalid pytest JUnit evidence")
+    missing = [case for case in required if not any(_matches(p, case) for p in passed)
+               or any(_matches(s, case) for s in skipped)]
+    exit_code = evidence["exit_code"]
+    if timed_out:
+        failure = "EXECUTION_TIMEOUT"
+    # Pytest uses exit code 5 specifically for an empty collection.
+    elif failed or (exit_code != 0 and (exit_code != 5 or passed or skipped)):
+        failure = "VERIFICATION_TESTS_FAILED"
+    elif not passed:
+        failure = "VERIFICATION_ZERO_TESTS"
+    elif missing:
+        failure = "VERIFICATION_REQUIRED_CASES_MISSING"
+    elif mutated:
+        failure = "VERIFICATION_TREE_MUTATED"
+    else:
+        failure = None
+    return {**evidence, "status": "FAILED" if failure else "PASSED", "failure_class": failure,
+            "tree_mutated": mutated, "missing_required_cases": missing,
+            "passed_cases": passed, "failed_cases": failed, "skipped_cases": skipped}
 
 
 def persist(core, scope, prepared):

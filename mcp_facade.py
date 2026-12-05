@@ -12,6 +12,7 @@ from cli.client import request
 from controller.errors import DeliveryError
 
 server = FastMCP("CoCo Delivery")
+_HOME_OVERRIDE: str | None = None
 
 
 @server.tool()
@@ -37,7 +38,7 @@ async def delivery_command(command: str, payload: dict) -> dict:
     try:
         if not os.environ.get("COCO_TOKEN"):
             raise DeliveryError("AUTH_REQUIRED", "MCP requires an explicitly scoped COCO_TOKEN")
-        return await request(command, payload, token=os.environ["COCO_TOKEN"])
+        return await request(command, payload, home=_HOME_OVERRIDE, token=os.environ["COCO_TOKEN"])
     except DeliveryError as error:
         raise ToolError(json.dumps({"code": error.code, "message": str(error), **error.details}, ensure_ascii=False)) from None
 
@@ -122,8 +123,15 @@ async def delivery_candidate_evaluate(project_id: str, candidate_id: str, target
 
 
 def main(argv=None):
+    global _HOME_OVERRIDE
     parser = argparse.ArgumentParser(prog="delivery-mcp", description=__doc__)
-    parser.parse_args(argv)
+    parser.add_argument(
+        "--home",
+        default=None,
+        help="CoCo state directory (overrides COCO_HOME environment variable)",
+    )
+    args = parser.parse_args(argv)
+    _HOME_OVERRIDE = args.home
     server.run(transport="stdio")
 
 

@@ -524,7 +524,13 @@ def _build_prompt(context: dict, oracle_text: str | None) -> str:
         parts.append("Owned paths: " + ", ".join(str(item) for item in owned))
     if oracle_text is not None:
         parts.append("Reviewed Oracle:\n" + oracle_text)
-    parts.append("Hygiene: do not create or leave __pycache__/.pyc bytecode caches or hardcode host temporary absolute paths in generated docs.")
+    parts.append(
+        "Execution & Hygiene: do not attempt direct `git commit` against an external `.git` index when sandboxed; "
+        "leave clean tracked or untracked edits within your owned paths and CoCo's Runner will automatically commit "
+        "them after exit. Place temporary or scratch files in `$TMPDIR`, and never create or leave symlinks, "
+        "temporary snapshots, `__pycache__`/`.pyc` bytecode caches, or hardcoded host temporary absolute paths "
+        "inside the Git worktree or generated docs."
+    )
     retry = context.get("retry_context")
     if isinstance(retry, dict):
         parts.append("Retry Context\n" + json.dumps(retry, ensure_ascii=False, indent=2)

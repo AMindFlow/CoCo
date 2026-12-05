@@ -19,7 +19,7 @@ from .home_security import require_private_home
 from .observability import request_secrets
 from .recovery import _SECRET_TEXT, _transaction
 from .resources import RESOURCE_FAILURES
-from .runner import redact_text
+from .runner import _NAMED_CREDENTIAL, redact_text
 from .schemas import task_attempt_limit
 from .storage import canonical
 from .workspaces import _branch_ref, prepare_workspace, registered_checkout_digest, validate_workspace, workspace_receipt
@@ -99,6 +99,7 @@ def prepare_dispatch(core, scope, payload, daemon_managed):
         require(isinstance(wp, dict) and wp.keys() == {"branch", "base_commit"}
                 and all(isinstance(value, str) and value.strip() for value in wp.values()),
                 "INPUT_INVALID", "Workspace preparation requires branch and base_commit")
+    _check_dispatch_base(core, scope, task, wp)
     recovered_wp = False
     if wp is not None and task.get("workspace"):
         expected_branch = _branch_ref(wp["branch"])
@@ -202,7 +203,30 @@ def launch_payload(scope, attempt, prefix):
             **({"run_id": attempt["run_id"]} if "run_id" in attempt else {})}
 
 
+def _check_dispatch_base(core, scope, task, workspace_prepare):
+    if (task["role"] != "develop" or task["kind"] != "change"
+            or task.get("deliver_to") != "local" or not workspace_prepare
+            or not workspace_prepare.get("base_commit") or not task.get("oracle_ref")):
+        return
+    oracle = core.store.get(scope, "oracle", task["oracle_ref"])
+    if not _is_frozen_oracle(oracle):
+        return
+    author = core.attempt(scope, oracle["author_attempt_id"])
+    test_task = core.task(scope, author["task_id"])
+    test_base = test_task.get("worktree_base_commit")
+    dev_base = workspace_prepare["base_commit"]
+    if (test_task["role"] == "test" and test_task["kind"] == "verification"
+            and test_base and test_base != dev_base):
+        raise DeliveryError(
+            "DEPENDENCY_UNSATISFIED", "Test and Develop outputs must share a Git base",
+            details={"expected_base_commit": test_base, "provided_base_commit": dev_base,
+                     "oracle_test_task_id": test_task["task_id"],
+                     "recoverable_action": f"Re-dispatch Develop with workspace_prepare.base_commit={test_base}."},
+        )
+
+
 def task_dispatch(core, scope, payload, caller, prepared):
+    _check_dispatch_base(core, scope, core.task(scope, payload["task_id"]), payload.get("workspace_prepare"))
     candidate_set, option_ids, reserve, context, daemon_managed, _ = prepared
     per_candidate = payload.get("max_attempts_per_candidate", 3)
     maximum = payload.get("max_total_attempts", len(option_ids) * per_candidate)
@@ -393,6 +417,18 @@ def _brief_view(value):
         cleaned = redact_text(value, request_secrets.get())
         return _SECRET_TEXT.sub(b"[REDACTED]", cleaned.encode("utf-8", errors="surrogatepass")).decode("utf-8", errors="surrogatepass")
     return value
+
+
+def _attempt_error_summary(attempt):
+    result = attempt.get("result_error")
+    if isinstance(result, dict):
+        result = ": ".join(str(result[key]) for key in ("code", "message") if result.get(key))
+    parts = [str(value) for value in (result, attempt.get("error")) if value]
+    cleaned = _brief_view(" | ".join(parts))
+    # Remove the assignment as well so later redaction of shell-quoted JSON
+    # cannot reinterpret its escaped quotes as a fresh credential value.
+    cleaned = _NAMED_CREDENTIAL.sub(b"[REDACTED]", cleaned.encode("utf-8")).decode("utf-8")
+    return " ".join(cleaned.split())[:1200]
 
 
 def _resource_summary(core):
@@ -586,7 +622,33 @@ def _git_output_base_commit(store, scope, task):
     return None
 
 
-def _default_base_commit(project, tasks):
+def _default_base_commit(project, tasks, target_task=None, oracles=(), verifications=(), attempts=()):
+    if target_task:
+        oracle = next((row for row in oracles if row.get("oracle_id") == target_task.get("oracle_ref")
+                       and _is_frozen_oracle(row)), None)
+        if oracle:
+            author_id = oracle.get("author_attempt_id")
+            author = next((row for row in attempts if row.get("attempt_id") == author_id), None)
+            test = next((row for row in tasks
+                         if (author and row["task_id"] == author["task_id"])
+                         or (author_id and row.get("current_attempt_id") == author_id)), None)
+            if (test and test.get("role") == "test" and test.get("kind") == "verification"
+                    and test.get("worktree_base_commit")):
+                return test["worktree_base_commit"]
+        for other in tasks:
+            if (other["task_id"] != target_task["task_id"]
+                    and other.get("state") not in {"DONE", "SUPERSEDED", "CANCELLED"}
+                    and other.get("run_id") == target_task.get("run_id")
+                    and {other.get("role"), target_task.get("role")} == {"test", "develop"}
+                    and other.get("kind") in {"verification", "change"}
+                    and other.get("worktree_base_commit")):
+                return other["worktree_base_commit"]
+    workspace = project.get("workspace")
+    for record in reversed(verifications):
+        if record.get("status") == "PASSED" and record.get("develop_commit"):
+            head = _target_branch_head(workspace, project.get("target_branch") or "main")
+            commit = record["develop_commit"]
+            return head if _commit_integrated(workspace, head, commit) else commit
     for task in tasks:
         base = task.get("worktree_base_commit")
         if isinstance(base, str) and base.strip():
@@ -775,14 +837,31 @@ def _build_local_delivery_summary(store, scope, project, tasks, verifications):
             base_sha = base.strip().lower() if isinstance(base, str) else None
             commits = [commit]
             valid_base = None
-            if workspace and base_sha and sha_re.fullmatch(base_sha) and sha_re.fullmatch(commit):
+            cherry = _git_readonly(workspace, "cherry", target_head, commit) if target_head else None
+            if cherry is not None and cherry.returncode == 0:
+                commits = [line.split()[1].lower() for line in cherry.stdout.splitlines()
+                           if line.startswith("+ ")]
+                if not commits:
+                    continue
+                # Collapse only a complete linear range, never a range with skipped patches.
+                parent = _git_readonly(workspace, "rev-parse", "--verify", f"{commits[0]}^")
+                if parent is not None and parent.returncode == 0:
+                    candidate_base = parent.stdout.strip().lower()
+                    history = _git_readonly(workspace, "rev-list", "--reverse", "--parents",
+                                            f"{candidate_base}..{commit}", "--")
+                    if history is not None and history.returncode == 0:
+                        rows = [line.split() for line in history.stdout.splitlines()]
+                        if rows == [[sha, previous] for sha, previous in
+                                    zip(commits, [candidate_base, *commits[:-1]])]:
+                            valid_base = candidate_base
+            elif workspace and base_sha and sha_re.fullmatch(base_sha) and sha_re.fullmatch(commit):
                 rev_proc = _git_readonly(workspace, "rev-list", "--reverse", "--ancestry-path", f"{base_sha}..{commit}", "--")
                 if rev_proc and rev_proc.returncode == 0:
                     listed = [line.strip().lower() for line in rev_proc.stdout.splitlines() if line.strip()]
                     if listed and listed[-1] == commit and all(sha_re.fullmatch(s) for s in listed):
                         commits = listed
                         valid_base = base_sha
-            chains.append((commit, valid_base, commits, set(commits)))
+            chains.append((commit, valid_base, commits, set(commits), base_sha))
 
         # Collapse strictly subsumed entries in-place at the earliest slot without moving past their own base.
         kept = []
@@ -796,6 +875,9 @@ def _build_local_delivery_summary(store, scope, project, tasks, verifications):
                     continue
                 other = chains[other_idx]
                 if chains[best_idx][3] < other[3]:
+                    # Keep an explicitly based dependent task after its prerequisite.
+                    if other[4] in chains[best_idx][3]:
+                        continue
                     other_base = other[1]
                     intervening_commits = set().union(*(chains[m][3] for m in range(idx + 1, other_idx)))
                     if other_base is None or other_base not in intervening_commits:
@@ -810,7 +892,7 @@ def _build_local_delivery_summary(store, scope, project, tasks, verifications):
 
         cmds = []
         covered = set()
-        for commit, valid_base, commits, _ in kept:
+        for commit, valid_base, commits, _, _ in kept:
             remaining = [sha for sha in commits if sha not in covered]
             if not remaining:
                 continue
@@ -1346,9 +1428,17 @@ def project_brief(core, scope, payload):
                 )
             )
             if needs_workspace:
+                branch = f"coco/{first_ready['task_id']}"
+                if first_ready.get("task_revision", 1) > 1:
+                    exists = _git_readonly(project["workspace"], "show-ref", "--verify", "--quiet",
+                                           f"refs/heads/{branch}")
+                    if exists is not None and exists.returncode == 0:
+                        branch += f"-r{first_ready['task_revision']}"
                 dispatch_payload["workspace_prepare"] = {
-                    "branch": f"coco/{first_ready['task_id']}",
-                    "base_commit": _default_base_commit(project, tasks),
+                    "branch": branch,
+                    "base_commit": _default_base_commit(
+                        project, tasks, target_task=first_ready, oracles=oracles,
+                        verifications=verifications, attempts=attempts),
                 }
             next_actions.append({
                 "code": "DISPATCH_TASK",
@@ -1573,14 +1663,11 @@ def project_brief(core, scope, payload):
         if retry_blocked_tasks:
             blocked_task, blocked_attempt = retry_blocked_tasks[0]
             failure_label = blocked_attempt.get("failure_class") or blocked_attempt.get("state") or "BLOCKED"
-            err_parts = [
-                canonical(blocked_attempt.get("result_error")) if blocked_attempt.get("result_error") else "",
-                str(blocked_attempt.get("error") or ""),
-            ]
-            err_text = " ".join(err_parts)
-            detail_suffix = ": no_git_output" if "no_git_output" in err_text else ""
+            detail = _attempt_error_summary(blocked_attempt)
+            detail_suffix = f": {detail}" if detail else ""
             next_actions.append({
                 "code": "RETRY_BLOCKED_TASK",
+                **_fields(blocked_attempt, "diagnostic_ref"),
                 "summary": (
                     f"任务 {blocked_task['task_id']} 受阻（{failure_label}{detail_suffix}），"
                     "请执行 task.retry 退回恢复后重新派发"
@@ -1684,6 +1771,13 @@ def project_brief(core, scope, payload):
     task_views = [_fields(task, "task_id", "role", "kind", "state", "task_revision", "deliver_to",
                           "delivery_outcome", "completion_tier", "verified_output_ref", "completion_review_ref")
                   for task in tasks]
+    attempts_by_id = {attempt["attempt_id"]: attempt for attempt in attempts}
+    for task, view in zip(tasks, task_views):
+        if task.get("state") == "BLOCKED":
+            attempt = attempts_by_id.get(task.get("current_attempt_id"), {})
+            if detail := _attempt_error_summary(attempt):
+                view["last_error"] = detail
+            view.update(_fields(attempt, "diagnostic_ref"))
     verification_views = [
         {
             **_fields(record, "verification_id", "status", "evidence_ref", "delivery_outcome",

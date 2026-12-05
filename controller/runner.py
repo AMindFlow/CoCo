@@ -31,8 +31,10 @@ else:
 _REDACTED = b"[REDACTED]"
 PROOF_NOT_STARTED = "not_started"
 PROOF_LINUX_TREE_ENDED = "linux_subreaper"
+RUNNER_FAULT = "runner-fault.json"
 DISPATCH_MARKERS = (macos_runner.INTENT, "runner-dispatch.json", "receipt.json", "child.json", "child.tmp",
-                    "heartbeat.json", macos_runner.SCOPE, "result.json", "exit.json")
+                    "heartbeat.json", macos_runner.SCOPE, "result.json", "exit.json",
+                    RUNNER_FAULT, "runner-fault.tmp", macos_runner.WRAPPER_STDERR)
 _LINUX_WAIT_ALL = 0x40000000  # Linux __WALL includes clone children.
 _URL_CREDENTIALS = re.compile(rb"(?i)(\b(?:https?|ssh)://)[^/@\s]+(@)")
 _NAMED_CREDENTIAL = re.compile(rb"""(?imx)
@@ -40,7 +42,8 @@ _NAMED_CREDENTIAL = re.compile(rb"""(?imx)
        |(?:x[_-])?api[_ -]?key|password|passwd|client[_-]?secret|secret|private[_-]?key
        |access[_-]?key|credential|authorization)["']?
        [ \t]*[:=][ \t]*(?:(?:Bearer|Basic)[ \t]+)?)
-    ("(?:\\.|[^"\\\r\n])*(?:"|(?=\r?$))|'(?:\\.|[^'\\\r\n])*(?:'|(?=\r?$))|(?!(?:Bearer|Basic)[ \t])[^\s"'},;\]&#]+)
+    ("(?:\\.|[^"\\\r\n])*(?:"|(?=\r?$))|'(?:\\.|[^'\\\r\n])*(?:'|(?=\r?$))
+      |(?!(?:Bearer|Basic)[ \t])(?:\[REDACTED\][^\s"'},;\]&#]*|[^\s"'},;\]&#]+))
 """)
 
 
@@ -82,6 +85,24 @@ def write_json(path, value, *, sync_directory=False):
     os.replace(temporary, path)
     if sync_directory:
         _sync_dir(path.parent)
+
+
+def _write_runner_fault(folder, stage, exc, sensitive):
+    fault = {"attempt_id": folder.name, "stage": stage, "error_type": type(exc).__name__,
+             "error": redact_text(exc, sensitive), "at": time.time()}
+    path = folder / RUNNER_FAULT
+    try:
+        write_json(path, fault, sync_directory=True)
+    except Exception:
+        # The original fault may also prevent write_json from recording itself.
+        temporary = path.with_suffix(".tmp")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(temporary, flags, 0o600), "wb") as file:
+            file.write(json.dumps(fault, separators=(",", ":")).encode("utf-8"))
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+        _sync_dir(folder)
 
 
 @contextmanager
@@ -344,7 +365,7 @@ def _read_adapter_outcome(folder, plan, sensitive=()):
     return result
 
 
-async def _run_linux_process(process, folder, plan, sensitive, exchange, protocol):
+async def _run_linux_process(process, folder, plan, sensitive, exchange, protocol, set_stage):
     terminal = protocol.Terminal() if protocol is not None else None
     stdout = asyncio.create_task(drain(process.stdout, folder / "stdout.log", plan["log_limit"], sensitive,
                                        terminal=terminal))
@@ -355,6 +376,7 @@ async def _run_linux_process(process, folder, plan, sensitive, exchange, protoco
         outcome["failure_class"] = failure
     # asyncio sets returncode after its child watcher reaps the harness.
     # Reap the descendants before awaiting EOF, since they can hold the log pipes.
+    set_stage("killpg_cleanup")
     try:
         ended = await _end_linux_tree(kill_after)
     except OSError as error:
@@ -362,6 +384,7 @@ async def _run_linux_process(process, folder, plan, sensitive, exchange, protoco
         outcome["error"] = redact_text(error, sensitive)
     if ended:
         outcome["terminal_proof"] = PROOF_LINUX_TREE_ENDED
+    set_stage("drain_logs")
     done, pending = await asyncio.wait(logs, timeout=2 if ended else 0)
     for task in pending:
         task.cancel()
@@ -383,6 +406,7 @@ async def _run_linux_process(process, folder, plan, sensitive, exchange, protoco
                 outcome["result_harvest_failed"] = True
                 outcome["result_harvest_error"] = redact_text(error, sensitive)
         _cleanup_dsh_exchange(exchange, outcome, sensitive)
+    set_stage("record_exit")
     write_json(folder / "exit.json", {"exit_code": process.returncode, "terminal_confirmed": ended,
                                      "finished_at": time.time(), **outcome}, sync_directory=True)
 
@@ -395,168 +419,201 @@ async def run(folder, *, launchd=False):
 
 
 async def _run_locked(folder, *, launchd):
-    # A durable receipt means this ticket has already been used, including when
-    # the prior wrapper died between registration and creation of the child.
-    if any((folder / name).exists() for name in ("receipt.json", "exit.json", macos_runner.SCOPE)):
-        return
-    scope = macos_runner.bind_scope(folder, write_json) if launchd else None
-    if (folder / "cancel").exists():
-        if scope:
-            write_json(folder / "exit.json", {"attempt_id": folder.name, "exit_code": -signal.SIGTERM,
-                "failure_class": "CANCELLED_BEFORE_START", "not_started": True, "terminal_confirmed": False,
-                "macos_scope": scope}, sync_directory=True)
-        elif (folder / "runner-dispatch.json").exists():
-            write_json(folder / "exit.json", {"attempt_id": folder.name, "exit_code": -signal.SIGTERM,
-                "failure_class": "CANCELLED_BEFORE_START", "not_started": True, "terminal_confirmed": True,
-                "terminal_proof": PROOF_NOT_STARTED, "finished_at": time.time()}, sync_directory=True)
-        return
-    if scope:
-        try:
-            environment = macos_runner.read_environment(folder)
-        except (OSError, ValueError):
-            write_json(folder / "exit.json", {"attempt_id": folder.name, "exit_code": 127,
-                "failure_class": "START_NOT_CREATED", "terminal_confirmed": False,
-                "macos_scope": scope}, sync_directory=True)
-            return
-        os.environ.clear()
-        os.environ.update(environment)
-    plan = json.loads((folder / "plan.json").read_text())
-    argv = plan["argv"]
-    sensitive = (os.environ.get("COCO_TOKEN", "").encode(),)
-    raw_context = None
+    stage = "bind_scope"
+    sensitive = (os.environb.get(b"COCO_TOKEN", b""),)
 
-    def record_exit(outcome):
-        if scope:
-            outcome.update(attempt_id=plan["attempt_id"], terminal_confirmed=False, macos_scope=scope)
-        write_json(folder / "exit.json", outcome, sync_directory=True)
+    def set_stage(value):
+        nonlocal stage
+        stage = value
 
-    if scope and (folder / "cancel").exists():
-        record_exit({"exit_code": -signal.SIGTERM, "failure_class": "CANCELLED_BEFORE_START"})
-        return
-
-    if plan.get("context_ref"):
-        try:
-            raw_context = (folder / "context.json").read_bytes()
-            if sha256(raw_context).hexdigest() != plan["context_ref"]:
-                raise ValueError("Task context differs from the approved launch plan")
-            if marker := plan.get("context_placeholder"):
-                argv = [raw_context.decode("utf-8") if arg == marker else arg for arg in argv]
-        except (OSError, ValueError) as exc:
-            record_exit({"attempt_id": plan["attempt_id"], "terminal_proof": PROOF_NOT_STARTED,
-                "exit_code": 1, "failure_class": "CONTEXT_INPUT_INVALID",
-                "error": redact_text(exc, sensitive), "terminal_confirmed": True})
-            return
-    write_json(folder / "receipt.json", {"attempt_id": plan["attempt_id"], "wrapper_pid": os.getpid(),
-                                         "registered_at": time.time()}, sync_directory=True)
-    linux = sys.platform == "linux"
-    if linux:
-        try:
-            _enable_linux_subreaper()
-        except OSError as exc:
-            write_json(folder / "exit.json", {"attempt_id": plan["attempt_id"], "terminal_proof": PROOF_NOT_STARTED,
-                "exit_code": 1, "failure_class": "CAPABILITY_UNSUPPORTED",
-                "error": redact_text(exc, sensitive), "terminal_confirmed": True}, sync_directory=True)
-            return
-    exchange = None
-    io_folder = folder
-    protocol = terminal_protocol(plan.get("terminal_protocol")) if linux else None
-    if protocol is not None:
-        try:
-            if raw_context is None:
-                raise OSError("The DSH exchange requires a frozen context")
-            exchange = _prepare_dsh_exchange(folder, raw_context)
-        except OSError as error:
-            write_json(folder / "exit.json", {"attempt_id": plan["attempt_id"], "terminal_proof": PROOF_NOT_STARTED,
-                "exit_code": 1, "failure_class": "CONTEXT_INPUT_INVALID",
-                "error": redact_text(error, sensitive), "terminal_confirmed": True}, sync_directory=True)
-            return
-        io_folder = exchange[0]
-        argv = protocol.with_exchange(argv, io_folder)
-    env = {**os.environ, "COCO_RESULT_PATH": str(io_folder / "result.json"),
-           "COCO_CONTEXT_PATH": str(io_folder / "context.json")}
     try:
-        process = await asyncio.create_subprocess_exec(*argv, cwd=plan["cwd"], env=env,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True)
-    except OSError as exc:
-        ended = not linux or await _end_linux_tree()
-        outcome = {"attempt_id": plan["attempt_id"], "exit_code": 127, "failure_class": "START_NOT_CREATED",
-                   "error": redact_text(exc, sensitive), "terminal_confirmed": ended}
-        if exchange:
-            if ended:
-                _cleanup_dsh_exchange(exchange, outcome, sensitive)
-            os.close(exchange[1])
-        if ended:
-            outcome["terminal_proof"] = PROOF_LINUX_TREE_ENDED if linux else PROOF_NOT_STARTED
-        record_exit(outcome)
-        return
-    child = {"attempt_id": plan["attempt_id"], "child_pid": process.pid, "started_at": time.time()}
-    if scope:
-        child.update(boot_session=scope["boot_session"], wall_deadline_monotonic=time.monotonic() + plan["wall_seconds"])
-    write_json(folder / "child.json", child, sync_directory=scope is not None)
-    if linux:
-        try:
-            return await _run_linux_process(process, folder, plan, sensitive, exchange, protocol)
-        finally:
-            if exchange:
-                os.close(exchange[1])
-    outcome = {}
-    async def supervise():
-        deadline = child["wall_deadline_monotonic"] if scope else time.monotonic() + plan["wall_seconds"]
-        while process.returncode is None:
-            write_json(folder / "heartbeat.json", {"at": time.time(), "child_pid": process.pid})
-            cancelled = (folder / "cancel").exists()
-            timed_out = time.monotonic() >= deadline
-            if cancelled or timed_out:
-                outcome["failure_class"] = "CANCELLED" if cancelled else "EXECUTION_TIMEOUT"
-                try:
-                    os.killpg(process.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                grace = time.monotonic() + 2
-                while process.returncode is None and time.monotonic() < grace:
-                    await asyncio.sleep(0.02)
-                if process.returncode is None:
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    while process.returncode is None:
-                        await asyncio.sleep(0.02)
+        # A durable receipt means this ticket has already been used, including when
+        # the prior wrapper died between registration and creation of the child.
+        if any((folder / name).exists() for name in ("receipt.json", "exit.json", macos_runner.SCOPE)):
+            return
+        scope = macos_runner.bind_scope(folder, write_json) if launchd else None
+        if (folder / "cancel").exists():
+            if scope:
+                stage = "record_exit"
+                write_json(folder / "exit.json", {"attempt_id": folder.name, "exit_code": -signal.SIGTERM,
+                    "failure_class": "CANCELLED_BEFORE_START", "not_started": True, "terminal_confirmed": False,
+                    "macos_scope": scope}, sync_directory=True)
+            elif (folder / "runner-dispatch.json").exists():
+                stage = "record_exit"
+                write_json(folder / "exit.json", {"attempt_id": folder.name, "exit_code": -signal.SIGTERM,
+                    "failure_class": "CANCELLED_BEFORE_START", "not_started": True, "terminal_confirmed": True,
+                    "terminal_proof": PROOF_NOT_STARTED, "finished_at": time.time()}, sync_directory=True)
+            return
+        if scope:
+            stage = "read_environment"
+            try:
+                environment = macos_runner.read_environment(folder)
+            except (OSError, ValueError):
+                stage = "record_exit"
+                write_json(folder / "exit.json", {"attempt_id": folder.name, "exit_code": 127,
+                    "failure_class": "START_NOT_CREATED", "terminal_confirmed": False,
+                    "macos_scope": scope}, sync_directory=True)
                 return
-            await asyncio.sleep(0.2)
+            sensitive += (environment.get("COCO_TOKEN", "").encode(),)
+            os.environ.clear()
+            os.environ.update(environment)
+        stage = "prepare_context"
+        plan = json.loads((folder / "plan.json").read_text())
+        argv = plan["argv"]
+        raw_context = None
+
+        def record_exit(outcome):
+            set_stage("record_exit")
+            if scope:
+                outcome.update(attempt_id=plan["attempt_id"], terminal_confirmed=False, macos_scope=scope)
+            write_json(folder / "exit.json", outcome, sync_directory=True)
+
+        if scope and (folder / "cancel").exists():
+            record_exit({"exit_code": -signal.SIGTERM, "failure_class": "CANCELLED_BEFORE_START"})
+            return
+
+        if plan.get("context_ref"):
+            try:
+                raw_context = (folder / "context.json").read_bytes()
+                if sha256(raw_context).hexdigest() != plan["context_ref"]:
+                    raise ValueError("Task context differs from the approved launch plan")
+                if marker := plan.get("context_placeholder"):
+                    argv = [raw_context.decode("utf-8") if arg == marker else arg for arg in argv]
+            except (OSError, ValueError) as exc:
+                record_exit({"attempt_id": plan["attempt_id"], "terminal_proof": PROOF_NOT_STARTED,
+                    "exit_code": 1, "failure_class": "CONTEXT_INPUT_INVALID",
+                    "error": redact_text(exc, sensitive), "terminal_confirmed": True})
+                return
+        write_json(folder / "receipt.json", {"attempt_id": plan["attempt_id"], "wrapper_pid": os.getpid(),
+                                             "registered_at": time.time()}, sync_directory=True)
+        linux = sys.platform == "linux"
+        if linux:
+            try:
+                _enable_linux_subreaper()
+            except OSError as exc:
+                stage = "record_exit"
+                write_json(folder / "exit.json", {"attempt_id": plan["attempt_id"], "terminal_proof": PROOF_NOT_STARTED,
+                    "exit_code": 1, "failure_class": "CAPABILITY_UNSUPPORTED",
+                    "error": redact_text(exc, sensitive), "terminal_confirmed": True}, sync_directory=True)
+                return
+        exchange = None
+        io_folder = folder
+        protocol = terminal_protocol(plan.get("terminal_protocol")) if linux else None
+        if protocol is not None:
+            try:
+                if raw_context is None:
+                    raise OSError("The DSH exchange requires a frozen context")
+                exchange = _prepare_dsh_exchange(folder, raw_context)
+            except OSError as error:
+                stage = "record_exit"
+                write_json(folder / "exit.json", {"attempt_id": plan["attempt_id"], "terminal_proof": PROOF_NOT_STARTED,
+                    "exit_code": 1, "failure_class": "CONTEXT_INPUT_INVALID",
+                    "error": redact_text(error, sensitive), "terminal_confirmed": True}, sync_directory=True)
+                return
+            io_folder = exchange[0]
+            argv = protocol.with_exchange(argv, io_folder)
+        env = {**os.environ, "COCO_RESULT_PATH": str(io_folder / "result.json"),
+               "COCO_CONTEXT_PATH": str(io_folder / "context.json")}
+        stage = "spawn_child"
+        try:
+            process = await asyncio.create_subprocess_exec(*argv, cwd=plan["cwd"], env=env,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True)
+        except OSError as exc:
+            ended = not linux or await _end_linux_tree()
+            outcome = {"attempt_id": plan["attempt_id"], "exit_code": 127, "failure_class": "START_NOT_CREATED",
+                       "error": redact_text(exc, sensitive), "terminal_confirmed": ended}
+            if exchange:
+                if ended:
+                    _cleanup_dsh_exchange(exchange, outcome, sensitive)
+                os.close(exchange[1])
+            if ended:
+                outcome["terminal_proof"] = PROOF_LINUX_TREE_ENDED if linux else PROOF_NOT_STARTED
+            record_exit(outcome)
+            return
+        child = {"attempt_id": plan["attempt_id"], "child_pid": process.pid, "started_at": time.time()}
+        if scope:
+            child.update(boot_session=scope["boot_session"], wall_deadline_monotonic=time.monotonic() + plan["wall_seconds"])
+        write_json(folder / "child.json", child, sync_directory=scope is not None)
+        stage = "supervise"
+        if linux:
+            try:
+                return await _run_linux_process(process, folder, plan, sensitive, exchange, protocol, set_stage)
+            finally:
+                if exchange:
+                    os.close(exchange[1])
+        outcome = {}
+
+        async def supervise():
+            deadline = child["wall_deadline_monotonic"] if scope else time.monotonic() + plan["wall_seconds"]
+            while process.returncode is None:
+                write_json(folder / "heartbeat.json", {"at": time.time(), "child_pid": process.pid})
+                cancelled = (folder / "cancel").exists()
+                timed_out = time.monotonic() >= deadline
+                if cancelled or timed_out:
+                    outcome["failure_class"] = "CANCELLED" if cancelled else "EXECUTION_TIMEOUT"
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                    grace = time.monotonic() + 2
+                    while process.returncode is None and time.monotonic() < grace:
+                        await asyncio.sleep(0.02)
+                    if process.returncode is None:
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except (ProcessLookupError, PermissionError):
+                            pass
+                        while process.returncode is None:
+                            await asyncio.sleep(0.02)
+                    return
+                await asyncio.sleep(0.2)
+            set_stage("killpg_cleanup")
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+        logs = [asyncio.create_task(drain(stream, folder / name, plan["log_limit"], sensitive))
+                for stream, name in ((process.stdout, "stdout.log"), (process.stderr, "stderr.log"))]
+        await supervise()
+        stage = "drain_logs"
+        _, pending = await asyncio.wait(logs, timeout=2)
+        for task in pending:
+            task.cancel()
+        for result in await asyncio.gather(*logs, return_exceptions=True):
+            if isinstance(result, Exception):
+                raise result
+        stage = "killpg_cleanup"
+        # Descendants must not outlive an exited parent and keep a second writer alive.
         try:
             os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
-    logs = [asyncio.create_task(drain(stream, folder / name, plan["log_limit"], sensitive))
-            for stream, name in ((process.stdout, "stdout.log"), (process.stderr, "stderr.log"))]
-    await supervise()
-    _, pending = await asyncio.wait(logs, timeout=2)
-    for task in pending:
-        task.cancel()
-    for result in await asyncio.gather(*logs, return_exceptions=True):
-        if isinstance(result, Exception):
-            raise result
-    # Descendants must not outlive an exited parent and keep a second writer alive.
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    group_ended = False
-    if not scope:
-        for _ in range(100):
-            try:
-                os.killpg(process.pid, 0)
-            except ProcessLookupError:
-                group_ended = True
-                break
-            await asyncio.sleep(0.02)
-    if (not outcome.get("failure_class") and process.returncode is not None and process.returncode > 0
-            and not (folder / "cancel").exists()):
-        if adapter_outcome := _read_adapter_outcome(folder, plan, sensitive):
-            outcome.update(adapter_outcome)
-    record_exit({"exit_code": process.returncode, "terminal_confirmed": group_ended,
-                 "finished_at": time.time(), **outcome})
+        group_ended = False
+        if not scope:
+            for _ in range(100):
+                try:
+                    os.killpg(process.pid, 0)
+                except ProcessLookupError:
+                    group_ended = True
+                    break
+                except PermissionError:
+                    # A denied probe cannot establish that the group is gone.
+                    break
+                await asyncio.sleep(0.02)
+        if (not outcome.get("failure_class") and process.returncode is not None and process.returncode > 0
+                and not (folder / "cancel").exists()):
+            if adapter_outcome := _read_adapter_outcome(folder, plan, sensitive):
+                outcome.update(adapter_outcome)
+        record_exit({"exit_code": process.returncode, "terminal_confirmed": group_ended,
+                     "finished_at": time.time(), **outcome})
+    except Exception as exc:
+        try:
+            _write_runner_fault(folder, stage, exc, sensitive)
+        except OSError:
+            # A failed spool write must not replace the original exception.
+            pass
+        raise
 
 
 def main():

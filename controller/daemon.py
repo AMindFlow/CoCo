@@ -9,6 +9,7 @@ from pathlib import Path
 import secrets
 from shlex import quote
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -30,7 +31,7 @@ from .pr_sync import READY, READY_RECONCILE, SYNC
 from .runner import DISPATCH_MARKERS, PROOF_LINUX_TREE_ENDED, PROOF_NOT_STARTED, _launch_lock, request_cancel, write_json
 from .runner import __file__ as runner_file
 from .schemas import DEFAULT_CLI_WALL_SECONDS, execution_wall_limit
-from . import intent, macos_runner, stages
+from . import intent, macos_runner, runner, stages
 from .storage import canonical, digest
 from .jobs import BRANCH_COMMANDS, Jobs
 from .merge_queue import COMMANDS as QUEUE_COMMANDS, validate_queue_payload
@@ -40,10 +41,28 @@ from .serial_integration import COMMANDS as SERIAL_COMMANDS
 from .verification import COMMANDS as VERIFICATION_COMMANDS, RETRY as VERIFICATION_RETRY, validate_verification_payload
 
 MAX_FRAME = 2 * 1024 * 1024
+_RUNNER_DIAGNOSTIC_LIMIT = 65536
+_WORKER_TOKEN_REQUEST_PREFIX = "worker-token:"
 
 
 def default_home():
     return Path(os.environ.get("COCO_HOME", Path.home() / ".agent" / "delivery"))
+
+
+def _read_runner_diagnostic(path):
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if not nofollow:
+        return b""
+    flags = os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0)
+    try:
+        with os.fdopen(os.open(path, flags), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > _RUNNER_DIAGNOSTIC_LIMIT:
+                return b""
+            data = stream.read(_RUNNER_DIAGNOSTIC_LIMIT + 1)
+    except OSError:
+        return b""
+    return data if len(data) <= _RUNNER_DIAGNOSTIC_LIMIT else b""
 
 
 class Daemon:
@@ -691,7 +710,7 @@ class Daemon:
             plan["adapter"] = adapter
         write_json(folder / "plan.json", plan)
         stage = {"run_id": attempt["run_id"]} if "run_id" in attempt else {}
-        credential = self.core.execute("credential.issue", {"scope_id": scope, **stage, "request_id": "worker-token:" + attempt["attempt_id"],
+        credential = self.core.execute("credential.issue", {"scope_id": scope, **stage, "request_id": _WORKER_TOKEN_REQUEST_PREFIX + attempt["attempt_id"],
             "role": task["role"], "identity": "worker:" + attempt["attempt_id"], "task_id": task["task_id"],
             "attempt_id": attempt["attempt_id"]}, Caller("controller-runner", "operator"))["result"]["token"]
         env = {key: value for key, value in os.environ.items() if key in {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT"}}
@@ -779,6 +798,50 @@ class Daemon:
             self.core.store.db.execute("ROLLBACK")
             raise
 
+    def _missing_exit_diagnostic(self, folder, exit_info):
+        sensitive = (*request_secrets.get(), os.environb.get(b"COCO_TOKEN", b""))
+        # Use the original issuance response so redaction also works after a daemon restart.
+        issued = self.core.store.db.execute(
+            "SELECT json_extract(response, '$.result.token') FROM commands WHERE caller=? AND request_id=?",
+            ("controller-runner", _WORKER_TOKEN_REQUEST_PREFIX + folder.name),
+        ).fetchone()
+        if issued and issued[0]:
+            sensitive += (issued[0].encode(),)
+
+        try:
+            result_present = stat.S_ISREG((folder / "result.json").lstat().st_mode)
+        except OSError:
+            result_present = False
+        result_status = "present" if result_present else "absent or not a regular file"
+        summary = f"Runner exited without exit.json (result.json {result_status})"
+        report = [summary]
+
+        fault_bytes = _read_runner_diagnostic(folder / runner.RUNNER_FAULT)
+        try:
+            fault = json.loads(fault_bytes) if fault_bytes else None
+        except (ValueError, RecursionError):
+            fault = None
+        fault_summary = []
+        if isinstance(fault, dict):
+            for field in ("stage", "error_type", "error"):
+                value = fault.get(field)
+                if isinstance(value, str) and value.strip():
+                    safe = runner.redact_text(value, sensitive).strip()
+                    report.append(f"{runner.RUNNER_FAULT} {field}: {safe}")
+                    fault_summary.append(" ".join(safe.split()))
+
+        stderr_bytes = _read_runner_diagnostic(folder / macos_runner.WRAPPER_STDERR)
+        stderr = runner.redact(stderr_bytes, sensitive).decode("utf-8", errors="replace").strip()
+        if stderr:
+            report.append(f"{macos_runner.WRAPPER_STDERR}:\n{stderr}")
+        report.append(f"{macos_runner.MISSING_EXIT_PROOF}: {runner.redact_text(canonical(exit_info), sensitive)}")
+        detail = ": ".join(fault_summary)
+        if not detail and stderr:
+            detail = " ".join(stderr.splitlines()[-1].split())
+        if detail:
+            summary += f": {detail[:400]}"
+        return summary, "\n".join(report)
+
     async def reconcile_attempt(self, scope, attempt):
         folder = self.home / "spool" / attempt["attempt_id"]
         if not self.stopping and attempt.get("delegated_start") and attempt["state"] == "STARTING" and not (folder / "receipt.json").exists():
@@ -857,9 +920,12 @@ class Daemon:
             self.quarantine(scope, attempt, "Process tree termination remains unconfirmed")
             return
         if missing_receipt:
+            error, diagnostic = self._missing_exit_diagnostic(folder, exit_info)
+            diagnostic_ref = self.core.store.object_put(scope, diagnostic)
             self.core.execute("subagent.confirm_exit", {"scope_id": scope, **stage, "request_id": "exit-" + attempt["attempt_id"],
                 "attempt_id": attempt["attempt_id"], "expected_revision": attempt["revision"], "receipt_missing": True,
-                "evidence_ref": str(folder / macos_runner.MISSING_EXIT_PROOF), "failure_class": exit_info.get("failure_class")}, caller)
+                "evidence_ref": str(folder / macos_runner.MISSING_EXIT_PROOF), "failure_class": exit_info.get("failure_class"),
+                "error": error, "diagnostic_ref": diagnostic_ref}, caller)
             return
         cancelled = attempt["state"] == "CANCEL_REQUESTED" or attempt.get("cancel_requested")
         failure = exit_info.get("failure_class", "EXECUTION_FAILED")

@@ -149,7 +149,11 @@ def _retry_context(store, scope, task):
         lines = _retry_text("\n".join(rec.get(stream) or "" for stream in ("stdout", "stderr"))).splitlines()
         summaries = [line for line in lines if line.startswith("FAILED ")]
         assertions = [line for line in lines if "AssertionError" in line]
-        selected = cases[:1] + summaries[:4] + assertions[:3] + lines[-3:]
+        error_lines = [line for line in lines if line.startswith(("ERROR ", "E   "))
+                       or any(token in line for token in (
+                           "ImportPathMismatchError", "ModuleNotFoundError", "ImportError",
+                           "SyntaxError", "import file mismatch", "ERROR collecting"))]
+        selected = cases[:1] + summaries[:4] + error_lines[:8] + assertions[:3] + lines[-3:]
         failure["failed_cases"] = cases
         failure["failure_excerpt"] = "\n".join(line[:240] for line in dict.fromkeys(selected) if line.strip())
         retry["failed_verification"] = failure

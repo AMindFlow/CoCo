@@ -46,6 +46,24 @@ _AUTHORITY_OPERATOR_COMMANDS = {
 }
 
 
+def _require_command_fields(payload, **required):
+    missing, types = [], []
+    for field, expected in required.items():
+        path = "/" + field
+        if field not in payload:
+            missing.append(path)
+            continue
+        value = payload[field]
+        actual = json_type_name(value)
+        if actual != expected or expected == "string" and not value.strip():
+            types.append({"field_path": path, "expected_type": expected, "actual_type": actual})
+    if missing or types:
+        path = missing[0] if missing else types[0]["field_path"]
+        message = "Supply the missing required fields" if missing else "Use the required JSON type and non-empty string fields"
+        raise DeliveryError("INPUT_INVALID", f"{message}: {path}",
+                            details={"field_path": path, "missing_fields": missing, "type_errors": types})
+
+
 def _revision_conflict(field, expected, actual, message):
     return DeliveryError(
         "STATE_CONFLICT", f"{message} ({field}: expected {expected}, actual {actual})",
@@ -359,6 +377,8 @@ class Controller:
                     stages.require_caller_run(self.project(scope), caller)
                     return self.query(command, payload, caller)
             return self.query(command, payload, caller)
+        if command in {"credential.issue", "session.bind", "session.yield"}:
+            _require_command_fields(payload, request_id="string")
         request = payload.get("request_id")
         require(isinstance(request, str) and bool(request), "INPUT_INVALID", "request_id is required")
         fingerprint = digest({"command": command, "payload": payload})
@@ -602,8 +622,13 @@ class Controller:
     def credential_issue(self, scope, p, caller):
         require(caller.role == "operator", "PERMISSION_REQUIRED", "Only operator can bind connection capabilities")
         project = self.project(scope)
-        require(p.get("role") in ROLES and bool(p.get("identity")) and p["identity"] != "controller-runner", "INPUT_INVALID", "Explicit role and identity required")
+        _require_command_fields(p, role="string", identity="string")
+        if p["role"] not in ROLES:
+            raise DeliveryError("INPUT_INVALID", "Use a supported credential role", details={"field_path": "/role"})
+        if p["identity"] == "controller-runner":
+            raise DeliveryError("INPUT_INVALID", "The Runner identity is reserved", details={"field_path": "/identity"})
         if p["role"] != "leader" or p.get("attempt_id"):
+            _require_command_fields(p, task_id="string", attempt_id="string")
             task = self.task(scope, p["task_id"])
             require(task["role"] == p["role"], "PERMISSION_REQUIRED", "Credential role must match task")
             attempt = self.attempt(scope, p["attempt_id"])
@@ -1341,11 +1366,11 @@ class Controller:
             succeeded = p["exit_code"] == 0 and task["state"] == "OUTPUT_READY" and bool(attempt.get("result_ref"))
             state = "SUCCEEDED" if succeeded else "FAILED"
             attempt.update(exit_code=p["exit_code"], failure_class=p.get("failure_class", "EXECUTION_FAILED"))
-            if caller.identity == "controller-runner":
-                if isinstance(p.get("error"), str) and p["error"].strip():
-                    attempt["error"] = p["error"].strip()[:1200]
-                if isinstance(p.get("diagnostic_ref"), str) and len(p["diagnostic_ref"]) == 64:
-                    attempt["diagnostic_ref"] = p["diagnostic_ref"]
+        if caller.identity == "controller-runner":
+            if isinstance(p.get("error"), str) and p["error"].strip():
+                attempt["error"] = p["error"].strip()[:1200]
+            if isinstance(p.get("diagnostic_ref"), str) and len(p["diagnostic_ref"]) == 64:
+                attempt["diagnostic_ref"] = p["diagnostic_ref"]
         attempt.update(state="CANCELLED" if cancelled else state, terminal_confirmed=True, exit_evidence=p["evidence_ref"])
         if p.get("not_started") is True or p.get("failure_class") == "CANCELLED_BEFORE_START":
             attempt["not_started"] = True
@@ -1679,11 +1704,10 @@ class Controller:
 
     def session_bind(self, scope, p, caller):
         self.project(scope)
-        key, harness, capabilities = p.get("session_id"), p.get("harness"), p.get("capabilities")
-        require(isinstance(key, str) and bool(key.strip()) and isinstance(harness, str) and bool(harness.strip())
-                and isinstance(capabilities, dict), "INPUT_INVALID", "Provide a session ID, harness and capability record")
-        return self.store.put(scope, "session", key, {"session_id": key, "harness": harness, "caller": caller.identity,
-            "displayed_cursor": 0, "consumed_cursor": 0, "capabilities": capabilities}, None)
+        _require_command_fields(p, session_id="string", harness="string", capabilities="object")
+        key = p["session_id"]
+        return self.store.put(scope, "session", key, {"session_id": key, "harness": p["harness"], "caller": caller.identity,
+            "displayed_cursor": 0, "consumed_cursor": 0, "capabilities": p["capabilities"]}, None)
 
     def _owned_session(self, scope, session_id, caller):
         session = self.store.get(scope, "session", session_id)
@@ -1702,6 +1726,7 @@ class Controller:
         return self.save(scope, "session", session["session_id"], session)
 
     def session_yield(self, scope, p, caller):
+        _require_command_fields(p, session_id="string", expected_revision="integer")
         session = self._owned_session(scope, p["session_id"], caller)
         self.current(session, p)
         tasks = {task["task_id"]: task for task in self.store.find(scope, "task")}

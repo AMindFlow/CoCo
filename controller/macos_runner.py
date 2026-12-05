@@ -17,6 +17,7 @@ import time
 INTENT = "macos-launch.json"
 SCOPE = "macos-scope.json"
 MISSING_EXIT_PROOF = "macos-exit-proof.json"
+WRAPPER_STDERR = "runner-stderr.log"
 PIPE = "macos-environment.pipe"
 PROOF = "darwin_coalition_empty"
 WRAPPER_ACTIVE = object()
@@ -197,6 +198,7 @@ def prepare(folder, argv, write_json, *, controller_binding):
     # LaunchOnlyOnce removes the coalition as soon as the last member exits.
     # Keep this idle job observable until the Controller persists the zero proof.
     (folder / "macos-job.plist").write_bytes(plistlib.dumps({"Label": intent["label"], "ProgramArguments": argv,
+                                                           "StandardErrorPath": str((folder / WRAPPER_STDERR).resolve()),
                                                            "RunAtLoad": True, "KeepAlive": False}))
     return intent
 

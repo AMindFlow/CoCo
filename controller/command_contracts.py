@@ -23,13 +23,16 @@ def json_type_name(value):
 
 def _contract(required=None, optional=None, *, category, summary, scope_kind="any",
               revision_field=None, example_payload=None, reject_unknown=False, legacy_fields=None,
-              domain_validated=False, item_schemas=None, examples=None):
+              domain_validated=False, item_schemas=None, examples=None, field_summaries=None):
     required, optional = required or {}, optional or {}
     fields = {name: {"type": kind, "sensitive": name in SENSITIVE_FIELD_NAMES}
               for name, kind in (required | optional).items()}
     for name, schema in (item_schemas or {}).items():
         if name in fields:
             fields[name]["item_schema"] = deepcopy(schema)
+    for name, note in (field_summaries or {}).items():
+        if name in fields:
+            fields[name]["summary"] = note
     contract = {"required_fields": list(required), "optional_fields": list(optional),
                 "fields": fields,
                 "reject_unknown": reject_unknown, "legacy_fields": legacy_fields or {},
@@ -49,8 +52,8 @@ COMMAND_CONTRACTS = {
  project.attach project.policy.apply project.policy.get
  subagent.plan_chain subagent.reserve subagent.begin subagent.start subagent.bind
  subagent.report_start_failure metrics.read
- credential.issue checkpoint.create checkpoint.list
- resources.recheck_failure resources.migrate session.bind session.yield
+ checkpoint.create checkpoint.list
+ resources.recheck_failure resources.migrate
  stage.get stage.list stage.create resume.brief recover.plan recover.github
  database.inspect_schema database.backup specs.validate specs.snapshot
  setup.github_apps branch.push branch.push.reconcile pr.open pr.open.reconcile pr.refresh
@@ -340,6 +343,56 @@ COMMAND_CONTRACTS.update({
         _SCOPE, {"source": "string", "to": "integer"},
         category="resources", summary="Preview a resource schema migration.",
         scope_kind="authority", example_payload={"scope_id": "authority", "to": 1}, domain_validated=True),
+    "credential.issue": _contract(
+        _WRITE | {"role": "string", "identity": "string"},
+        _RUN | {"task_id": "string", "attempt_id": "string"},
+        category="credential",
+        summary=(
+            "Issue a project-scoped connection token (operator-only); set role='leader' to mint "
+            "a COCO_TOKEN for MCP/CLI leader access, or include task_id and attempt_id for non-leader worker roles."
+        ),
+        scope_kind="project",
+        field_summaries={
+            "role": "Role to bind ('leader' for project-scoped leader access, or 'test'/'develop'/'integrate' for an active worker attempt).",
+            "identity": "Non-empty caller identity label (cannot be 'controller-runner').",
+            "task_id": "Required for non-leader roles or delegated attempts; task bound to the worker credential.",
+            "attempt_id": "Required for non-leader roles or delegated attempts; current active attempt bound to the worker credential.",
+        },
+        example_payload={"scope_id": "demo", "request_id": "issue-demo-leader",
+                         "role": "leader", "identity": "demo-leader"}),
+    "session.bind": _contract(
+        _WRITE | {"session_id": "string", "harness": "string", "capabilities": "object"},
+        _RUN,
+        category="session",
+        summary="Bind a durable project session and its host capabilities for cursor tracking.",
+        scope_kind="project",
+        field_summaries={
+            "session_id": "Unique identifier for the project session owned by the calling identity.",
+            "harness": "Host harness name for the bound session (e.g. 'codex').",
+            "capabilities": "Host capability flags object (e.g. {'workers_survive_turn': False}).",
+        },
+        example_payload={"scope_id": "demo", "request_id": "bind-session-1",
+                         "session_id": "leader-session-1", "harness": "codex",
+                         "capabilities": {"workers_survive_turn": False}}),
+    "session.yield": _contract(
+        _CAS | {"session_id": "string"},
+        _RUN | {"waiting_on": "array", "resume_trigger": "string", "next_action": "string"},
+        category="session",
+        summary=(
+            "Yield an owned session when no actionable work remains; record waiting_on, "
+            "resume_trigger, and next_action for recovery."
+        ),
+        scope_kind="project",
+        revision_field="revision",
+        field_summaries={
+            "waiting_on": "Non-empty array of pending task/attempt/job IDs or ['user']; required when yielding.",
+            "resume_trigger": "Event or condition that resumes this session; required when yielding.",
+            "next_action": "Next concrete step to execute on resume; required when yielding.",
+        },
+        example_payload={"scope_id": "demo", "request_id": "yield-session-1",
+                         "session_id": "leader-session-1", "expected_revision": 1,
+                         "waiting_on": ["user"], "resume_trigger": "next user message",
+                         "next_action": "Confirm the next step with the user."}),
     "session.status": _contract(
         _SCOPE | {"session_id": "string"}, category="session", summary="Read an owned session and its event cursors.",
         scope_kind="project", example_payload={"scope_id": "demo", "session_id": "session-1"}),
@@ -426,9 +479,22 @@ COMMAND_CONTRACTS["verification.local"] = _contract(
     {"run_id": "string", "expected_test_commit": "string", "expected_develop_commit": "string",
      "required_cases": "array", "test_targets": "array", "wall_seconds": "number",
      "python_executable": "string"}, reject_unknown=True,
-    category="verification", summary="Run independent Test and Develop evidence checks locally.",
-    scope_kind="project", example_payload={"scope_id": "demo", "request_id": "verify-demo",
-                                           "test_task_id": "tests", "develop_task_id": "implement"})
+    category="verification",
+    summary=(
+        "Run independent Test and Develop evidence checks locally in an isolated temporary directory; "
+        "omitting required_cases auto-discovers all collected tests as required (skipped required tests fail as missing)."
+    ),
+    scope_kind="project",
+    field_summaries={
+        "required_cases": (
+            "Optional list of required test case names or node IDs. When omitted, all collected tests are "
+            "auto-discovered as required (required_cases_mode='auto_discovered_all_tests') and any skipped "
+            "required test fails with VERIFICATION_REQUIRED_CASES_MISSING; passing explicit required_cases "
+            "scopes mandatory checks without skipping execution of other collected tests."
+        ),
+    },
+    example_payload={"scope_id": "demo", "request_id": "verify-demo",
+                     "test_task_id": "tests", "develop_task_id": "implement"})
 COMMAND_CONTRACTS["verification.materialize_local"] = _contract(
     {"scope_id": "string"},
     {"verification_id": "string", "output_dir": "string"}, reject_unknown=True,
