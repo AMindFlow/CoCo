@@ -389,9 +389,11 @@ def project_brief(core, scope, payload):
         approvals = {record.get("authority_ref"): record for record in store.find(scope, "approval")}
         unknown = list(store.db.execute("SELECT id FROM outbox WHERE scope=? AND status='UNKNOWN'", (scope,)))
     summary = _fields(project, "project_id", "name", "state", "control_status", "target_branch", "baseline_ref")
+    summary.setdefault("name", scope)
+    summary.setdefault("state", project.get("control_status", "UNKNOWN"))
     summary.update(run_id=stages.run_id(project))
     gaps, decisions = [], []
-    if project["state"] == "DRAFT":
+    if summary["state"] == "DRAFT":
         decisions.append({"code": "BASELINE_CONFIRMATION_REQUIRED"})
     for oracle in oracles:
         if oracle.get("state") == "draft":
