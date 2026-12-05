@@ -381,7 +381,23 @@ class Controller:
                     return self.query(command, payload, caller)
             return self.query(command, payload, caller)
         if command == "session.yield":
-            _require_command_fields(payload, request_id="string")
+            provided = {
+                field: expected
+                for field, expected in (
+                    ("waiting_on", "array"),
+                    ("resume_trigger", "string"),
+                    ("next_action", "string"),
+                    ("run_id", "string"),
+                )
+                if field in payload
+            }
+            _require_command_fields(
+                payload,
+                request_id="string",
+                session_id="string",
+                expected_revision="integer",
+                **provided,
+            )
         request = payload.get("request_id")
         require(isinstance(request, str) and bool(request), "INPUT_INVALID", "request_id is required")
         fingerprint = digest({"command": command, "payload": payload})
