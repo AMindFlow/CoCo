@@ -21,11 +21,11 @@ read_when:
 | M0–M1 · 内测基线与可靠启动 | 固定内测包基线，整改 `0755/0700` 权限前置与启动漏槽、结构化字段级输入错误、`stop/health/--help/Esc` 运维入口 | 0755/0700 正反例、启动与记账间崩溃窗口、输入报错字段路径与恢复不变式均可独立复验；未知写入仍只读对账 | `COCO-BETA-R1`～`R3`（映射 `COCO-CTRL-001/002/004`、`COCO-GH-001/003`） | 技术完成（`feature/controller-v1 @ 28c4fc0`，64 项新契约与全量 586 项测试通过，双向复核 PASS，待人工 `verified`） |
 | M2 · 首次本地端到端交付 | 补齐本地验证终点、独立 Test/Develop 组合验收、macOS Seatbelt 下受控代提交、`oracle_object_ref` 透传与内置 CLI 适配，在真实 Mac 跑通 `textproc` 本地结单 | 无远端环境下独立 Oracle/Tests + Develop 组合交付合规 diff、本地结单回执与负例拦截全部通过，供用户试用（暖环境目标 5 分钟） | `COCO-CTRL-003`、`COCO-CTRL-004`、`COCO-CTRL-006`、`COCO-BETA-R4`～`R7` | 技术完成（`feature/controller-v1 @ 41cc259`，58 项 M2 契约 + 全量 644 项测试通过，实机 `codex exec` `76.11s` `26/26` `completed_local`，双向复核 PASS，待人工试用与 `verified`） |
 | M3 · 意图接口与资源工作台 | 实现 `task.dispatch` / `project.wait` / `project.brief` 与本地资源控制台（Claude Opus 5.5 UI）；支持从单一 `agy` 会话统一调度原生、Codex 与 DSH/本地辅助并热改配置 | 修改资源不打断在飞作业；纯等待 0 轮询；简报清晰展示证据缺项、额度来源与待决定项；跨家审查回执绑定真实作者与候选 SHA | `COCO-CTRL-002`、`COCO-CTRL-004`、`COCO-BETA-R8`～`R10` | 技术完成（`feature/controller-v1 @ fa105b5`，58 项 M3 契约 + 全量 702 项测试 `689 passed, 13 skipped` 通过，三家异家复核全部 `PASS`，待人工试用与 `verified`） |
-| M4 · 远端高保障交付与发布 | 渐进支持普通 PR/CI 与原生 Merge Queue 强保障档；闭环 AC-007/AC-010 与 NFR 验收，在真实测试仓完成同字节 Release | 真实仓库分别验证普通 PR/CI、强审阅与同字节可追溯 Release；最后一次人工试用与目标发布指向同一候选及资产 | `COCO-CTRL-005`～`010`、`COCO-GH-001`～`004`、`COCO-BETA-R11` | 进行中（当前聚焦） |
+| M4 · 远端高保障交付与发布 | 渐进支持普通 PR/CI（Tier 2 `L2_pr_merge`/`L2_ready_pr`、`github.capabilities`、`coco-github-setup --tier`）与原生 Merge Queue 强保障档及统一候选发布门禁 `candidate.evaluate` | 71 项 M4 契约与全量 773 项测试通过，双向异家只读复核 `PASS`；最终真仓试用、`verified` 与 `main`/同字节 Release 晋升由人类决策 | `COCO-CTRL-005`～`010`、`COCO-GH-001`～`004`、`COCO-BETA-R11` | 技术完成（`feature/controller-v1 @ c1bf8f6`，71 项 M4 契约 + 全量 773 项测试 `760 passed, 13 skipped` 通过，双向异家复核 `PASS`，待人工试用、`verified` 与 `main`/Release 拍板） |
 
 ## 当前聚焦阶段
 
-- **当前阶段**：**M4 · 远端高保障交付与发布**（分支 `feature/controller-v1`，派生自已验证的 M3 技术完成基线 `fa105b5`）；聚焦 `COCO-BETA-R11`（渐进式 GitHub Tier 2 标准 PR/CI 与 Tier 3 原生 Merge Queue 高保障交付及同字节 Release 闭环），同时保留 M2 `textproc` 试用命令与 M3 `coco-console` 本机回环资源工作台供随时人工试用。
+- **当前阶段**：**M0–M4（`COCO-BETA-R1`～`R11`）全部技术完成，进入人工最终试用与 `verified` / `main` / Release 拍板门禁**（分支 `feature/controller-v1 @ c1bf8f6`，关联 [PR #1](https://github.com/AMindFlow/CoCo/pull/1)）。M2 `textproc` 本地交付、M3 `coco-console` 本机资源工作台与 M4 `coco-github-setup --tier tier2 --dry-run` / `candidate.evaluate` 均已就绪。
 - **规划边界**：每次聚焦 1～3 个高内聚工作包，实质产品改动须在 `docs/specs/spike/` 明确验收条款并经独立 Test 先行编写 Oracle/Tests、Leader 复核后再启动实现；远期阶段（M3–M4）不提前编写推测性实现任务。
 - **阶段同步**：阶段切换后同步更新 [当前状态](current-state.md) 与 [需求总览](../requirements/overview.md)；规格生命周期遵循 [SDD 流程](../workflow/sdd.md)。
 

@@ -1,6 +1,6 @@
 # CoCo 远端渐进交付与发布门禁（remote-delivery 维度）
 
-本维度定义 CoCo 从本地验证（Tier 1）向标准受保护 GitHub PR/CI（Tier 2）与原生合并队列强保障发布（Tier 3）渐进演进的只读能力探测、受控降级门禁、审阅降级与候选发布评估合同，隶属 M4 里程碑，当前状态为 **`approved / in_progress`**。
+本维度定义 CoCo 从本地验证（Tier 1）向标准受保护 GitHub PR/CI（Tier 2）与原生合并队列强保障发布（Tier 3）渐进演进的只读能力探测、受控降级门禁、审阅降级与候选发布评估合同，隶属 M4 里程碑，当前状态为 **`approved / complete`**（技术完成候选 `c1bf8f6`，待人工试用、`verified` 与 `main`/Release 决策）。
 
 相关基线见 [controller.md](controller.md)（`COCO-CTRL-005`/`006`、`COCO-BETA-R4`/`R9`）、[github-baseline.md](github-baseline.md)（`COCO-GH-002`/`003`）与 [GitHub Flow](../../workflow/git.md)。
 
@@ -19,8 +19,11 @@
   3. **统一候选与同字节发布门禁评估 `candidate.evaluate`**：
      - 新增只读查询 `candidate.evaluate`（`COMMAND_CONTRACTS` `reject_unknown=True`，`mcp_facade.py` 暴露 `delivery_candidate_evaluate`，非委托 `operator`/`leader` 调用）：必填 `scope_id`、`candidate_id`，可选 `target`（`"Candidate"` | `"human_acceptance"` | `"Release"`，默认 `"Release"`）、`release_target`、`current_main_sha`、`expected_binding`、`decision_refs`、`required_human_ac`；返回 `{candidate_id, target, eligible, verdict, hold, binding, asset_digests_verified, effective_decision_ids, blocking_reasons}`。
      - 完整执行渐进式判定（对标 `CoCo-Neon-Design/contracts/scenarios.json` P01–P04 / N01–N27）：校验 `target` 合法性（`INPUT_INVALID`）、候选/策略/Oracle 绑定及 `store.object_get` 实测字节 `sha256`（`asset_bytes_mismatch`）、非实现者独立验证回执（忽略 `worker_summary` 自报 `"PASS"`，拒绝零测试/全跳过/缺必需用例/失败/过期或挑选非当前回执）→ `candidate_ready`；校验账本全部有效人工决定（`decision_refs` 遗漏后续拒绝报 `decision_set_mismatch`，拒绝 `candidate.reject`、未观察试运行、不完整 `human_ac` 范围或旧摘要）→ `human_accepted`；校验独立发布许可（`separate_release_approval` / `accepted_hold` 缺 `release.approve` 报 `release_not_granted`、目标不符报 `release_target_mismatch`）与 `current_main_sha == main_base_sha`（否则 `PROMOTION_MAIN_MOVED`）→ `release_eligible`。`policy.release` 可选扩展 `required_human_ac`/`require_real_world_observation`/`release_target`，`candidate.accept`/`release.approve` 兼容透传对应元数据，`project.brief` 同步汇总 `candidate_evaluations`。
-- **来源**：2026-12-05 M4 远端高保障交付与发布授权（`CoCo-Neon-Design/01-beta-to-delivery.md` R11、`02-delivery-and-interfaces.md`、`contracts/scenarios.json`、`docs/workflow/git.md`）；状态 `approved / in_progress`。
-- **验收**：独立契约测试覆盖只读能力探测零写请求、`coco-github-setup --tier tier2|tier3`、无原生 MQ 时 Tier 3 阻断与显式人工策略切换、Tier 2 `L2_pr_merge`（含缺检阻断、跨家审阅降级与 `UNKNOWN` 对账）与 `L2_ready_pr` 零合并收口、以及 `candidate.evaluate` 全部 P01–P04 与 N01–N27 场景、全量回归及双向异家审查 `PASS`；最终真仓与 `main`/Release 晋升须人工确认。
+- **来源**：2026-12-05 M4 远端高保障交付与发布授权（`CoCo-Neon-Design/01-beta-to-delivery.md` R11、`02-delivery-and-interfaces.md`、`contracts/scenarios.json`、`docs/workflow/git.md`）；状态 **`approved / complete`**（代码候选 `c1bf8f6`，仅待人工真仓试用、`verified` 签收与 `main`/Release 授权）。
+- **验收与已验证证据**：
+  - **独立契约 Oracle（71 项参数化用例，1,134 行）**：`tests/test_m4_r11_progressive_github_contract.py`（46 项，覆盖 `github.capabilities`、`coco-github-setup --tier`、Tier 3 阻断与显式策略切换、`shared_app`、Tier 2 `L2_pr_merge`/`L2_ready_pr`、本地跨家审阅降级与 `UNKNOWN` 对账；Leader 裁定 1 处 `tier2` 夹具修订与 2 处过期 `expected_revision` CAS 断言）与 `tests/test_m4_r11_candidate_release_gate_contract.py`（25 项，覆盖 P01–P04 / N01–N27 全部 31 场景、`project.brief` `candidate_evaluations` 与 `mcp_facade`）。
+  - **双路隔离并行实现与双向异家只读交叉审查全部 `PASS`（绑定确切候选 `c1bf8f6`）**：Track A（Codex `gpt-6.2-sol high`）由 Gemini 4 只读 `research` 审查 **`PASS`**（0 P0–P3）；Track B（Gemini 4 `self`）与共享边界由 Codex `gpt-6-astra (medium, read-only)` 审查 **`PASS`**（0 P0–P3）。
+  - **全量回归与离线/只读实测**：主工作区不设 `PYTHONPATH` 运行 `.venv/bin/python -m pytest -q` 实测 **`760 passed, 13 skipped, 1 warning, 52 subtests passed in 690.49s`**（0 失败、0 错误）；离线合同校验 `check_examples.py`（`31/31 matched`）与 `check_neon_cases.py`（`54/54 matched`）全部通过；针对 `AMindFlow/CoCo` 的只读 `.venv/bin/coco-github-setup --repo AMindFlow/CoCo --check "controller-tests=15368" --tier tier2 --dry-run` 零写回读确认线上经典保护差异（`strict required status checks`）并拒绝静默改写。最终真仓配置、`verified` 与 `main`/Release 晋升保留为人类专属门禁。
 
 ## 设计决定
 
