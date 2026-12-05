@@ -784,14 +784,29 @@ def _build_local_delivery_summary(store, scope, project, tasks, verifications):
                         valid_base = base_sha
             chains.append((commit, valid_base, commits, set(commits)))
 
-        # Drop any entry whose exact commit set is strictly subsumed by another entry's commit set.
-        kept = [
-            entry for idx, entry in enumerate(chains)
-            if not any(
-                other_idx != idx and entry[3] < other[3]
-                for other_idx, other in enumerate(chains)
-            )
-        ]
+        # Collapse strictly subsumed entries in-place at the earliest slot without moving past their own base.
+        kept = []
+        consumed = set()
+        for idx, entry in enumerate(chains):
+            if idx in consumed:
+                continue
+            best_idx = idx
+            for other_idx in range(idx + 1, len(chains)):
+                if other_idx in consumed:
+                    continue
+                other = chains[other_idx]
+                if chains[best_idx][3] < other[3]:
+                    other_base = other[1]
+                    intervening_commits = set().union(*(chains[m][3] for m in range(idx + 1, other_idx)))
+                    if other_base is None or other_base not in intervening_commits:
+                        best_idx = other_idx
+            chosen = chains[best_idx]
+            kept.append(chosen)
+            consumed.add(idx)
+            consumed.add(best_idx)
+            for other_idx, other in enumerate(chains):
+                if other_idx not in consumed and other[3] <= chosen[3]:
+                    consumed.add(other_idx)
 
         cmds = []
         covered = set()

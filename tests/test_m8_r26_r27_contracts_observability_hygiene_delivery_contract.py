@@ -2348,7 +2348,21 @@ def test_r27_3_materialize_local_over_live_daemon_avoids_sqlite_thread_affinity_
                     [],
                 )
                 assert s2["recommended_integration_commands"] == [f"git cherry-pick {base_sha}..{sha_c}", f"git cherry-pick {sha_d}"], s2
-                for cmd in s2["recommended_integration_commands"]:
+                # Case 3: A (base B), C (base A), D (base B) -> A must NOT be reordered after C!
+                s3 = _build_local_delivery_summary(
+                    store, "live-mat", proj,
+                    [
+                        {"task_id": "t-a", "role": "develop", "kind": "change", "state": "DONE",
+                         "completion_tier": "local", "worktree_base_commit": base_sha, "verified_git_commits": [sha_a]},
+                        {"task_id": "t-c", "role": "develop", "kind": "change", "state": "DONE",
+                         "completion_tier": "local", "worktree_base_commit": sha_a, "verified_git_commits": [sha_c]},
+                        {"task_id": "t-d", "role": "develop", "kind": "change", "state": "DONE",
+                         "completion_tier": "local", "worktree_base_commit": base_sha, "verified_git_commits": [sha_d]},
+                    ],
+                    [],
+                )
+                assert s3["recommended_integration_commands"] == [f"git cherry-pick {base_sha}..{sha_d}", f"git cherry-pick {sha_c}"], s3
+                for cmd in s3["recommended_integration_commands"]:
                     git(repo, *cmd.split()[1:])
                 assert (repo / "a.txt").is_file() and (repo / "c.txt").is_file() and (repo / "d.txt").is_file()
             finally:
