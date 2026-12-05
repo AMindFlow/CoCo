@@ -572,6 +572,18 @@ def test_m8_hardening_redaction_stream_non_utf8_retry_reason_and_chain_reuse(del
     assert proc.returncode == 0
     assert 'ok' in proc.stdout
 
+    # P1-4b: _run_streamed raises TimeoutError promptly without blocking on a descendant holding pipes open.
+    import time
+    t0 = time.monotonic()
+    with pytest.raises(TimeoutError):
+        _run_streamed(
+            [sys.executable, '-c',
+             'import subprocess, sys; subprocess.Popen([sys.executable, "-c", "import time; time.sleep(6)"])'],
+            str(tmp_path),
+        )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 3.5, f"Expected bounded TimeoutError before 6s descendant exit, took {elapsed:.2f}s"
+
     # P2-3: task.retry rejects non-string and whitespace-only reason with INPUT_INVALID /reason.
     p = delivery()
     _, _, _ = failed_pair(p)

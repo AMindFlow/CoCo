@@ -3,15 +3,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import codecs
 import json
 import os
 from pathlib import Path
 import re
+import selectors
 import shutil
 import signal
 import subprocess
 import sys
-from threading import Thread
+from threading import Event, Thread
 import time
 
 if not __package__:
@@ -612,32 +614,61 @@ def _write_empty_output(outcome_path: Path, context: dict, adapter: str, text_ou
 
 
 _STDERR_RETAIN_LIMIT = 131072
-_STDERR_CHUNK_LIMIT = 16384
+_STREAM_CHUNK_BYTES = 16384
 
 
 def _run_streamed(cmd: list[str], workspace: str) -> subprocess.CompletedProcess[str]:
     stdout, stderr = [], []
     errors = []
+    stop_event = Event()
+    timed_out = Event()
 
-    def forward(source, destination, lines, *, max_chars: int | None = None, chunk_limit: int | None = None):
+    def forward(source, destination, lines, *, max_chars: int | None = None):
         retained = 0
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
         try:
-            with source:
+            with source, selectors.DefaultSelector() as selector:
+                fd = source.fileno()
+                selector.register(fd, selectors.EVENT_READ)
                 while True:
-                    line = source.readline(chunk_limit) if chunk_limit is not None else source.readline()
-                    if not line:
-                        break
-                    try:
-                        destination.write(line)
-                        destination.flush()
-                    except OSError:
-                        pass
-                    if max_chars is None:
-                        lines.append(line)
-                    elif retained < max_chars:
-                        take = line[: max_chars - retained]
-                        lines.append(take)
-                        retained += len(take)
+                    ready = selector.select(timeout=0.1)
+                    if not ready:
+                        if stop_event.is_set():
+                            timed_out.set()
+                            return
+                        continue
+                    chunk = os.read(fd, _STREAM_CHUNK_BYTES)
+                    if not chunk:
+                        tail = decoder.decode(b"", final=True)
+                        if tail:
+                            try:
+                                destination.write(tail)
+                                destination.flush()
+                            except OSError:
+                                pass
+                            if max_chars is None:
+                                lines.append(tail)
+                            elif retained < max_chars:
+                                take = tail[: max_chars - retained]
+                                lines.append(take)
+                                retained += len(take)
+                        return
+                    text = decoder.decode(chunk, final=False)
+                    if text:
+                        try:
+                            destination.write(text)
+                            destination.flush()
+                        except OSError:
+                            pass
+                        if max_chars is None:
+                            lines.append(text)
+                        elif retained < max_chars:
+                            take = text[: max_chars - retained]
+                            lines.append(take)
+                            retained += len(take)
+                    if stop_event.is_set():
+                        timed_out.set()
+                        return
         except (OSError, ValueError) as error:
             errors.append(error)
 
@@ -648,16 +679,12 @@ def _run_streamed(cmd: list[str], workspace: str) -> subprocess.CompletedProcess
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
     )
     stdout_reader = Thread(target=forward, args=(proc.stdout, sys.stdout, stdout), daemon=True)
     stderr_reader = Thread(
         target=forward,
         args=(proc.stderr, sys.stderr, stderr),
-        kwargs={"max_chars": _STDERR_RETAIN_LIMIT, "chunk_limit": _STDERR_CHUNK_LIMIT},
+        kwargs={"max_chars": _STDERR_RETAIN_LIMIT},
         daemon=True,
     )
     readers = (stdout_reader, stderr_reader)
@@ -666,6 +693,7 @@ def _run_streamed(cmd: list[str], workspace: str) -> subprocess.CompletedProcess
             reader.start()
         returncode = proc.wait()
     except BaseException:
+        stop_event.set()
         if proc.poll() is None:
             proc.terminate()
             try:
@@ -677,19 +705,18 @@ def _run_streamed(cmd: list[str], workspace: str) -> subprocess.CompletedProcess
             if reader.is_alive():
                 reader.join(timeout=1.0)
         raise
+    deadline = time.monotonic() + 2.0
     for reader in readers:
-        reader.join(timeout=2.0)
+        reader.join(timeout=max(0.0, deadline - time.monotonic()))
     if stdout_reader.is_alive() or stderr_reader.is_alive():
-        for pipe in (proc.stdout, proc.stderr):
-            try:
-                if pipe is not None:
-                    pipe.close()
-            except OSError:
-                pass
+        stop_event.set()
+        close_deadline = time.monotonic() + 0.5
         for reader in readers:
             if reader.is_alive():
-                reader.join(timeout=0.5)
+                reader.join(timeout=max(0.0, close_deadline - time.monotonic()))
         raise TimeoutError("Subprocess output stream remained open after child exit")
+    if timed_out.is_set():
+        raise TimeoutError("Subprocess output stream timed out before EOF")
     if errors:
         raise errors[0]
     return subprocess.CompletedProcess(cmd, returncode, "".join(stdout), "".join(stderr))
