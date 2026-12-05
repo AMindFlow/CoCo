@@ -482,7 +482,9 @@ class Daemon:
                         preprobed = await self._run_thread(probe_local_harnesses, targets)
                     result = self.core.execute(command, payload, caller, preprobed=preprobed)
             elif command == "verification.materialize_local":
-                result = await self._run_thread(self.core.execute, command, payload, caller)
+                from .local_verification import execute_materialize_local
+                plan = self.core.prepare_materialize_local(payload, caller)
+                result = await self._run_thread(execute_materialize_local, plan)
             elif command in {"project.policy.apply", "verification.local"} or command == "decision.submit" and payload.get("kind") == "project_policy":
                 result = await self._run_thread(self.run_policy_command, command, payload, caller)
             else:

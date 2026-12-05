@@ -307,7 +307,7 @@ def _target_receipt_path(deliveries_root, resolved_target):
     return deliveries_root / ".targets" / (sha256(str(resolved_target).encode("utf-8")).hexdigest() + ".json")
 
 
-def materialize_local(core, scope, p, caller):
+def prepare_materialize_local(core, scope, p, caller):
     require(not caller.delegated and caller.role in {"operator", "leader"},
             "PERMISSION_REQUIRED", "Materializing local delivery requires operator or project leader access")
     project = core.project(scope)
@@ -336,6 +336,28 @@ def materialize_local(core, scope, p, caller):
         output_dir = _normalize_platform_root_symlinks(expanded)
     else:
         output_dir = materialized_delivery_path(coco_home, scope, record["verification_id"])
+    return {
+        "scope": scope,
+        "record": dict(record),
+        "checkout_root": checkout_root,
+        "coco_home": coco_home,
+        "deliveries_root": deliveries_root,
+        "targets_root": targets_root,
+        "explicit_output": explicit_output,
+        "output_dir": output_dir,
+        "target_branch": project.get("target_branch", "main"),
+    }
+
+
+def execute_materialize_local(plan):
+    scope = plan["scope"]
+    record = plan["record"]
+    checkout_root = plan["checkout_root"]
+    coco_home = plan["coco_home"]
+    deliveries_root = plan["deliveries_root"]
+    targets_root = plan["targets_root"]
+    explicit_output = plan["explicit_output"]
+    output_dir = plan["output_dir"]
 
     def protect_target():
         message = "Materialization output_dir must be a non-symlink path outside the checkout and CoCo state"
@@ -419,7 +441,11 @@ def materialize_local(core, scope, p, caller):
     return {"verification_id": record["verification_id"], "combined_tree": record["combined_tree"],
             "output_dir": resolved_output, "materialized_delivery_dir": resolved_output,
             "test_commit": record.get("test_commit"), "develop_commit": record.get("develop_commit"),
-            "target_branch": project.get("target_branch", "main")}
+            "target_branch": plan["target_branch"]}
+
+
+def materialize_local(core, scope, p, caller):
+    return execute_materialize_local(prepare_materialize_local(core, scope, p, caller))
 
 
 def _run(workspace, inputs, settings, executable, *, home=None):

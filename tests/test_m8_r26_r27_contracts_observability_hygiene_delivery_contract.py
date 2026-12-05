@@ -2181,3 +2181,87 @@ def test_m8_hardening_replay_with_cache_materialize_guards_duplicate_edit_and_br
     assert lds["target_branch_head"] is None
     assert lds["integrated_into_target_branch"] is False
 
+
+def test_r27_3_materialize_local_over_live_daemon_avoids_sqlite_thread_affinity_fault(tmp_path):
+    """Regression guard: verification.materialize_local over live async daemon must not touch SQLite from _run_thread."""
+    from tempfile import TemporaryDirectory
+    from test_transport_contract import LocalDelivery
+
+    resources = tmp_path / "orchestrator.json"
+    resources.write_text(json.dumps({
+        "g": {"maxConcurrent": 1, "pool": {"test": [{"model": "fixture", "effort": "high", "harness": "fixture"}]}},
+    }), encoding="utf-8")
+    with TemporaryDirectory(prefix="cc-mat-") as directory:
+        daemon = LocalDelivery(Path(directory), tmp_path, resources)
+        daemon.start()
+        try:
+            repo = tmp_path / "repo"
+            repo.mkdir()
+            git(repo, "init", "-b", "main")
+            git(repo, "config", "user.name", "M8 Tester")
+            git(repo, "config", "user.email", "m8@example.invalid")
+            (repo / "src").mkdir()
+            (repo / "src" / "__init__.py").write_text("def parse_port(v):\n    raise NotImplementedError\n", encoding="utf-8")
+            git(repo, "add", "src/__init__.py")
+            git(repo, "commit", "-m", "init")
+            base_sha = git(repo, "rev-parse", "HEAD")
+
+            # Seed a verified local delivery directly in daemon's SQLite store before testing live IPC dispatch.
+            git(repo, "checkout", "-b", "branch-test")
+            (repo / "tests").mkdir()
+            (repo / "tests" / "test_port.py").write_text("from src import parse_port\ndef test_ok(): assert parse_port('80') == 80\n", encoding="utf-8")
+            git(repo, "add", "tests/test_port.py")
+            git(repo, "commit", "-m", "add test")
+            test_sha = git(repo, "rev-parse", "HEAD")
+
+            git(repo, "checkout", base_sha)
+            git(repo, "checkout", "-b", "branch-dev")
+            (repo / "src" / "__init__.py").write_text("def parse_port(v):\n    return int(v)\n", encoding="utf-8")
+            git(repo, "add", "src/__init__.py")
+            git(repo, "commit", "-m", "impl")
+            dev_sha = git(repo, "rev-parse", "HEAD")
+
+            # Compute exact combined tree via a throwaway branch and restore main.
+            git(repo, "checkout", "-b", "branch-combine", test_sha)
+            git(repo, "cherry-pick", dev_sha)
+            combined_tree = git(repo, "rev-parse", "HEAD^{tree}")
+            git(repo, "checkout", "main")
+            git(repo, "branch", "-D", "branch-combine")
+
+            daemon.cli("project.register", scope_id="live-mat", request_id="reg-1", expected_absent=True,
+                       repository_id="local-live-mat", name="Live Mat", target_branch="main", workspace=str(repo),
+                       policy={"delivery_tier": "local_only"})
+
+            from controller.storage import Store
+            store = Store(daemon.home)
+            try:
+                store.put("live-mat", "local_verification", "vid-live-0001", {
+                    "verification_id": "vid-live-0001",
+                    "status": "PASSED",
+                    "created_at": 1.0,
+                    "base_commit": base_sha,
+                    "test_commit": test_sha,
+                    "develop_commit": dev_sha,
+                    "combined_tree": combined_tree,
+                }, None)
+            finally:
+                store.close()
+
+            # Forbidden checkout path returns WORKSPACE_CONFLICT (never INTERNAL_ERROR).
+            bad = daemon.cli_process("verification.materialize_local", {"scope_id": "live-mat", "output_dir": str(repo)})
+            assert bad.returncode != 0
+            err = json.loads(bad.stderr or bad.stdout)
+            assert err["error"]["code"] == "WORKSPACE_CONFLICT", err
+
+            # Valid live daemon call materializes cleanly via worker thread without SQLite thread-affinity crash.
+            mat = daemon.cli("verification.materialize_local", scope_id="live-mat")
+            assert mat["verification_id"] == "vid-live-0001"
+            assert mat["combined_tree"] == combined_tree
+            out_dir = Path(mat["output_dir"])
+            assert (out_dir / "src" / "__init__.py").is_file()
+            assert (out_dir / "tests" / "test_port.py").is_file()
+            assert git(repo, "rev-parse", "main") == base_sha
+        finally:
+            daemon.close()
+
+

@@ -273,6 +273,36 @@ class Controller:
         if command in self.handlers and command != "project.register" and scope != "authority":
             assert_authority(self.project(scope), allow_recovery=command in {"project.attach", "object.put"})
 
+    def prepare_materialize_local(self, payload, caller):
+        command = "verification.materialize_local"
+        try:
+            require(isinstance(payload, dict), "INPUT_INVALID", "Payload must be an object")
+            scope = payload.get("scope_id")
+            if not isinstance(scope, str) or not scope.strip():
+                raise DeliveryError(
+                    "INPUT_INVALID",
+                    "Explicit scope_id is required",
+                    details={
+                        "field_path": "/scope_id",
+                        "missing_fields": ["/scope_id"] if "scope_id" not in payload else [],
+                        "type_errors": (
+                            []
+                            if "scope_id" not in payload
+                            else [{"field_path": "/scope_id", "expected_type": "string", "actual_type": json_type_name(scope)}]
+                        ),
+                    },
+                )
+            self.authorize(caller, scope, command)
+            require(scope != "authority", "PERMISSION_REQUIRED", "Command requires project scope")
+            self.require_mutation_authority(scope, command)
+            validate_command_payload(command, payload)
+            if stages.worker_credential(caller):
+                stages.require_caller_run(self.project(scope), caller)
+            return local_verification.prepare_materialize_local(self, scope, payload, caller)
+        except DeliveryError as error:
+            enrich_input_invalid(error, command, payload)
+            raise
+
     def execute(self, command, payload, caller, *, daemon_managed=False, preprobed=None):
         try:
             return self._execute(command, payload, caller, daemon_managed=daemon_managed, preprobed=preprobed)
