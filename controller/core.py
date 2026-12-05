@@ -73,16 +73,31 @@ def suspect_diagnostics(attempt):
 
 
 def _attempt_view(attempt, *, store_root=None):
-    activity = [attempt[field] for field in ("began_at", "reserved_at", "started_at", "updated_at", "ended_at")
-                if type(attempt.get(field)) in (int, float)]
+    import math
+    import os
+    import stat
+
+    activity = [
+        attempt[field]
+        for field in ("created_at", "began_at", "reserved_at", "started_at", "updated_at", "ended_at")
+        if type(attempt.get(field)) in (int, float) and math.isfinite(attempt[field])
+    ]
     spool_logs = {}
-    if store_root is not None and attempt.get("attempt_id"):
-        folder = Path(store_root) / "spool" / attempt["attempt_id"]
-        for name, filename in (("stdout", "stdout.log"), ("stderr", "stderr.log")):
-            path = folder / filename
-            if path.is_file():
-                spool_logs[name] = str(path)
-                activity.append(path.stat().st_mtime)
+    attempt_id = attempt.get("attempt_id")
+    if store_root is not None and isinstance(attempt_id, str) and attempt_id:
+        spool_root = Path(store_root) / "spool"
+        folder = spool_root / attempt_id
+        if folder.parent == spool_root:
+            for name, filename in (("stdout", "stdout.log"), ("stderr", "stderr.log")):
+                path = folder / filename
+                try:
+                    st = os.lstat(path)
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    spool_logs[name] = str(path)
+                    if math.isfinite(st.st_mtime):
+                        activity.append(st.st_mtime)
     view = attempt | {"spool_logs": spool_logs, "last_activity_at": max(activity, default=None)}
     if attempt.get("state") == "SUSPECT" and "suspect_diagnostics" not in attempt:
         view["suspect_diagnostics"] = suspect_diagnostics(attempt)
@@ -1326,13 +1341,16 @@ class Controller:
         task["state"] = "OUTPUT_READY" if valid else "BLOCKED"
         task.pop("rules_snapshot_ref", None)
         if valid:
+            verified_commits = [item["commit"] for item in outputs if item.get("source_kind") == "git_commit"]
             task["output_manifest_ref"] = self.store.object_put(scope, canonical({"outputs": outputs, "summary": manifest.get("summary", "")}))
             task["required_object_refs"] = list(dict.fromkeys(ref for item in outputs for ref in [item["ref"], *item.get("required_object_refs", [])]))
-            task["verified_git_commits"] = [item["commit"] for item in outputs if item.get("source_kind") == "git_commit"]
+            task["verified_git_commits"] = verified_commits
             task["rules_snapshot_ref"] = capture_rules_ref(self.store, scope, task, attempt)
+            attempt["verified_git_commits"] = verified_commits
         if not valid:
             for field in ("output_manifest_ref", "required_object_refs", "verified_git_commits"):
                 task.pop(field, None)
+            attempt.pop("verified_git_commits", None)
             attempt["failure_class"] = "RESULT_INVALID"
             if output_error:
                 attempt["result_error"] = output_error

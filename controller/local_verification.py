@@ -244,10 +244,18 @@ def _run(workspace, inputs, settings, executable, *, home=None):
         require(not temp_parent.is_relative_to(root), "WORKSPACE_CONFLICT",
                 "The temporary directory for local verification must be outside the project checkout")
     else:
-        require(not coco_tmp.is_symlink(), "WORKSPACE_CONFLICT",
-                "The CoCo temporary directory must not be a symlink")
-        coco_tmp.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(coco_tmp, 0o700)
+        try:
+            require(not coco_tmp.is_symlink(), "WORKSPACE_CONFLICT",
+                    "The CoCo temporary directory must not be a symlink")
+            coco_tmp.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fd = os.open(coco_tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fchmod(fd, 0o700)
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            raise DeliveryError("WORKSPACE_CONFLICT",
+                                "The CoCo temporary directory must be a private non-symlink directory") from exc
         temp_parent = coco_tmp
     with TemporaryDirectory(prefix="coco-local-verify-", dir=temp_parent) as directory:
         repo = Path(directory) / "repo"

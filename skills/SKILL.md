@@ -24,7 +24,7 @@ description: 在 CoCo 中协调指定项目的交付，或执行 Controller 派�
 
 - **模型配置建议**：本地首跑默认推荐 `gpt-6-astra`（`effort: "medium"`）兼顾吞吐与稳定性；遇到复杂核心逻辑或高难度调试时可按需切换为 `gpt-6.2-sol`（`effort: "high"`）。
 - **CLI `scope_id` 与 MCP `project_id` 字段映射**：`deliveryctl` CLI 命令及通用 MCP `delivery_command` 统一在 payload 中使用 `scope_id`（authority 级命令如 `resources.bootstrap_local`、`daemon.stop` 传 `"authority"`，项目级命令传项目 ID 如 `"demo"`）；专用 MCP 工具（如 `delivery_project_status`、`delivery_project_brief`、`delivery_project_wait`、`delivery_events_read`、`delivery_task_dispatch`）则使用顶层参数 `project_id`，由 MCP Facade 自动映射为底层 `scope_id`。
-- **测试环境与临时目录隔离**：建议将 CoCo 自身运行 `.venv` 与目标项目的 `pytest` 测试虚拟环境（例如 `demo-venv/bin/python` 或目标仓库 `.venv/bin/python`）保持独立隔离；调用 `verification.local` 时可通过可选字段 `python_executable` 显式指定项目测试解释器（未传入时优先检测当前解释器是否安装 `pytest`，否则自动探测目标仓库 `.venv/bin/python` 与 `venv/bin/python`）。验证执行期间，`verification.local` 会将临时工作目录与 `TMPDIR` 隔离创建在 `$COCO_HOME/tmp`（`0700` 私有目录、位于项目工作区外）下的 `coco-local-verify-*`，并在返回前自动清理。
+- **测试环境与临时目录隔离**：建议将 CoCo 自身运行 `.venv` 与目标项目的 `pytest` 测试虚拟环境（例如 `demo-venv/bin/python` 或目标仓库 `.venv/bin/python`）保持独立隔离；调用 `verification.local` 时可通过可选字段 `python_executable` 显式指定项目测试解释器（未传入时优先检测当前解释器是否安装 `pytest`，否则自动探测目标仓库 `.venv/bin/python` 与 `venv/bin/python`）。验证执行期间，`verification.local` 优先将临时工作目录与 `TMPDIR` 隔离创建在 `$COCO_HOME/tmp`（`0700` 私有目录、位于项目工作区外；仅当 `$COCO_HOME/tmp` 位于目标项目工作区内时回退系统临时目录）下的 `coco-local-verify-*`，并在返回前自动清理。
 - **全部本地任务完成态（`EXECUTING`）**：当全部未取消/未替代的本地任务（包括已冻结的 Oracle 分析任务、独立测试与实现任务）均达到 `DONE`（`completed_local`）且无技术缺口与待人工决策项时，`project.brief` 会在 `project_summary.local_delivery_complete` 中返回 `true`，而顶层项目状态仍有意保持为 `EXECUTING`，以便在同一项目中继续通过 `change.propose` → `decision.submit` → `change.apply` 追加二轮迭代，或进入候选冻结、人工验收与发布。
 
 ```bash

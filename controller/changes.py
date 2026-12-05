@@ -140,16 +140,22 @@ def require_feedback_repair(core, scope, task):
 def propose_change(core, scope, p, caller):
     project = core.project(scope)
     require(project["state"] in {"BASELINED", "EXECUTING"}, "STATE_CONFLICT", "No committed project baseline to revise")
-    for field in ("expected_plan_revision", "expected_baseline_revision"):
-        if field not in p:
-            raise DeliveryError("INPUT_INVALID", f"Supply the missing required field: /{field}", details={
-                "field_path": f"/{field}", "missing_fields": [field],
-                "recoverable_action": "Read project.status for current plan_revision and baseline_revision and supply "
-                                      "both expected_plan_revision and expected_baseline_revision.",
-            })
+    rev_fields = ("expected_plan_revision", "expected_baseline_revision")
+    missing_revs = [field for field in rev_fields if field not in p]
+    if missing_revs:
+        first = missing_revs[0]
+        raise DeliveryError("INPUT_INVALID", f"Supply the missing required field: /{first}", details={
+            "field_path": f"/{first}", "missing_fields": missing_revs, "type_errors": [],
+            "recoverable_action": "Read project.status for current plan_revision and baseline_revision and supply "
+                                  "both expected_plan_revision and expected_baseline_revision.",
+        })
+    for field in rev_fields:
         if type(p[field]) is not int:
-            raise DeliveryError("INPUT_INVALID", f"{field} must be an integer",
-                                details={"field_path": f"/{field}", "missing_fields": []})
+            actual_type = "boolean" if isinstance(p[field], bool) else type(p[field]).__name__
+            raise DeliveryError("INPUT_INVALID", f"{field} must be an integer", details={
+                "field_path": f"/{field}", "missing_fields": [],
+                "type_errors": [{"field_path": f"/{field}", "expected_type": "integer", "actual_type": actual_type}],
+            })
     if (p["expected_plan_revision"] != project["plan_revision"]
             or p["expected_baseline_revision"] != project["baseline_revision"]):
         raise DeliveryError("STATE_CONFLICT", "Plan or baseline changed", details={

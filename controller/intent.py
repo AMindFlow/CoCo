@@ -593,6 +593,14 @@ def _eligible_verify_test_task(store, scope, tasks, dev_task, attempt_by_id):
     return candidates[0]
 
 
+_UNTERMINATED_SECRET_RE = re.compile(
+    r'(?i)(["\']?(?:password|passwd|secret|client_secret|token|coco_token|github_token|gh_token|'
+    r'access_token|api_key|private_key|access_key|authorization|bearer|credential)["\']?'
+    r'\s*[:=]\s*)(["\'])([^\r\n"\']*)$',
+    re.MULTILINE,
+)
+
+
 def _resolve_oracle_preview(store, scope, oracle, *, max_chars=600):
     content_ref = oracle.get("oracle_content_ref")
     if not isinstance(content_ref, str) or not content_ref.strip():
@@ -620,7 +628,7 @@ def _resolve_oracle_preview(store, scope, oracle, *, max_chars=600):
                         return document_ref, None
                     break
     text = doc_raw.decode("utf-8", errors="replace")
-    scrubbed = _brief_view(text[: max_chars + 4096]).strip()
+    scrubbed = _UNTERMINATED_SECRET_RE.sub(r"\1\2[REDACTED]", _brief_view(text)).strip()
     if len(scrubbed) > max_chars:
         preview = scrubbed[:max_chars].rstrip() + "..."
     else:

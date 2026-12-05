@@ -131,33 +131,94 @@ def _runner_scope_trailers(project_id, task):
             f"CoCo-Task-Revision: {task['task_revision']}")
 
 
-def _commit_trailers(root, commit):
-    return set(_git_value(root, "show", "-s", "--format=%(trailers:only)", commit).splitlines())
+def _runner_identities(attempt):
+    attempt_id = attempt["attempt_id"]
+    harness = (
+        attempt.get("option", {}).get("entry", {}).get("harness")
+        or attempt.get("invocation", {}).get("harness_family")
+        or "worker"
+    )
+    model = attempt.get("requested_model") or "unknown"
+    author = {"name": f"CoCo Worker ({harness}:{model})", "email": f"worker+{attempt_id}@coco.local",
+              "harness": harness, "model": model}
+    committer = {"name": "CoCo Runner", "email": "runner@coco.local", "identity": "controller-runner"}
+    return author, committer, [author["name"], author["email"], committer["name"], committer["email"]]
+
+
+def _commit_trailer_lines(root, commit):
+    return _git_value(root, "show", "-s", "--format=%(trailers:only)", commit).splitlines()
+
+
+def _single_attempt_trailer(lines):
+    attempt_lines = [line for line in lines if line.startswith("CoCo-Attempt-Id:")]
+    if len(attempt_lines) != 1:
+        return None
+    return attempt_lines[0].removeprefix("CoCo-Attempt-Id:").strip()
 
 
 def _is_authorized_prior_chain(store, root, project_id, task, attempt_id, base, head):
-    prior_attempts = [a for a in store.find(project_id, "attempt")
-                      if a["task_id"] == task["task_id"] and a["task_revision"] == task["task_revision"]
-                      and a["attempt_id"] != attempt_id]
+    if head == base:
+        return False
+    prior_attempts = [
+        a for a in store.find(project_id, "attempt")
+        if a.get("task_id") == task["task_id"]
+        and a.get("task_revision") == task["task_revision"]
+        and a.get("attempt_id") != attempt_id
+        and a.get("began_at")
+        and not a.get("not_started")
+    ]
     if not prior_attempts:
         return False
 
+    prior_by_id = {a["attempt_id"]: a for a in prior_attempts}
     verified_commits = set()
-    for prior in prior_attempts:
-        if ref := prior.get("result_ref"):
-            manifest = json.loads(store.object_get(project_id, ref))
-            verified_commits.update(output["commit"] for output in manifest["outputs"]
-                                    if output.get("source_kind") == "git_commit")
+    attempts_with_verified = set()
+    for prior_id, prior in prior_by_id.items():
+        adopted = prior.get("verified_git_commits")
+        if isinstance(adopted, list):
+            for sha in adopted:
+                if isinstance(sha, str) and sha:
+                    verified_commits.add(sha)
+                    attempts_with_verified.add(prior_id)
+    for row in store.find(project_id, "local_verification"):
+        for att_key, sha_key in (("develop_attempt_id", "develop_commit"), ("test_attempt_id", "test_commit")):
+            pid, sha = row.get(att_key), row.get(sha_key)
+            if pid in prior_by_id and isinstance(sha, str) and sha:
+                verified_commits.add(sha)
+                attempts_with_verified.add(pid)
 
+    revs = _git_value(root, "rev-list", f"{base}..{head}", "--").splitlines()
+    if not revs:
+        return False
+    max_steps = len(revs)
     required_trailers = {*_runner_scope_trailers(project_id, task), _RUNNER_MODE_TRAILER}
-    prior_attempt_trailers = {f"CoCo-Attempt-Id: {prior['attempt_id']}" for prior in prior_attempts}
-    for commit in _git_value(root, "rev-list", f"{base}..{head}", "--").splitlines():
-        if commit in verified_commits:
-            continue
-        trailers = _commit_trailers(root, commit)
-        if not (required_trailers <= trailers and prior_attempt_trailers & trailers):
+    claimed_fallback = set()
+    current = head
+    steps = 0
+    while current != base:
+        steps += 1
+        if steps > max_steps:
             return False
-    return True
+        parents = _git_value(root, "show", "-s", "--format=%P", current).split()
+        if len(parents) != 1:
+            return False
+        if current not in verified_commits:
+            lines = _commit_trailer_lines(root, current)
+            matched_id = _single_attempt_trailer(lines)
+            if (
+                not matched_id
+                or matched_id not in prior_by_id
+                or matched_id in attempts_with_verified
+                or matched_id in claimed_fallback
+                or not required_trailers.issubset(lines)
+            ):
+                return False
+            identities = _git_value(root, "show", "-s", "--format=%an%x00%ae%x00%cn%x00%ce", current).split("\0")
+            if identities != _runner_identities(prior_by_id[matched_id])[2]:
+                return False
+            claimed_fallback.add(matched_id)
+        current = parents[0]
+    return steps > 0
 
 
 def _require_clean_replay(root, head, parent):
@@ -179,11 +240,7 @@ def commit_worktree_output(store, project, task, attempt):
     binding = validate_workspace(project, task, allow_advanced=True)
     root, base, branch, head = Path(binding["workspace"]), binding["base_commit"], binding["branch"], binding["head"]
     attempt_id = attempt["attempt_id"]
-    harness = attempt.get("option", {}).get("entry", {}).get("harness") or attempt.get("invocation", {}).get("harness_family") or "worker"
-    model = attempt.get("requested_model") or "unknown"
-    author = {"name": f"CoCo Worker ({harness}:{model})", "email": f"worker+{attempt_id}@coco.local",
-              "harness": harness, "model": model}
-    committer = {"name": "CoCo Runner", "email": "runner@coco.local", "identity": "controller-runner"}
+    author, committer, expected_identities = _runner_identities(attempt)
     receipt = {"producer_attempt_id": attempt_id, "author": author, "committer": committer, "signature_status": "unsigned"}
     project_id = project["project_id"]
     required_trailers = (*_runner_scope_trailers(project_id, task), f"CoCo-Attempt-Id: {attempt_id}",
@@ -192,9 +249,10 @@ def commit_worktree_output(store, project, task, attempt):
     if head != base:
         parents = _git_value(root, "show", "-s", "--format=%P", head).split()
         identities = _git_value(root, "show", "-s", "--format=%an%x00%ae%x00%cn%x00%ce", head).split("\0")
-        expected_identities = [author["name"], author["email"], committer["name"], committer["email"]]
+        head_trailers = _commit_trailer_lines(root, head)
         if (len(parents) == 1 and identities == expected_identities
-                and _commit_trailers(root, head).issuperset(required_trailers)
+                and _single_attempt_trailer(head_trailers) == attempt_id
+                and set(head_trailers).issuperset(required_trailers)
                 and (parents[0] == base or _is_authorized_prior_chain(
                     store, root, project_id, task, attempt_id, base, parents[0]))):
             _require_clean_replay(root, head, parents[0])

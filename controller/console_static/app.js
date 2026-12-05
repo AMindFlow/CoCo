@@ -1278,7 +1278,7 @@
     if (clipped.length > PREVIEW_MAX_CHARS) clipped = clipped.slice(0, PREVIEW_MAX_CHARS);
     const truncated = clipped.length < text.length;
     return h('div', { class: 'oracle__preview' },
-      h('p', { class: 'oracle__preview-label' }, 'Oracle 正文预览', truncated ? h('span', { class: 'oracle__preview-more' }, ' · 已截断，完整正文见下方结构化 JSON') : null),
+      h('p', { class: 'oracle__preview-label' }, 'Oracle 正文预览', truncated ? h('span', { class: 'oracle__preview-more' }, ' · 已截断，完整正文请用 object.get 读取 oracle_document_ref') : null),
       h('pre', { class: 'oracle__preview-text' }, truncated ? clipped.replace(/\s+$/, '') + '\n…' : clipped));
   }
   // project_summary.local_delivery_complete: every live task is DONE locally with 0 gaps / 0 decisions.
