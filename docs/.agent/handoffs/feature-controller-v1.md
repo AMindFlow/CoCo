@@ -1,8 +1,8 @@
 ---
-summary: 保存 feature/controller-v1 分支在 G0 与 M0–M4（COCO-BETA-R1～R11）全部技术完成、双向异家审查 PASS 并进入人工最终试用与 main/Release 决策阶段的跨会话即时交接状态。
+summary: 保存 feature/controller-v1 分支在 M5（Beta 2 首跑闭环与首轮外部盲测 F01–F10 全量收敛）技术完成、双向异家审查 PASS 并打包交付二轮盲测的跨会话交接状态。
 read_when:
-  - 在 feature/controller-v1 分支进行 M0–M4 人工试用、verified 签收或 main 晋升决策
-  - 核对 M4 候选 c1bf8f6 的全量 773 项测试（760 passed, 13 skipped）、双向异家交叉审查 PASS 回执与 M2/M3/M4 试用入口
+  - 在 feature/controller-v1 分支检视 Beta 2 二轮盲测反馈、进行人工 verified 签收或拍板 main 晋升
+  - 核对 M5 候选 39d5c31 的全量 812 项测试（799 passed, 13 skipped, 0 warnings）与双向异家审查 PASS 回执
 ---
 
 # 跨会话交接文档
@@ -12,44 +12,33 @@ read_when:
 ## 基线信息
 
 - **当前分支**：`feature/controller-v1`
-- **关联工作提交**：`fc9960c`（M4 代码候选 `c1bf8f6` + M4 治理文档与路线图同步 `fc9960c`）
-- **关联 Issue / PR / 规格**：[PR #1](https://github.com/AMindFlow/CoCo/pull/1)、[controller.md](../../specs/spike/controller.md)、[resource-workbench.md](../../specs/spike/resource-workbench.md)、[remote-delivery.md](../../specs/spike/remote-delivery.md)、[github-baseline.md](../../specs/spike/github-baseline.md)
-- **Checkpoint 来源**：手工提炼（M4 阶段闭环 / M0–M4 全里程碑技术交付就绪）
-- **更新时间**：`2026-12-05 09:16`
+- **关联工作提交**：`45dd688`（M5 代码候选 `39d5c31` + M5 治理文档与路线图同步 `45dd688`）
+- **关联 Issue / PR / 规格**：[PR #1](https://github.com/AMindFlow/CoCo/pull/1)、[onboarding-and-usability.md](../../specs/spike/onboarding-and-usability.md)、[remote-delivery.md](../../specs/spike/remote-delivery.md)、[resource-workbench.md](../../specs/spike/resource-workbench.md)、[controller.md](../../specs/spike/controller.md)
+- **Checkpoint 来源**：手工提炼（M5 / Beta 2 阶段闭环）
+- **更新时间**：`2026-12-05 10:58`
 
 ## 即时接手
 
 - **已完成进展（全部达到 `approved / complete`，待人工 `verified`）**：
-  - **G0（治理迁移）**：`8202242` / `8d05492`（`managit 0.1.0` 迁移 0 错误，`GPT-6 Astra` 复核通过）。
-  - **M0–M1（`COCO-BETA-R1`～`R3`、`COCO-GH-001/003`）**：`28c4fc0` / `29b36a0`（64 项新契约 + 全量回归 + 双向复核 `PASS`）。
-  - **M2（`COCO-BETA-R4`～`R7`）**：`41cc259` / `8984388`（58 项新契约 + 实机 `codex exec` `76.11s` `26/26` `completed_local` + 双向复核 `PASS`）。
-  - **M3（`COCO-BETA-R8`～`R10`）**：`fa105b5` / `b7b4280`（58 项新契约 + Claude Opus 5.5 严格 CSP `coco-console` UI + 三路异家复核 `PASS`）。
-  - **M4（`COCO-BETA-R11`，渐进式 GitHub Tier 2/Tier 3 与统一候选发布门禁）**：代码候选 **`c1bf8f6`**（规格 `41b9a92` + 独立 Oracle `cb0f663`）：
-    - 独立 Test 先行编写 **71 项**参数化契约测试（1,134 行）：`tests/test_m4_r11_progressive_github_contract.py`（46 项，含 Leader 裁定 `tier2` 夹具修订与 2 处过期 `expected_revision` CAS 断言）与 `tests/test_m4_r11_candidate_release_gate_contract.py`（25 项，覆盖 P01–P04 / N01–N27 全部 31 场景）。
-    - 双路独占 worktree 并行实现并集成至 `c1bf8f6`：
-      1. Codex `gpt-6.2-sol (high)`（Track A）：`github.capabilities` 只读能力探测、`coco-github-setup --tier tier2|tier3`、显式降级硬门禁与 `shared_app` Tier 2 披露/Tier 3 阻断、`L2_pr_merge`（含 `local_cross_family_fallback` 且不掩盖 `REVIEW_BLOCKED`、`pr["revision"]` CAS、`UNKNOWN` 对账）与 `L2_ready_pr`（`pr.complete_ready` 零合并收口）。
-      2. Gemini 4 Native `self`（Track B）：`controller/candidate_gate.py`（`candidate.evaluate` 与 `mcp_facade.delivery_candidate_evaluate`）、`policy.release` 元数据扩展、`project.brief` `HUMAN_PR_MERGE_REQUIRED` 与 `candidate_evaluations`，以及再次 hold 撤回既有 `release.approve` 与 `release.status` 阻断 `shared_app`。
-    - **双向独立异家只读交叉审查全部 `PASS`（绑定确切候选 `c1bf8f6`，0 P0/P1/P2/P3）**：
-      - Codex `gpt-6-astra (medium, read-only)` 审 Gemini Track B 及共享边界（`c1bf8f6`）：**`PASS`**。
-      - Gemini 4 只读 `research` 审 Codex Track A（`c1bf8f6`）：**`PASS`**。
-    - **全量回归与离线/只读实测**：
-      - 主工作区不设 `PYTHONPATH` 运行 `.venv/bin/python -m pytest -q`：**`760 passed, 13 skipped, 1 warning, 52 subtests passed in 690.49s`**（0 失败、0 错误）。
-      - 离线 Neon 合同校验：`check_examples.py` **`31/31 matched`**、`check_neon_cases.py` **`54/54 matched`**。
-      - 真仓只读预览：`.venv/bin/coco-github-setup --repo AMindFlow/CoCo --check "controller-tests=15368" --tier tier2 --dry-run` 零写回读确认 `AMindFlow/CoCo` 现有经典保护 `strict required status checks` 差异并拒绝静默改写。
-- **人工最终试用入口**：
-  - M2 `textproc` 本地端到端：`.venv/bin/python examples/textproc/run_local_demo.py`（离线）或 `.venv/bin/python examples/textproc/run_local_demo.py --codex`（真机 Codex）。
-  - M3 本机资源工作台控制台：`.venv/bin/coco-console --home <COCO_HOME> --project <PROJECT_ID>`（`127.0.0.1` 回环一次性 ticket 链接；`?demo=1` 可离线体验）。
-  - M4 GitHub Tier 2 只读基线预览：`.venv/bin/coco-github-setup --repo AMindFlow/CoCo --check "controller-tests=15368" --tier tier2 --dry-run`。
-- **下一步直接动作（人类专属决策）**：
-  1. 项目负责人实机试用 M2 / M3 / M4 并确认是否将相关需求/规格签收为 `verified`。
-  2. 拍板 `AMindFlow/CoCo` `feature/controller-v1` → `main` 合并策略（L1 Merge Queue / L2 PR Merge / L3 本地校验合入）与正式 Release 授权。
-  3. 明确是否解除 `CoCo-demo-codex` PR #2 历史 `UNKNOWN` 推送冻结，以及 `CoCo-demo-dsh` PR #3 晋升与 AC-010 真仓能力核验安排。
-- **待按需读取路径**：
-  - [当前状态](../../project/current-state.md)、[项目路线图](../../project/roadmap.md)、[需求总览](../../requirements/overview.md)
-  - [remote-delivery.md](../../specs/spike/remote-delivery.md)、[controller.md](../../specs/spike/controller.md)、[resource-workbench.md](../../specs/spike/resource-workbench.md)、[github-baseline.md](../../specs/spike/github-baseline.md)
+  - **G0～M4（`COCO-BETA-R1`～`R11`）**：已全部技术完成并推送至 `origin/feature/controller-v1`（`8d05492` → `29b36a0` → `8984388` → `b7b4280` → `d9d61c8`）。
+  - **M5 / Beta 2（`COCO-BETA-R12`～`R15`，闭环首轮外部用户盲测全部 F01–F10）**：代码候选 **`39d5c31`**（规格 `52c8da2` + 独立 Oracle `18d8940`）：
+    - **独立契约 Oracle（39 项用例，1,310 行）**：`tests/test_m5_r12_r13_onboarding_contracts_bootstrap_contract.py`（30 项）与 `tests/test_m5_r14_console_integration_contract.py`（9 项，真实 `LocalDelivery` + `ConsoleServer` Cookie HTTP 认证与 Dry-Run/Apply + 真实 `LocalProject(variant="buggy")` 失败回执 + `skills/` 首跑校验）。
+    - **三模型独占 worktree 并行实现并集成至 `39d5c31`**：
+      1. Codex `gpt-6.2-sol (high)`（Track A）：`command.list` + 全量真实 `command.contract`（含 `scope_kind`/`revision_field`/`example_payload`）、`STATE_CONFLICT` 附 `revision_field`/`expected_revision`/`actual_revision`、`PERMISSION_REQUIRED` 附 `expected_scope_id="authority"`、`resources.diagnose` 按项目/任务策略默认 `config_groups`、`deliveryctl --help` 分组速查与未启动 daemon 指引、`deliveryd` `0700` 无 traceback 修复提示、`mcp_facade.py` 新增 `delivery_command_list`/`delivery_command_contract` 并消除 `IncompleteFieldDefinitionWarning`。
+      2. Gemini 4 Native `self`（Track B）：`probe_harness("agy")` 与 `--version` 非零退出门禁、`resources.bootstrap_local`（事件循环外并发探活、事务外预演、短事务持久化、严格 `COMMIT` 后发布）、`doctor` `stage`/`required_for_local` 分层与可复制修复命令、`project.brief` `next_actions`（含合法非空任务模板与 `run_id`）及失败验证详情、`console_server.py` 防御性剥离 `source="coco-console"` 与缺配置引导、`skills/` 单仓库首跑命令链。
+      3. Claude Opus 5.5 (`claude-opus-5-5-high`)（Track C）：修复 `app.js` 误传 `source: 'coco-console'`（F04）、`normOption` 解包 `o.entry` 展示真实模型/强度/宿主与中文可读排除原因（F09）、首次快照成功后立即置 `setLink('live')`（F10）、交付页空项目 `next_actions` 可复制命令引导与失败测试详情展示（F07），严格 CSP 零违规。
+    - **双向独立异家只读交叉审查全部 `PASS`（绑定确切候选 `39d5c31`，0 P0–P3）**：
+      - Codex `gpt-6-astra (medium, read-only)` 审 Gemini Track B & Claude Opus 5.5 Track C：**`PASS`**。
+      - Gemini 4 只读 `research` 审 Codex Track A：**`PASS`**。
+    - **全量回归与 Beta 2 洁净室自检**：
+      - 主工作区不设 `PYTHONPATH` 运行 `.venv/bin/python -m pytest -q`：**`799 passed, 13 skipped, 52 subtests passed in 685.08s`**（0 失败、0 错误、**0 警告**）。
+      - 隔离 Beta 2 试用包 `/tmp/coco-trial-bundle-v2`（`coco_delivery-0.1.0-py3-none-any.whl`，`423,059` 字节）通过洁净室端到端自检（`BETA2_CLEANROOM_SELFTEST_PASSED`），已派发 Codex Desktop（无项目、`完全访问`、`GPT-6 Astra 中`）开展二轮外部盲测试用。
+- **下一步直接动作**：
+  1. 收集并审阅 Codex Desktop 二轮外部盲测报告（`/tmp/coco-user-trial-v2/TRIAL_REPORT.md`）。
+  2. 项目负责人确认实机体验后，拍板 `verified` 签收、`AMindFlow/CoCo` `main` 晋升档位（L1/L2/L3）、`CoCo-demo-codex` PR #2 历史 `UNKNOWN` 推送处置及正式 Release。
 - **验证入口**：
   - 文档治理检查：`managit check --root .`（0 错误，5 历史长基线软告警）
-  - 全量测试套件：`.venv/bin/python -m pytest -q`（773 项收集：`760 passed, 13 skipped, 52 subtests passed`，0 失败）
+  - 全量测试套件：`.venv/bin/python -m pytest -q`（812 项收集：`799 passed, 13 skipped, 52 subtests passed`，0 失败、0 警告）
 
 ## 未决风险与阻塞
 
