@@ -1622,22 +1622,27 @@ class Controller:
         document = {}
         if "document_path" in p:
             path = p["document_path"]
+            if (not isinstance(path, str) or not path or path != path.strip() or path.endswith("/")
+                    or "\\" in path or any(ord(ch) < 32 for ch in path)):
+                raise DeliveryError("INPUT_INVALID", "Oracle document_path must be a relative POSIX file path",
+                                    details={"field_path": "/document_path"})
             relative = PurePosixPath(path)
             normalized_path = relative.as_posix()
             if (not relative.parts or relative.is_absolute() or ".." in relative.parts
-                    or "\\" in path or "\x00" in path or _machine_path(normalized_path)):
+                    or normalized_path == "." or _machine_path(normalized_path)):
                 raise DeliveryError("INPUT_INVALID", "Oracle document_path must be a relative POSIX file path",
                                     details={"field_path": "/document_path"})
-            patch_refs = intent._git_patch_refs(content)
-            if patch_refs and not any(
-                normalized_path == patch_path
-                for ref in patch_refs
-                for patch_path, _ in intent._extract_patch_sections(
-                    self.store.object_get(scope, ref).decode("utf-8", errors="replace"), include_empty=True,
-                )
-            ):
-                raise DeliveryError("INPUT_INVALID", "Oracle document_path is absent from the commit patch",
-                                    details={"field_path": "/document_path"})
+            if intent._is_git_commit_receipt(content):
+                patch_refs = intent._git_patch_refs(content)
+                if not patch_refs or not any(
+                    normalized_path == patch_path
+                    for ref in patch_refs
+                    for patch_path, _ in intent._extract_patch_sections(
+                        self.store.object_get(scope, ref).decode("utf-8", errors="replace"), include_empty=True,
+                    )
+                ):
+                    raise DeliveryError("INPUT_INVALID", "Oracle document_path is absent from the commit patch",
+                                        details={"field_path": "/document_path"})
             document["oracle_document_path"] = normalized_path
         executor = {"execution_handle_ref": canonical(author["handle"]), "requested_model": author["requested_model"],
                     "requested_effort": author["requested_effort"], "configuration_revision": author["configuration_revision"],

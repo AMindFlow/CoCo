@@ -1198,3 +1198,159 @@ def test_r33_skills_common_md_documents_mcp_initialize_and_tool_call_auth_requir
     assert re.search(r"工具调用|tools/call|tool\s*call", mcp_section, re.IGNORECASE), (
         f"skills/common.md must state missing COCO_TOKEN rejects with AUTH_REQUIRED on MCP tool calls:\n{mcp_section}"
     )
+
+
+def test_r33_hardening_deleted_file_trailing_slash_empty_receipt_and_readme_demotion(tmp_path):
+    from controller.intent import _extract_patch_sections
+
+    # 1) Deleted files (/dev/null) must not appear as valid patch sections even when include_empty=True.
+    del_patch = (
+        "diff --git a/docs/deleted.md b/docs/deleted.md\n"
+        "deleted file mode 100644\n"
+        "index 1111111..0000000\n"
+        "--- a/docs/deleted.md\n"
+        "+++ /dev/null\n"
+        "@@ -1,2 +0,0 @@\n"
+        "-# Old deleted doc\n"
+        "-gone\n"
+        "diff --git a/docs/spec.md b/docs/spec.md\n"
+        "new file mode 100644\n"
+        "index 0000000..2222222\n"
+        "--- /dev/null\n"
+        "+++ b/docs/spec.md\n"
+        "@@ -0,0 +1,2 @@\n"
+        "+# Real Spec\n"
+        "+Active rules.\n"
+    )
+    sections = _extract_patch_sections(del_patch, include_empty=True)
+    assert [p for p, _ in sections] == ["docs/spec.md"], sections
+
+    # 2) README.md demotion (neither path contains 'oracle'): docs/spec.md must beat README.md.
+    harness = ControllerFixture(tmp_path)
+    try:
+        p = M9Delivery(
+            harness,
+            tmp_path / "repo-hardening",
+            scope="m10-h",
+            tasks=[
+                task("test-v1", owned_paths=["README.md", "docs", "tests"])
+                | {"role": "test", "kind": "verification", "deliver_to": "local"},
+                task("develop", owned_paths=["src"])
+                | {"role": "develop", "kind": "change", "deliver_to": "local"},
+            ],
+        )
+        p.produce_git(
+            "test-v1",
+            {
+                "README.md": "# Generic Readme\nInstall instructions.\n",
+                "docs/spec.md": "# Feature Spec\nExact acceptance contract.\n",
+            },
+        )
+        receipt_ref = p.outputs("test-v1")[0]["ref"]
+        t1 = p.get("test-v1")
+
+        # Reject trailing slash, whitespace, and absent path on document_path.
+        for bad_path in ("docs/spec.md/", " docs/spec.md ", "docs/deleted.md"):
+            with pytest.raises(DeliveryError) as bad_exc:
+                p.write(
+                    "oracle.register",
+                    task_id="test-v1",
+                    expected_revision=t1["task_revision"],
+                    author_attempt_id=t1["current_attempt_id"],
+                    content_ref=receipt_ref,
+                    review_ref=p.object("rev"),
+                    oracle_id="oracle-bad-path",
+                    target_task_ids=["develop"],
+                    document_path=bad_path,
+                )
+            assert bad_exc.value.code == "INPUT_INVALID"
+            assert bad_exc.value.details.get("field_path") == "/document_path"
+
+        # Register without document_path: docs/spec.md beats README.md even without 'oracle' keyword.
+        p.write(
+            "oracle.register",
+            task_id="test-v1",
+            expected_revision=t1["task_revision"],
+            author_attempt_id=t1["current_attempt_id"],
+            content_ref=receipt_ref,
+            review_ref=p.object("rev"),
+            oracle_id="spec-main",
+            target_task_ids=["develop"],
+        )
+        brief = p.read("project.brief", include_details=True)
+        entry = brief["details"]["oracles"][0]
+        assert entry["oracle_document_path"] == "docs/spec.md", entry
+        assert entry["oracle_preview"].startswith("# Feature Spec"), entry
+    finally:
+        harness.controller.close()
+
+
+def test_r33_hardening_pinned_earlier_oracle_does_not_poison_unselected_candidate(tmp_path):
+    harness = ControllerFixture(tmp_path)
+    try:
+        p = M9Delivery(
+            harness,
+            tmp_path / "repo-pin",
+            scope="m10-pin",
+            tasks=[
+                task("test-a", owned_paths=["docs_a", "tests_a"])
+                | {"role": "test", "kind": "verification", "deliver_to": "local"},
+                task("test-b", owned_paths=["docs_b", "tests_b"])
+                | {"role": "test", "kind": "verification", "deliver_to": "local"},
+                task("develop", owned_paths=["src"])
+                | {"role": "develop", "kind": "change", "deliver_to": "local"},
+            ],
+        )
+        doc_a = "# Doc A\nFirst contract.\n"
+        doc_b = "# Doc B\nSecond contract.\n"
+        p.produce_git("test-a", {"docs_a/a.md": doc_a, "docs_a/b.md": doc_b})
+        ref1 = p.outputs("test-a")[0]["ref"]
+        ta = p.get("test-a")
+        p.write(
+            "oracle.register",
+            task_id="test-a",
+            expected_revision=ta["task_revision"],
+            author_attempt_id=ta["current_attempt_id"],
+            content_ref=ref1,
+            review_ref=p.object("rev-a"),
+            oracle_id="oracle-first",
+            target_task_ids=["develop"],
+            document_path="docs_a/a.md",
+        )
+        p.produce_git("test-b", {"docs_b/a.md": doc_a, "docs_b/b.md": doc_b})
+        ref2 = p.outputs("test-b")[0]["ref"]
+        tb = p.get("test-b")
+        p.write(
+            "oracle.register",
+            task_id="test-b",
+            expected_revision=tb["task_revision"],
+            author_attempt_id=tb["current_attempt_id"],
+            content_ref=ref2,
+            review_ref=p.object("rev-b"),
+            oracle_id="oracle-second",
+            target_task_ids=["develop"],
+        )
+        brief = p.read("project.brief", include_details=True)
+        by_id = {row["oracle_id"]: row for row in brief["details"]["oracles"]}
+        assert by_id["oracle-first"]["oracle_document_path"] == "docs_a/a.md"
+        assert by_id["oracle-second"]["oracle_document_path"] == "docs_b/b.md", by_id
+        assert by_id["oracle-second"]["oracle_preview"].startswith("# Doc B"), by_id
+    finally:
+        harness.controller.close()
+
+
+def test_r32_hardening_brief_request_ids_bind_run_id_and_r_revision_prefix(tmp_path):
+    harness = ControllerFixture(tmp_path)
+    try:
+        p = M9Delivery(harness, tmp_path / "repo-stage", scope="m10-st", tasks=[], start_run=False)
+        b1 = p.read("project.brief")
+        _, _, plan_payload = _find_action(b1, "COMMIT_PLAN")
+        assert "initial" in plan_payload["request_id"] and "r0" in plan_payload["request_id"], plan_payload
+        proj = p.h.controller.store.get(p.scope, "project", p.scope)
+        p.h.controller.store.put(p.scope, "project", p.scope, {**proj, "run_id": "stage-2"}, proj["revision"])
+        b2 = p.read("project.brief")
+        _, _, plan_payload_2 = _find_action(b2, "COMMIT_PLAN")
+        assert "stage-2" in plan_payload_2["request_id"], plan_payload_2
+        assert plan_payload_2["request_id"] != plan_payload["request_id"]
+    finally:
+        harness.controller.close()
