@@ -181,31 +181,110 @@ def _resolve_executable(harness: str, adapter: str | None, binary: str | None) -
 def probe_harness(harness: str, *, binary: str | None = None, family: str | None = None) -> dict:
     """Inspect a local CLI harness using bounded local --version / --help checks."""
     if harness == "stdio_file" or family == "stdio_file":
+        stdio_caps = ["stdin_goal", "stdout_object", "result_manifest"]
         return {
             "harness": harness,
             "family": family or "stdio",
+            "binary": sys.executable,
             "binary_path": sys.executable,
             "found": True,
+            "installed": True,
             "version": "1.0",
             "adapter": "stdio_file",
             "version_status": "verified",
-            "observed_capabilities": ["stdin_goal", "stdout_object", "result_manifest"],
+            "capabilities": list(stdio_caps),
+            "observed_capabilities": list(stdio_caps),
             "missing_receipts": [],
             "allowed_deliver_to": ["local", "pr", "release"],
         }
 
+    if harness == "agy" or (harness not in _ADAPTER_BY_HARNESS and family == "agy"):
+        resolved_family = family or "agy"
+        executable = _resolve_executable("agy", None, binary)
+        if executable is None:
+            return {
+                "harness": harness,
+                "family": resolved_family,
+                "binary": str(binary) if binary else None,
+                "binary_path": str(binary) if binary else None,
+                "found": False,
+                "installed": False,
+                "version": None,
+                "adapter": None,
+                "version_status": "missing",
+                "capabilities": [],
+                "observed_capabilities": [],
+                "missing_receipts": ["binary_not_found"],
+                "allowed_deliver_to": [],
+            }
+        code, version_output = _run_probe_cmd([str(executable), "--version"], timeout=1.2)
+        match = _VERSION_RE.search(version_output) if code == 0 else None
+        version = match.group(1) if match else None
+        if version is None:
+            return {
+                "harness": harness,
+                "family": resolved_family,
+                "binary": str(executable),
+                "binary_path": str(executable),
+                "found": True,
+                "installed": False,
+                "version": None,
+                "adapter": None,
+                "version_status": "unverified_version",
+                "capabilities": [],
+                "observed_capabilities": [],
+                "missing_receipts": ["version_unavailable"],
+                "allowed_deliver_to": [],
+            }
+        agy_caps = ["local_cli_version"]
+        return {
+            "harness": harness,
+            "family": resolved_family,
+            "binary": str(executable),
+            "binary_path": str(executable),
+            "found": True,
+            "installed": True,
+            "version": version,
+            "adapter": None,
+            "version_status": "unverified_version",
+            "capabilities": list(agy_caps),
+            "observed_capabilities": list(agy_caps),
+            "missing_receipts": ["verified_terminal_event_schema"],
+            "allowed_deliver_to": ["local"],
+        }
+
     adapter = _ADAPTER_BY_HARNESS.get(harness) or _ADAPTER_BY_HARNESS.get(family or "")
     resolved_family = family or _DEFAULT_FAMILY_BY_ADAPTER.get(adapter or "", harness)
+    if adapter is None:
+        return {
+            "harness": harness,
+            "family": resolved_family,
+            "binary": str(binary) if binary else None,
+            "binary_path": str(binary) if binary else None,
+            "found": False,
+            "installed": False,
+            "version": None,
+            "adapter": None,
+            "version_status": "unsupported",
+            "capabilities": [],
+            "observed_capabilities": [],
+            "missing_receipts": ["unsupported_harness"],
+            "allowed_deliver_to": [],
+        }
+
     executable = _resolve_executable(harness, adapter, binary)
     if executable is None:
         return {
             "harness": harness,
             "family": resolved_family,
+            "binary": str(binary) if binary else None,
             "binary_path": str(binary) if binary else None,
             "found": False,
+            "installed": False,
             "version": None,
             "adapter": adapter,
             "version_status": "missing",
+            "capabilities": [],
             "observed_capabilities": [],
             "missing_receipts": ["binary_not_found"],
             "allowed_deliver_to": [],
@@ -256,11 +335,14 @@ def probe_harness(harness: str, *, binary: str | None = None, family: str | None
     return {
         "harness": harness,
         "family": resolved_family,
+        "binary": str(executable),
         "binary_path": str(executable),
         "found": True,
+        "installed": True,
         "version": version,
         "adapter": adapter,
         "version_status": version_status,
+        "capabilities": list(capabilities),
         "observed_capabilities": capabilities,
         "missing_receipts": missing_receipts,
         "allowed_deliver_to": allowed_deliver_to,

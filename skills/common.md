@@ -9,7 +9,7 @@ read_when:
 
 ## 项目与输入
 
-使用当前环境授权的 MCP 或 CLI 调用同一 Controller。MCP 提供 `delivery_project_status`、`delivery_events_read` 和 `delivery_command`；CLI 可用 `deliveryctl <command> --payload @payload.json`。通过 `project.status`、`task.get`、`subagent.status` 或宿主显示的实际工具读取必要状态。使用 Controller 返回的项目、任务、角色、attempt、输入 revision 和连接身份，执行变更时提供协议要求的幂等键和预期 revision。项目写请求携带当前 `run_id`，Worker 从冻结的 `task.context` 取得，Leader 从 `project.status` 取得。交付证据必须属于当前运行。
+使用当前环境授权的 MCP 或 CLI 调用同一 Controller。MCP 提供 `delivery_project_status`、`delivery_events_read`、`delivery_command_list`、`delivery_command_contract` 和 `delivery_command`；CLI 可用 `deliveryctl --home "$COCO_HOME" <command> --payload @payload.json`（先运行 `chmod 700 "$COCO_HOME"` 保证状态目录私密，再通过 `deliveryd` 启动本机守护进程）。不确定字段要求时先查 `command.list` 与 `command.contract`，切勿猜测未声明字段。本地首次初始化资源候选时，由非委托 operator 在 `"scope_id":"authority"` 下执行 `resources.bootstrap_local`，仅对本机实测已安装的 CLI 宿主写入真实观测，严禁伪造未安装宿主的正向信号。通过 `project.status`、`project.brief`、`task.get`、`subagent.status` 或 `coco-console` 读取必要状态。使用 Controller 返回的项目、任务、角色、attempt、输入 revision 和连接身份，执行变更时提供协议要求的幂等键和预期 revision。项目写请求携带当前 `run_id`，Worker 从冻结的 `task.context` 取得，Leader 从 `project.status` 取得。交付证据必须属于当前运行。
 
 按 Task Brief 的需求、有效规格快照、适用规则、共享契约、依赖、所属路径、目标分支和完成条件工作。根规则和局部规则以实际路径为界。解释项目现有工作流和模板使用已冻结的版本；新增自动门禁必须有已支持的结构化策略。输入冲突或缺失时，列出受影响条目、证据和解除条件，并依据当前状态通过 Controller 登记阻塞。
 

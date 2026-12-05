@@ -375,6 +375,11 @@ def _resource_summary(core):
     }
 
 
+def _cli_command(command, payload_dict):
+    encoded = json.dumps(payload_dict, ensure_ascii=False, separators=(",", ":"))
+    return f"deliveryctl {command} --payload '{encoded}'"
+
+
 def project_brief(core, scope, payload):
     store = core.store
     with _transaction(store.db):
@@ -451,25 +456,169 @@ def project_brief(core, scope, payload):
         cross_review = _evaluate_reviews(payload["target_sha"], reviews, payload.get("contributions"))
         if cross_review["status"] == "review_pending":
             gaps.append({"code": "CROSS_REVIEW_PENDING"})
+
+    next_actions = []
+    if summary["state"] == "DRAFT":
+        next_actions.append({
+            "code": "CONFIRM_BASELINE",
+            "summary": "项目尚未确认需求基线（DRAFT），请先通过 baseline.confirm 确认需求基线",
+            "command": _cli_command(
+                "baseline.confirm",
+                {
+                    "scope_id": scope,
+                    "request_id": "baseline-1",
+                    "expected_revision": project.get("baseline_revision", 0),
+                    "baseline": {"requirements": ["..."]},
+                    "raw_message": "Approve baseline",
+                    "actor_id": "owner",
+                },
+            ),
+        })
+    elif summary["state"] == "BASELINED" and not tasks:
+        next_actions.append({
+            "code": "COMMIT_PLAN",
+            "summary": "尚未提交任务计划与验收依据（0 个任务、0 项 Oracle），请先通过 plan.commit 提交任务计划",
+            "command": _cli_command(
+                "plan.commit",
+                {
+                    "scope_id": scope,
+                    "request_id": "plan-1",
+                    "expected_revision": project.get("plan_revision", 0),
+                    "baseline_ref": project.get("baseline_ref") or "",
+                    "tasks": [],
+                },
+            ),
+        })
+    elif summary["state"] == "BASELINED" and tasks:
+        next_actions.append({
+            "code": "START_RUN",
+            "summary": "任务计划已提交，请通过 run.start 启动项目执行",
+            "command": _cli_command(
+                "run.start",
+                {
+                    "scope_id": scope,
+                    "request_id": "run-start-1",
+                    "expected_revision": project.get("control_revision", 0),
+                },
+            ),
+        })
+    else:
+        draft_oracles = [oracle for oracle in oracles if oracle.get("state") == "draft"]
+        if draft_oracles:
+            first_oracle = draft_oracles[0]
+            next_actions.append({
+                "code": "REVIEW_ORACLE",
+                "summary": f"存在 {len(draft_oracles)} 项草稿 Oracle 等待 Leader 审阅，请执行 oracle.review",
+                "command": _cli_command(
+                    "oracle.review",
+                    {
+                        "scope_id": scope,
+                        "request_id": "oracle-review-1",
+                        "oracle_id": first_oracle["oracle_id"],
+                        "expected_revision": first_oracle.get("revision", 1),
+                        "review_ref": "<review-object-ref>",
+                        "outcome": "accepted",
+                    },
+                ),
+            })
+        ready_tasks = [task for task in tasks if task.get("state") == "READY"]
+        if summary["state"] == "EXECUTING" and ready_tasks:
+            first_ready = ready_tasks[0]
+            next_actions.append({
+                "code": "DISPATCH_TASK",
+                "summary": f"存在 {len(ready_tasks)} 项就绪任务，请通过 task.dispatch 派发执行",
+                "command": _cli_command(
+                    "task.dispatch",
+                    {
+                        "scope_id": scope,
+                        "request_id": "dispatch-1",
+                        "task_id": first_ready["task_id"],
+                        "expected_revision": first_ready.get("task_revision", 1),
+                        "config_groups": ["<group>"],
+                    },
+                ),
+            })
+        output_ready = [task for task in tasks if task.get("state") == "OUTPUT_READY"]
+        if output_ready:
+            test_id = next((t["task_id"] for t in tasks if t.get("role") == "test"), "<test-task-id>")
+            dev_id = next((t["task_id"] for t in output_ready if t.get("role") == "develop"), "<develop-task-id>")
+            next_actions.append({
+                "code": "VERIFY_LOCAL",
+                "summary": f"存在 {len(output_ready)} 项待验收产出，请执行 verification.local 或 task.complete",
+                "command": _cli_command(
+                    "verification.local",
+                    {
+                        "scope_id": scope,
+                        "request_id": "verify-1",
+                        "test_task_id": test_id,
+                        "develop_task_id": dev_id,
+                    },
+                ),
+            })
+        blocked_tasks = [task for task in tasks if task.get("state") == "BLOCKED"]
+        if blocked_tasks:
+            next_actions.append({
+                "code": "RESOLVE_BLOCKED_TASK",
+                "summary": f"存在 {len(blocked_tasks)} 项阻塞任务，请查看状态并执行 task.retry 或 subagent.next_fallback",
+                "command": _cli_command("project.status", {"scope_id": scope}),
+            })
+        suspect_attempts = [attempt for attempt in attempts if attempt.get("state") == "SUSPECT"]
+        if suspect_attempts:
+            first_suspect = suspect_attempts[0]
+            next_actions.append({
+                "code": "RECONCILE_SUSPECT",
+                "summary": "存在 SUSPECT 状态执行，请由 operator 核实隔离后执行 subagent.reconcile_suspect",
+                "command": _cli_command(
+                    "subagent.reconcile_suspect",
+                    {
+                        "scope_id": scope,
+                        "request_id": "reconcile-1",
+                        "attempt_id": first_suspect["attempt_id"],
+                        "expected_revision": first_suspect.get("revision", 1),
+                        "resolution": "confirmed_terminated",
+                        "isolation_attestation": "<attestation>",
+                        "evidence_ref": "<object-ref>",
+                    },
+                ),
+            })
+        if unknown:
+            next_actions.append({
+                "code": "RECONCILE_UNKNOWN_REMOTE",
+                "summary": f"存在 {len(unknown)} 项未知状态的外部操作，请先只读对账再决定重试",
+                "command": _cli_command("project.status", {"scope_id": scope}),
+            })
+
     task_views = [_fields(task, "task_id", "role", "kind", "state", "task_revision", "deliver_to",
                           "delivery_outcome", "completion_tier", "verified_output_ref", "completion_review_ref")
                   for task in tasks]
     verification_views = [_fields(record, "verification_id", "status", "evidence_ref", "delivery_outcome",
-                                  "test_task_id", "develop_task_id", "combined_tree", "closed_task_ids")
+                                  "test_task_id", "develop_task_id", "combined_tree", "closed_task_ids",
+                                  "failure_class", "exit_code", "command",
+                                  "passed_cases", "failed_cases", "skipped_cases")
                           for record in verifications]
     details = None
     if payload.get("include_details"):
         details = {"tasks_full": tasks, "local_verifications": verification_views, "local_reviews": reviews,
                    "candidates": [_fields(record, "candidate_id", "candidate_digest", "state", "revision",
                                           "commit_sha", "target_sha") for record in candidates]}
-    markdown = (f"# {summary['name']}\n\n项目状态 **{summary['state']}**，共 {len(tasks)} 项任务。"
-                f"\n\n技术证据缺口 {len(gaps)} 项，待人工决策 {len(decisions)} 项。")
+    markdown_lines = [
+        f"# {summary['name']}",
+        f"项目状态 **{summary['state']}**，共 {len(tasks)} 项任务、{len(oracles)} 项 Oracle。",
+    ]
+    if summary["state"] == "DRAFT":
+        markdown_lines.append("当前尚未确认需求基线，下一步请执行 `baseline.confirm` 确认需求基线。")
+    elif summary["state"] == "BASELINED" and not tasks:
+        markdown_lines.append("尚未提交任务计划与验收依据（0 个任务、0 项 Oracle），下一步请执行 `plan.commit`。")
+    elif summary["state"] == "BASELINED" and tasks:
+        markdown_lines.append("任务计划已提交但尚未启动执行，下一步请执行 `run.start`。")
+    markdown_lines.append(f"技术证据缺口 {len(gaps)} 项，待人工决策 {len(decisions)} 项。")
+    markdown = "\n\n".join(markdown_lines)
     return _brief_view({"project_summary": summary, "oracles": [_fields(record, "oracle_id", "state", "oracle_content_ref")
                                                     for record in oracles],
             "task_counts": dict(Counter(task["state"] for task in tasks)), "tasks": task_views,
             "verified_evidence": {"tasks": [task for task in task_views if task["state"] == "DONE"],
-                                  "local_verifications": [record for record in verification_views
-                                                          if record["status"] == "PASSED"]},
-            "evidence_gaps": gaps, "pending_decisions": decisions, "resource_summary": _resource_summary(core),
+                                  "local_verifications": verification_views},
+            "evidence_gaps": gaps, "pending_decisions": decisions, "next_actions": next_actions,
+            "resource_summary": _resource_summary(core),
             "candidate_evaluations": candidate_evaluations,
             "cross_review_summary": cross_review, "details": details, "markdown": markdown})

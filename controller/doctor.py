@@ -4,6 +4,7 @@ from collections import Counter
 from contextlib import closing
 from pathlib import Path
 import platform
+import shlex
 import sqlite3
 
 from adapters.github import GitHubAdapter, ROLE_PERMISSIONS, role_app_permissions
@@ -28,7 +29,18 @@ def _check(check_id, status, *, actor, reason, action, verify, **evidence):
             "action": action, "verify": verify, **evidence}
 
 
-def _resource_checks(resources, observed):
+def _annotate_check(check):
+    if check["check_id"].startswith("github."):
+        return {**check, "stage": "remote_github", "required_for_local": False}
+    return {**check, "stage": "local", "required_for_local": True}
+
+
+def _resource_checks(resources, observed, *, home=None):
+    home_arg = shlex.quote(str(home)) if home is not None else "<HOME>"
+    bootstrap_cmd = (
+        f"deliveryctl --home {home_arg} resources.bootstrap_local "
+        "--payload '{\"scope_id\":\"authority\",\"request_id\":\"boot-1\"}'"
+    )
     repair = {"actor": "local_operator", "action": "Repair the private resource configuration.",
               "verify": "Run resources.inspect_schema and check that the active configuration revision changes."}
     if resources is None:
@@ -58,9 +70,19 @@ def _resource_checks(resources, observed):
         if report["candidates"]:
             yield {"check_id": "resources.pool", "status": "EXPECTED_AVAILABLE", **facts}
         else:
-            yield _check("resources.pool", "BLOCKED", actor="local_operator", reason="No expected-available candidate.",
-                         action="Check the disabled, missing observation, or recent failure states for this role.",
-                         verify="Run resources.diagnose and confirm the role has a usable candidate.", **facts)
+            yield _check(
+                "resources.pool",
+                "BLOCKED",
+                actor="local_operator",
+                reason="No expected-available candidate.",
+                action=(
+                    f"Run `{bootstrap_cmd}` (scope_id='authority') to probe installed local CLIs and publish "
+                    "HOST_EXPOSED observations, or check disabled/failure states for this role."
+                ),
+                verify="Run resources.bootstrap_local with scope_id='authority', then run resources.diagnose to confirm a usable candidate.",
+                suggested_command=bootstrap_cmd,
+                **facts,
+            )
 
     for harness in sorted({option["entry"]["harness"] for option in snapshot["options"].values() if option["enabled"]}):
         if harness in observed:
@@ -68,9 +90,19 @@ def _resource_checks(resources, observed):
             yield {"check_id": "harness.binding", "status": "OBSERVED", "harness": harness, "family": record["family"],
                    "version": record["version"], "observed_at": record["observed_at"]}
         else:
-            yield _check("harness.binding", "UNVERIFIED", actor="harness_operator", reason="No local Harness identity observation.",
-                         action="Inspect the actual host or CLI and record its observed name, family and version.",
-                         verify="Run harness.observe and check doctor for that observed Harness.", harness=harness)
+            yield _check(
+                "harness.binding",
+                "UNVERIFIED",
+                actor="harness_operator",
+                reason="No local Harness identity observation.",
+                action=(
+                    f"Run `{bootstrap_cmd}` (scope_id='authority') to observe installed local CLIs, "
+                    "or inspect the actual host/CLI and record it via harness.observe with scope_id='authority'."
+                ),
+                verify="Run resources.bootstrap_local or harness.observe with scope_id='authority' and re-run doctor.",
+                suggested_command=bootstrap_cmd,
+                harness=harness,
+            )
 
 
 def _missing_permissions(required, granted):
@@ -222,7 +254,7 @@ def run_doctor(home, scope, resource_source, last_valid, *, verify_github):
             runtime = runtime_info(store)
     else:
         runtime = runtime_info(None)
-    checks.extend(_resource_checks(resources, observed))
+    checks.extend(_resource_checks(resources, observed, home=home))
     if project is not None:
         permission = permission_view(project)
         runtime.update(permission)
@@ -240,4 +272,4 @@ def run_doctor(home, scope, resource_source, last_valid, *, verify_github):
                              verify="Run doctor after replacing the symlinked COCO_HOME with a private 0700 directory."))
     else:
         checks.extend(_github_checks(home / "github-apps.json", project, verify_github))
-    return {"scope_id": scope, "runtime": runtime, "checks": checks}
+    return {"scope_id": scope, "runtime": runtime, "checks": [_annotate_check(check) for check in checks]}

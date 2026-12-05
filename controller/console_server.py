@@ -447,8 +447,52 @@ class ConsoleServer:
                     await self._send_json(writer, 405, {"code": "METHOD_NOT_ALLOWED", "message": "Use POST"})
                     return
                 data = self._parse_json_object(body)
+                if isinstance(data.get("source"), str) and data["source"].strip() == "coco-console":
+                    data = {key: value for key, value in data.items() if key != "source"}
                 ipc_payload = {"scope_id": "authority", **data}
-                result = await self._ipc("resources.update", ipc_payload)
+                try:
+                    result = await self._ipc("resources.update", ipc_payload)
+                except DeliveryError as exc:
+                    if exc.code in {"RESOURCE_SOURCE_UNREADABLE", "RESOURCE_CONFIG_UNAVAILABLE"}:
+                        details = dict(exc.details) if isinstance(exc.details, dict) else {}
+                        missing_path = details.get("source")
+                        target_path = (
+                            missing_path
+                            if isinstance(missing_path, str) and missing_path.strip()
+                            else str(self.home / "resources.json")
+                        )
+                        init_command = (
+                            f"deliveryd --home {self.home} --resources {target_path} && "
+                            f"deliveryctl --home {self.home} resources.bootstrap_local "
+                            "--payload '{\"scope_id\":\"authority\",\"request_id\":\"boot-1\"}'"
+                        )
+                        hint = (
+                            f"资源配置文件不可读或尚未初始化（目标路径：{target_path}）。"
+                            "请先创建包含 schemaVersion 与 groups 的 JSON 配置文件，"
+                            f"通过 deliveryd --home {self.home} --resources {target_path} 启动，"
+                            "再执行 resources.bootstrap_local（scope_id='authority'）完成本地宿主探活。"
+                        )
+                        next_step = (
+                            f"创建 {target_path}（包含 schemaVersion: 1 与 groups 配置），"
+                            f"使用 --resources {target_path} 启动 deliveryd 并运行 resources.bootstrap_local。"
+                        )
+                        enriched_details = {
+                            **details,
+                            "source": target_path,
+                            "hint": hint,
+                            "next_step": next_step,
+                            "init_command": init_command,
+                        }
+                        status = _http_status_for_error(exc.code)
+                        body_obj = {
+                            **enriched_details,
+                            "code": exc.code,
+                            "message": f"{exc} ({hint})",
+                            "details": enriched_details,
+                        }
+                        await self._send_json(writer, status, body_obj)
+                        return
+                    raise
                 await self._send_json(writer, 200, result)
                 return
 

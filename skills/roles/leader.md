@@ -24,3 +24,24 @@ read_when:
 当前 PR 的 CI 通过后，请求并跟踪对应 head 的独立 Review。未解决的有效 P0/P1 或任何违反当前交付约束的发现阻断集成。允许延期的事项记录依据、责任人和后续任务。审阅、CI 或集成状态变化时复查对应版本与证据。
 
 候选可交付后，按[候选与发布](../procedures/release.md)核对实际产物，准备需求实现、自测、遗留事项和人工验收指引。反馈涉及产品行为时先交 Test 固化失败复现或验收条件，再交 Develop 修复；发布授权与确切候选一起登记。
+
+## 本地首跑闭环（单仓库无 GitHub 写权限）
+
+对本地单仓库交付，Leader 按以下顺序推进（全程不依赖源仓文档或 GitHub 写权限）：
+
+1. **环境与真实资源探活**：确保 `COCO_HOME` 已执行 `chmod 700` 且 `deliveryd` 运行中；通过 `command.list` 查阅公开命令，以 `"scope_id": "authority"` 执行 `resources.bootstrap_local` 探活本机 CLI 宿主，并运行 `doctor` 核实本地阶段检查通过（非数字 `repository_id` 的本地项目不阻断于 `remote_github` 检查）。
+2. **基线与计划**：按 `project.register` → `baseline.confirm` → `plan.commit`（确保 Test 与 Develop 的 `owned_paths` 互不相交并设置 `"deliver_to": "local"`）→ `run.start` 顺序推进，必要时用 `project.brief` 检查 `next_actions` 与阻断项。
+3. **Oracle 优先派发与本地验收**：通过 `task.dispatch` 先派发 Test 产出独立 Oracle 与可执行测试，完成 `oracle.register`（或 `oracle.draft` + `oracle.review`）冻结后再派发 Develop；两者产出就绪后调用 `verification.local` 组合验证并查看 `project.brief`（含失败用例与命令摘要）。
+4. **可视化复核与收尾**：启动 `coco-console --home "$COCO_HOME" --host 127.0.0.1 --port 0 --project <project_id>` 复核资源池与交付简报，结束后执行 `daemon.stop`（`"scope_id": "authority"`）。
+
+```bash
+# 关键编排检查点示例
+deliveryctl --home "$COCO_HOME" resources.bootstrap_local \
+  --payload '{"scope_id":"authority","request_id":"boot-1"}'
+deliveryctl --home "$COCO_HOME" project.brief \
+  --payload '{"scope_id":"demo","include_details":true}'
+deliveryctl --home "$COCO_HOME" verification.local \
+  --payload '{"scope_id":"demo","request_id":"verify-1","test_task_id":"t-test","develop_task_id":"t-dev"}'
+deliveryctl --home "$COCO_HOME" daemon.stop \
+  --payload '{"scope_id":"authority","request_id":"stop-1"}'
+```

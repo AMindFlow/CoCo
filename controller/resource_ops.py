@@ -2,7 +2,9 @@
 
 import json
 from pathlib import Path
+import time
 
+from adapters.cli_harnesses import probe_harness
 from .errors import DeliveryError, require
 from .observability import identifier
 from .resources import ResourceError, read_resources, update_resources
@@ -20,14 +22,22 @@ _UPDATE_FIELDS = frozenset({
 })
 _OVERVIEW_FIELDS = frozenset({"scope_id", "project_id", "route_preview"})
 _ROUTE_PREVIEW_FIELDS = frozenset({"role", "config_groups", "project_id", "task_id", "constraints"})
+_BOOTSTRAP_LOCAL_FIELDS = frozenset({"scope_id", "request_id", "harnesses"})
 
 
-def _require_authority_operator(p, caller, action):
-    require(
-        caller.role == "operator" and not caller.delegated and p.get("scope_id") == "authority",
-        "PERMISSION_REQUIRED",
-        f"{action} requires non-delegated operator authority",
-    )
+def _require_authority_operator(p, caller, action, *, scope=None):
+    actual_scope = p.get("scope_id") if scope is None else scope
+    if caller.role != "operator" or caller.delegated:
+        raise DeliveryError(
+            "PERMISSION_REQUIRED",
+            f"{action} requires non-delegated operator authority",
+        )
+    if actual_scope != "authority":
+        raise DeliveryError(
+            "PERMISSION_REQUIRED",
+            f"{action} requires scope_id='authority' (received scope_id='{actual_scope}')",
+            details={"expected_scope_id": "authority"},
+        )
 
 
 def _reject_unknown_fields(payload, allowed, prefix=""):
@@ -750,3 +760,171 @@ def resources_overview(controller, p, caller):
 def execute_resources_overview(controller, p, caller):
     """Entrypoint for Controller `resources.overview` read-only query."""
     return resources_overview(controller, p, caller)
+
+
+def bootstrap_local_resources(controller, scope, p, caller):
+    """Probe installed local CLI harnesses and persist real HOST_EXPOSED observations."""
+    _require_authority_operator(p, caller, "resources.bootstrap_local", scope=scope)
+    _reject_unknown_fields(p, _BOOTSTRAP_LOCAL_FIELDS)
+
+    request_id = p.get("request_id")
+    require(
+        isinstance(request_id, str) and bool(request_id.strip()),
+        "INPUT_INVALID",
+        "request_id is required",
+    )
+
+    explicit_harnesses = None
+    if "harnesses" in p:
+        raw_harnesses = p["harnesses"]
+        if (
+            not isinstance(raw_harnesses, list)
+            or not all(isinstance(item, str) and bool(item.strip()) for item in raw_harnesses)
+        ):
+            raise DeliveryError(
+                "INPUT_INVALID",
+                "harnesses must be a list of non-empty strings",
+                details={"field_path": "/harnesses"},
+            )
+        explicit_harnesses = list(dict.fromkeys(item.strip() for item in raw_harnesses))
+
+    require(controller.resources is not None, "RESOURCE_CONFIG_UNAVAILABLE", "No resource source configured")
+    if controller.resource_status is not None:
+        status = controller.resource_status
+    elif controller.store.db.in_transaction:
+        status = _sync_snapshot_in_transaction(controller)
+    else:
+        status = controller.refresh_resources()
+    snapshot = status.get("snapshot") if isinstance(status, dict) else None
+    require(snapshot is not None, "RESOURCE_CONFIG_UNAVAILABLE", "No valid resource configuration loaded")
+    configuration_revision = snapshot["configuration_revision"]
+
+    if explicit_harnesses is not None:
+        target_harnesses = explicit_harnesses
+    else:
+        target_harnesses = list(dict.fromkeys(
+            option["entry"]["harness"]
+            for option in snapshot["options"].values()
+            if option.get("enabled")
+        ))
+
+    probed_positives = []
+    unavailable_harnesses = []
+    for harness in target_harnesses:
+        probe = probe_harness(harness)
+        version = probe.get("version")
+        if probe.get("installed") is True and isinstance(version, str) and bool(version.strip()):
+            probed_positives.append((harness, probe, version.strip()))
+        else:
+            version_status = probe.get("version_status")
+            if version_status == "unsupported":
+                reason = "UNSUPPORTED_HARNESS"
+            elif version_status == "missing" or not probe.get("found"):
+                reason = "BINARY_NOT_FOUND"
+            else:
+                reason = "VERSION_UNAVAILABLE"
+            unavailable_harnesses.append({"harness": harness, "reason": reason})
+
+    existing_harnesses = {
+        record["harness"]: record for record in controller.store.find("authority", "harness")
+    }
+    observed_harnesses = []
+    pending_observations = []
+    for harness, probe, version in probed_positives:
+        family = probe.get("family") or harness
+        prior = existing_harnesses.get(harness)
+        prior_revision = prior["revision"] if prior is not None else None
+        controller.store.put(
+            "authority",
+            "harness",
+            harness,
+            {
+                "harness": harness,
+                "family": family,
+                "source": "local_cli_probe",
+                "version": version,
+                "observed_at": time.time(),
+                "recorded_by": caller.identity,
+            },
+            prior_revision,
+        )
+        obs = controller.resources.observation(
+            "HOST_EXPOSED",
+            source="local_cli_probe",
+            harness=harness,
+        )
+        arguments = {
+            "signal": "HOST_EXPOSED",
+            "source": "local_cli_probe",
+            "harness": harness,
+            "checked_at": obs["checked_at"],
+        }
+        controller.store.put(
+            "authority",
+            "observation",
+            f"bootstrap-local:{request_id}:{harness}",
+            {"arguments": arguments},
+            None,
+        )
+        pending_observations.append((harness, obs))
+        observed_harnesses.append({
+            "harness": harness,
+            "family": family,
+            "version": version,
+            "binary_path": probe.get("binary_path"),
+            "source": "local_cli_probe",
+            "observation_id": obs["observation_id"],
+        })
+
+    for harness, obs in pending_observations:
+        controller.resources.observe(
+            "HOST_EXPOSED",
+            source="local_cli_probe",
+            harness=harness,
+            checked_at=obs["checked_at"],
+        )
+
+    observed_names = {item["harness"] for item in observed_harnesses}
+    observed_option_count = sum(
+        1
+        for option in snapshot["options"].values()
+        if option.get("enabled") and option["entry"]["harness"] in observed_names
+    )
+
+    group_names = list(snapshot["groups"])
+    roles = sorted({
+        role
+        for group_info in snapshot["groups"].values()
+        for role in group_info.get("pool", {})
+    })
+    available_by_role = {}
+    if group_names:
+        for role in roles:
+            report = controller.resources.diagnose(role, group_names, snapshot_status=status)
+            available_by_role[role] = len(report["candidates"])
+
+    if not observed_harnesses:
+        next_step = (
+            "No local CLI harnesses were observed. Install a supported CLI (codex, dsh, agy) "
+            "or record a verified host observation via harness.observe and resources.observe with scope_id='authority'."
+        )
+    elif unavailable_harnesses:
+        missing_list = ", ".join(item["harness"] for item in unavailable_harnesses)
+        next_step = (
+            f"Observed {len(observed_harnesses)} local harness(es) covering {observed_option_count} enabled option(s); "
+            f"unavailable: {missing_list}. Proceed with project.register / resources.diagnose or install missing CLIs."
+        )
+    else:
+        next_step = (
+            f"Observed {len(observed_harnesses)} local harness(es) covering {observed_option_count} enabled option(s). "
+            "Next: register a project with project.register or run doctor to confirm local readiness."
+        )
+
+    return {
+        "configuration_revision": configuration_revision,
+        "observed_harnesses": observed_harnesses,
+        "unavailable_harnesses": unavailable_harnesses,
+        "observed_option_count": observed_option_count,
+        "available_by_role": available_by_role,
+        "next_step": next_step,
+    }

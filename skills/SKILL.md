@@ -17,3 +17,70 @@ description: 在 CoCo 中协调指定项目的交付，或执行 Controller 派�
 | [Integrate](roles/integrate.md) | 设计共享契约，建设流水线，集成或晋升 |
 
 项目归属、角色绑定、工具能力或必要证据不明确时，先读取可核实的记录，再按共同规则报告具体缺口。
+
+## 单仓库本地首跑速查（无需 GitHub 写权限）
+
+在干净环境中针对单个本地 Git 仓库完成端到端首跑闭环（所有命令可按需替换占位路径与 `<...>` 值后直接执行）：
+
+```bash
+# 1. 初始化私有状态目录（必须 0700）与最小资源配置
+export COCO_HOME="$HOME/.agent/delivery"
+mkdir -p "$COCO_HOME"
+chmod 700 "$COCO_HOME"
+cat > "$COCO_HOME/resources.json" <<'EOF'
+{
+  "schemaVersion": 1,
+  "groups": {
+    "default": {
+      "maxConcurrent": 2,
+      "pool": {
+        "test": [{"model": "gpt-6.2-sol", "effort": "high", "harness": "codex"}],
+        "develop": [{"model": "gpt-6.2-sol", "effort": "high", "harness": "codex"}]
+      }
+    }
+  }
+}
+EOF
+
+# 2. 启动本机守护进程（另开终端或在后台保持运行）
+deliveryd --home "$COCO_HOME" --resources "$COCO_HOME/resources.json"
+```
+
+```bash
+# 3. 发现公开命令与契约，并对本机已安装 CLI 宿主执行真实探活（authority 范围）
+deliveryctl --home "$COCO_HOME" command.list --payload '{}'
+deliveryctl --home "$COCO_HOME" command.contract --payload '{"command":"project.register"}'
+deliveryctl --home "$COCO_HOME" resources.bootstrap_local \
+  --payload '{"scope_id":"authority","request_id":"boot-1"}'
+
+# 4. 注册本地项目、确认基线、提交计划并启动运行
+deliveryctl --home "$COCO_HOME" project.register \
+  --payload '{"scope_id":"demo","request_id":"reg-1","expected_absent":true,"repository_id":"local-demo","name":"Local Demo","target_branch":"main","workspace":"/path/to/repo"}'
+
+deliveryctl --home "$COCO_HOME" baseline.confirm \
+  --payload '{"scope_id":"demo","request_id":"base-1","expected_revision":0,"baseline":{"requirements":["R1"]},"raw_message":"Approve local baseline","actor_id":"owner"}'
+
+# 将上一步返回的 baseline_ref 填入 plan.commit（Oracle/Test 与 Develop 拥有互不相交的 owned_paths）
+deliveryctl --home "$COCO_HOME" plan.commit \
+  --payload '{"scope_id":"demo","request_id":"plan-1","expected_revision":0,"baseline_ref":"<baseline_ref>","tasks":[{"task_id":"t-oracle","role":"test","kind":"analysis","goal":"Define independent behavioral oracle","owned_paths":["docs/oracle"],"dependencies":[],"deliver_to":"local"},{"task_id":"t-test","role":"test","kind":"verification","goal":"Write independent tests from oracle","owned_paths":["tests"],"dependencies":[],"deliver_to":"local"},{"task_id":"t-dev","role":"develop","kind":"change","goal":"Implement feature against reviewed oracle","owned_paths":["src"],"dependencies":[],"deliver_to":"local"}]}'
+
+deliveryctl --home "$COCO_HOME" run.start \
+  --payload '{"scope_id":"demo","request_id":"start-1","expected_revision":0}'
+
+# 5. 派发任务（先完成 Test/Oracle 并经 Leader oracle.register / oracle.review 冻结，再派发 Develop）
+deliveryctl --home "$COCO_HOME" task.dispatch \
+  --payload '{"scope_id":"demo","request_id":"disp-test-1","task_id":"t-test","expected_revision":1,"config_groups":["default"],"workspace_prepare":{"branch":"coco/t-test","base_commit":"<base_sha>"}}'
+deliveryctl --home "$COCO_HOME" task.dispatch \
+  --payload '{"scope_id":"demo","request_id":"disp-dev-1","task_id":"t-dev","expected_revision":1,"config_groups":["default"],"workspace_prepare":{"branch":"coco/t-dev","base_commit":"<base_sha>"}}'
+
+# 6. 组合独立 Test 与 Develop 产出执行本地验收、查看简报与本机控制台
+deliveryctl --home "$COCO_HOME" verification.local \
+  --payload '{"scope_id":"demo","request_id":"verify-1","test_task_id":"t-test","develop_task_id":"t-dev"}'
+deliveryctl --home "$COCO_HOME" project.brief \
+  --payload '{"scope_id":"demo","include_details":true}'
+coco-console --home "$COCO_HOME" --host 127.0.0.1 --port 0 --project demo
+
+# 7. 优雅停止本机守护进程
+deliveryctl --home "$COCO_HOME" daemon.stop \
+  --payload '{"scope_id":"authority","request_id":"stop-1"}'
+```
