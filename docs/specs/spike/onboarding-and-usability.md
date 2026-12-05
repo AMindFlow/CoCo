@@ -1,6 +1,6 @@
 # CoCo 外部用户首跑闭环、完整公开契约与控制台可用性（onboarding-and-usability 维度）
 
-本维度基于 2026-12-05 首轮（F01–F10，M5 / Beta 2）、二轮（C01–C10，M6 / Beta 3）与三轮（P0-01/P1-01/P1-02/P2-01～05，M7 / Beta 4）外部用户盲测反馈，持续收敛 CoCo 本地受管交付闭环、重试恢复、同项目多轮演进、可观测性与控制台体验。当前 M5（`39d5c31`）与 M6（`a65ef2f`）为 `approved / complete`，M7（`COCO-BETA-R20`～`R23`）为 **`approved / in_progress`**。
+本维度基于 2026-12-05 首轮（F01–F10，M5 / Beta 2）、二轮（C01–C10，M6 / Beta 3）与三轮（P0-01/P1-01/P1-02/P2-01～05，M7 / Beta 4）外部用户盲测反馈，持续收敛 CoCo 本地受管交付闭环、重试恢复、同项目多轮演进、可观测性与控制台体验。当前 M5（`39d5c31`）、M6（`a65ef2f`）与 M7（`COCO-BETA-R20`～`R23`，候选 **`a9d1352`**）均已达到 **`approved / complete`**（准备打包 Beta 4 交付四轮盲测，待人工 `verified`）。
 
 相关基线见 [controller.md](controller.md)（`COCO-BETA-R1`～`R9`）、[resource-workbench.md](resource-workbench.md)（`COCO-BETA-R10`）与 [remote-delivery.md](remote-delivery.md)（`COCO-BETA-R11`）。
 
@@ -97,7 +97,7 @@
      - **新重试 attempt 在合法先前 attempt 提交之上继续修复**：`base` 为 `head` 祖先且 `base..head` 中每个提交均已归属 `store` 中同一 `(project_id, task_id, task_revision)` 的已知先前 attempt（其 `result_ref` manifest 的 `git_commit` 或对应先前 `attempt_id` 的 `runner_commit` trailers），以 `parent = head` 作为起点构建本次重试的新 `runner_commit`（`tree != parent^{tree}`，即使修复后树内容恰好回退至 `base^{tree}` 亦合法接收；继续执行 `validate_git_changes(root, base, commit, task["owned_paths"])` 校验路径边界；通过 `update-ref branch commit parent` 原子推进并复位索引），使 `verification.local` 产出独立新通过回执且保留先前失败回执。
      - **外部篡改拒绝**：若 `base..head` 中存在任何不属于本任务已知先前 attempt 的外部/手动提交，仍严格拒绝 `WORKSPACE_HEAD_CHANGED`。
   2. **本地 `workspace.prepare` 前置拒绝确定失败（P1-01）**：`controller/workspaces.py` 在写入持久化工作区 `intent` 之前（`intent is None`，尚无磁盘/Git 副作用）触发的所有确定性前置拒绝（`STATE_CONFLICT`、`INPUT_INVALID`、`WORKSPACE_CONFLICT`、`WORKSPACE_BRANCH_CONFLICT`、`AUTHORITY_LOST`、`EVIDENCE_STALE`）统一附带 `operation_status="REJECTED"`，使 `Jobs` 落账为 `FAILED` / outbox `REJECTED` 而非 `UNKNOWN`；同时 `controller/intent.py` 若观测到本地 `workspace.prepare` 类型 `UNKNOWN` outbox，不得误报 `UNKNOWN_REMOTE_RECONCILIATION_REQUIRED`。
-- **来源**：2026-12-05 三轮外部用户盲测反馈 P0-01/P1-01 与用户推进授权；状态 `approved / in_progress`。
+- **来源**：2026-12-05 三轮外部用户盲测反馈 P0-01/P1-01 与用户推进授权；状态 `approved / complete`（候选 `a9d1352`）。
 
 ## COCO-BETA-R21 同项目二轮计划演进与 `change.*` / `decision.submit` / `feedback.*` 完整契约（关闭 P1-02）
 
@@ -105,7 +105,7 @@
   1. **补齐计划演进与审批公开契约**：在 `controller/command_contracts.py` 补全 `change.propose`、`change.apply`、`change.get`、`decision.submit`、`feedback.record`、`feedback.get` 的真实 `required_fields`、`optional_fields`、`scope_kind="project"`、`revision_field` 与可直接参照执行的 `example_payload`（包含 `new_tasks`/`edits` 及 `decision.submit` 的 `change_plan` 审批流）。
   2. **结构化缺字段/修订冲突报错**：`controller/changes.py` 的 `propose_change` 对缺失或非整数 `expected_plan_revision` / `expected_baseline_revision` 返回结构化 `INPUT_INVALID`（明确 `field_path` 与 `missing_fields`），对修订不匹配返回 `STATE_CONFLICT`（`details` 含实际与期望的 `plan_revision`/`baseline_revision` 与恢复动作）；`controller/core.py` 的 `plan_commit` 拒绝已有计划时在 `details.recoverable_action` 明确指明 `change.propose` → `decision.submit (kind="change_plan")` → `change.apply` 流程。
   3. **同项目二轮演进黑盒可用**：外部用户可仅凭公开契约与文档，在同一已有 `completed_local` 任务的项目中追加新任务并完成派发、验收，同时保留首轮历史验证回执。
-- **来源**：2026-12-05 三轮外部用户盲测反馈 P1-02；状态 `approved / in_progress`。
+- **来源**：2026-12-05 三轮外部用户盲测反馈 P1-02；状态 `approved / complete`（候选 `a9d1352`）。
 
 ## COCO-BETA-R22 任务收尾指引、本地完成态表达与执行/Oracle 可观测性（关闭 P2-01/P2-03/P2-04）
 
@@ -113,7 +113,7 @@
   1. **冻结 Oracle 后的 `COMPLETE_ORACLE_TASK` 引导（P2-01）**：当 `role=="test", kind=="analysis"` 任务处于 `OUTPUT_READY` 且其当前 attempt 已关联 `frozen` Oracle 时，`project.brief.next_actions` 自动生成 `COMPLETE_ORACLE_TASK`（附真实 `task_id`、记录 `expected_revision = task["revision"]` 与 `review_ref = oracle["review"]["evidence_ref"]` 的 `task.complete` 命令，零占位符），排序位于活跃派发/验证/重试之后，无更高优先级动作时自然成为首项。
   2. **全部本地任务完成态清晰表达（P2-04）**：当项目非空且全部未取消/未替代任务均已 `DONE` 且无技术证据缺口时，`project.brief` 的 `project_summary` 暴露 `local_delivery_complete: True`（当全部为本地完成且无待定人工阻断项），并在 `markdown` 与 `coco-console` 交付页清晰说明“全部本地任务已完成（`completed_local`），顶层运行态保持 `EXECUTING` 供 `change.propose` 追加迭代或候选验收”。
   3. **执行活动与 Oracle 正文直读（P2-03）**：`subagent.status`（`_attempt_view`）附带真实 `last_activity_at`（取 spool 日志最新 mtime 或 `began_at`/`reserved_at`）及存在的 `spool_logs`；`project.brief`（`include_details=True`）为每项 Oracle 附带脱敏可读 `oracle_preview`（自动解析 `git_commit` 回执的 patch 文本）与 `oracle_document_ref`。
-- **来源**：2026-12-05 三轮外部用户盲测反馈 P2-01/P2-03/P2-04；状态 `approved / in_progress`。
+- **来源**：2026-12-05 三轮外部用户盲测反馈 P2-01/P2-03/P2-04；状态 `approved / complete`（候选 `a9d1352`）。
 
 ## COCO-BETA-R23 隔离验证临时目录、无污染 `pytest` 恢复提示与二轮迭代文档（关闭 P2-02/P2-05）
 
@@ -121,4 +121,8 @@
   1. **无污染 `pytest` 恢复文案（P2-02）**：`controller/local_verification.py` 的 `TEST_RUNNER_UNAVAILABLE` `recoverable_action` 严禁建议对 CoCo 运行环境解释器执行 `pip install pytest`，改为给出独立的项目测试 venv 创建与 `python_executable` 传参指引。
   2. **`COCO_HOME/tmp` 临时目录统一隔离（P2-05）**：`controller/local_verification.py` 优先将 `coco-local-verify-*` 临时目录创建在 `core.store.root / "tmp"`（`0700` 私有目录，位于 `COCO_HOME` 内且在项目工作区外；仅当 `COCO_HOME` 位于项目工作区内时回退系统 `gettempdir()`）。
   3. **文档与技能同步**：更新 `skills/SKILL.md`、`skills/roles/leader.md`、`skills/common.md` 及 Beta 4 发行包 `README.md`，补齐 Oracle 冻结后的 `task.complete`、同项目二轮迭代（`change.propose` → `decision.submit` → `change.apply`）可复制命令链、本地全部完成态说明与 `COCO_HOME/tmp` 隔离说明。
-- **来源**：2026-12-05 三轮外部用户盲测反馈 P2-02/P2-05；状态 `approved / in_progress`。
+- **来源**：2026-12-05 三轮外部用户盲测反馈 P2-02/P2-05；状态 `approved / complete`（候选 `a9d1352`）。
+- **M7 验收与已验证证据**：
+  - **独立契约 Oracle（33 项用例，1,623 行）**：`tests/test_m7_r20_r21_retry_runner_commit_and_change_contract.py`（23 项，Codex `gpt-6-astra medium` 编写，覆盖前向修复与精确回退基线两种同工作区重试 `runner_commit`、外部篡改拒绝、`workspace.prepare` 前置确定 `FAILED`、6 条 `change.*`/`decision.submit`/`feedback.*` 契约与同项目二轮迭代保留双回执）与 `tests/test_m7_r22_r23_completion_observability_isolation_contract.py`（10 项，Gemini 4 编写，含 `COMPLETE_ORACLE_TASK` 零占位符执行、`local_delivery_complete` 与真实 Node `app.js` 渲染、spool `last_activity_at`、全量脱敏含 CRLF/转义引号未闭合凭据的 `oracle_preview`、无污染 `pytest` 恢复提示与 `COCO_HOME/tmp` 隔离验证）全部通过。
+  - **三模型并行实现与双向异家只读交叉审查全部 `PASS`（绑定最终候选 `a9d1352`）**：Codex `gpt-6.2-sol high` + `gpt-6-astra medium`（Track A）由 Gemini 4 只读 `research` 审查，暴露的 2 项 P1 / 1 项 P2 / 2 项 P3 全数在 `993b1c3` 收敛修复；Gemini 4（Track B + 审查收敛）与 Claude Opus 5.5（Track C 控制台 UI）由 Codex `gpt-6-astra (medium, read-only)` 复核并验证 `993b1c3` / `8824fa1` / `9810ccd` / **`a9d1352`** 最终 **`PASS`**（0 P0–P3）。
+  - **全量回归**：主工作区不设 `PYTHONPATH` 运行 `.venv/bin/python -m pytest -q` 实测 **`892 passed, 13 skipped, 52 subtests passed in 824.32s`**（0 失败、0 错误、0 警告）。
