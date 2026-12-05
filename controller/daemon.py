@@ -49,7 +49,7 @@ def default_home():
     return Path(os.environ.get("COCO_HOME", Path.home() / ".agent" / "delivery"))
 
 
-def _read_runner_diagnostic(path):
+def _read_runner_diagnostic(path, *, tail=False):
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     if not nofollow:
         return b""
@@ -57,12 +57,19 @@ def _read_runner_diagnostic(path):
     try:
         with os.fdopen(os.open(path, flags), "rb") as stream:
             info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size > _RUNNER_DIAGNOSTIC_LIMIT:
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 return b""
+            if info.st_size > _RUNNER_DIAGNOSTIC_LIMIT:
+                if not tail:
+                    return b""
+                stream.seek(max(0, info.st_size - _RUNNER_DIAGNOSTIC_LIMIT))
+                return stream.read(_RUNNER_DIAGNOSTIC_LIMIT)
             data = stream.read(_RUNNER_DIAGNOSTIC_LIMIT + 1)
     except OSError:
         return b""
-    return data if len(data) <= _RUNNER_DIAGNOSTIC_LIMIT else b""
+    if len(data) <= _RUNNER_DIAGNOSTIC_LIMIT:
+        return data
+    return data[-_RUNNER_DIAGNOSTIC_LIMIT:] if tail else b""
 
 
 class Daemon:
@@ -830,7 +837,7 @@ class Daemon:
                     report.append(f"{runner.RUNNER_FAULT} {field}: {safe}")
                     fault_summary.append(" ".join(safe.split()))
 
-        stderr_bytes = _read_runner_diagnostic(folder / macos_runner.WRAPPER_STDERR)
+        stderr_bytes = _read_runner_diagnostic(folder / macos_runner.WRAPPER_STDERR, tail=True)
         stderr = runner.redact(stderr_bytes, sensitive).decode("utf-8", errors="replace").strip()
         if stderr:
             report.append(f"{macos_runner.WRAPPER_STDERR}:\n{stderr}")

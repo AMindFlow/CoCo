@@ -28,6 +28,13 @@ from .workspaces import _branch_ref, prepare_workspace, registered_checkout_dige
 _RETRYABLE_FAILURE_CLASSES = frozenset({
     "RESULT_INVALID", "EXECUTION_FAILED", "EXECUTION_TIMEOUT", "PERMISSION_BLOCKED",
 })
+_GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$|^[0-9a-fA-F]{64}$")
+_DANGLING_CREDENTIAL = re.compile(rb"""(?ix)
+    (?<![\w-])["']?(?:coco[_-]?token|github[_-]?token|gh[_-]?token|access[_-]?token|token
+       |(?:x[_-])?api[_ -]?key|password|passwd|client[_-]?secret|secret|private[_-]?key
+       |access[_-]?key|credential|authorization)["']?
+       [ \t]*[:=][ \t]*(?:(?:Bearer|Basic)[ \t]*)?(?=["'},;\]&#]|$)
+""")
 _RESOURCE_FALLBACK_CLASSES = frozenset(RESOURCE_FAILURES)
 _DIFF_METADATA_PREFIXES = (
     "diff --git ",
@@ -99,7 +106,8 @@ def prepare_dispatch(core, scope, payload, daemon_managed):
         require(isinstance(wp, dict) and wp.keys() == {"branch", "base_commit"}
                 and all(isinstance(value, str) and value.strip() for value in wp.values()),
                 "INPUT_INVALID", "Workspace preparation requires branch and base_commit")
-    _check_dispatch_base(core, scope, task, wp)
+        require(_GIT_SHA_RE.fullmatch(wp["base_commit"]), "INPUT_INVALID",
+                "Use the full immutable Git commit ID for the worktree base")
     recovered_wp = False
     if wp is not None and task.get("workspace"):
         expected_branch = _branch_ref(wp["branch"])
@@ -182,6 +190,7 @@ def prepare_dispatch(core, scope, payload, daemon_managed):
     probe_chain = {"allow_cross_group": cross, "constraints": candidates["constraints"],
                    "max_total_attempts": maximum, "max_attempts_per_candidate": per_candidate}
     core._eligibility(scope, task, probe_chain, option, probe_context["attempt_id"], probe_inv)
+    _check_dispatch_base(core, scope, task, wp)
     if wp is not None and not task.get("workspace"):
         prepare_workspace(core.store, scope, task["task_id"], expected_revision=task["task_revision"],
                           branch=wp["branch"], base_commit=wp["base_commit"], expected_run_id=payload.get("run_id"))
@@ -205,14 +214,31 @@ def launch_payload(scope, attempt, prefix):
 
 def _check_dispatch_base(core, scope, task, workspace_prepare):
     if (task["role"] != "develop" or task["kind"] != "change"
-            or task.get("deliver_to") != "local" or not workspace_prepare
-            or not workspace_prepare.get("base_commit") or not task.get("oracle_ref")):
+            or task.get("deliver_to") != "local" or task.get("policy_revalidation")
+            or not workspace_prepare or not workspace_prepare.get("base_commit")
+            or not task.get("oracle_ref")):
         return
-    oracle = core.store.get(scope, "oracle", task["oracle_ref"])
-    if not _is_frozen_oracle(oracle):
+    try:
+        oracle = core.store.get(scope, "oracle", task["oracle_ref"])
+    except DeliveryError:
         return
-    author = core.attempt(scope, oracle["author_attempt_id"])
-    test_task = core.task(scope, author["task_id"])
+    if (not _is_frozen_oracle(oracle)
+            or oracle.get("effective_specs_digest") != task.get("effective_specs_digest")
+            or task["task_id"] not in (oracle.get("task_ids") or [])):
+        return
+    author = None
+    for kind in ("attempt", "historical_attempt"):
+        try:
+            author = core.store.get(scope, kind, oracle["author_attempt_id"])
+            break
+        except DeliveryError:
+            continue
+    if not isinstance(author, dict) or not author.get("task_id"):
+        return
+    try:
+        test_task = core.task(scope, author["task_id"])
+    except DeliveryError:
+        return
     test_base = test_task.get("worktree_base_commit")
     dev_base = workspace_prepare["base_commit"]
     if (test_task["role"] == "test" and test_task["kind"] == "verification"
@@ -226,7 +252,6 @@ def _check_dispatch_base(core, scope, task, workspace_prepare):
 
 
 def task_dispatch(core, scope, payload, caller, prepared):
-    _check_dispatch_base(core, scope, core.task(scope, payload["task_id"]), payload.get("workspace_prepare"))
     candidate_set, option_ids, reserve, context, daemon_managed, _ = prepared
     per_candidate = payload.get("max_attempts_per_candidate", 3)
     maximum = payload.get("max_total_attempts", len(option_ids) * per_candidate)
@@ -422,12 +447,18 @@ def _brief_view(value):
 def _attempt_error_summary(attempt):
     result = attempt.get("result_error")
     if isinstance(result, dict):
-        result = ": ".join(str(result[key]) for key in ("code", "message") if result.get(key))
+        result_parts = [str(result[key]) for key in ("code", "message") if result.get(key)]
+        details = result.get("details")
+        if details:
+            result_parts.append(canonical(details) if isinstance(details, (dict, list)) else str(details))
+        result = ": ".join(result_parts)
     parts = [str(value) for value in (result, attempt.get("error")) if value]
     cleaned = _brief_view(" | ".join(parts))
-    # Remove the assignment as well so later redaction of shell-quoted JSON
-    # cannot reinterpret its escaped quotes as a fresh credential value.
-    cleaned = _NAMED_CREDENTIAL.sub(b"[REDACTED]", cleaned.encode("utf-8")).decode("utf-8")
+    # Remove credential assignments and dangling credential labels so later redaction
+    # of shell-quoted JSON cannot reinterpret its escaped quotes as a fresh credential value.
+    encoded = _NAMED_CREDENTIAL.sub(b"[REDACTED]", cleaned.encode("utf-8"))
+    encoded = _DANGLING_CREDENTIAL.sub(b"[REDACTED]", encoded)
+    cleaned = encoded.decode("utf-8")
     return " ".join(cleaned.split())[:1200]
 
 
@@ -692,7 +723,7 @@ def _target_branch_head(workspace, target_branch):
 
 
 def _commit_integrated(workspace, target_head, sha):
-    if not target_head or not sha:
+    if not target_head or not sha or not _GIT_SHA_RE.fullmatch(target_head) or not _GIT_SHA_RE.fullmatch(sha):
         return False
     anc = _git_readonly(workspace, "merge-base", "--is-ancestor", sha, target_head)
     if anc and anc.returncode == 0:
@@ -829,6 +860,8 @@ def _build_local_delivery_summary(store, scope, project, tasks, verifications):
         chains = []
         for item in verified_commits:
             commit = item["commit"]
+            if commit in tree_covered_commits or not sha_re.fullmatch(commit):
+                continue
             task_rec = task_by_id.get(item.get("task_id"))
             base = (
                 (task_rec.get("worktree_base_commit") if isinstance(task_rec, dict) else None)
@@ -839,9 +872,9 @@ def _build_local_delivery_summary(store, scope, project, tasks, verifications):
             valid_base = None
             cherry = _git_readonly(workspace, "cherry", target_head, commit) if target_head else None
             if cherry is not None and cherry.returncode == 0:
-                commits = [line.split()[1].lower() for line in cherry.stdout.splitlines()
-                           if line.startswith("+ ")]
-                if not commits:
+                parsed = [line.split() for line in cherry.stdout.splitlines() if line.startswith("+ ")]
+                commits = [parts[1].lower() for parts in parsed if len(parts) >= 2 and sha_re.fullmatch(parts[1])]
+                if not commits or len(commits) != len(parsed):
                     continue
                 # Collapse only a complete linear range, never a range with skipped patches.
                 parent = _git_readonly(workspace, "rev-parse", "--verify", f"{commits[0]}^")

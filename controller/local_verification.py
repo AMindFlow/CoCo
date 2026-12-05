@@ -583,8 +583,17 @@ def persist(core, scope, prepared):
         stdout_sha256=sha256(evidence.get("stdout", "").encode("utf-8")).hexdigest(),
         stderr_sha256=sha256(evidence.get("stderr", "").encode("utf-8")).hexdigest(),
     )
+    portable_isolation = (
+        {
+            key: value for key, value in evidence["isolation"].items()
+            if key in {"work_dir_mode", "coco_home_tmp_isolated", "cleaned_up"}
+        }
+        if isinstance(evidence.get("isolation"), dict)
+        else None
+    )
     portable_evidence = {
-        key: value for key, value in evidence.items()
+        key: (portable_isolation if key == "isolation" else value)
+        for key, value in evidence.items()
         if key not in {"authority_epoch", "stdout", "stderr"}
     }
     evidence_ref = store.object_put(scope, canonical(portable_evidence))

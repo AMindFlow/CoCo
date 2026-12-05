@@ -252,6 +252,9 @@ class Controller:
                     "PERMISSION_REQUIRED", "Local verification requires a project coordinator")
             stages.require_caller_run(self.project(scope), caller)
             return
+        if command == "credential.issue":
+            require(caller.role == "operator" and not caller.delegated, "PERMISSION_REQUIRED",
+                    "Only operator can bind connection capabilities")
         if command == "subagent.reconcile_suspect":
             require(caller.role == "operator" and not caller.delegated, "PERMISSION_REQUIRED",
                     "Only an operator may reconcile a SUSPECT attempt")
@@ -377,7 +380,7 @@ class Controller:
                     stages.require_caller_run(self.project(scope), caller)
                     return self.query(command, payload, caller)
             return self.query(command, payload, caller)
-        if command in {"credential.issue", "session.bind", "session.yield"}:
+        if command == "session.yield":
             _require_command_fields(payload, request_id="string")
         request = payload.get("request_id")
         require(isinstance(request, str) and bool(request), "INPUT_INVALID", "request_id is required")

@@ -37,6 +37,11 @@ DISPATCH_MARKERS = (macos_runner.INTENT, "runner-dispatch.json", "receipt.json",
                     RUNNER_FAULT, "runner-fault.tmp", macos_runner.WRAPPER_STDERR)
 _LINUX_WAIT_ALL = 0x40000000  # Linux __WALL includes clone children.
 _URL_CREDENTIALS = re.compile(rb"(?i)(\b(?:https?|ssh)://)[^/@\s]+(@)")
+_SECRET_TOKENS = re.compile(
+    rb"-----BEGIN [A-Z ]*PRIVATE KEY-----|"
+    rb"\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|"
+    rb"sk-(?:proj-)?[A-Za-z0-9_-]{16,}|AKIA[A-Z0-9]{16})\b"
+)
 _NAMED_CREDENTIAL = re.compile(rb"""(?imx)
     ((?<![\w-])["']?(?:coco[_-]?token|github[_-]?token|gh[_-]?token|access[_-]?token|token
        |(?:x[_-])?api[_ -]?key|password|passwd|client[_-]?secret|secret|private[_-]?key
@@ -58,6 +63,7 @@ def redact(data, sensitive=()):
 
     data = _NAMED_CREDENTIAL.sub(named, data)
     data = _URL_CREDENTIALS.sub(lambda match: match[1] + _REDACTED + match[2], data)
+    data = _SECRET_TOKENS.sub(_REDACTED, data)
     for secret in sensitive:
         if secret:
             data = data.replace(secret, _REDACTED)
@@ -562,9 +568,19 @@ async def _run_locked(folder, *, launchd):
                         try:
                             os.killpg(process.pid, signal.SIGKILL)
                         except (ProcessLookupError, PermissionError):
-                            pass
-                        while process.returncode is None:
+                            try:
+                                process.kill()
+                            except ProcessLookupError:
+                                pass
+                        reap_deadline = time.monotonic() + 5
+                        while process.returncode is None and time.monotonic() < reap_deadline:
                             await asyncio.sleep(0.02)
+                        if process.returncode is None:
+                            try:
+                                process.kill()
+                            except ProcessLookupError:
+                                pass
+                            raise RuntimeError("Child process remained alive after SIGKILL")
                     return
                 await asyncio.sleep(0.2)
             set_stage("killpg_cleanup")
@@ -598,8 +614,9 @@ async def _run_locked(folder, *, launchd):
                     group_ended = True
                     break
                 except PermissionError:
-                    # A denied probe cannot establish that the group is gone.
-                    break
+                    # A zombie sibling can transiently return EPERM while exiting; keep polling
+                    # without treating a denied probe as proof that the group is gone.
+                    pass
                 await asyncio.sleep(0.02)
         if (not outcome.get("failure_class") and process.returncode is not None and process.returncode > 0
                 and not (folder / "cancel").exists()):
@@ -617,7 +634,12 @@ async def _run_locked(folder, *, launchd):
 
 
 def main():
-    asyncio.run(run(Path(sys.argv[1]).resolve(), launchd=sys.argv[2:] == ["--launchd"]))
+    try:
+        asyncio.run(run(Path(sys.argv[1]).resolve(), launchd=sys.argv[2:] == ["--launchd"]))
+    except Exception as exc:
+        sensitive = (os.environ.get("COCO_TOKEN", "").encode(),)
+        print(redact_text(f"{type(exc).__name__}: {exc}", sensitive), file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

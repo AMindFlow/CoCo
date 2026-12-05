@@ -115,20 +115,25 @@ def _worktree_file(root, name):
     for parent in path.parents:
         if parent == root:
             break
-        require(not parent.is_symlink(), "PR_TREE_MODE_UNSUPPORTED", "Symlinks are unsupported in runner_commit")
+        rel_parent = parent.relative_to(root).as_posix()
+        require(not parent.is_symlink(), "PR_TREE_MODE_UNSUPPORTED",
+                f"Symlinks are unsupported in runner_commit: {rel_parent}")
         require(not (parent / ".gitattributes").is_symlink(), "PR_TREE_MODE_UNSUPPORTED",
-                "Symlinked .gitattributes is unsupported in runner_commit")
+                f"Symlinked .gitattributes is unsupported in runner_commit: {rel_parent}/.gitattributes")
         require(not os.path.lexists(parent / ".git"), "PR_TREE_MODE_UNSUPPORTED",
-                "Submodules or nested Git repositories are unsupported in runner_commit")
+                f"Submodules or nested Git repositories are unsupported in runner_commit: {rel_parent}")
     mode = os.lstat(path).st_mode
-    require(not stat.S_ISLNK(mode), "PR_TREE_MODE_UNSUPPORTED", "Symlinks are unsupported in runner_commit")
+    require(not stat.S_ISLNK(mode), "PR_TREE_MODE_UNSUPPORTED",
+            f"Symlinks are unsupported in runner_commit: {name}")
     require(not stat.S_ISDIR(mode) and not os.path.lexists(path / ".git"), "PR_TREE_MODE_UNSUPPORTED",
-            "Submodules or nested Git repositories are unsupported in runner_commit")
-    require(stat.S_ISREG(mode), "PR_TREE_MODE_UNSUPPORTED", "Only ordinary regular files are supported in runner_commit")
+            f"Submodules or nested Git repositories are unsupported in runner_commit: {name}")
+    require(stat.S_ISREG(mode), "PR_TREE_MODE_UNSUPPORTED",
+            f"Only ordinary regular files are supported in runner_commit: {name}")
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         mode = os.fstat(stream.fileno()).st_mode
-        require(stat.S_ISREG(mode), "PR_TREE_MODE_UNSUPPORTED", "Only ordinary regular files are supported in runner_commit")
+        require(stat.S_ISREG(mode), "PR_TREE_MODE_UNSUPPORTED",
+                f"Only ordinary regular files are supported in runner_commit: {name}")
         return stream.read(), "100755" if mode & 0o111 else "100644"
 
 

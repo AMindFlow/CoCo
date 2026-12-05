@@ -431,3 +431,55 @@ def test_r29_twenty_real_child_grandchild_cycles_have_no_missing_receipts(tmp_pa
             receipts.append(receipt)
     assert len(receipts) == 20
     assert len(list(tmp_path.glob("attempt-*/exit.json"))) == 20
+
+
+@pytest.mark.parametrize("ending,failure", [("timeout", "EXECUTION_TIMEOUT"), ("cancel", "CANCELLED")])
+def test_r29_hardening_runaway_child_terminates_via_direct_signal_when_killpg_raises_eperm(
+    tmp_path, monkeypatch, posix_runner, ending, failure
+):
+    folder = tmp_path / f"runaway-{ending}"
+    folder.mkdir(mode=0o700)
+    script = "import os, time\nfrom pathlib import Path\n"
+    if ending == "cancel":
+        script += "Path(os.environ['COCO_RESULT_PATH']).with_name('cancel').touch()\n"
+    script += "time.sleep(60)\n"
+    runner.write_json(
+        folder / "plan.json",
+        dict(
+            attempt_id=folder.name,
+            argv=[sys.executable, "-c", script],
+            cwd=str(tmp_path),
+            wall_seconds=0.1 if ending == "timeout" else 10,
+            log_limit=4096,
+        ),
+    )
+    calls = _eperm(monkeypatch)
+    asyncio.run(asyncio.wait_for(runner.run(folder, launchd=False), timeout=8))
+    receipt = json.loads((folder / "exit.json").read_text())
+    assert receipt.get("failure_class") == failure, receipt
+    assert receipt["exit_code"] == -signal.SIGKILL, receipt
+    assert any(sig == signal.SIGKILL for _, sig in calls)
+
+
+def test_r29_hardening_missing_receipt_scrubs_bare_secrets_rejects_hardlinks_and_tails_large_stderr(
+    lost_project, tmp_path
+):
+    _, _, folder, _ = lost_project
+    bare_ghp = "ghp_1234567890ABCDEF1234567890"
+    bare_sk = "sk-proj-ABCDEF1234567890abcdef"
+    # 1) Hard-linked runner-fault.json must be refused (`st_nlink != 1`).
+    outside = tmp_path / "hardlink-secret.json"
+    outside.write_text(json.dumps({"stage": "HARDLINK_SHOULD_NOT_BE_READ", "error": "secret"}))
+    os.link(outside, folder / "runner-fault.json")
+    # 2) > 64 KiB runner-stderr.log must preserve the bounded tail and scrub bare secrets.
+    padding = ("A" * 1000 + "\n") * 80
+    tail_line = f"FATAL_TAIL_MARKER bare={bare_ghp} key={bare_sk}\n"
+    (folder / "runner-stderr.log").write_text(padding + tail_line, encoding="utf-8")
+
+    status, diagnostic = _lost(lost_project)
+    assert "HARDLINK_SHOULD_NOT_BE_READ" not in diagnostic
+    assert "HARDLINK_SHOULD_NOT_BE_READ" not in status["error"]
+    assert "FATAL_TAIL_MARKER" in diagnostic, diagnostic
+    assert "FATAL_TAIL_MARKER" in status["error"], status
+    assert bare_ghp not in diagnostic and bare_ghp not in status["error"]
+    assert bare_sk not in diagnostic and bare_sk not in status["error"]

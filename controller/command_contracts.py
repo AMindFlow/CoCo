@@ -375,8 +375,8 @@ COMMAND_CONTRACTS.update({
                          "session_id": "leader-session-1", "harness": "codex",
                          "capabilities": {"workers_survive_turn": False}}),
     "session.yield": _contract(
-        _CAS | {"session_id": "string"},
-        _RUN | {"waiting_on": "array", "resume_trigger": "string", "next_action": "string"},
+        _CAS | {"session_id": "string", "waiting_on": "array", "resume_trigger": "string", "next_action": "string"},
+        _RUN,
         category="session",
         summary=(
             "Yield an owned session when no actionable work remains; record waiting_on, "
@@ -392,7 +392,8 @@ COMMAND_CONTRACTS.update({
         example_payload={"scope_id": "demo", "request_id": "yield-session-1",
                          "session_id": "leader-session-1", "expected_revision": 1,
                          "waiting_on": ["user"], "resume_trigger": "next user message",
-                         "next_action": "Confirm the next step with the user."}),
+                         "next_action": "Confirm the next step with the user."},
+        domain_validated=True),
     "session.status": _contract(
         _SCOPE | {"session_id": "string"}, category="session", summary="Read an owned session and its event cursors.",
         scope_kind="project", example_payload={"scope_id": "demo", "session_id": "session-1"}),
@@ -482,15 +483,17 @@ COMMAND_CONTRACTS["verification.local"] = _contract(
     category="verification",
     summary=(
         "Run independent Test and Develop evidence checks locally in an isolated temporary directory; "
-        "omitting required_cases auto-discovers all collected tests as required (skipped required tests fail as missing)."
+        "omitting required_cases AST-discovers test_* functions in changed Test-side Python files as required "
+        "(skipped required tests fail as missing)."
     ),
     scope_kind="project",
     field_summaries={
         "required_cases": (
-            "Optional list of required test case names or node IDs. When omitted, all collected tests are "
-            "auto-discovered as required (required_cases_mode='auto_discovered_all_tests') and any skipped "
-            "required test fails with VERIFICATION_REQUIRED_CASES_MISSING; passing explicit required_cases "
-            "scopes mandatory checks without skipping execution of other collected tests."
+            "Optional list of required test case names or node IDs. When omitted, test_* functions in changed "
+            "Test-side Python files under test_targets are AST-discovered as required "
+            "(required_cases_mode='auto_discovered_all_tests') and any skipped required test fails with "
+            "VERIFICATION_REQUIRED_CASES_MISSING; passing explicit required_cases scopes mandatory checks "
+            "without skipping execution of other collected tests."
         ),
     },
     example_payload={"scope_id": "demo", "request_id": "verify-demo",

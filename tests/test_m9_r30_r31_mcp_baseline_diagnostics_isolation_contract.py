@@ -1334,3 +1334,104 @@ def test_r31_6_worker_build_prompt_instructs_runner_commit_and_tmpdir_symlink_hy
     # Directs temporary/scratch files to `$TMPDIR` and forbids symlinks/temp snapshots in the worktree.
     assert "tmpdir" in lowered, prompt
     assert any(token in lowered for token in ("symlink", "symbolic link")) or "符号链接" in prompt, prompt
+
+
+def test_r30_hardening_mcp_rejects_empty_home_and_session_yield_contract_and_operator_guard(m9_delivery, tmp_path):
+    empty_cwd = tmp_path / "empty-home-arg"
+    empty_cwd.mkdir()
+    result = subprocess.run(
+        [sys.executable, "-m", "mcp_facade", "--home", "   "],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        cwd=empty_cwd,
+        env=_clean_subprocess_env(),
+        timeout=5,
+    )
+    assert result.returncode != 0
+    assert "--home" in result.stderr
+
+    yield_contract = m9_delivery.call("command.contract", {"scope_id": "authority", "command": "session.yield"})
+    assert {"scope_id", "request_id", "session_id", "expected_revision", "waiting_on", "resume_trigger", "next_action"} <= set(
+        yield_contract["required_fields"]
+    ), yield_contract
+
+    with pytest.raises(DeliveryError) as exc_info:
+        m9_delivery.call(
+            "credential.issue",
+            {"scope_id": m9_delivery.scope, "request_id": "non-op-cred"},
+            caller=m9_delivery.h.leader(m9_delivery.scope),
+        )
+    assert exc_info.value.code == "PERMISSION_REQUIRED"
+
+
+def test_r31_hardening_local_verification_isolation_stays_portable_for_handoff_and_recover(m9_delivery, tmp_path):
+    from controller.recovery import export_project, import_project, plan_recovery
+
+    p = m9_delivery
+    p.complete_round1_unintegrated()
+    verifications = p.h.controller.store.find(p.scope, "local_verification")
+    assert verifications and verifications[-1]["status"] == "PASSED"
+    receipt = verifications[-1]
+    assert isinstance(receipt.get("isolation"), dict)
+    assert receipt["isolation"]["work_dir_parent"].startswith("/")
+
+    stored_obj = json.loads(p.read("object.get", object_ref=receipt["evidence_ref"])["content"])
+    stored_iso = stored_obj.get("isolation") or {}
+    for host_key in ("work_dir_parent", "tmpdir", "python_executable"):
+        assert host_key not in stored_iso, stored_iso
+    assert stored_iso.get("cleaned_up") is True
+
+    key = b"\x2a" * 32
+    bundle_path = tmp_path / "m9-portable-handoff.coco"
+    exported = export_project(p.h.controller.store, p.scope, bundle_path, key=key)
+    assert exported["bundle_digest"], exported
+
+    imported_dir = tmp_path / "imported"
+    imported_dir.mkdir()
+    imported_harness = ControllerFixture(imported_dir)
+    try:
+        import_project(imported_harness.controller.store, bundle_path, f"{p.scope}-imported", key=key)
+        plan = plan_recovery(imported_harness.controller.store, f"{p.scope}-imported")
+        reasons = {
+            issue.get("reason")
+            for item in plan.get("invalidated", [])
+            for issue in (item.get("reasons") or [item])
+            if isinstance(issue, dict)
+        }
+        assert "NONPORTABLE_OBJECT" not in reasons, plan
+        assert "TASK_EVIDENCE_MISSING" not in reasons, plan
+    finally:
+        imported_harness.controller.close()
+
+
+def test_r31_hardening_symlink_error_names_path_and_dangling_credential_keeps_retry_json_valid(m9_delivery, tmp_path):
+    from controller.outputs import _worktree_file
+
+    target = tmp_path / "target.txt"
+    target.write_text("hello\n", encoding="utf-8")
+    link = tmp_path / "bad_link.txt"
+    link.symlink_to(target)
+    with pytest.raises(DeliveryError) as exc_info:
+        _worktree_file(tmp_path, "bad_link.txt")
+    assert exc_info.value.code == "PR_TREE_MODE_UNSUPPORTED"
+    assert "bad_link.txt" in str(exc_info.value)
+
+    p = m9_delivery
+    att = p.dispatch("test-r1")
+    p.patch_record(
+        "attempt",
+        att["attempt_id"],
+        state="FAILED",
+        failure_class="EXECUTION_FAILED",
+        terminal_confirmed=True,
+        error="authentication failed, missing token:",
+    )
+    p.patch_record("task", "test-r1", state="BLOCKED", current_attempt_id=att["attempt_id"])
+    brief = p.read("project.brief")
+    actions = [a for a in brief["next_actions"] if a["code"] == "RETRY_BLOCKED_TASK"]
+    assert len(actions) == 1, actions
+    argv = shlex.split(actions[0]["command"])
+    assert argv[:3] == ["deliveryctl", "task.retry", "--payload"]
+    parsed = json.loads(argv[3])
+    assert parsed["task_id"] == "test-r1"

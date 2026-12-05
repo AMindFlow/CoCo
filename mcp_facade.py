@@ -131,6 +131,8 @@ def main(argv=None):
         help="CoCo state directory (overrides COCO_HOME environment variable)",
     )
     args = parser.parse_args(argv)
+    if args.home is not None and not args.home.strip():
+        parser.error("--home must be a non-empty path")
     _HOME_OVERRIDE = args.home
     server.run(transport="stdio")
 
