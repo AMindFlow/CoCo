@@ -1905,10 +1905,5 @@ class Controller:
             return execute_resources_overview(self, p, caller)
         if command == "daemon.health":
             from .doctor import runtime_info
-            snapshot = self.resource_status.get("snapshot") if self.resource_status is not None else None
-            return runtime_info(self.store) | {
-                "resources_source": str(self.resources.source) if self.resources is not None else None,
-                "resources_loaded": snapshot is not None,
-                "configured_groups": sorted(snapshot["groups"]) if snapshot is not None else [],
-            }
+            return runtime_info(self.store, resources=self.resources, resource_status=self.resource_status)
         raise DeliveryError("COMMAND_UNSUPPORTED", f"Unknown command {command}")

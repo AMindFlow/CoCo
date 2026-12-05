@@ -18,10 +18,32 @@ from .resources import READER_VERSIONS, ResourceManager
 from .storage import Store
 
 
-def runtime_info(store):
+def resource_runtime_info(resources, resource_status=None):
+    if isinstance(resource_status, dict):
+        snapshot = resource_status.get("snapshot")
+    elif resources is not None:
+        with resources._lock:
+            snapshot = resources._snapshot
+    else:
+        snapshot = None
+    return {
+        "resources_source": str(resources.source) if resources is not None else None,
+        "resources_loaded": snapshot is not None,
+        "configured_groups": sorted(snapshot["groups"]) if snapshot is not None else [],
+    }
+
+
+def runtime_info(store, *, resources=None, resource_status=None):
     schema = store.db.execute("PRAGMA user_version").fetchone()[0] if store is not None else None
-    return {"python": platform.python_version(), "sqlite": sqlite3.sqlite_version, "database_schema": schema,
-            "platform": platform.system(), "permission_mode": "identity", "resource_readers": list(READER_VERSIONS)}
+    return {
+        "python": platform.python_version(),
+        "sqlite": sqlite3.sqlite_version,
+        "database_schema": schema,
+        "platform": platform.system(),
+        "permission_mode": "identity",
+        "resource_readers": list(READER_VERSIONS),
+        **resource_runtime_info(resources, resource_status),
+    }
 
 
 def _check(check_id, status, *, actor, reason, action, verify, **evidence):
@@ -255,6 +277,7 @@ def run_doctor(home, scope, resource_source, last_valid, *, verify_github):
     else:
         runtime = runtime_info(None)
     checks.extend(_resource_checks(resources, observed, home=home))
+    runtime.update(resource_runtime_info(resources))
     if project is not None:
         permission = permission_view(project)
         runtime.update(permission)
