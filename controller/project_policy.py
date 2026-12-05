@@ -30,7 +30,12 @@ _GITHUB_FIELDS = {
     "merge_queue", "combined_verification_required", "verification_checks", "verification_checkout", "pr_pairs",
     "required_platforms", "release_workflow_id", "installation_checks", "release_smoke_workflow",
     "release_smoke_checks", "sdd_check",
+    "delivery_tier", "merge_policy", "identity_mode", "allow_local_review_fallback",
 }
+_RELEASE_FIELDS = {"approvalMode", "required_human_ac", "require_real_world_observation", "release_target"}
+_DELIVERY_TIERS = {"tier3", "tier2_standard_pr"}
+_MERGE_POLICIES = {"L1_merge_queue", "L2_pr_merge", "L2_ready_pr"}
+_IDENTITY_MODES = {"distinct_role_apps", "shared_app"}
 _APPLY = {"scope_id", "request_id", "expected_revision", "decision_ref"}
 _DECISION = {"scope_id", "request_id", "expected_revision", "decision_id", "kind", "raw_message", "actor_id",
              "changes", "task_ids"}
@@ -77,6 +82,54 @@ def validate_review_prompt_policy(github):
                 "INPUT_INVALID", "Pin the bundled Review prompt digest and local policy revision")
 
 
+def validate_github_delivery_policy(github):
+    if github is None:
+        return
+    require(isinstance(github, dict), "INPUT_INVALID", "GitHub policy must be an object")
+    delivery_tier = github.get("delivery_tier", "tier3")
+    require(isinstance(delivery_tier, str) and delivery_tier in _DELIVERY_TIERS,
+            "INPUT_INVALID", "delivery_tier must be 'tier3' or 'tier2_standard_pr'")
+    merge_policy = github.get("merge_policy", "L1_merge_queue")
+    require(isinstance(merge_policy, str) and merge_policy in _MERGE_POLICIES,
+            "INPUT_INVALID", "merge_policy must be 'L1_merge_queue', 'L2_pr_merge', or 'L2_ready_pr'")
+    identity_mode = github.get("identity_mode", "distinct_role_apps")
+    require(isinstance(identity_mode, str) and identity_mode in _IDENTITY_MODES,
+            "INPUT_INVALID", "identity_mode must be 'distinct_role_apps' or 'shared_app'")
+    fallback = github.get("allow_local_review_fallback", False)
+    require(type(fallback) is bool, "INPUT_INVALID", "allow_local_review_fallback must be boolean")
+    if delivery_tier == "tier3":
+        require(
+            identity_mode == "distinct_role_apps" and merge_policy == "L1_merge_queue" and fallback is False,
+            "INPUT_INVALID",
+            "tier3 requires distinct_role_apps, L1_merge_queue, and allow_local_review_fallback=False",
+        )
+
+
+def validate_release_policy(release):
+    if release is None:
+        return
+    require(isinstance(release, dict), "INPUT_INVALID", "Release policy must be an object")
+    require(release.keys() <= _RELEASE_FIELDS, "INPUT_INVALID", "Use the supported Release policy fields")
+    release_approval_mode({"release": release}, error_code="INPUT_INVALID")
+    if "required_human_ac" in release:
+        required_ac = release["required_human_ac"]
+        require(
+            isinstance(required_ac, list) and all(isinstance(item, str) and bool(item.strip()) for item in required_ac),
+            "INPUT_INVALID", "required_human_ac must be a list of non-empty strings",
+        )
+    if "require_real_world_observation" in release:
+        require(
+            type(release["require_real_world_observation"]) is bool,
+            "INPUT_INVALID", "require_real_world_observation must be boolean",
+        )
+    if "release_target" in release:
+        target = release["release_target"]
+        require(
+            isinstance(target, str) and bool(target.strip()),
+            "INPUT_INVALID", "release_target must be a non-empty string",
+        )
+
+
 def _configuration(store, project, changes):
     require(isinstance(changes, dict) and changes and changes.keys() <= {"policy", "spec_profile"},
             "INPUT_INVALID", "Provide the complete replacement policy, Profile, or both")
@@ -88,14 +141,17 @@ def _configuration(store, project, changes):
     if "release" in fields:
         release_approval_mode(policy, error_code="INPUT_INVALID")
         release = original.get("release", {})
-        require(_changed_fields(release if isinstance(release, dict) else {}, policy.get("release", {})) <= {"approvalMode"},
+        new_release = policy.get("release", {})
+        require(_changed_fields(release if isinstance(release, dict) else {}, new_release) <= _RELEASE_FIELDS,
                 "INPUT_INVALID", "Use the supported Release policy fields")
+        validate_release_policy(new_release)
     github = policy.get("github", {})
     require(isinstance(github, dict), "INPUT_INVALID", "GitHub policy must be an object")
     old_github = original.get("github", {})
     require(isinstance(old_github, dict), "INPUT_INVALID", "Current GitHub policy is not an object")
     github_changes = _changed_fields(old_github, github)
     require(github_changes <= _GITHUB_FIELDS, "INPUT_INVALID", "Use supported GitHub policy fields")
+    validate_github_delivery_policy(github)
     review_revision = github.get("review_policy_revision")
     validate_review_prompt_policy(github)
     if "review_evidence" in github:

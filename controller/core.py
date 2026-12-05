@@ -27,7 +27,7 @@ from .storage import Store, canonical, digest
 from .specs import ACTIVATION_OBSERVATION, validate_profile, validate_oracle
 from .schemas import DEFAULT_CLI_WALL_SECONDS, RESULT, execution_wall_limit, task_attempt_limit, validate_task
 from .workspaces import registered_checkout_digest
-from . import changes, intent, local_verification, macos_runner, project_policy, stages
+from . import candidate_gate, changes, intent, local_verification, macos_runner, project_policy, stages
 from .planned_handoff import assert_authority, authority_identity
 from .verification import (
     RETRY_DECISION, read_retry_proxy, retry_decision_binding, retry_exit_evidence, retry_transport_digest,
@@ -152,6 +152,22 @@ class Controller:
         if command in {"harness.probe", "resources.update", "resources.overview"}:
             require(caller.role == "operator" and scope == "authority" and not caller.delegated,
                     "PERMISSION_REQUIRED", f"{command} requires operator authority")
+        if command in {"github.capabilities", "pr.complete_ready"}:
+            require(
+                scope != "authority" and not caller.delegated and caller.role in {"operator", "leader", "integrate"},
+                "PERMISSION_REQUIRED",
+                f"{command} requires a project coordinator or integrate role",
+            )
+            if caller.role == "integrate":
+                stages.require_caller_run(self.project(scope), caller)
+            return
+        if command == "candidate.evaluate":
+            require(
+                scope != "authority" and not caller.delegated and caller.role in {"operator", "leader"},
+                "PERMISSION_REQUIRED",
+                "Candidate evaluation requires an authenticated project coordinator",
+            )
+            return
         if caller.role == "integrate" and not caller.delegated and command in PHASE_INTEGRATION_COMMANDS:
             stages.require_caller_run(self.project(scope), caller)
             return
@@ -194,7 +210,7 @@ class Controller:
                 },
             )
         self.authorize(caller, scope, command)
-        if command in {"task.dispatch", "review.record_local", "review.evaluate_local", "project.brief"}:
+        if command in {"task.dispatch", "review.record_local", "review.evaluate_local", "project.brief", "candidate.evaluate"}:
             require(scope != "authority", "PERMISSION_REQUIRED", "Command requires project scope")
         self.require_mutation_authority(scope, command)
         if command in {"subagent.reserve", "subagent.begin", "subagent.start"}:
@@ -472,6 +488,9 @@ class Controller:
         policy = p.get("policy", {})
         permission = require_supported_permission({"policy": policy})
         project_policy.validate_review_prompt_policy(policy.get("github"))
+        if isinstance(policy, dict):
+            project_policy.validate_github_delivery_policy(policy.get("github"))
+            project_policy.validate_release_policy(policy.get("release"))
         profile = validate_profile(p.get("spec_profile", {"profile_id": "dimension-sdd-v1",
             "issue_link_required_for_implementation": False,
             "oracle_independence": policy.get("oracle_independence", "separate_attempt")}))
@@ -1561,6 +1580,8 @@ class Controller:
             return intent.evaluate_local_review(self, scope, p)
         if command == "project.brief":
             return intent.project_brief(self, scope, p)
+        if command == "candidate.evaluate":
+            return candidate_gate.evaluate_candidate(self, scope, p, caller)
         if command in {"stage.get", "stage.list"}:
             return stages.query(self.store, scope, command, p, caller)
         if command == "resume.brief":

@@ -84,6 +84,25 @@ async def delivery_project_brief(project_id: str, include_details: bool = False,
     return await delivery_command("project.brief", {"scope_id": project_id, **payload})
 
 
+@server.tool()
+async def delivery_github_capabilities(project_id: str, target_branch: str | None = None,
+                                       run_id: str | None = None) -> dict:
+    """Probe repository GitHub protection, merge queue availability, and supported tiers read-only."""
+    payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
+    return await delivery_command("github.capabilities", {"scope_id": project_id, **payload})
+
+
+@server.tool()
+async def delivery_candidate_evaluate(project_id: str, candidate_id: str, target: str = "Release",
+                                      release_target: str | None = None, current_main_sha: str | None = None,
+                                      expected_binding: dict | None = None, decision_refs: list[str] | None = None,
+                                      required_human_ac: list[str] | None = None,
+                                      observation_ref: str | None = None) -> dict:
+    """Evaluate frozen candidate integrity, verifier evidence, human acceptance, and release eligibility."""
+    payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
+    return await delivery_command("candidate.evaluate", {"scope_id": project_id, **payload})
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="delivery-mcp", description=__doc__)
     parser.parse_args(argv)

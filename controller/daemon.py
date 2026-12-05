@@ -366,11 +366,16 @@ class Daemon:
                             "INPUT_INVALID", "Provide the current run ID for verification retry")
                 self.require_github_authority(scope)
                 result = self._submit_job(command, payload, caller, lambda: run_github(self.home, command, business, caller))
-            elif command in {"pr.open", "pr.open.reconcile", "pr.refresh", SYNC, READY, READY_RECONCILE,
+            elif command in {"pr.open", "pr.open.reconcile", "pr.refresh", "pr.complete_ready", "github.capabilities",
+                             SYNC, READY, READY_RECONCILE,
                              "review.request", "review.request.reconcile",
                              "artifacts.fetch", "report.submit", "report.validate", "candidate.freeze"
                              } | RELEASE_COMMANDS | CANDIDATE_REVIEW_COMMANDS:
                 from .github_runtime import run_github
+                if command in {"github.capabilities", "pr.complete_ready"}:
+                    if isinstance(scope, str) and scope.strip():
+                        self.core.authorize(caller, scope, command)
+                    validate_command_payload(command, payload)
                 if command in CANDIDATE_REVIEW_COMMANDS:
                     validate_candidate_review_action(command, business)
                     require(isinstance(payload.get("run_id"), str) and bool(payload["run_id"]),
@@ -385,14 +390,16 @@ class Daemon:
                     from .release_flow import validate_release_payload
                     validate_release_payload(command, business)
                 self.core.authorize(caller, payload["scope_id"], command)
-                if command not in {"report.validate", "release.status"}:
+                if command not in {"report.validate", "release.status", "github.capabilities"}:
                     self.require_github_authority(payload["scope_id"])
                 if caller.delegated or caller.role not in {"operator", "leader"}:
-                    require(payload.get("task_id") == caller.task_id, "PERMISSION_REQUIRED", "Worker may open only its own PR")
-                    if command in {READY, READY_RECONCILE}:
-                        require(caller.role == "test", "PERMISSION_REQUIRED", "Only the bound Test role can mark its PR ready")
+                    if not (caller.role == "integrate" and not caller.delegated
+                            and command in {"github.capabilities", "pr.complete_ready"}):
+                        require(payload.get("task_id") == caller.task_id, "PERMISSION_REQUIRED", "Worker may open only its own PR")
+                        if command in {READY, READY_RECONCILE}:
+                            require(caller.role == "test", "PERMISSION_REQUIRED", "Only the bound Test role can mark its PR ready")
                 work = lambda: run_github(self.home, command, business, caller)
-                result = (await self._run_thread(work) if command in {"report.validate", "release.status"}
+                result = (await self._run_thread(work) if command in {"report.validate", "release.status", "github.capabilities"}
                           else self._submit_job(command, payload, caller, work))
             elif command in {"handoff.authority", "handoff.prepare", "recover.apply",
                              "handoff.keygen", "handoff.export", "handoff.import"}:
