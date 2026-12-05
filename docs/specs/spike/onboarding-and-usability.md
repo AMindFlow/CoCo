@@ -1,6 +1,6 @@
 # CoCo 外部用户首跑闭环、完整公开契约与控制台可用性（onboarding-and-usability 维度）
 
-本维度基于 2026-12-05 首轮外部用户盲测反馈（F01–F10，M5 / Beta 2）与二轮外部用户盲测反馈（C01–C10，M6 / Beta 3）收敛 CoCo 开箱首跑闭环、真实 Worker Oracle 冻结与本地验收、控制台真实集成与安全语义、以及公开契约自洽性。当前 M5（`COCO-BETA-R12`～`R15`）状态为 `approved / complete`，M6（`COCO-BETA-R16`～`R19`）状态为 **`approved / in_progress`**。
+本维度基于 2026-12-05 首轮外部用户盲测反馈（F01–F10，M5 / Beta 2）与二轮外部用户盲测反馈（C01–C10，M6 / Beta 3）收敛 CoCo 开箱首跑闭环、真实 Worker Oracle 冻结与本地验收、控制台真实集成与安全语义、以及公开契约自洽性。当前 M5（`COCO-BETA-R12`～`R15`，候选 `39d5c31`）与 M6（`COCO-BETA-R16`～`R19`，候选 **`a65ef2f`**）均达到 **`approved / complete`**（已打包 Beta 3 交付三轮盲测，待人工 `verified`）。
 
 相关基线见 [controller.md](controller.md)（`COCO-BETA-R1`～`R9`）、[resource-workbench.md](resource-workbench.md)（`COCO-BETA-R10`）与 [remote-delivery.md](remote-delivery.md)（`COCO-BETA-R11`）。
 
@@ -53,7 +53,7 @@
      - `verification.local`（契约与 `local_verification._settings`）新增可选字段 `python_executable`（非空字符串，支持绝对路径或相对项目工作区路径；拒绝空白、NUL、目录或不可执行路径并返回 `INPUT_INVALID`）。
      - 测试解释器选择规则：显式提供 `python_executable` 时严格使用该解释器（不静默降级）；未提供时优先检测 `sys.executable` 是否可运行 `-m pytest --version`，否则依次探测项目工作区本地虚拟环境（`.venv/bin/python`、`venv/bin/python`）；若所选解释器仍缺失 `pytest`，严禁因 `importlib.metadata.version("pytest")` 抛出 `PackageNotFoundError` / 500 `INTERNAL_ERROR`，而须返回结构化可恢复错误 `TEST_RUNNER_UNAVAILABLE`（`details` 含 `python_executable` 与明确安装/传参恢复命令），且不得持久化污染 `local_verification` 缓存。
      - `tool_versions["pytest"]` 从实际执行测试的解释器实测获取；`verification_id` 仅在显式提供 `python_executable` 时将其计入 `settings`（未传参时保持既有摘要兼容）；同一项目“通过 → 注入业务 Bug 失败 → 修复新 commit 重新通过”须生成独立可追溯回执，绝不复用旧通过回执。
-- **来源**：2026-12-05 二轮外部用户盲测反馈 C01/C06/C08 与用户推进授权；状态 `approved / in_progress`。
+- **来源**：2026-12-05 二轮外部用户盲测反馈 C01/C06/C08 与用户推进授权；状态 `approved / complete`（候选 `a65ef2f`）。
 
 ## COCO-BETA-R17 控制台真实响应解包与严格一次性 `/auth?ticket=...` 兑换（关闭 C02/C04）
 
@@ -63,7 +63,7 @@
      - 首次兑换得到的已认证 Cookie 会话持续有效，可正常访问 `/api/snapshot`、`/api/resources/update` 等受保护端点；
      - 任何未携带有效 Cookie 的全新会话再次请求同一 `/auth?ticket=...` 必须返回 `403`（`code: "AUTH_REQUIRED"`，明确说明一次性认证链接已失效）；
      - 错误 ticket 仍返回 `403 AUTH_REQUIRED`；既有程序化 `X-CoCo-Console-Token` 头认证保持向后兼容。
-- **来源**：2026-12-05 二轮外部用户盲测反馈 C02/C04；状态 `approved / in_progress`。
+- **来源**：2026-12-05 二轮外部用户盲测反馈 C02/C04；状态 `approved / complete`（候选 `a65ef2f`）。
 
 ## COCO-BETA-R18 前置条件感知的 `project.brief` 导航与全量运维契约对齐（关闭 C03/C05）
 
@@ -75,7 +75,7 @@
      - `VERIFY_LOCAL` 仅在同时具备 `OUTPUT_READY`/`DONE` 的测试任务（优先 `kind == "verification"`，严禁将 `kind == "analysis"` Oracle 任务误推荐为 `test_task_id`）与 `OUTPUT_READY` 的 `develop/change` 任务时才生成，且填入两者的真实 `task_id`（不得输出 `<develop-task-id>` 占位符）；
      - 若 `OUTPUT_READY` 的 `develop/change` 任务当前 attempt 已有最新 `FAILED` 的 `local_verification` 回执且尚无同 attempt 的 `PASSED` 回执，优先推荐 `RETRY_FAILED_VERIFICATION`（指向 `task.retry` 与失败用例摘要）而非重复执行必然复现失败的 `verification.local`。
   2. **高频运维命令契约对齐（C05）**：补齐 `controller/command_contracts.py` 中 `subagent.status`（必填 `scope_id`、`attempt_id`）、`subagent.cancel`、`subagent.confirm_exit`、`subagent.reconcile_suspect`、`subagent.next_fallback`、`subagent.waiting`、`subagent.resume`、`events.read`、`events.ack`、`resources.candidates`、`resources.reload`、`resources.inspect_schema`、`resources.validate`、`resources.migrate_plan`、`session.status` 的真实 `required_fields`、`optional_fields`、`scope_kind`、`revision_field` 与可执行 `example_payload`，确保按 `command.contract` 填参不再触发缺少未声明必填字段的诊断死循环。
-- **来源**：2026-12-05 二轮外部用户盲测反馈 C03/C05；状态 `approved / in_progress`。
+- **来源**：2026-12-05 二轮外部用户盲测反馈 C03/C05；状态 `approved / complete`（候选 `a65ef2f`）。
 
 ## COCO-BETA-R19 首跑文档、技能示例与隔离测试环境说明一致性（关闭 C06/C07/C09/C10）
 
@@ -83,4 +83,8 @@
   1. 修正 `skills/roles/leader.md` 中 `daemon.stop` 示例（移除非法 `request_id`，仅保留 `{"scope_id":"authority"}`），并与 `skills/SKILL.md` 及发行包 `README.md` 保持一致（C07）。
   2. 修正 `skills/SKILL.md` 与发行包 `README.md` 中 `oracle.register` 的 `expected_revision` 说明，明确从 `task.get` / `project.brief` 动态读取（`task.dispatch` 含 `workspace_prepare` 会递增 `task_revision`），消除写死过期值（C06）。
   3. 统一 `README.md` 与 `skills/SKILL.md` 的推荐本地首跑模型示例（默认 `gpt-6-astra` / `medium`，说明按需升级路径，C09）；补齐 CoCo 环境与项目 `pytest` 测试环境隔离说明及 `verification.local` 的 `python_executable` 用法（C08）；补充 CLI `scope_id` 与 MCP `project_id` 字段映射说明（C10）。
-- **来源**：2026-12-05 二轮外部用户盲测反馈 C06/C07/C08/C09/C10；状态 `approved / in_progress`。
+- **来源**：2026-12-05 二轮外部用户盲测反馈 C06/C07/C08/C09/C10；状态 `approved / complete`（候选 `a65ef2f`）。
+- **M6 验收与已验证证据**：
+  - **独立契约 Oracle（60 项用例，2,127 行）**：`tests/test_m6_r16_r18_oracle_verification_contracts_contract.py`（44 项，Codex `gpt-6-astra medium` 编写，覆盖真实 Runner Git 产出 `oracle.register`/`oracle.draft`、`_fetch_oracle` 可读补丁透传、`verification.local` `python_executable`/缺 `pytest` 恢复/真实 Bug 门禁往返及 15 条运维命令契约）与 `tests/test_m6_r17_r18_r19_console_brief_docs_contract.py`（16 项，Gemini 4 编写，含 Node 执行真实 `app.js` 解包 `2→3→2` 服务器响应、严格一次性 `/auth?ticket` 兑换、`project.brief.next_actions` 五态导航及 `skills/` 契约校验）全部通过。
+  - **三模型并行实现与双向异家只读交叉审查全部 `PASS`（绑定确切候选 `a65ef2f`）**：Codex `gpt-6.2-sol high`（Track A）由 Gemini 4 只读 `research` 复核 `PASS_WITH_MINOR_NOTES`（0 P0–P2，4 项 P3 全部收敛修复）；Gemini 4（Track B）、Claude Opus 5.5（Track C 控制台 UI）与最终收敛补丁 `a65ef2f` 由 Codex `gpt-6-astra (medium, read-only)` 复核 **`PASS`**（0 P0–P3）。
+  - **全量回归**：主工作区不设 `PYTHONPATH` 运行 `.venv/bin/python -m pytest -q` 实测 **`859 passed, 13 skipped, 52 subtests passed in 726.35s`**（0 失败、0 错误、0 警告）。
