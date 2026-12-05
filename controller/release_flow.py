@@ -21,10 +21,11 @@ COMMANDS = frozenset({
 _DECISIONS = {"candidate.accept", "candidate.reject", "release.approve"}
 LOCAL_RELEASE_COMMIT_COMMANDS = _DECISIONS | {"promotion.prepare", "promotion.reconcile", "release.request", "release.finalize"}
 _DECISION_FIELDS = {"expected_candidate_digest", "artifact_digests", "spec_revision", "raw_message", "actor_id"}
+_APPROVAL_META_FIELDS = {"human_ac_covered", "real_world_observed", "release_target"}
 _FIELDS = {
-    "candidate.accept": _DECISION_FIELDS | {"hold"},
+    "candidate.accept": _DECISION_FIELDS | {"hold"} | _APPROVAL_META_FIELDS,
     "candidate.reject": _DECISION_FIELDS,
-    "release.approve": _DECISION_FIELDS,
+    "release.approve": _DECISION_FIELDS | _APPROVAL_META_FIELDS,
     "promotion.open": set(),
     "promotion.open.reconcile": {"original_request_id"},
     "promotion.prepare": set(),
@@ -83,6 +84,24 @@ def validate_release_payload(command, payload):
     if command == "release.smoke.observe":
         for key in _FIELDS[command]:
             require(type(payload.get(key)) is int and payload[key] > 0, "INPUT_INVALID", f"{key} must be a positive ID")
+    if command in {"candidate.accept", "release.approve"}:
+        if "human_ac_covered" in payload:
+            covered = payload["human_ac_covered"]
+            require(
+                isinstance(covered, list) and all(isinstance(item, str) and bool(item.strip()) for item in covered),
+                "INPUT_INVALID", "human_ac_covered must be a list of non-empty strings",
+            )
+        if "real_world_observed" in payload:
+            require(
+                type(payload["real_world_observed"]) is bool,
+                "INPUT_INVALID", "real_world_observed must be a boolean",
+            )
+        if "release_target" in payload:
+            target = payload["release_target"]
+            require(
+                isinstance(target, str) and bool(target.strip()),
+                "INPUT_INVALID", "release_target must be a non-empty string",
+            )
 
 
 def release_operation_receipt(store, scope, operation_id, candidate_id):
@@ -159,8 +178,20 @@ class ReleaseFlow:
         scope = payload["scope_id"]
         candidate_id = payload["candidate_id"]
         self._authorize_caller(caller, scope)
+        require(
+            getattr(self.adapter, "identity_mode", "distinct_role_apps") != "shared_app",
+            "GITHUB_ROLE_IDENTITY_SHARED",
+            "shared_app identity_mode cannot be used for promotion or release",
+        )
         if command == "release.status":
             return self._status(scope, candidate_id)
+        project = self.store.get(scope, "project", scope)
+        github_policy = (project.get("policy") or {}).get("github") or {}
+        require(
+            not isinstance(github_policy, dict) or github_policy.get("identity_mode", "distinct_role_apps") != "shared_app",
+            "GITHUB_ROLE_IDENTITY_SHARED",
+            "shared_app identity_mode cannot be used for promotion or release",
+        )
         request = payload["request_id"]
         expected = payload["expected_revision"]
         fingerprint = digest({"command": command, "payload": payload})
@@ -343,6 +374,10 @@ class ReleaseFlow:
             "recorded_by": caller.identity, "raw_message_ref": message_ref,
             "authentication_source": "operator_cli" if caller.role == "operator" else "leader_attested",
         }
+        if command in {"candidate.accept", "release.approve"}:
+            for meta_key in ("human_ac_covered", "real_world_observed", "release_target"):
+                if meta_key in payload:
+                    approval[meta_key] = payload[meta_key]
         self.store.put(scope, "approval", authority, approval, None)
         updated = {
             "candidate_id": ident, "candidate_digest": candidate["candidate_digest"],

@@ -6,9 +6,10 @@ import uuid
 
 from adapters.cli_harnesses import _ADAPTER_BY_HARNESS, resolve_cli_invocation
 from . import stages
+from .candidate_gate import evaluate_candidate_in_store
 from .command_contracts import SENSITIVE_FIELD_NAMES
 from .context import PLACEHOLDER, task_context
-from .errors import require
+from .errors import DeliveryError, require
 from .home_security import require_private_home
 from .observability import request_secrets
 from .recovery import _SECRET_TEXT, _transaction
@@ -397,6 +398,9 @@ def project_brief(core, scope, payload):
             gaps.append({"code": "DRAFT_ORACLE_UNREVIEWED", "oracle_id": oracle["oracle_id"]})
             decisions.append({"code": "ORACLE_LEADER_REVIEW_REQUIRED", "oracle_id": oracle["oracle_id"]})
     for task in tasks:
+        if (task.get("delivery_outcome") == "ready_for_human_pr_merge"
+                and task["state"] not in {"SUPERSEDED", "CANCELLED"}):
+            decisions.append({"code": "HUMAN_PR_MERGE_REQUIRED", "task_id": task["task_id"]})
         code = None
         if (task.get("delivery_outcome") == "local_verified_remote_target_pending"
                 and task["state"] not in {"DONE", "SUPERSEDED", "CANCELLED"}):
@@ -414,6 +418,7 @@ def project_brief(core, scope, payload):
     for operation in unknown:
         gaps.append({"code": "OUTBOX_OPERATION_UNKNOWN", "operation_id": operation["id"]})
         decisions.append({"code": "UNKNOWN_REMOTE_RECONCILIATION_REQUIRED", "operation_id": operation["id"]})
+    candidate_evaluations = []
     for candidate in candidates:
         candidate_id = candidate["candidate_id"]
         control = controls.get(candidate_id)
@@ -422,6 +427,23 @@ def project_brief(core, scope, payload):
         elif (approvals.get(control.get("acceptance_ref"), {}).get("decision") == "accepted_hold"
               and not control.get("release_approval_ref")):
             decisions.append({"code": "RELEASE_APPROVAL_REQUIRED", "candidate_id": candidate_id})
+        try:
+            evaluation = evaluate_candidate_in_store(
+                store, scope, candidate_id, {"scope_id": scope, "candidate_id": candidate_id, "target": "Release"},
+            )
+        except DeliveryError as exc:
+            evaluation = {
+                "candidate_id": candidate_id,
+                "target": "Release",
+                "eligible": False,
+                "verdict": "candidate_binding_mismatch",
+                "hold": False,
+                "binding": {"project_id": scope, "candidate_id": candidate_id},
+                "asset_digests_verified": False,
+                "effective_decision_ids": [],
+                "blocking_reasons": [str(exc)],
+            }
+        candidate_evaluations.append(evaluation)
     cross_review = None
     if "target_sha" in payload:
         cross_review = _evaluate_reviews(payload["target_sha"], reviews, payload.get("contributions"))
@@ -447,4 +469,5 @@ def project_brief(core, scope, payload):
                                   "local_verifications": [record for record in verification_views
                                                           if record["status"] == "PASSED"]},
             "evidence_gaps": gaps, "pending_decisions": decisions, "resource_summary": _resource_summary(core),
+            "candidate_evaluations": candidate_evaluations,
             "cross_review_summary": cross_review, "details": details, "markdown": markdown})

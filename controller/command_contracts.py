@@ -118,6 +118,17 @@ COMMAND_CONTRACTS.update({
     "resources.overview": _contract(
         {"scope_id": "string"},
         {"project_id": "string", "route_preview": "object"}, reject_unknown=True),
+    "github.capabilities": _contract(
+        {"scope_id": "string"},
+        {"target_branch": "string", "run_id": "string"}, reject_unknown=True),
+    "pr.complete_ready": _contract(
+        {"scope_id": "string", "request_id": "string", "task_id": "string", "expected_revision": "integer"},
+        {"run_id": "string"}, reject_unknown=True),
+    "candidate.evaluate": _contract(
+        {"scope_id": "string", "candidate_id": "string"},
+        {"target": "string", "release_target": "string", "current_main_sha": "string",
+         "expected_binding": "object", "decision_refs": "array", "required_human_ac": "array",
+         "observation_ref": "string"}, reject_unknown=True),
 })
 
 
