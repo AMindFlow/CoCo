@@ -444,7 +444,7 @@ class Controller:
                     fields["host_event_ref"] = result["input_resume"]["host_event_ref"]
             seq = self.store.event(scope, command, {"request_id": identifier(request), "caller": identifier(caller.identity), **fields})
             if command in {
-                "subagent.reserve", "subagent.begin", "subagent.start", "subagent.bind",
+                "subagent.begin", "subagent.start", "subagent.bind",
                 "subagent.report_start_failure", "subagent.reconcile_suspect",
                 "subagent.cancel", "subagent.waiting", "subagent.resume", "subagent.confirm_exit",
             }:
