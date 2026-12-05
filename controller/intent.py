@@ -760,46 +760,55 @@ def _build_local_delivery_summary(store, scope, project, tasks, verifications):
         if latest_vid
         else None
     )
-    def _cherry_pick_spec(item):
-        commit = item["commit"]
-        task_rec = task_by_id.get(item.get("task_id"))
-        base = (
-            (task_rec.get("worktree_base_commit") if isinstance(task_rec, dict) else None)
-            or (latest_passed.get("base_commit") if isinstance(latest_passed, dict) else None)
-        )
-        if isinstance(base, str) and workspace:
-            base_sha = base.strip().lower()
-            if (
-                re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base_sha)
-                and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit)
-            ):
-                anc = _git_readonly(workspace, "merge-base", "--is-ancestor", base_sha, commit)
-                if anc and anc.returncode == 0:
-                    count_proc = _git_readonly(workspace, "rev-list", "--count", f"{base_sha}..{commit}", "--")
-                    if count_proc and count_proc.returncode == 0:
-                        try:
-                            if int(count_proc.stdout.strip()) > 1:
-                                return f"{base_sha}..{commit}"
-                        except ValueError:
-                            pass
-        return commit
+    def _recommended_integration_commands():
+        if integrated or not verified_commits:
+            return []
+        sha_re = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+        chains = []
+        for item in verified_commits:
+            commit = item["commit"]
+            task_rec = task_by_id.get(item.get("task_id"))
+            base = (
+                (task_rec.get("worktree_base_commit") if isinstance(task_rec, dict) else None)
+                or (latest_passed.get("base_commit") if isinstance(latest_passed, dict) else None)
+            )
+            base_sha = base.strip().lower() if isinstance(base, str) else None
+            commits = [commit]
+            valid_base = None
+            if workspace and base_sha and sha_re.fullmatch(base_sha) and sha_re.fullmatch(commit):
+                rev_proc = _git_readonly(workspace, "rev-list", "--reverse", "--ancestry-path", f"{base_sha}..{commit}", "--")
+                if rev_proc and rev_proc.returncode == 0:
+                    listed = [line.strip().lower() for line in rev_proc.stdout.splitlines() if line.strip()]
+                    if listed and listed[-1] == commit and all(sha_re.fullmatch(s) for s in listed):
+                        commits = listed
+                        valid_base = base_sha
+            chains.append((commit, valid_base, commits, set(commits)))
 
-    def _is_strict_ancestor(older, newer):
-        if older == newer or not workspace:
-            return False
-        if not (
-            re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", older)
-            and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", newer)
-        ):
-            return False
-        anc = _git_readonly(workspace, "merge-base", "--is-ancestor", older, newer)
-        return bool(anc and anc.returncode == 0)
+        # Drop any entry whose exact commit set is strictly subsumed by another entry's commit set.
+        kept = [
+            entry for idx, entry in enumerate(chains)
+            if not any(
+                other_idx != idx and entry[3] < other[3]
+                for other_idx, other in enumerate(chains)
+            )
+        ]
 
-    tip_commits = [
-        item for item in verified_commits
-        if not any(_is_strict_ancestor(item["commit"], other["commit"]) for other in verified_commits)
-    ]
-    recommended_cmds = [] if integrated else [f"git cherry-pick {_cherry_pick_spec(item)}" for item in tip_commits]
+        cmds = []
+        covered = set()
+        for commit, valid_base, commits, _ in kept:
+            remaining = [sha for sha in commits if sha not in covered]
+            if not remaining:
+                continue
+            if len(remaining) == 1:
+                cmds.append(f"git cherry-pick {remaining[0]}")
+            elif valid_base and len(remaining) == len(commits):
+                cmds.append(f"git cherry-pick {valid_base}..{commit}")
+            else:
+                cmds.append("git cherry-pick " + " ".join(remaining))
+            covered.update(remaining)
+        return cmds
+
+    recommended_cmds = _recommended_integration_commands()
     if integrated:
         integration_note = f"已验收本地提交已并入 {target_branch}，目标分支当前包含本次本地交付内容。"
     else:

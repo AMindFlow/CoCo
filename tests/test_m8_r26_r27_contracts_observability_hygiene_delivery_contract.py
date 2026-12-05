@@ -2297,6 +2297,62 @@ def test_r27_3_materialize_local_over_live_daemon_avoids_sqlite_thread_affinity_
                 git(repo, *cmd.split()[1:])
             brief_after = daemon.cli("project.brief", scope_id="live-mat")
             assert brief_after["local_delivery_summary"]["integrated_into_target_branch"] is True
+
+            # Verify DAG edge cases: B->A->C (chained task bases) and B->A->{C,D} (shared prefix fork) apply cleanly!
+            git(repo, "checkout", "main")
+            git(repo, "reset", "--hard", base_sha)
+            git(repo, "checkout", "-b", "dag-a", base_sha)
+            (repo / "a.txt").write_text("a\n", encoding="utf-8")
+            git(repo, "add", "a.txt")
+            git(repo, "commit", "-m", "commit A")
+            sha_a = git(repo, "rev-parse", "HEAD")
+
+            git(repo, "checkout", "-b", "dag-c", sha_a)
+            (repo / "c.txt").write_text("c\n", encoding="utf-8")
+            git(repo, "add", "c.txt")
+            git(repo, "commit", "-m", "commit C")
+            sha_c = git(repo, "rev-parse", "HEAD")
+
+            git(repo, "checkout", "-b", "dag-d", sha_a)
+            (repo / "d.txt").write_text("d\n", encoding="utf-8")
+            git(repo, "add", "d.txt")
+            git(repo, "commit", "-m", "commit D")
+            sha_d = git(repo, "rev-parse", "HEAD")
+            git(repo, "checkout", "main")
+
+            from controller.intent import _build_local_delivery_summary
+            store = Store(daemon.home)
+            try:
+                proj = store.get("live-mat", "project", "live-mat")
+                # Case 1: B -> A -> C with bases B and A must keep BOTH A and C!
+                s1 = _build_local_delivery_summary(
+                    store, "live-mat", proj,
+                    [
+                        {"task_id": "t-a", "role": "develop", "kind": "change", "state": "DONE",
+                         "completion_tier": "local", "worktree_base_commit": base_sha, "verified_git_commits": [sha_a]},
+                        {"task_id": "t-c", "role": "develop", "kind": "change", "state": "DONE",
+                         "completion_tier": "local", "worktree_base_commit": sha_a, "verified_git_commits": [sha_c]},
+                    ],
+                    [],
+                )
+                assert s1["recommended_integration_commands"] == [f"git cherry-pick {sha_a}", f"git cherry-pick {sha_c}"], s1
+                # Case 2: B -> A -> {C, D} with both based on B must NOT replay A twice!
+                s2 = _build_local_delivery_summary(
+                    store, "live-mat", proj,
+                    [
+                        {"task_id": "t-c", "role": "develop", "kind": "change", "state": "DONE",
+                         "completion_tier": "local", "worktree_base_commit": base_sha, "verified_git_commits": [sha_c]},
+                        {"task_id": "t-d", "role": "develop", "kind": "change", "state": "DONE",
+                         "completion_tier": "local", "worktree_base_commit": base_sha, "verified_git_commits": [sha_d]},
+                    ],
+                    [],
+                )
+                assert s2["recommended_integration_commands"] == [f"git cherry-pick {base_sha}..{sha_c}", f"git cherry-pick {sha_d}"], s2
+                for cmd in s2["recommended_integration_commands"]:
+                    git(repo, *cmd.split()[1:])
+                assert (repo / "a.txt").is_file() and (repo / "c.txt").is_file() and (repo / "d.txt").is_file()
+            finally:
+                store.close()
         finally:
             daemon.close()
 
