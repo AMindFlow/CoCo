@@ -228,7 +228,7 @@ def test_delivery_mcp_help_has_no_incomplete_field_warnings():
 import sys
 from importlib.metadata import entry_points
 sys.argv = ['delivery-mcp', '--help']
-entry_points(group='console_scripts', name='delivery-mcp')[0].load()()
+entry_points(group='console_scripts', name='delivery-mcp')['delivery-mcp'].load()()
 """)
     assert result.returncode == 0, result.stderr
     assert "IncompleteFieldDefinitionWarning" not in result.stdout + result.stderr

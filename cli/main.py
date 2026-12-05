@@ -176,6 +176,8 @@ def main():
                     raise DeliveryError("INPUT_INVALID", "The database inspection uses the local authority database")
                 result = inspect_database(args.home)
             else:
+                if not (args.home / "delivery.sock").exists():
+                    raise _daemon_unavailable(args.home)
                 try:
                     result = asyncio.run(request(command, payload, home=args.home))
                 except (FileNotFoundError, ConnectionRefusedError):
