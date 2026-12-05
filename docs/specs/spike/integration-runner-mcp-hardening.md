@@ -19,7 +19,7 @@ read_when:
      - **跨轮未并入 `main` 场景**：首轮 Test + 首轮 Develop（含重试）均未并入 `main`，二轮 `patch` 复用 Develop 并以首轮实现提交为基线派生二轮 Test/Develop 且含重试，推荐命令完整覆盖首轮+二轮所需提交且无重复；
      - **部分已并入 `main` 场景**：首轮已并入 `main` 后仅推荐二轮新增提交，不触发空 cherry-pick。
 - **验收标准**：在真实 Git 仓库复现五轮跨轮未集成+两轮各自重试路径，直接按序执行 `recommended_integration_commands` 一次 `exit 0`、零冲突、最终 `main^{tree} == combined_tree` 且 `project.brief.local_delivery_summary.integrated_into_target_branch` 变为 `True`。
-- **来源**：2026-12-06 五轮外部用户盲测反馈 P1-1 与用户三轮闭环推进授权；状态 `approved / in_progress`。
+- **来源**：2026-12-06 五轮外部用户盲测反馈 P1-1 与用户三轮闭环推进授权；状态 `approved / complete`（候选 `da3eec4`）。
 
 ## COCO-BETA-R29 macOS Runner 退出清场竞态根治与 `LOST` 阶段化诊断（关闭五轮 P1-2）
 
@@ -28,7 +28,7 @@ read_when:
   2. **Wrapper 错误落盘与阶段诊断**：`controller/macos_runner.py` 的 `prepare()` 在 `macos-job.plist` 中配置私有 `StandardErrorPath`（`<spool>/runner-stderr.log`）；`controller/runner.py` 跟踪执行阶段 `stage`（`bind_scope`/`read_environment`/`prepare_context`/`spawn_child`/`supervise`/`drain_logs`/`killpg_cleanup`/`record_exit`），顶层异常处理器在退出前写出脱敏 `runner-fault.json`（含 `stage`、`error_type`、`error`）。
   3. **`missing_receipt` / `LOST` 诊断透传**：`controller/daemon.py` 在 `missing_receipt=True` 确认退出时安全只读（`O_NOFOLLOW` + 长度上限 + 脱敏）读取 `runner-fault.json` / `runner-stderr.log` 与 `result.json` 存在性，持久化 `diagnostic_ref` 并向 `subagent.confirm_exit` 写入可读 `error`（含阶段与原因），使 `subagent.status` 与 `project.brief` 的 `RETRY_BLOCKED_TASK` 不再仅剩裸 `coalition empty`。
 - **验收标准**：构造子进程组含 zombie 触发 `killpg` `PermissionError` 的回归场景下，Runner 仍正常写出 `exit.json` 并被控制器接收为 `SUCCEEDED`；人为注入包装器故障缺失 `exit.json` 时，`LOST` attempt 必须带明确 `stage`/`error` 与 `diagnostic_ref`；连续 20 次独立 Test+Develop 执行零误判 `LOST`。
-- **来源**：2026-12-06 五轮外部用户盲测反馈 P1-2；状态 `approved / in_progress`。
+- **来源**：2026-12-06 五轮外部用户盲测反馈 P1-2；状态 `approved / complete`（候选 `da3eec4`）。
 
 ## COCO-BETA-R30 MCP 本地接入闭环与完整认证契约（关闭五轮 P2-1）
 
@@ -37,7 +37,7 @@ read_when:
   2. **补齐认证与会话完整公开契约**：将 `credential.issue`、`session.bind`、`session.yield` 升级为显式 `_contract(...)`，完整声明 `required_fields`、`optional_fields`、`fields`、`revision_field` 与可直接执行的 `example_payload`（其中 `credential.issue` 完整声明 `role`/`identity` 及非 `leader` 角色所需的 `task_id`/`attempt_id`，并演示 operator 签发项目级 `leader` token 用于 `COCO_TOKEN`）；校验缺失或类型错误时返回精确 `field_path`，杜绝“报错指回空契约”的死循环。
   3. 同步更新 `skills/common.md` 与试用包 `README.md`，提供全新 `COCO_HOME` 可直接复制跑通的 3 步 MCP 接入指南（签发 token → `COCO_TOKEN=... delivery-mcp --home "$COCO_HOME"` → 只读 `tools/call` 成功且跨作用域拒绝）。
 - **验收标准**：全新 `COCO_HOME` 下仅按契约与 README 完成 `credential.issue` → `delivery-mcp --home "$COCO_HOME"` 启动 → 3 个只读 MCP 工具调用成功，且跨项目/未授权作用域仍被拒绝。
-- **来源**：2026-12-06 五轮外部用户盲测反馈 P2-1；状态 `approved / in_progress`。
+- **来源**：2026-12-06 五轮外部用户盲测反馈 P2-1；状态 `approved / complete`（候选 `da3eec4`）。
 
 ## COCO-BETA-R31 二轮共享基线前置对齐、失败根因富摘要与验证隔离结构化回执（关闭五轮 P2-2、P2-3 与体验项）
 
@@ -52,4 +52,4 @@ read_when:
      - `verification.local` 回执附加结构化 `isolation` 事实（`work_dir_parent`、`work_dir_mode`、`tmpdir`、`python_executable`、`coco_home_tmp_isolated`、`cleaned_up`）及 `required_cases_mode`（`"explicit"` | `"auto_discovered_all_tests"`），并在 `command.contract("verification.local")` 中明确 `required_cases` 自动推导与 `skip` 语义。
      - `adapters/cli_harnesses.py` 的 `_build_prompt()` 明确告知 Worker：无需在沙箱内直接执行 `git commit` 写外部 `.git` 索引（由 Runner 统一提交），且临时产物应放 `$TMPDIR`，严禁在工作区内残留符号链接或临时快照。
 - **验收标准**：二轮错基线在 `task.dispatch` 阶段即被结构化阻断、`project.brief` 对 patched 任务直接给出共享基线与非冲突分支命令；pytest collection mismatch 与 `PR_TREE_MODE_UNSUPPORTED` 在 `retry_context` 和 `project.brief` 首屏均保留精确错误类型与路径；`verification.local` 回执结构化暴露 `isolation` 与 `required_cases_mode`。
-- **来源**：2026-12-06 五轮外部用户盲测反馈 P2-2、P2-3 与体验打磨项；状态 `approved / in_progress`。
+- **来源**：2026-12-06 五轮外部用户盲测反馈 P2-2、P2-3 与体验打磨项；状态 `approved / complete`（候选 `da3eec4`）。
