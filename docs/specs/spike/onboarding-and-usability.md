@@ -1,6 +1,6 @@
 # CoCo 外部用户首跑闭环、完整公开契约与控制台可用性（onboarding-and-usability 维度）
 
-本维度基于 2026-12-05 首轮外部用户盲测试用报告（F01–F10）收敛 CoCo Beta 2（M5 里程碑）开箱首跑闭环、公开命令可发现性、契约完整性、本地资源零阻断探活与本机控制台真实集成修复，当前状态为 **`approved / in_progress`**。
+本维度基于 2026-12-05 首轮外部用户盲测试用报告（F01–F10）收敛 CoCo Beta 2（M5 里程碑）开箱首跑闭环、公开命令可发现性、契约完整性、本地资源零阻断探活与本机控制台真实集成修复，当前状态为 **`approved / complete`**（技术完成候选 `39d5c31`，已打包 Beta 2 交付二轮盲测，待人工 `verified`）。
 
 相关基线见 [controller.md](controller.md)（`COCO-BETA-R1`～`R9`）、[resource-workbench.md](resource-workbench.md)（`COCO-BETA-R10`）与 [remote-delivery.md](remote-delivery.md)（`COCO-BETA-R11`）。
 
@@ -38,4 +38,7 @@
 ## COCO-BETA-R15 随包单仓库本地首跑手册（关闭 F01）
 
 - **要求**：更新随包 `skills/SKILL.md`、`skills/common.md`、`skills/roles/leader.md` 与外部试用包 `README.md`，提供不依赖任何源仓文档或 GitHub 写权限的完整单仓库本地首跑可复制命令链（`chmod 700` → `deliveryd` → `command.list` → `resources.bootstrap_local` → `project.register` → `baseline.confirm` → `plan.commit` → `run.start` → `task.dispatch` / Oracle + Develop → `verification.local` → `project.brief` → `coco-console` → `daemon.stop`）。
-- **验收**：独立契约测试覆盖 R12–R14 全部正反例与真实 `ConsoleServer` HTTP 集成（含真实 Dry-Run 返回 `200` 与 `snipbox` 风格端到端 bug 拦截），全量回归与双向异家审查 `PASS`，再从隔离构建的新试用包（Beta 2）经干净临时环境实测通过并提交外部用户复测。
+- **验收与已验证证据**：
+  - **独立契约 Oracle（39 项用例，1,310 行）**：`tests/test_m5_r12_r13_onboarding_contracts_bootstrap_contract.py`（30 项）与 `tests/test_m5_r14_console_integration_contract.py`（9 项，真实 `LocalDelivery` + 真实 `ConsoleServer` HTTP Cookie 认证与 Dry-Run/Apply + 真实 `LocalProject(variant="buggy")` 失败回执 + `skills/` 首跑检查）全部通过。
+  - **三模型并行实现与双向异家只读交叉审查全部 `PASS`（绑定确切候选 `39d5c31`）**：Codex `gpt-6.2-sol high`（Track A）由 Gemini 4 只读 `research` 复核 **`PASS`**（0 P0–P3）；Gemini 4（Track B）与 Claude Opus 5.5（Track C 控制台 UI）由 Codex `gpt-6-astra (medium, read-only)` 复核 **`PASS`**（0 P0–P3）。
+  - **全量回归与 Beta 2 洁净室自检**：主工作区不设 `PYTHONPATH` 运行 `.venv/bin/python -m pytest -q` 实测 **`799 passed, 13 skipped, 52 subtests passed in 685.08s`**（0 失败、0 错误、0 警告）；隔离非可编辑 wheel 试用包 `/tmp/coco-trial-bundle-v2`（`coco_delivery-0.1.0-py3-none-any.whl`，`423,059` 字节）通过洁净室端到端自检（`BETA2_CLEANROOM_SELFTEST_PASSED`），涵盖 0755 修复提示、`command.list`、`resources.bootstrap_local`、项目/基线/计划/启动、`coco-console` HTTP 200 Dry-Run 与 `daemon.stop`。
