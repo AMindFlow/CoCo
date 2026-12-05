@@ -5,8 +5,9 @@ import json
 from . import delivery
 from .context import dependency_satisfied
 from .errors import DeliveryError, require
-from .github_flow import GitHubFlow, _gate_error, _require_branch, _required_text, _sha, _write_transaction
-from .permissions import require_supported_permission
+from .github_flow import (GitHubFlow, _gate_error, _missing_protection, _require_branch, _required_text, _sha,
+                          _write_transaction, classic_protection_enabled)
+from .permissions import require_distinct_role_apps, require_github_identity_mode, require_supported_permission
 from .planned_handoff import assert_authority
 from .storage import canonical, digest
 from .verification import VerificationFlow
@@ -36,8 +37,37 @@ def validate_serial_protection(raw, checks):
             "required_checks": [{"name": item["name"], "app_id": item["app_id"]} for item in checks["checks"]]}
 
 
+def validate_standard_pr_protection(raw, checks):
+    protection = (raw or {}).get("protection") or {}
+    status = (raw or {}).get("required_status_checks") or {}
+    code = "GITHUB_BRANCH_PROTECTION_UNVERIFIED"
+    require(classic_protection_enabled(protection)
+            and (protection.get("required_linear_history") or {}).get("enabled") is False
+            and status.get("strict") is True, code,
+            "Tier 2 requires admin-enforced classic protection, strict checks, and merge commits")
+    required = [(check["name"], check["app_id"]) for check in checks["checks"]]
+    registered = {(entry.get("context"), entry.get("app_id")) for entry in status.get("checks") or []}
+    require(all(type(app) is int and app > 0 and (name, app) in registered for name, app in required),
+            code, "The target must require the tested checks from their pinned GitHub Apps")
+    return {"app_id": raw["app_id"], "installation_id": raw["installation_id"], "digest": digest(raw),
+            "required_checks": [{"name": name, "app_id": app} for name, app in required]}
+
+
+def _protection(adapter, target, checks, standard_pr):
+    if not standard_pr:
+        return validate_serial_protection(adapter.serial_protection(target), checks)
+    try:
+        raw = adapter.serial_protection(target)
+    except (DeliveryError, delivery.DeliveryError) as error:
+        if not _missing_protection(error):
+            raise
+        raise DeliveryError("GITHUB_BRANCH_PROTECTION_UNVERIFIED",
+                            "Tier 2 requires verified classic branch protection", details=error.details) from None
+    return validate_standard_pr_protection(raw, checks)
+
+
 def observe_combination(adapter, *, repository_id, number, target, source, head, required_checks, base=None,
-                        expected_tree=None):
+                        expected_tree=None, standard_pr=False):
     """Capture CI for the real test merge, pinned to both current input commits."""
     remote = adapter.pull_request(_ROLE, number)
     tip = adapter.branch_sha(_ROLE, target)
@@ -56,7 +86,7 @@ def observe_combination(adapter, *, repository_id, number, target, source, head,
                     "base_sha": tip, "evidence_ref": remote["url"]}
     checked = delivery.check_ci(head, required_checks, adapter.check_runs(_ROLE, tested),
                                 tested_sha=tested, sha_relationship=relationship)
-    protection = validate_serial_protection(adapter.serial_protection(target), checked)
+    protection = _protection(adapter, target, checked, standard_pr)
     return {"base_sha": tip, "head_sha": head, "tested_sha": tested, "tree": tree, "checks": checked,
             "protection": protection, "pr": remote}
 
@@ -118,23 +148,33 @@ class SerialIntegration:
 
     def _read_inputs(self, command, scope, ident, expected):
         project, repository = self._project(scope)
+        if command == "pr.integrate":
+            policy = self.github._policy(project)
+            standard_pr = policy.get("delivery_tier", "tier3") == "tier2_standard_pr"
+            if standard_pr:
+                require(policy.get("merge_policy", "L1_merge_queue") == "L2_pr_merge", "MERGE_POLICY_MISMATCH",
+                        "Tier 2 protected PR integration requires L2_pr_merge")
         code = "GITHUB_TARGET_CAS_UNVERIFIED" if command == "pr.integrate" else "PROMOTION_EXCLUSIVE_WRITER_UNVERIFIED"
         require(callable(getattr(self.adapter, "merge_pull_request_at_base", None)), code,
                 "The protected target needs a merge operation that checks the expected base atomically")
         if command == "pr.integrate":
-            lookup = self.github._prepare_read(scope, "pr.refresh", {"task_id": ident}, project, expected)
+            if standard_pr:
+                task, pr = self.github._task_pr(scope, ident)
+                require(task["task_revision"] == expected, "STATE_CONFLICT", "Task input revision changed")
+                lookup = self.github._pr_observation_inputs(scope, task, pr)
+            else:
+                lookup = self.github._prepare_read(scope, "pr.refresh", {"task_id": ident}, project, expected)
             task, pr, attempt = (lookup[key] for key in ("task", "pr", "attempt"))
             require(task["state"] in {"OUTPUT_READY", "VERIFYING"} and task.get("output_manifest_ref")
                     and attempt.get("terminal_confirmed") and attempt["state"] == "SUCCEEDED"
                     and all(dependency_satisfied(self.store.get(scope, "task", dep), task) for dep in task["dependencies"]),
                     "DEPENDENCY_UNSATISFIED", "The current attempt and all integration prerequisites must be complete")
-            policy = self.github._policy(project)
             target = _require_branch(project["target_branch"])
-            require(target.startswith("phase/") and pr["base_ref"] == target,
-                    "INTEGRATION_TARGET_INVALID", "Task PRs may merge only into their protected phase")
+            require((standard_pr or target.startswith("phase/")) and pr["base_ref"] == target,
+                    "INTEGRATION_TARGET_INVALID", "Task PRs may merge only into their protected project target")
             return {"project": project, "repository_id": repository, "target": target, "lookup": lookup,
                     "checks": policy.get("integration_checks"), "identity": {"task_id": ident}, "number": pr["number"],
-                    "source": pr["head_ref"], "base": None, "expected_tree": None}
+                    "source": pr["head_ref"], "base": None, "expected_tree": None, "standard_pr": standard_pr}
         from .release_flow import ReleaseFlow
         release = ReleaseFlow(self.store, self.adapter)
         context = release._context(scope, ident)
@@ -188,28 +228,34 @@ class SerialIntegration:
         return lease
 
     def _observe(self, command, inputs):
+        standard_pr = inputs.get("standard_pr", False)
         if command == "pr.integrate":
             task = inputs["lookup"]["task"]
             scope = inputs["project"]["project_id"]
             for ref in [task["output_manifest_ref"], *task.get("required_object_refs", [])]:
                 self.store.object_get(scope, ref)
             facts = self.github._observe_pr(inputs["project"], inputs["lookup"])
-            require(facts["ci"]["status"] == "PASS" and facts["review"]["status"] == "PASS" and facts["paths_valid"]
+            require(facts["ci"]["status"] == "PASS" and (standard_pr or facts["review"]["status"] == "PASS") and facts["paths_valid"]
                     and facts["head_sha"] in task.get("verified_git_commits", []),
                     "INTEGRATION_PR_GATE_BLOCKED", "The current independent PR needs valid paths, verified output, CI, and Review")
             head = facts["head_sha"]
+            if standard_pr:
+                policy = self.github._policy(inputs["project"])
+                facts["review_source"] = self.github._pr_review_source(scope, policy, facts)
         else:
             facts = None
             head = inputs["expected_head"]
         combination = observe_combination(self.adapter, repository_id=inputs["repository_id"], number=inputs["number"],
                                           target=inputs["target"], source=inputs["source"], head=head,
                                           required_checks=inputs["checks"], base=inputs["base"],
-                                          expected_tree=inputs["expected_tree"])
+                                          expected_tree=inputs["expected_tree"], standard_pr=standard_pr)
         if facts:
             require(facts["raw"]["pull_request"] == combination["pr"], "EVIDENCE_STALE",
                     "The PR changed between source and integration checks")
             combination["verification_evidence_ref"] = VerificationFlow(self.store, self.adapter).required_record(
                 scope, inputs["project"], task["task_id"], base_sha=combination["base_sha"], head_sha=head)
+            if standard_pr:
+                combination.update(delivery_tier="tier2_standard_pr", review_source=facts["review_source"])
         else:
             candidate = inputs["release"]["candidate"]
             require(self.adapter.commit_tree(_ROLE, head) == candidate["source_tree"], "PROMOTION_SOURCE_MISMATCH",
@@ -223,8 +269,10 @@ class SerialIntegration:
         return {"combination": combination, "pr_facts": facts}
 
     def _check_current(self, data, combination):
-        require(validate_serial_protection(self.adapter.serial_protection(data["target"]), combination["checks"])
-                == combination["protection"], "GITHUB_SINGLE_WRITER_UNVERIFIED", "Protected target rules changed during preflight")
+        standard_pr = combination.get("delivery_tier") == "tier2_standard_pr"
+        require(_protection(self.adapter, data["target"], combination["checks"], standard_pr) == combination["protection"],
+                "GITHUB_BRANCH_PROTECTION_UNVERIFIED" if standard_pr else "GITHUB_SINGLE_WRITER_UNVERIFIED",
+                "Protected target rules changed during preflight")
         require(self.adapter.branch_sha(_ROLE, data["target"]) == combination["base_sha"]
                 and self.adapter.pull_request(_ROLE, data["number"]) == combination["pr"],
                 "INTEGRATION_PR_CHANGED", "Target or tested pull request changed before the merge")
@@ -298,7 +346,10 @@ class SerialIntegration:
                                               self._project(scope)[0], pr["revision"])
             return self.github._save_observation(scope, "pr.refresh", facts, lookup)
         ref = self.store.object_put(scope, canonical(facts))
-        return {"task_id": data["task_id"], "merge_commit": merge, "evidence_ref": ref, "current_task_updated": False}
+        result = {"task_id": data["task_id"], "merge_commit": merge, "evidence_ref": ref, "current_task_updated": False}
+        if "review_source" in facts:
+            result["review_source"] = facts["review_source"]
+        return result
 
     def _original(self, scope, command, caller, payload):
         ident = "task_id" if command == "pr.integrate" else "candidate_id"
@@ -344,7 +395,12 @@ class SerialIntegration:
                 and (caller.role == "operator" or caller.project_id == scope)
                 and (not command.startswith("promotion.") or caller.role in {"operator", "leader"}),
                 "PERMISSION_REQUIRED", "An authenticated coordinator for this protected target is required")
-        self._project(scope)
+        project, _ = self._project(scope)
+        identity_mode = getattr(self.adapter, "identity_mode", "distinct_role_apps")
+        if command.startswith("promotion."):
+            require_distinct_role_apps(project, identity_mode)
+        else:
+            require_github_identity_mode(project, identity_mode)
         if command.endswith(".reconcile"):
             original = command.removesuffix(".reconcile")
             operation, identity = self._original(scope, original, caller, payload)
@@ -382,6 +438,10 @@ class SerialIntegration:
                 require(self._read_inputs(command, scope, ident, expected) == inputs
                         and _outbox(self.store, operation)["status"] == "PREPARED", "EVIDENCE_STALE",
                         "Local task, approval, or lease changed before merge dispatch")
+                if inputs.get("standard_pr"):
+                    facts = data["preflight"]["pr_facts"]
+                    require(self.github._pr_review_source(scope, self.github._policy(inputs["project"]), facts)
+                            == facts["review_source"], "EVIDENCE_STALE", "The review gate changed before merge dispatch")
                 _save_outbox(self.store, operation, "DISPATCHED", data)
             dispatched = True
             combination = data["preflight"]["combination"]

@@ -9,7 +9,7 @@ from .context import dependency_satisfied
 from .errors import DeliveryError, require
 from .github_flow import GitHubFlow, _gate_error, _require_branch, _required_text, _sha, _write_transaction
 from .observability import correlation
-from .permissions import require_supported_permission
+from .permissions import require_distinct_role_apps, require_supported_permission
 from .planned_handoff import assert_authority
 from .release_flow import ReleaseFlow
 from .serial_integration import _lease, _LEASE_KIND
@@ -81,21 +81,35 @@ def queue_gate_name(prefix, target):
     return f"{prefix} [refs/heads/{_require_branch(target)}]"
 
 
+def matches_native_queue_rules(rules):
+    queue = [rule.get("parameters") or {} for rule in rules if rule.get("type") == "merge_queue"]
+    return len(queue) == 1 and all(queue[0].get(key) == value for key, value in NATIVE_QUEUE_REQUIRED.items())
+
+
 def _queue_protection(adapter, target, prefix):
     gate = queue_gate_name(prefix, target)
-    actual = adapter.native_queue_protection(target)
-    rules = [rule.get("parameters", {}) for rule in actual["active_rules"] if rule.get("type") == "merge_queue"]
+    details = {"target_ref": f"refs/heads/{target}", "required_check": gate,
+               "available_degraded_modes": ["L2_pr_merge", "L2_ready_pr"]}
+    try:
+        actual = adapter.native_queue_protection(target)
+    except (DeliveryError, delivery.DeliveryError) as error:
+        if error.code == "GITHUB_QUEUE_PROTECTION_UNVERIFIED" or (
+                error.code in {"GITHUB_HTTP_ERROR", "GITHUB_PROTECTION_UNAVAILABLE"}
+                and error.details.get("status") == 404):
+            raise DeliveryError("GITHUB_QUEUE_PROTECTION_UNVERIFIED", str(error),
+                                details={**error.details, **details}) from None
+        raise
     branch = actual["protection"]
     checks = actual["required_status_checks"]
     required = {(entry.get("context"), entry.get("app_id")) for entry in checks.get("checks", [])}
-    if not (len(rules) == 1 and all(rules[0].get(key) == value for key, value in NATIVE_QUEUE_REQUIRED.items())
+    if not (matches_native_queue_rules(actual["active_rules"])
             and branch.get("enforce_admins", {}).get("enabled") is True
             and all(branch.get(flag, {}).get("enabled") is False
                     for flag in ("allow_force_pushes", "allow_deletions", "required_linear_history"))
             and (gate, actual["app_id"]) in required):
         raise DeliveryError("GITHUB_QUEUE_PROTECTION_UNVERIFIED",
                             "Require an active single-entry MERGE queue and its exact required Integrate App gate",
-                            details={"target_ref": f"refs/heads/{target}", "required_check": gate})
+                            details=details)
     projection = {"gate": gate, "app_id": actual["app_id"], "installation_id": actual["installation_id"],
                   "actor_login": actual["actor_login"], "required_checks": sorted(
                       [[name, app] for name, app in required if isinstance(name, str) and type(app) is int]),
@@ -125,6 +139,7 @@ class MergeQueueFlow:
     def _project(self, scope):
         project = self.store.get(scope, "project", scope)
         assert_authority(project)
+        require_distinct_role_apps(project, getattr(self.adapter, "identity_mode", "distinct_role_apps"))
         configured = project["repository_id"]
         require(configured.isascii() and configured.isdecimal() and int(configured) > 0,
                 "GITHUB_REPOSITORY_UNBOUND", "Bind the numeric GitHub repository ID")

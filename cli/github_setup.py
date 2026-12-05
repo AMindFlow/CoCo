@@ -188,12 +188,11 @@ def pick_target():
 
 def _configuration(args, *, force_prompt=False):
     while True:
-        prompt_gate = force_prompt or args.gate_app is None
+        gate_app = args.gate_app if args.tier == "tier3" else None
+        prompt_gate = args.tier == "tier3" and (force_prompt or gate_app is None)
         if prompt_gate:
             gate_app = int(_prompt_line("Integrate GitHub App ID: ", allow_back=True).strip())
-        else:
-            gate_app = args.gate_app
-        if gate_app < 1:
+        if gate_app is not None and gate_app < 1:
             raise SetupError("The Integrate GitHub App ID must be positive.")
         checks = [] if force_prompt else list(args.check)
         if not checks:
@@ -249,6 +248,8 @@ def main():
     targets = parser.add_mutually_exclusive_group()
     targets.add_argument("--repo", help="existing OWNER/REPO on github.com")
     targets.add_argument("--create", help="create an organization OWNER/REPO if absent")
+    parser.add_argument("--tier", choices=("tier3", "tier2"), default="tier3",
+                        help="protection baseline, with explicit administrator approval for Tier 2")
     parser.add_argument("--visibility", choices=("private", "public"), help="required with --create")
     parser.add_argument("--gate-app", type=int, help="Integrate GitHub App ID")
     parser.add_argument("--gate-prefix", default="CoCo promotion gate", help="project policy's promotion gate prefix")
@@ -260,18 +261,19 @@ def main():
     args = parser.parse_args()
     if bool(args.create) != bool(args.visibility):
         parser.error("--create and --visibility must be supplied together.")
-    if not args.gate_prefix.strip() or args.gate_prefix != args.gate_prefix.strip():
+    if args.tier == "tier3" and (not args.gate_prefix.strip() or args.gate_prefix != args.gate_prefix.strip()):
         parser.error("--gate-prefix must be nonempty and have no surrounding whitespace.")
     wizard = not (args.repo or args.create)
     tty = sys.stdin.isatty() and sys.stdout.isatty()
     apply = args.apply or (wizard and not args.dry_run)
-    if not tty and (wizard or apply or args.gate_app is None or not args.check):
-        parser.error("Use a terminal for the wizard or apply. Headless preview requires a target, --gate-app and --check.")
+    has_config_prompt = (args.tier == "tier3" and args.gate_app is None) or not args.check
+    if not tty and (wizard or apply or has_config_prompt):
+        parser.error("Use a terminal for the wizard or apply. Headless preview needs a target and --check, "
+                     "plus --gate-app for Tier 3.")
 
     try:
         actor = gh("user")["login"]
         gate_prefix = args.gate_prefix
-        has_config_prompt = args.gate_app is None or not args.check
         force_config_prompt = False
         name = visibility = None
         checks = gate_app = None
@@ -296,12 +298,12 @@ def main():
                 try:
                     if visibility and not _create_repository(name, visibility, checks, gate_prefix, gate_app, actor, apply):
                         return
-                    plan = plan_baseline(name, checks, gate_prefix, gate_app)
+                    plan = plan_baseline(name, checks, gate_prefix, gate_app, tier=args.tier)
                     print(json.dumps({"actor": actor, **plan.preview()}, indent=2, ensure_ascii=False))
                     if apply and plan.operations:
-                        _confirm(f"Apply only to {plan.name} · refs/heads/{plan.branch} · as {actor}?")
+                        _confirm(f"Apply {plan.tier} to {plan.name} · refs/heads/{plan.branch} · as {actor}?")
                         apply_baseline(plan, checks, gate_prefix, gate_app, actor)
-                        print(f"Verified both protection layers for {plan.name} · refs/heads/{plan.branch}")
+                        print(f"Verified {plan.tier} protection for {plan.name} · refs/heads/{plan.branch}")
                     elif tty and not plan.operations:
                         print("GitHub readback matches the baseline.")
                     return

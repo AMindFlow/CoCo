@@ -19,6 +19,11 @@ def permission_view(project):
     policy = project.get("policy", {})
     if not isinstance(policy, dict):
         return {"permission_mode": None, "permission_status": "INPUT_INVALID", "permission_boundary": _BLOCKED_BOUNDARY}
+    github = policy.get("github", {})
+    shared = github.get("identity_mode") == "shared_app"
+    if shared:
+        require(github.get("delivery_tier", "tier3") == "tier2_standard_pr", "GITHUB_ROLE_IDENTITY_SHARED",
+                "shared_app identity_mode is only allowed under tier2_standard_pr")
     selected = policy.get("permissions", {})
     modes = [selected.get("mode", "identity") if isinstance(selected, dict) else None, policy.get("permission_mode", "identity"),
              project.get("permission_mode", "identity")]
@@ -35,7 +40,22 @@ def permission_view(project):
     if (project.get("authority_status") in {"RECOVERY_READ_ONLY", "RELINQUISHED"}
             or project.get("control_status") == "RECOVERY_READ_ONLY"):
         boundary += " " + _BLOCKED_BOUNDARY
+    if shared:
+        boundary += " Shared GitHub App identity_mode=shared_app (Tier 2 standard PR only)."
     return {"permission_mode": "identity", "permission_status": "SUPPORTED", "permission_boundary": boundary}
+
+
+def require_distinct_role_apps(project, identity_mode):
+    require(identity_mode != "shared_app" and project.get("policy", {}).get("github", {}).get("identity_mode") != "shared_app",
+            "GITHUB_ROLE_IDENTITY_SHARED", "Candidate, promotion, release, and native queue operations require distinct role Apps")
+
+
+def require_github_identity_mode(project, identity_mode):
+    policy = project.get("policy", {}).get("github", {})
+    configured = policy.get("identity_mode", "distinct_role_apps")
+    if "shared_app" in (configured, identity_mode):
+        require(configured == identity_mode and policy.get("delivery_tier") == "tier2_standard_pr",
+                "GITHUB_ROLE_IDENTITY_SHARED", "Shared GitHub Apps require explicit Tier 2 policy and App configuration")
 
 
 def require_supported_permission(project):
