@@ -291,8 +291,8 @@ def probe_harness(harness: str, *, binary: str | None = None, family: str | None
         }
 
     deadline = time.monotonic() + 2.0
-    _, version_output = _run_probe_cmd([str(executable), "--version"], timeout=min(1.2, deadline - time.monotonic()))
-    match = _VERSION_RE.search(version_output)
+    version_code, version_output = _run_probe_cmd([str(executable), "--version"], timeout=min(1.2, deadline - time.monotonic()))
+    match = _VERSION_RE.search(version_output) if version_code == 0 else None
     version = match.group(1) if match else None
 
     help_output = ""
@@ -323,14 +323,21 @@ def probe_harness(harness: str, *, binary: str | None = None, family: str | None
     else:
         verified = False
 
-    if verified:
+    if version_code != 0 or version is None:
+        version_status = "version_failed" if version_code != 0 else "unverified_version"
+        missing_receipts: list[str] = ["version_unavailable"]
+        allowed_deliver_to: list[str] = []
+        installed_ok = False
+    elif verified:
         version_status = "verified"
-        missing_receipts: list[str] = []
+        missing_receipts = []
         allowed_deliver_to = ["local", "pr", "release"]
+        installed_ok = True
     else:
         version_status = "unverified_version"
         missing_receipts = ["verified_terminal_event_schema"]
         allowed_deliver_to = ["local"]
+        installed_ok = True
 
     return {
         "harness": harness,
@@ -338,8 +345,9 @@ def probe_harness(harness: str, *, binary: str | None = None, family: str | None
         "binary": str(executable),
         "binary_path": str(executable),
         "found": True,
-        "installed": True,
+        "installed": installed_ok,
         "version": version,
+        "version_exit_code": version_code,
         "adapter": adapter,
         "version_status": version_status,
         "capabilities": list(capabilities),

@@ -163,8 +163,8 @@ COMMAND_CONTRACTS.update({
                                          "harness": "codex"}},
         domain_validated=True),
     "resources.probe": _contract(
-        _WRITE | {"configuration_revision": "string", "option_id": "string"}, category="resources",
-        summary="Submit a runtime readiness probe for a configured resource option.",
+        _WRITE | {"configuration_revision": "string", "option_id": "string"}, reject_unknown=True,
+        category="resources", summary="Submit a runtime readiness probe for a configured resource option.",
         scope_kind="authority", revision_field="configuration_revision",
         example_payload={"scope_id": "authority", "request_id": "probe-option",
                          "configuration_revision": _DEMO_DIGEST, "option_id": "c" * 64}),
@@ -184,7 +184,7 @@ COMMAND_CONTRACTS.update({
         category="harness", summary="Read the installed local harness version and capabilities.",
         scope_kind="authority", example_payload={"scope_id": "authority", "harness": "codex"}),
     "doctor": _contract(
-        _SCOPE, _RUN | {"request_id": "string", "verify_github": "boolean"},
+        _SCOPE, _RUN | {"request_id": "string", "verify_github": "boolean"}, reject_unknown=True,
         category="doctor", summary="Run the local readiness checklist and optionally verify GitHub.",
         example_payload={"scope_id": "authority"}),
     "job.status": _contract(

@@ -51,7 +51,7 @@ def _revision_conflict(field, expected, actual, message):
 
 
 def _require_revision(field, expected, actual):
-    if expected != actual:
+    if type(expected) is not int or expected != actual:
         raise _revision_conflict(field, expected, actual, "Revision changed")
 
 
@@ -208,14 +208,14 @@ class Controller:
         if command in self.handlers and command != "project.register" and scope != "authority":
             assert_authority(self.project(scope), allow_recovery=command in {"project.attach", "object.put"})
 
-    def execute(self, command, payload, caller, *, daemon_managed=False):
+    def execute(self, command, payload, caller, *, daemon_managed=False, preprobed=None):
         try:
-            return self._execute(command, payload, caller, daemon_managed=daemon_managed)
+            return self._execute(command, payload, caller, daemon_managed=daemon_managed, preprobed=preprobed)
         except DeliveryError as error:
             enrich_input_invalid(error, command, payload)
             raise
 
-    def _execute(self, command, payload, caller, *, daemon_managed=False):
+    def _execute(self, command, payload, caller, *, daemon_managed=False, preprobed=None):
         require(isinstance(payload, dict), "INPUT_INVALID", "Payload must be an object")
         scope = payload.get("scope_id")
         if command in {"daemon.health", "command.contract", "command.list"} and "scope_id" not in payload:
@@ -300,6 +300,9 @@ class Controller:
         prepared = None
         if command == "verification.local":
             prepared = local_verification.prepare_and_execute(self, scope, payload, caller)
+        elif command == "resources.bootstrap_local":
+            from .resource_ops import prepare_bootstrap_local_resources
+            prepared = prepare_bootstrap_local_resources(self, scope, payload, caller, preprobed=preprobed)
         elif command == "project.policy.apply" or command == "decision.submit" and payload.get("kind") == "project_policy":
             prepared = project_policy.prepare(self.store, scope, command,
                 {key: value for key, value in payload.items() if key != "run_id"})
@@ -425,6 +428,9 @@ class Controller:
             self.resources.publish_failure(resource_failure)
         elif command == "resources.recheck_failure":
             self.resources.clear_failure(result["option_id"], result["observation_id"])
+        elif command == "resources.bootstrap_local" and prepared is not None:
+            from .resource_ops import publish_bootstrap_local_resources
+            publish_bootstrap_local_resources(self, prepared)
         return response
 
     def project(self, scope):
@@ -791,9 +797,9 @@ class Controller:
         self.store.put(scope, "observation", p["request_id"], {"arguments": arguments}, None)
         return observation
 
-    def resources_bootstrap_local(self, scope, p, caller):
+    def resources_bootstrap_local(self, scope, p, caller, *, prepared=None):
         from .resource_ops import bootstrap_local_resources
-        return bootstrap_local_resources(self, scope, p, caller)
+        return bootstrap_local_resources(self, scope, p, caller, prepared=prepared)
 
     def resources_recheck_failure(self, scope, p, caller):
         fields = ("configuration_revision", "option_id", "observation_id")
@@ -1676,10 +1682,18 @@ class Controller:
                 require(project is not None, "RESOURCE_SCOPE_INVALID", "Task selection requires project scope")
                 task = self.task(scope, p["task_id"])
             if diagnostic and "config_groups" not in p:
+                from .resources import resource_admission_inputs
                 status = self.resource_status
                 snapshot = status["snapshot"] if status is not None else None
                 require(snapshot is not None, "RESOURCE_CONFIG_UNAVAILABLE", "Load a valid resource configuration")
-                groups = list(snapshot["groups"])
+                all_groups = list(snapshot["groups"])
+                allowed = resource_admission_inputs(project, task)["config_groups"] if project is not None else None
+                if allowed is not None:
+                    allowed_set = set(allowed)
+                    groups = [name for name in all_groups if name in allowed_set]
+                    require(bool(groups), "RESOURCE_SCOPE_INVALID", "No configured group matches the project or task resource policy")
+                else:
+                    groups = all_groups
             else:
                 groups = p["config_groups"]
             result = self.candidates(p["role"], groups, project=project, task=task,

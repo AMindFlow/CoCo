@@ -458,6 +458,7 @@ def project_brief(core, scope, payload):
             gaps.append({"code": "CROSS_REVIEW_PENDING"})
 
     next_actions = []
+    run_id = summary["run_id"]
     if summary["state"] == "DRAFT":
         next_actions.append({
             "code": "CONFIRM_BASELINE",
@@ -466,6 +467,7 @@ def project_brief(core, scope, payload):
                 "baseline.confirm",
                 {
                     "scope_id": scope,
+                    "run_id": run_id,
                     "request_id": "baseline-1",
                     "expected_revision": project.get("baseline_revision", 0),
                     "baseline": {"requirements": ["..."]},
@@ -482,10 +484,30 @@ def project_brief(core, scope, payload):
                 "plan.commit",
                 {
                     "scope_id": scope,
+                    "run_id": run_id,
                     "request_id": "plan-1",
                     "expected_revision": project.get("plan_revision", 0),
                     "baseline_ref": project.get("baseline_ref") or "",
-                    "tasks": [],
+                    "tasks": [
+                        {
+                            "task_id": "t-test",
+                            "role": "test",
+                            "kind": "verification",
+                            "goal": "Define behavioral oracle and independent tests",
+                            "owned_paths": ["tests"],
+                            "dependencies": [],
+                            "deliver_to": "local",
+                        },
+                        {
+                            "task_id": "t-dev",
+                            "role": "develop",
+                            "kind": "change",
+                            "goal": "Implement requested behavior against reviewed oracle",
+                            "owned_paths": ["src"],
+                            "dependencies": [],
+                            "deliver_to": "local",
+                        },
+                    ],
                 },
             ),
         })
@@ -497,6 +519,7 @@ def project_brief(core, scope, payload):
                 "run.start",
                 {
                     "scope_id": scope,
+                    "run_id": run_id,
                     "request_id": "run-start-1",
                     "expected_revision": project.get("control_revision", 0),
                 },
@@ -513,6 +536,7 @@ def project_brief(core, scope, payload):
                     "oracle.review",
                     {
                         "scope_id": scope,
+                        "run_id": run_id,
                         "request_id": "oracle-review-1",
                         "oracle_id": first_oracle["oracle_id"],
                         "expected_revision": first_oracle.get("revision", 1),
@@ -531,6 +555,7 @@ def project_brief(core, scope, payload):
                     "task.dispatch",
                     {
                         "scope_id": scope,
+                        "run_id": run_id,
                         "request_id": "dispatch-1",
                         "task_id": first_ready["task_id"],
                         "expected_revision": first_ready.get("task_revision", 1),
@@ -549,6 +574,7 @@ def project_brief(core, scope, payload):
                     "verification.local",
                     {
                         "scope_id": scope,
+                        "run_id": run_id,
                         "request_id": "verify-1",
                         "test_task_id": test_id,
                         "develop_task_id": dev_id,
@@ -572,6 +598,7 @@ def project_brief(core, scope, payload):
                     "subagent.reconcile_suspect",
                     {
                         "scope_id": scope,
+                        "run_id": run_id,
                         "request_id": "reconcile-1",
                         "attempt_id": first_suspect["attempt_id"],
                         "expected_revision": first_suspect.get("revision", 1),

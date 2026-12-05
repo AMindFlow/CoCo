@@ -762,8 +762,8 @@ def execute_resources_overview(controller, p, caller):
     return resources_overview(controller, p, caller)
 
 
-def bootstrap_local_resources(controller, scope, p, caller):
-    """Probe installed local CLI harnesses and persist real HOST_EXPOSED observations."""
+def resolve_bootstrap_targets(controller, scope, p, caller):
+    """Validate bootstrap_local payload and resolve ordered target harnesses without blocking."""
     _require_authority_operator(p, caller, "resources.bootstrap_local", scope=scope)
     _reject_unknown_fields(p, _BOOTSTRAP_LOCAL_FIELDS)
 
@@ -797,7 +797,6 @@ def bootstrap_local_resources(controller, scope, p, caller):
         status = controller.refresh_resources()
     snapshot = status.get("snapshot") if isinstance(status, dict) else None
     require(snapshot is not None, "RESOURCE_CONFIG_UNAVAILABLE", "No valid resource configuration loaded")
-    configuration_revision = snapshot["configuration_revision"]
 
     if explicit_harnesses is not None:
         target_harnesses = explicit_harnesses
@@ -807,13 +806,37 @@ def bootstrap_local_resources(controller, scope, p, caller):
             for option in snapshot["options"].values()
             if option.get("enabled")
         ))
+    return target_harnesses, status, snapshot, request_id
+
+
+def probe_local_harnesses(target_harnesses):
+    """Pure, thread-safe local CLI probing for bootstrap_local (zero SQLite or shared state)."""
+    return {harness: probe_harness(harness) for harness in target_harnesses}
+
+
+def prepare_bootstrap_local_resources(controller, scope, p, caller, *, preprobed=None):
+    """Run local harness probes and compute post-commit preview strictly outside BEGIN IMMEDIATE."""
+    from copy import deepcopy
+    from .resources import ResourceManager
+
+    target_harnesses, status, snapshot, request_id = resolve_bootstrap_targets(controller, scope, p, caller)
+    configuration_revision = snapshot["configuration_revision"]
+    probes = preprobed if preprobed is not None else probe_local_harnesses(target_harnesses)
 
     probed_positives = []
     unavailable_harnesses = []
     for harness in target_harnesses:
-        probe = probe_harness(harness)
+        probe = probes.get(harness) if isinstance(probes, dict) else None
+        if probe is None:
+            probe = probe_harness(harness)
         version = probe.get("version")
-        if probe.get("installed") is True and isinstance(version, str) and bool(version.strip()):
+        version_exit_ok = probe.get("version_exit_code", 0) == 0
+        if (
+            probe.get("installed") is True
+            and version_exit_ok
+            and isinstance(version, str)
+            and bool(version.strip())
+        ):
             probed_positives.append((harness, probe, version.strip()))
         else:
             version_status = probe.get("version_status")
@@ -825,46 +848,14 @@ def bootstrap_local_resources(controller, scope, p, caller):
                 reason = "VERSION_UNAVAILABLE"
             unavailable_harnesses.append({"harness": harness, "reason": reason})
 
-    existing_harnesses = {
-        record["harness"]: record for record in controller.store.find("authority", "harness")
-    }
     observed_harnesses = []
     pending_observations = []
     for harness, probe, version in probed_positives:
         family = probe.get("family") or harness
-        prior = existing_harnesses.get(harness)
-        prior_revision = prior["revision"] if prior is not None else None
-        controller.store.put(
-            "authority",
-            "harness",
-            harness,
-            {
-                "harness": harness,
-                "family": family,
-                "source": "local_cli_probe",
-                "version": version,
-                "observed_at": time.time(),
-                "recorded_by": caller.identity,
-            },
-            prior_revision,
-        )
         obs = controller.resources.observation(
             "HOST_EXPOSED",
             source="local_cli_probe",
             harness=harness,
-        )
-        arguments = {
-            "signal": "HOST_EXPOSED",
-            "source": "local_cli_probe",
-            "harness": harness,
-            "checked_at": obs["checked_at"],
-        }
-        controller.store.put(
-            "authority",
-            "observation",
-            f"bootstrap-local:{request_id}:{harness}",
-            {"arguments": arguments},
-            None,
         )
         pending_observations.append((harness, obs))
         observed_harnesses.append({
@@ -876,20 +867,23 @@ def bootstrap_local_resources(controller, scope, p, caller):
             "observation_id": obs["observation_id"],
         })
 
-    for harness, obs in pending_observations:
-        controller.resources.observe(
-            "HOST_EXPOSED",
-            source="local_cli_probe",
-            harness=harness,
-            checked_at=obs["checked_at"],
-        )
-
     observed_names = {item["harness"] for item in observed_harnesses}
     observed_option_count = sum(
         1
         for option in snapshot["options"].values()
         if option.get("enabled") and option["entry"]["harness"] in observed_names
     )
+
+    preview_rm = ResourceManager(controller.resources.source)
+    preview_rm.restore(deepcopy(snapshot), status.get("last_successful_load_at"))
+    controller.restore_resource_observations(controller.store, preview_rm)
+    for harness, obs in pending_observations:
+        preview_rm.observe(
+            "HOST_EXPOSED",
+            source="local_cli_probe",
+            harness=harness,
+            checked_at=obs["checked_at"],
+        )
 
     group_names = list(snapshot["groups"])
     roles = sorted({
@@ -900,7 +894,7 @@ def bootstrap_local_resources(controller, scope, p, caller):
     available_by_role = {}
     if group_names:
         for role in roles:
-            report = controller.resources.diagnose(role, group_names, snapshot_status=status)
+            report = preview_rm.diagnose(role, group_names, snapshot_status=status)
             available_by_role[role] = len(report["candidates"])
 
     if not observed_harnesses:
@@ -921,10 +915,84 @@ def bootstrap_local_resources(controller, scope, p, caller):
         )
 
     return {
+        "request_id": request_id,
         "configuration_revision": configuration_revision,
+        "probed_positives": probed_positives,
+        "pending_observations": pending_observations,
         "observed_harnesses": observed_harnesses,
         "unavailable_harnesses": unavailable_harnesses,
         "observed_option_count": observed_option_count,
         "available_by_role": available_by_role,
         "next_step": next_step,
     }
+
+
+def commit_bootstrap_local_resources(controller, scope, p, caller, *, prepared):
+    """Persist prepared harness and HOST_EXPOSED observations inside BEGIN IMMEDIATE (no subprocesses)."""
+    request_id = prepared["request_id"]
+    existing_harnesses = {
+        record["harness"]: record for record in controller.store.find("authority", "harness")
+    }
+    obs_by_harness = {harness: obs for harness, obs in prepared["pending_observations"]}
+    for harness, probe, version in prepared["probed_positives"]:
+        family = probe.get("family") or harness
+        prior = existing_harnesses.get(harness)
+        prior_revision = prior["revision"] if prior is not None else None
+        controller.store.put(
+            "authority",
+            "harness",
+            harness,
+            {
+                "harness": harness,
+                "family": family,
+                "source": "local_cli_probe",
+                "version": version,
+                "observed_at": time.time(),
+                "recorded_by": caller.identity,
+            },
+            prior_revision,
+        )
+        obs = obs_by_harness[harness]
+        arguments = {
+            "signal": "HOST_EXPOSED",
+            "source": "local_cli_probe",
+            "harness": harness,
+            "checked_at": obs["checked_at"],
+        }
+        controller.store.put(
+            "authority",
+            "observation",
+            f"bootstrap-local:{request_id}:{harness}",
+            {"arguments": arguments},
+            None,
+        )
+
+    return {
+        "configuration_revision": prepared["configuration_revision"],
+        "observed_harnesses": prepared["observed_harnesses"],
+        "unavailable_harnesses": prepared["unavailable_harnesses"],
+        "observed_option_count": prepared["observed_option_count"],
+        "available_by_role": prepared["available_by_role"],
+        "next_step": prepared["next_step"],
+    }
+
+
+def publish_bootstrap_local_resources(controller, prepared):
+    """Publish committed HOST_EXPOSED observations to in-memory ResourceManager strictly after COMMIT."""
+    for harness, obs in prepared["pending_observations"]:
+        controller.resources.observe(
+            "HOST_EXPOSED",
+            source="local_cli_probe",
+            harness=harness,
+            checked_at=obs["checked_at"],
+        )
+
+
+def bootstrap_local_resources(controller, scope, p, caller, *, prepared=None):
+    """Commit prepared bootstrap observations (or prepare+commit+publish if invoked directly)."""
+    if prepared is not None:
+        return commit_bootstrap_local_resources(controller, scope, p, caller, prepared=prepared)
+    prep = prepare_bootstrap_local_resources(controller, scope, p, caller)
+    result = commit_bootstrap_local_resources(controller, scope, p, caller, prepared=prep)
+    publish_bootstrap_local_resources(controller, prep)
+    return result

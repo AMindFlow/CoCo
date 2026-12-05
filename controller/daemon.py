@@ -463,6 +463,12 @@ class Daemon:
                 result = await self.dispatch(payload, caller)
             elif command == "subagent.start":
                 result = await self.start(payload, caller)
+            elif command == "resources.bootstrap_local":
+                from .resource_ops import probe_local_harnesses, resolve_bootstrap_targets
+                self.core.authorize(caller, payload.get("scope_id"), command)
+                targets, _, _, _ = resolve_bootstrap_targets(self.core, payload.get("scope_id"), business, caller)
+                preprobed = await self._run_thread(probe_local_harnesses, targets)
+                result = self.core.execute(command, business, caller, preprobed=preprobed)
             elif command in {"project.policy.apply", "verification.local"} or command == "decision.submit" and payload.get("kind") == "project_policy":
                 result = await self._run_thread(self.run_policy_command, command, payload, caller)
             else:

@@ -130,6 +130,8 @@ def main():
             if not sock.exists() and not _daemon_lock_held(args.home):
                 _validate_stop_payload(payload)
                 result = {"stopped": True, "already_stopped": True}
+            elif not sock.exists():
+                raise _daemon_unavailable(args.home)
             else:
                 try:
                     result = asyncio.run(request("daemon.stop", payload, home=args.home))
