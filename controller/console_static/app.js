@@ -56,7 +56,6 @@
     return undefined;
   };
   const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
-  const listOf = (v) => (v === undefined || v === null ? [] : Array.isArray(v) ? v.map(String) : [String(v)]);
   function listify(x, key) {
     if (!x) return [];
     if (Array.isArray(x)) return x.map((v) => (isObj(v) ? v : { [key]: v }));
@@ -111,25 +110,40 @@
     SUSPECT_OPERATOR_RECONCILIATION_REQUIRED: ['对账可疑执行', '需操作员只读确认真实状态，不会自动重试。'],
     UNKNOWN_REMOTE_RECONCILIATION_REQUIRED: ['对账未知远端操作', '结果未知的外部操作须先只读核对，不会自动重放。'],
   };
-  const REASON_LABELS = {
-    GROUP_DISABLED: '资源组已停用',
-    OPTION_DISABLED: '条目已停用',
-    ROLE_MISMATCH: '角色不匹配',
-    TASK_CONSTRAINT: '不满足任务约束',
-    NO_CAPACITY: '无可准入名额',
-    CAPACITY_EXHAUSTED: '名额已满',
-    QUOTA_UNKNOWN: '额度未知',
-    QUOTA_EXHAUSTED: '额度耗尽',
-    OBSERVATION_STALE: '观测已陈旧',
-    STALE_OBSERVATION: '观测已陈旧',
-    OBSERVATION_MISSING: '尚无观测',
-    NOT_OBSERVED: '尚未观测',
-    PROBE_FAILED: '探测失败',
-    EXPECTED_UNAVAILABLE: '预期不可用',
-    RESOURCE_UNAVAILABLE: '资源不可用',
-    EXPECTED_AVAILABLE: '预期可用',
+  // Machine availability / exclusion codes -> readable Chinese reason + actionable hint.
+  const REASONS = {
+    NO_POSITIVE_SIGNAL: { label: '尚无正向可用信号', tone: 'warn', hint: '宿主尚未被本机真实探活确认。请在 authority 范围运行 resources.bootstrap_local，或用 harness.observe 记录宿主观测。' },
+    MISSING_HARNESS_OBSERVATION: { label: '缺少宿主观测', tone: 'warn', hint: '没有该宿主的探活记录。请在 authority 范围运行 resources.bootstrap_local 或 harness.observe。' },
+    POSITIVE_SIGNAL_EXPIRED: { label: '可用信号已过期', tone: 'warn', hint: '上次的正向观测已超出有效期。重新运行 resources.bootstrap_local 刷新宿主探活。' },
+    UNKNOWN: { label: '可用性未知', tone: 'warn', hint: '没有可信读数，不做推算。先完成本机宿主探活。' },
+    DISABLED: { label: '条目已停用', tone: 'alert', hint: '该模型档位在配置中被停用。在“模型档位”中启用，经差异预览后原子应用。' },
+    OPTION_DISABLED: { label: '条目已停用', tone: 'alert', hint: '该模型档位在配置中被停用。在“模型档位”中启用，经差异预览后原子应用。' },
+    GROUP_DISABLED: { label: '资源组已停用', tone: 'alert', hint: '所属资源组已停用，组内全部条目都被排除。在“原子配置编辑”中启用该组。' },
+    HOST_CAPACITY_FULL: { label: '宿主并发已满', tone: 'warn', hint: '受管名额已被占满。等待在飞执行结束，或调高 maxConcurrent、调低 hostReserve。' },
+    UNAVAILABLE: { label: '当前不可用', tone: 'alert', hint: '最近一次观测判定不可用。确认宿主 CLI 已安装并登录后重新探活。' },
+    COOLDOWN: { label: '失败退避中', tone: 'warn', hint: '近期执行失败后进入冷却，到期后自动恢复参与筛选。' },
+    ROLE_MISMATCH: { label: '角色不匹配', tone: 'warn', hint: '该档位未登记此执行角色。换用其它角色或在配置 pool 中登记。' },
+    TASK_CONSTRAINT: { label: '不满足任务约束', tone: 'warn', hint: '任务限定了模型、推理档或宿主，此档位不在允许范围内。' },
+    NO_CAPACITY: { label: '无可准入名额', tone: 'warn', hint: '资源组暂无空余名额，真实派发会排队等待。' },
+    CAPACITY_EXHAUSTED: { label: '名额已满', tone: 'warn', hint: '资源组暂无空余名额，真实派发会排队等待。' },
+    QUOTA_UNKNOWN: { label: '额度未知', tone: 'warn', hint: '没有实测额度来源，不做推算。' },
+    QUOTA_EXHAUSTED: { label: '额度耗尽', tone: 'alert', hint: '订阅或 API 额度已用尽，等待窗口重置或停用该组。' },
+    OBSERVATION_STALE: { label: '观测已陈旧', tone: 'warn', hint: '观测超出新鲜度窗口，请重新探活。' },
+    STALE_OBSERVATION: { label: '观测已陈旧', tone: 'warn', hint: '观测超出新鲜度窗口，请重新探活。' },
+    OBSERVATION_MISSING: { label: '尚无观测', tone: 'warn', hint: '请在 authority 范围运行 resources.bootstrap_local。' },
+    NOT_OBSERVED: { label: '尚未观测', tone: 'warn', hint: '请在 authority 范围运行 resources.bootstrap_local。' },
+    PROBE_FAILED: { label: '探测失败', tone: 'alert', hint: '宿主 CLI 探活失败，确认已安装且可执行后重试。' },
+    EXPECTED_UNAVAILABLE: { label: '预期不可用', tone: 'alert', hint: '' },
+    RESOURCE_UNAVAILABLE: { label: '资源不可用', tone: 'alert', hint: '' },
+    EXPECTED_AVAILABLE: { label: '预期可用', tone: 'ok', hint: '' },
+    HOST_EXPOSED: { label: '宿主已探活暴露', tone: 'ok', hint: '' },
+    CREDENTIAL_PRESENT: { label: '凭据已就位', tone: 'ok', hint: '' },
   };
-  const REASON_ALERT = new Set(['GROUP_DISABLED', 'OPTION_DISABLED', 'QUOTA_EXHAUSTED', 'PROBE_FAILED', 'RESOURCE_UNAVAILABLE']);
+  const SIGNAL_REASONS = new Set(['NO_POSITIVE_SIGNAL', 'MISSING_HARNESS_OBSERVATION', 'POSITIVE_SIGNAL_EXPIRED', 'UNKNOWN', 'OBSERVATION_MISSING', 'NOT_OBSERVED']);
+  const BOOTSTRAP_COMMAND = "deliveryctl resources.bootstrap_local --payload '{\"scope_id\":\"authority\",\"request_id\":\"boot-1\"}'";
+  const reasonInfo = (code) => (code ? REASONS[String(code).toUpperCase()] || null : null);
+  const reasonLabel = (code) => { const info = reasonInfo(code); return info ? info.label : code; };
+  const reasonTone = (code) => { const info = reasonInfo(code); return info && info.tone === 'alert' ? 'badge--alert' : info && info.tone === 'ok' ? '' : 'badge--warn'; };
   const STATE_LABELS = {
     RUNNING: '执行中', STARTING: '启动中', WAITING_INPUT: '等待输入', CANCEL_REQUESTED: '取消中',
     RESERVED: '已预留', QUEUED: '排队', SUSPECT: '可疑', LOST: '失联', SUCCEEDED: '已成功', FAILED: '失败',
@@ -157,6 +171,61 @@
 
   const stateBadge = (s) => h('span', { class: cls('badge', STATE_TONE[s] && 'badge--' + STATE_TONE[s]) }, STATE_LABELS[s] || s || '未知');
   const unknownMark = (label = '未知') => h('em', { class: 'unknown', title: '没有可信读数，不做推算' }, label);
+
+  // ---------------------------------------------------------------- readable ids, copyable commands, guidance
+  const shortId = (id) => { const s = String(id ?? ''); return s.length > 16 ? s.slice(0, 12) + '…' : s; };
+  const idTag = (id, extra) => h('span', { class: cls('oid mono', extra), title: String(id ?? '') }, shortId(id));
+  const optionTitle = (o) => [o.model, o.effort].filter(Boolean).join(' · ') || o.label || shortId(o.id);
+  const commandText = (c) => (typeof c === 'string' ? c.trim()
+    : Array.isArray(c) ? c.map((part) => (/[\s'"]/.test(String(part)) ? JSON.stringify(String(part)) : String(part))).join(' ') : '');
+  function cmdBlock(command, label) {
+    const text = commandText(command);
+    if (!text) return null;
+    return h('div', { class: 'cmd' },
+      h('code', { class: 'cmd__text' }, text),
+      h('button', { class: 'cmd__copy', type: 'button', 'data-copy': text, 'aria-label': label || '复制命令' }, '复制'));
+  }
+  function guideBlock({ tone, eyebrow, title, body, steps = [], foot }) {
+    return h('div', { class: cls('guide', tone && tone.split(' ').map((t) => 'guide--' + t).join(' ')) },
+      h('div', { class: 'guide__lead' },
+        eyebrow ? h('p', { class: 'guide__eyebrow' }, eyebrow) : null,
+        h('p', { class: 'guide__title' }, title),
+        body ? h('p', { class: 'guide__body' }, body) : null),
+      h('ol', { class: 'guide__steps' }, steps.map((s) => h('li', { class: 'guide__step' },
+        h('div', { class: 'guide__text' },
+          h('span', { class: 'guide__summary' }, s.summary),
+          s.code ? h('span', { class: 'badge badge--outline' }, h('span', { class: 'code' }, s.code)) : null),
+        s.command ? cmdBlock(s.command, '复制命令：' + s.summary) : null,
+        s.note ? h('p', { class: 'guide__note' }, s.note) : null))),
+      foot ? h('p', { class: 'guide__foot' }, foot) : null);
+  }
+  const bootstrapSteps = () => [
+    { summary: '在 authority 范围对本机宿主做真实探活', code: 'resources.bootstrap_local', command: BOOTSTRAP_COMMAND,
+      note: '只执行本地 --version 探测、零网络；仅为实测已安装的宿主写入正向观测，未安装者如实列入 unavailable_harnesses，不会伪造可用信号。' },
+    { summary: '探活完成后回到本页重新预演路由', note: '若 deliveryd 使用自定义状态目录，请在 deliveryctl 后追加 --home <HOME>。' },
+  ];
+  async function copyText(text, source) {
+    try {
+      if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); return 'done'; }
+    } catch { /* fall back to selection copy */ }
+    const selection = window.getSelection ? window.getSelection() : null;
+    if (!source || !selection) return 'fail';
+    const range = document.createRange();
+    range.selectNodeContents(source);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    try { if (document.execCommand('copy')) return 'done'; } catch { /* keep the selection for manual copy */ }
+    return 'selected';
+  }
+  document.addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-copy]');
+    if (!btn) return;
+    const outcome = await copyText(btn.getAttribute('data-copy'), btn.previousElementSibling);
+    btn.dataset.state = outcome;
+    btn.textContent = { done: '已复制', selected: '已选中 · ⌘C', fail: '复制失败' }[outcome];
+    clearTimeout(btn.copyTimer);
+    btn.copyTimer = setTimeout(() => { delete btn.dataset.state; btn.textContent = '复制'; }, 2200);
+  });
 
   // ---------------------------------------------------------------- state
   const initialHash = location.hash.replace('#', '');
@@ -210,23 +279,47 @@
       observedAt: pick(g.observed_at, obs.observed_at, obs.checked_at, obs.at),
     };
   }
+  // Self-contained on purpose: resources.overview / route_preview nest model, effort and harness under `entry`.
   function normOption(o, i) {
-    const opt = isObj(o.option) ? { ...o.option, ...o } : o;
+    const plain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+    const first = (...values) => { for (const v of values) if (v !== undefined && v !== null && v !== '') return v; return undefined; };
+    const src = plain(o) ? o : {};
+    const entry = plain(src.entry) ? src.entry : {};
+    const inner = plain(src.option) ? src.option : {};
+    const opt = { ...entry, ...inner, ...src };
+    const reasons = Array.isArray(opt.reasons) ? opt.reasons.filter((r) => r !== null && r !== undefined && r !== '').map(String) : [];
+    const roleList = first(opt.roles, opt.role);
     return {
-      id: String(pick(opt.option_id, opt.id, 'option-' + i)),
-      group: pick(opt.config_group, opt.group),
-      harness: pick(opt.harness, opt.host),
-      model: pick(opt.model, opt.model_id),
-      effort: pick(opt.effort, opt.reasoning_effort),
-      roles: listOf(pick(opt.roles, opt.role)),
+      id: String(first(opt.option_id, opt.id, 'option-' + (i ?? 0))),
+      group: first(opt.config_group, opt.group),
+      model: first(entry.model, inner.model, opt.model, opt.model_id),
+      effort: first(entry.effort, inner.effort, opt.effort, opt.reasoning_effort),
+      harness: first(entry.harness, inner.harness, opt.harness, opt.host),
+      roles: roleList === undefined ? [] : Array.isArray(roleList) ? roleList.map(String) : [String(roleList)],
       enabled: opt.enabled !== false,
-      label: opt.label,
+      groupEnabled: opt.group_enabled !== false,
+      available: typeof opt.available === 'boolean' ? opt.available : undefined,
+      label: first(opt.label, entry.label),
       availability: opt.availability,
       basis: opt.basis,
-      reason: pick(opt.reason, opt.exclusion_reason),
-      detail: pick(opt.detail, opt.message),
+      reason: first(opt.reason, opt.exclusion_reason, reasons[0]),
+      reasons,
+      detail: first(opt.detail, opt.message),
     };
   }
+  // The overview lists one view per (option, role) pool slot; fold them into one row per option.
+  function mergeOptions(list) {
+    const byId = new Map();
+    for (const o of list) {
+      const prev = byId.get(o.id);
+      if (!prev) { byId.set(o.id, o); continue; }
+      for (const r of o.roles) if (!prev.roles.includes(r)) prev.roles.push(r);
+      if (o.available === true && prev.available !== true) Object.assign(prev, { available: true, availability: o.availability, basis: o.basis, reason: o.reason, reasons: o.reasons });
+    }
+    return Array.from(byId.values());
+  }
+  const isAvailable = (o) => o.available === true || (o.available === undefined && o.availability === 'EXPECTED_AVAILABLE');
+  const blockReason = (o) => String(pick(o.reason, o.basis, o.availability, 'UNKNOWN'));
   function normAttempt(a) {
     const opt = isObj(a.option) ? a.option : {};
     return {
@@ -381,7 +474,13 @@
         return await loadSnapshot({ restart });
       }
       if (DEMO) setLink('demo');
-      else if (restart || !loops.size) startLoops();
+      else {
+        const started = restart || !loops.size;
+        if (started) startLoops();
+        // The snapshot itself proves the loopback bridge is healthy: go live now instead of
+        // waiting for the first long-poll round-trip. A loop already backing off keeps 'retry'.
+        if (started || state.link !== 'retry') setLink('live');
+      }
       return true;
     } catch (error) {
       if (gen !== state.loadGen) return false;
@@ -402,7 +501,7 @@
     const ov = isObj(snap.overview) ? snap.overview : snap;
     state.overview = ov;
     state.groups = listify(ov.groups, 'name').map(normGroup);
-    state.options = listify(ov.options, 'option_id').map(normOption);
+    state.options = mergeOptions(listify(ov.options, 'option_id').map(normOption));
     state.active = (Array.isArray(ov.active_attempts) ? ov.active_attempts : []).map(normAttempt);
     state.queued = (Array.isArray(ov.queued_attempts) ? ov.queued_attempts : []).map(normAttempt);
     state.projects = listify(ov.projects, 'project_id').map(normProject).filter((p) => p.id);
@@ -592,7 +691,7 @@
     try {
       const result = await api('POST', '/api/resources/update', {
         scope_id: 'authority', expected_configuration_revision: state.baseRevision,
-        changes: buildChanges(), dry_run: true, source: 'coco-console',
+        changes: buildChanges(), dry_run: true,
       });
       state.conflict = null;
       $('cf-panel').hidden = true;
@@ -615,7 +714,7 @@
       const result = await api('POST', '/api/resources/update', {
         scope_id: 'authority', request_id: newId('console-apply'),
         expected_configuration_revision: state.baseRevision,
-        changes: buildChanges(), dry_run: false, source: 'coco-console',
+        changes: buildChanges(), dry_run: false,
       });
       const r = isObj(result) ? result : {};
       state.staged = { groups: {}, options: {} };
@@ -641,7 +740,30 @@
       setEdStatus('写入被拒绝：配置修订已变化，未落盘。', 'error');
       return;
     }
-    setEdStatus(errText(error), 'error');
+    setEdError(error);
+  }
+  // Render server-provided guidance (hint / next_step / command …) instead of a bare error code.
+  function setEdError(error) {
+    const d = errData(error);
+    const el = $('ed-status');
+    el.dataset.tone = 'error';
+    const hints = [];
+    const commands = [];
+    const addHint = (v) => { if (typeof v === 'string' && v.trim() && !hints.includes(v.trim())) hints.push(v.trim()); };
+    const addCommand = (v) => { const t = commandText(v); if (t && !commands.includes(t)) commands.push(t); };
+    for (const key of ['hint', 'next_step', 'guidance', 'remediation']) {
+      const v = d[key];
+      if (isObj(v)) { addHint(pick(v.summary, v.message, v.hint)); addCommand(v.command); } else addHint(v);
+    }
+    for (const key of ['command', 'init_command', 'suggested_command']) addCommand(d[key]);
+    const path = [d.path, d.source_path, d.resource_source, d.source].find((v) => typeof v === 'string' && /[\\/]/.test(v));
+    fill(el, h('div', { class: 'ed-error' },
+      h('p', { class: 'ed-error__head' },
+        d.code || error.status ? h('span', { class: 'code' }, d.code || 'HTTP ' + error.status) : null,
+        h('span', null, d.message || error.message || '未知错误')),
+      path ? h('p', { class: 'ed-error__path' }, '配置文件 ', h('span', { class: 'mono' }, path)) : null,
+      hints.map((t) => h('p', { class: 'ed-error__hint' }, t)),
+      commands.map((c) => cmdBlock(c, '复制修复命令'))));
   }
 
   // ---------------------------------------------------------------- route preview & dispatch
@@ -725,6 +847,7 @@
     renderTelemetry();
     renderPool();
     renderProfiles();
+    renderResourceGuide();
     renderRouteForm();
     renderEditor();
     renderAttempts();
@@ -830,17 +953,53 @@
       const g = o.group ? groupByName(o.group) : null;
       const groupOff = g ? stagedGroupValue(g, 'enabled') === false : false;
       return h('tr', { class: cls(!on && 'is-disabled') },
-        h('td', null, h('span', { class: 'name mono' }, o.id)),
         h('td', null,
-          h('span', { class: 'name' }, [o.model, o.effort].filter(Boolean).join(' · ') || o.label || '—'),
-          h('span', { class: 'sub mono' }, o.harness || '宿主未声明')),
+          h('div', { class: 'model' },
+            h('span', { class: 'name' }, o.model || o.label || '模型未声明'),
+            o.effort ? h('span', { class: 'effort', title: '推理档' }, o.effort) : null),
+          idTag(o.id, 'sub')),
+        h('td', null,
+          h('span', { class: 'host mono' }, o.harness || '宿主未声明'),
+          availBadge(o)),
         h('td', null, o.roles.length ? h('div', { class: 'chips chips--start' }, o.roles.map((r) => h('span', { class: 'chip' }, r))) : unknownMark('未声明')),
         h('td', null, h('span', { class: 'mono' }, o.group || '—'), groupOff ? h('span', { class: 'sub' }, '组已停用 · 不参与筛选') : null),
         h('td', null,
-          h('button', { class: 'switch', type: 'button', role: 'switch', 'aria-checked': String(on), 'data-option': o.id, 'aria-label': o.id + ' 受管派发' },
+          h('button', { class: 'switch', type: 'button', role: 'switch', 'aria-checked': String(on), 'data-option': o.id, 'aria-label': optionTitle(o) + ' · ' + shortId(o.id) + ' 受管派发' },
             h('span', { class: 'switch__track', 'aria-hidden': 'true' }), h('span', null, on ? '已启用' : '已停用')),
           st ? h('span', { class: 'staged' }, '待应用') : null));
     }));
+  }
+  function availBadge(o) {
+    if (o.available === undefined && o.availability === undefined) return null;
+    if (isAvailable(o)) {
+      return h('span', { class: 'avail' }, h('span', { class: 'badge' }, '可派发'),
+        o.basis ? h('small', { title: String(o.basis) }, reasonLabel(o.basis)) : null);
+    }
+    const code = blockReason(o);
+    const info = reasonInfo(code);
+    return h('span', { class: 'avail', title: info && info.hint ? info.hint : code },
+      h('span', { class: cls('badge', reasonTone(code)) }, info ? info.label : code),
+      info ? h('small', { class: 'code' }, code) : null);
+  }
+  // Zero-candidate guard: every option lacks a positive local signal -> show the bootstrap path.
+  function renderResourceGuide() {
+    const box = $('res-guide');
+    const opts = state.options;
+    const known = opts.filter((o) => o.available !== undefined || o.availability !== undefined);
+    const signalBlocked = opts.filter((o) => !isAvailable(o) && SIGNAL_REASONS.has(blockReason(o).toUpperCase()));
+    if (!opts.length || known.length !== opts.length || opts.some(isAvailable) || !signalBlocked.length) {
+      box.hidden = true;
+      box.replaceChildren();
+      return;
+    }
+    fill(box, guideBlock({
+      tone: 'warn',
+      eyebrow: 'Zero Candidates · 0 可派发',
+      title: '当前没有任何可派发的模型档位',
+      body: opts.length + ' 个档位中有 ' + signalBlocked.length + ' 个缺少本机正向可用信号（NO_POSITIVE_SIGNAL），其余为停用或不可用。派发会一直排队，直到宿主被真实探活确认。',
+      steps: bootstrapSteps(),
+    }));
+    box.hidden = false;
   }
   function renderRouteForm() {
     const projectSel = $('rp-project');
@@ -866,40 +1025,54 @@
     if (!r) { box.hidden = true; $('dp-box').hidden = true; return; }
     const candidates = listify(r.candidates, 'option_id').map(normOption);
     const excluded = listify(pick(r.excluded, r.excluded_candidates), 'option_id').map(normOption);
-    const reasonOf = (o) => String(pick(o.reason, o.basis, o.availability, 'UNKNOWN'));
+    const excludedCount = excluded.length || asInt(r.exclusions && r.exclusions.count) || 0;
+    const needsBootstrap = !candidates.length
+      && (!excluded.length || excluded.some((o) => SIGNAL_REASONS.has(blockReason(o).toUpperCase())));
+    const meta = (o) => h('span', { class: 'cand__meta' },
+      o.harness ? h('span', { class: 'cand__host' }, o.harness) : '宿主未声明',
+      o.group ? ['  ·  ', o.group] : null,
+      '  ·  ', idTag(o.id));
     fill(box,
       h('div', { class: 'rp-summary' },
         h('strong', null, '合格候选 ' + candidates.length),
-        h('span', null, '排除 ' + (excluded.length || asInt(r.exclusions && r.exclusions.count) || 0)),
+        h('span', null, '排除 ' + excludedCount),
         h('span', { class: 'badge badge--ink' }, '零占额预演'),
         r.configuration_revision ? h('span', { class: 'mono' }, '修订 ' + shortRev(r.configuration_revision)) : null,
         r.wait_reason ? h('span', { class: 'badge badge--warn' }, '等待 · ' + r.wait_reason) : null),
       h('h3', { class: 'rp-title' }, '合格候选（按链顺序）'),
       candidates.length
         ? h('ol', { class: 'cands' }, candidates.map((o) => h('li', { class: 'cand' },
-          h('div', null,
-            h('span', { class: 'cand__model' }, [o.model, o.effort].filter(Boolean).join(' · ') || o.id),
-            h('span', { class: 'cand__meta' }, [o.id, o.harness, o.group].filter(Boolean).join('  ·  '))),
+          h('div', null, h('span', { class: 'cand__model' }, optionTitle(o)), meta(o)),
           h('div', { class: 'cand__reason' },
-            h('span', { class: 'badge' }, REASON_LABELS[o.availability] || o.availability || '可选'),
-            o.basis && o.basis !== o.availability ? h('small', { class: 'mono' }, showValue(o.basis)) : null))))
-        : h('p', { class: 'note' }, '当前没有合格候选；真实派发会进入排队并等待资源恢复。'),
+            h('span', { class: 'badge' }, reasonLabel(o.availability) || '可选'),
+            o.basis && o.basis !== o.availability ? h('small', { title: showValue(o.basis) }, reasonLabel(showValue(o.basis))) : null))))
+        : [
+          h('p', { class: 'note' }, '当前没有合格候选；真实派发会进入排队并等待资源恢复。'),
+          needsBootstrap ? guideBlock({
+            tone: 'warn compact',
+            eyebrow: '0 合格候选',
+            title: '候选缺少本机正向可用信号',
+            body: '排除原因以 NO_POSITIVE_SIGNAL 为主：宿主还没有被真实探活确认，CoCo 不会臆测其可用。',
+            steps: bootstrapSteps(),
+          }) : null,
+        ],
       excluded.length ? h('h3', { class: 'rp-title' }, '排除与原因') : null,
       excluded.length
         ? h('ul', { class: 'cands' }, excluded.map((o) => {
-          const reason = reasonOf(o);
+          const reason = blockReason(o);
+          const info = reasonInfo(reason);
           return h('li', { class: 'cand cand--excluded' },
-            h('div', null,
-              h('span', { class: 'cand__model' }, [o.model, o.effort].filter(Boolean).join(' · ') || o.id),
-              h('span', { class: 'cand__meta' }, [o.id, o.harness, o.group].filter(Boolean).join('  ·  '))),
+            h('div', null, h('span', { class: 'cand__model' }, optionTitle(o)), meta(o)),
             h('div', { class: 'cand__reason' },
-              h('span', { class: cls('badge', REASON_ALERT.has(reason) ? 'badge--alert' : 'badge--warn') }, h('span', { class: 'code' }, reason)),
-              REASON_LABELS[reason] ? h('small', null, REASON_LABELS[reason]) : null,
+              h('span', { class: cls('badge', reasonTone(reason)) }, info ? info.label : h('span', { class: 'code' }, reason)),
+              info ? h('small', { class: 'code' }, reason) : null,
+              info && info.hint ? h('small', { class: 'cand__hint' }, info.hint) : null,
               o.detail ? h('small', null, showValue(o.detail)) : null));
         }))
         : null);
     box.hidden = false;
-    fill($('dp-option'), h('option', { value: '' }, '按候选链顺序'), candidates.map((o) => h('option', { value: o.id }, o.id)));
+    fill($('dp-option'), h('option', { value: '' }, '按候选链顺序'),
+      candidates.map((o) => h('option', { value: o.id }, [optionTitle(o), o.harness].filter(Boolean).join(' · ') + ' — ' + shortId(o.id))));
     $('dp-box').hidden = false;
     $('dp-status').textContent = '';
     syncDispatchButton();
@@ -994,7 +1167,7 @@
       stateBadge(a.state),
       h('div', { class: 'attempt__frozen' },
         h('span', { class: 'frozen-tag' }, '冻结'),
-        h('span', { class: 'mono' }, [a.model, a.effort].filter(Boolean).join(' · ') || a.optionId || '模型未声明'),
+        h('span', { class: 'mono' }, [a.model, a.effort].filter(Boolean).join(' · ') || (a.optionId ? shortId(a.optionId) : '模型未声明')),
         a.harness ? h('span', null, '· ' + a.harness) : null,
         a.group ? h('span', null, '· ', h('span', { class: 'mono' }, a.group)) : null,
         h('span', null, '· 修订 ', h('span', { class: 'mono', title: a.revision ? String(a.revision) : '' }, shortRev(a.revision))),
@@ -1071,6 +1244,7 @@
     body.hidden = false;
     const ps = isObj(b.project_summary) ? b.project_summary : {};
     const tasks = listify(b.tasks, 'task_id');
+    const oracles = listify(b.oracles, 'oracle_id');
 
     setText($('bl-name'), pick(ps.name, ps.project_id, state.projectId));
     setText($('bl-goal'), pick(ps.goal, ps.summary, ps.description, ps.objective, '') || '');
@@ -1085,15 +1259,18 @@
     setText($('bl-note'), confirmed
       ? '基线已确认' + (ps.baseline_ref ? ' · ' + ps.baseline_ref : '') + '。Agent 交付至多到达技术完成；verified、合入 main 与发布只由项目负责人决定。'
       : '基线尚未确认：确认前不会提交计划或启动受管 Worker（见“需要人的决定”）。');
+    const { notStarted } = renderNextActions(b, ps, tasks, oracles);
 
     const gaps = listify(b.evidence_gaps, 'code');
-    setText($('gap-count'), gaps.length ? gaps.length + ' 项' : '');
+    setText($('gap-count'), gaps.length ? gaps.length + ' 项' : notStarted ? '未开始' : '');
     fill($('gap-list'), gaps.length
       ? gaps.map((g) => h('li', { class: 'gap' },
         h('div', { class: 'gap__head' }, h('span', { class: 'gap__title' }, GAP_LABELS[g.code] || g.code || '技术缺口'), h('span', { class: 'badge badge--warn' }, h('span', { class: 'code' }, g.code || '—'))),
         itemMessage(g) ? h('p', { class: 'gap__msg' }, itemMessage(g)) : null,
         refList(g)))
-      : h('li', { class: 'all-clear' }, '账本中没有未补齐的技术证据。'));
+      : notStarted
+        ? h('li', { class: 'not-started' }, h('strong', null, '0 项缺口 ≠ 可交付'), h('span', null, '账本中还没有任务与 Oracle，缺口无从计算。先完成上方的下一步。'))
+        : h('li', { class: 'all-clear' }, '账本中没有未补齐的技术证据。'));
 
     const decisions = listify(b.pending_decisions, 'code');
     setText($('dec-count'), decisions.length ? decisions.length + ' 项待决' : '');
@@ -1117,12 +1294,14 @@
         h('td', null, t.deliver_to ? TIER_LABELS[t.deliver_to] || t.deliver_to : '—', t.deliver_to ? h('span', { class: 'sub mono' }, t.deliver_to) : null),
         h('td', null, t.completion_tier ? h('span', { class: 'badge' }, TIER_LABELS[t.completion_tier] || t.completion_tier) : h('span', { class: 'diff__none' }, '—')),
         h('td', null, t.delivery_outcome ? [OUTCOME_LABELS[t.delivery_outcome] || t.delivery_outcome, h('span', { class: 'sub mono' }, t.delivery_outcome)] : h('span', { class: 'diff__none' }, '—'))))
-      : h('tr', null, h('td', { colspan: 5, class: 'empty' }, '尚无已提交计划的任务。')));
+      : h('tr', null, h('td', { colspan: 5, class: 'empty' }, notStarted ? '尚无已提交计划的任务 · 下一步见页首引导。' : '尚无已提交计划的任务。')));
+
+    renderFailedVerifications(b);
 
     let verified = [];
     if (isObj(b.verified_evidence) && (Array.isArray(b.verified_evidence.tasks) || Array.isArray(b.verified_evidence.local_verifications))) {
       for (const v of (Array.isArray(b.verified_evidence.local_verifications) ? b.verified_evidence.local_verifications : [])) {
-        if (isObj(v)) verified.push({ ...v, kind: v.kind || '本地验证' });
+        if (isObj(v) && !isFailedRecord(v)) verified.push({ ...v, kind: v.kind || '本地验证' });
       }
       for (const t of (Array.isArray(b.verified_evidence.tasks) ? b.verified_evidence.tasks : [])) {
         if (isObj(t)) verified.push({ ...t, kind: t.kind || '已完成任务' });
@@ -1146,7 +1325,6 @@
             v.evidence_ref && (v.verification_id || v.review_id) ? ['  · ', h('span', { class: 'mono' }, v.evidence_ref)] : null])))
       : h('li', { class: 'all-clear' }, '尚无绑定账本的已验证证据。'));
 
-    const oracles = listify(b.oracles, 'oracle_id');
     fill($('or-list'), oracles.length
       ? oracles.map((o) => {
         const s = String(pick(o.state, o.status, '')).toLowerCase();
@@ -1188,6 +1366,83 @@
 
     $('raw-md').textContent = typeof b.markdown === 'string' && b.markdown.trim() ? b.markdown : '（简报未提供 Markdown）';
     $('raw-json').textContent = JSON.stringify(b, null, 2);
+  }
+  // brief.next_actions + empty-project guard: DRAFT / BASELINED with no tasks and no Oracle is "not started", never "all clear".
+  function renderNextActions(b, ps, tasks, oracles) {
+    const box = $('dl-next');
+    const actions = (Array.isArray(b.next_actions) ? b.next_actions : []).filter(isObj).map((a) => ({
+      code: a.code ? String(a.code) : '',
+      summary: String(pick(a.summary, a.message, a.title, a.code, '下一步')),
+      command: a.command,
+    }));
+    const stateCode = String(ps.state || '').toUpperCase();
+    const draft = stateCode === 'DRAFT';
+    const unplanned = stateCode === 'BASELINED' && !tasks.length && !oracles.length;
+    const notStarted = draft || unplanned;
+    if (!actions.length && !notStarted) { box.hidden = true; box.replaceChildren(); return { notStarted }; }
+    const steps = actions.length ? actions : [{
+      code: draft ? 'BASELINE_CONFIRMATION_REQUIRED' : 'PLAN_COMMIT_REQUIRED',
+      summary: draft ? '确认项目基线（先查看 baseline.confirm 的必填字段）' : '提交任务计划与 Oracle 验收依据（先查看 plan.commit 的必填字段）',
+      command: "deliveryctl command.contract --payload '" + JSON.stringify({ command: draft ? 'baseline.confirm' : 'plan.commit' }) + "'",
+    }];
+    fill(box, guideBlock({
+      tone: notStarted ? '' : 'soft',
+      eyebrow: notStarted ? 'Not Started · 尚未开始' : 'Next Actions · 下一步',
+      title: draft ? '尚未确认项目基线' : unplanned ? '尚未建立任务计划与验收依据' : '建议的下一步',
+      body: draft
+        ? '项目仍是草案（DRAFT）：基线确认前不会提交计划或启动受管 Worker。“技术证据缺口 0 项”只表示尚未开始，不代表可以交付。'
+        : unplanned
+          ? '基线已确认，但账本中还没有任何任务与 Oracle。没有验收合同就没有可核对的证据——“技术证据缺口 0 项”不代表可以交付。'
+          : '来自 project.brief 的 next_actions。',
+      steps,
+      foot: '控制台只提供复制，不会代为执行命令；请在终端以操作员身份运行。',
+    }));
+    box.hidden = false;
+    return { notStarted };
+  }
+  const isFailedRecord = (v) => String(pick(v.status, v.outcome, '')).toUpperCase() === 'FAILED';
+  function caseName(c) {
+    if (!isObj(c)) return String(c);
+    const name = pick(c.nodeid, c.name, c.case, c.test);
+    return [c.classname, name].filter(Boolean).join('::') || JSON.stringify(c);
+  }
+  function renderFailedVerifications(b) {
+    const pools = [];
+    if (isObj(b.verified_evidence) && Array.isArray(b.verified_evidence.local_verifications)) pools.push(...b.verified_evidence.local_verifications);
+    if (isObj(b.details) && Array.isArray(b.details.local_verifications)) pools.push(...b.details.local_verifications);
+    const byKey = new Map();
+    for (const v of pools) {
+      if (!isObj(v) || !isFailedRecord(v)) continue;
+      const key = String(pick(v.verification_id, v.evidence_ref, JSON.stringify(v)));
+      byKey.set(key, { ...(byKey.get(key) || {}), ...v });
+    }
+    const failed = Array.from(byKey.values());
+    $('vf-card').hidden = !failed.length;
+    setText($('vf-count'), failed.length ? failed.length + ' 次失败' : '');
+    const LIMIT = 40;
+    const caseList = (label, list) => (list.length ? [
+      h('p', { class: 'vfail__label' }, label + ' ', h('b', null, String(list.length))),
+      h('ol', { class: 'cases' }, list.slice(0, LIMIT).map((c) => h('li', null, caseName(c))),
+        list.length > LIMIT ? h('li', { class: 'cases__more' }, '另有 ' + (list.length - LIMIT) + ' 项，见下方结构化 JSON') : null),
+    ] : null);
+    fill($('vf-list'), failed.map((v) => {
+      const cases = Array.isArray(v.failed_cases) ? v.failed_cases : [];
+      const missing = Array.isArray(v.missing_required_cases) ? v.missing_required_cases : [];
+      return h('li', { class: 'vfail' },
+        h('div', { class: 'vfail__head' },
+          h('span', { class: 'vfail__id' }, String(pick(v.verification_id, v.evidence_ref, '本地验证'))),
+          h('span', { class: 'badge badge--alert' }, '失败 · FAILED'),
+          v.failure_class ? h('span', { class: 'badge badge--outline' }, h('span', { class: 'code' }, v.failure_class)) : null),
+        h('p', { class: 'vfail__meta' },
+          v.test_task_id ? ['测试任务 ', h('span', { class: 'mono' }, v.test_task_id)] : null,
+          v.develop_task_id ? ['  · 开发任务 ', h('span', { class: 'mono' }, v.develop_task_id)] : null,
+          v.exit_code !== undefined && v.exit_code !== null ? ['  · 退出码 ', h('span', { class: 'mono' }, String(v.exit_code))] : null,
+          v.combined_tree ? ['  · tree ', h('span', { class: 'mono', title: String(v.combined_tree) }, shortSha(v.combined_tree))] : null),
+        commandText(v.command) ? [h('p', { class: 'vfail__label' }, '实际执行命令'), cmdBlock(v.command, '复制验证命令')] : null,
+        caseList('失败用例', cases),
+        caseList('缺失的必需用例', missing),
+        !cases.length && !missing.length ? h('p', { class: 'note' }, '记录未携带失败用例名；详见结构化 JSON。') : null);
+    }));
   }
 
   // ---------------------------------------------------------------- tabs & URL
@@ -1239,7 +1494,7 @@
     afterStageChange();
     const again = $('profile-body').querySelector('[data-option="' + CSS.escape(id) + '"]');
     if (again) again.focus();
-    setEdStatus((next ? '已暂存启用 ' : '已暂存停用 ') + id + '，请在右侧预览差异后应用。');
+    setEdStatus((next ? '已暂存启用 ' : '已暂存停用 ') + optionTitle(o) + '（' + shortId(id) + '），请在右侧预览差异后应用。');
   });
   $('ed-group').addEventListener('change', (e) => { state.editGroup = e.target.value; renderPool(); renderEditor(); });
   $('ed-enabled').addEventListener('change', stageFromEditor);
@@ -1330,6 +1585,7 @@
       projects: [
         { project_id: 'coco-m3', name: 'CoCo M3 · 资源与交付工作台', state: 'RUNNING' },
         { project_id: 'alpha', name: 'Alpha · 事件去重', state: 'DRAFT' },
+        { project_id: 'beta', name: 'Beta · 日志归档', state: 'BASELINED' },
       ],
       externalDiff: null,
       lastExpected: null,
@@ -1381,10 +1637,25 @@
       }
       return out;
     }
+    function availabilityOf(o) {
+      const g = d.groups[o.config_group];
+      if (!g.enabled) return { availability: 'UNAVAILABLE', basis: 'GROUP_DISABLED' };
+      if (!o.enabled) return { availability: 'UNAVAILABLE', basis: 'DISABLED' };
+      if (g.observation.freshness === 'unknown') return { availability: 'UNKNOWN', basis: 'NO_POSITIVE_SIGNAL' };
+      return { availability: 'EXPECTED_AVAILABLE', basis: 'HOST_EXPOSED' };
+    }
+    // Mirror resources.overview: model / effort / harness live under `entry`.
+    function optionView(o) {
+      const a = availabilityOf(o);
+      const available = a.availability === 'EXPECTED_AVAILABLE';
+      return { option_id: o.option_id, config_group: o.config_group, roles: o.roles.slice(),
+        entry: { model: o.model, effort: o.effort, harness: o.harness }, enabled: o.enabled,
+        group_enabled: d.groups[o.config_group].enabled, ...a, available, reasons: available ? [] : [a.basis] };
+    }
     function overview() {
       return {
         configuration_revision: revision(), source_schema: 1, loaded: true,
-        groups: groupsView(), options: clone(d.options),
+        groups: groupsView(), options: d.options.map(optionView),
         active_attempts: clone(d.attempts.filter((a) => ACTIVE_STATES.has(a.state))),
         queued_attempts: clone(d.attempts.filter((a) => a.state === 'QUEUED')),
         projects: clone(d.projects), latest_cursor: d.cursor, route_preview: null,
@@ -1430,7 +1701,15 @@
           ],
           resource_summary: resource,
           cross_review_summary: { target_sha: SHA, status: 'review_pending', covered_scopes: ['core'], pending_scopes: ['ui', 'shared'] },
-          details: null,
+          details: {
+            local_verifications: [
+              { verification_id: 'lv-r9-brief-02', status: 'FAILED', failure_class: 'VERIFICATION_TESTS_FAILED', exit_code: 1,
+                test_task_id: 'r9-oracle', develop_task_id: 'r9-brief', combined_tree: '3f9c2b7e41d08a65c1e2f7d94b0a6e3c58d1f2a7',
+                command: ['python', '-m', 'pytest', '-q', 'tests/test_brief_contract.py', '--junitxml=.coco/junit.xml'],
+                failed_cases: ['tests/test_brief_contract.py::test_count_gaps_excludes_decisions', 'tests/test_brief_contract.py::test_count_markdown_warns_empty_project'],
+                missing_required_cases: [] },
+            ],
+          },
         };
         b.markdown = [
           '# CoCo M3 · 资源与交付工作台', '', '状态：运行中 · 基线已确认 · 交付目标：标准 PR', '',
@@ -1444,10 +1723,23 @@
       if (pid === 'alpha') {
         return {
           project_summary: { project_id: 'alpha', name: 'Alpha · 事件去重', state: 'DRAFT', goal: '从脱敏服务记录识别仍待跟进的事件并保留来源。', baseline_confirmed: false, deliver_to: 'local' },
-          oracles: [], task_counts: {}, tasks: [], verified_evidence: [], evidence_gaps: [],
+          oracles: [], task_counts: {}, tasks: [], verified_evidence: { tasks: [], local_verifications: [] }, evidence_gaps: [],
           pending_decisions: [{ code: 'BASELINE_CONFIRMATION_REQUIRED', message: '项目基线尚未确认：首轮终点是否为本地试用候选？' }],
+          next_actions: [{ code: 'BASELINE_CONFIRMATION_REQUIRED', summary: '确认项目基线（先读取 baseline.confirm 契约）', command: "deliveryctl command.contract --payload '{\"command\":\"baseline.confirm\"}'" }],
           resource_summary: resource, cross_review_summary: { target_sha: null, status: 'not_requested' }, details: null,
           markdown: '# Alpha · 事件去重\n\n状态：草案（DRAFT）· 基线未确认\n\n## 需要人的决定\n- BASELINE_CONFIRMATION_REQUIRED：确认首轮交付终点。',
+        };
+      }
+      if (pid === 'beta') {
+        return {
+          project_summary: { project_id: 'beta', name: 'Beta · 日志归档', state: 'BASELINED', goal: '按天归档本地服务日志并保留校验和。', baseline_confirmed: true, baseline_ref: 'obj:sha256:9a04be7c', deliver_to: 'local' },
+          oracles: [], task_counts: {}, tasks: [], verified_evidence: { tasks: [], local_verifications: [] }, evidence_gaps: [], pending_decisions: [],
+          next_actions: [
+            { code: 'PLAN_COMMIT_REQUIRED', summary: '提交任务计划与 Oracle 验收依据', command: "deliveryctl command.contract --payload '{\"command\":\"plan.commit\"}'" },
+            { code: 'RUN_START_REQUIRED', summary: '计划提交后启动本轮运行', command: "deliveryctl command.contract --payload '{\"command\":\"run.start\"}'" },
+          ],
+          resource_summary: resource, cross_review_summary: { target_sha: null, status: 'not_requested' }, details: null,
+          markdown: '# Beta · 日志归档\n\n项目状态 **BASELINED**，尚未提交任务计划。\n\n下一步：plan.commit。',
         };
       }
       return null;
@@ -1525,12 +1817,12 @@
       const excluded = [];
       for (const o of d.options) {
         if (!groups.includes(o.config_group)) continue;
-        const item = { option_id: o.option_id, config_group: o.config_group, harness: o.harness, model: o.model, effort: o.effort };
-        const g = d.groups[o.config_group];
+        const item = { option_id: o.option_id, config_group: o.config_group, role: body.role, entry: { model: o.model, effort: o.effort, harness: o.harness } };
+        const a = availabilityOf(o);
         if (!o.roles.includes(body.role)) excluded.push({ ...item, reason: 'ROLE_MISMATCH', detail: '允许角色：' + o.roles.join(', ') });
-        else if (!g.enabled) excluded.push({ ...item, reason: 'GROUP_DISABLED' });
-        else if (!o.enabled) excluded.push({ ...item, reason: 'OPTION_DISABLED' });
+        else if (a.availability !== 'EXPECTED_AVAILABLE') excluded.push({ ...item, ...a, reason: a.basis, reasons: [a.basis] });
         else {
+          const g = d.groups[o.config_group];
           const fresh = g.observation.freshness;
           const avail = view[o.config_group].available_for_admission;
           candidates.push({ ...item, availability: 'EXPECTED_AVAILABLE',
