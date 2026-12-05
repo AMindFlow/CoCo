@@ -1,0 +1,959 @@
+"""Single local authority and authenticated Unix-socket transport."""
+import argparse
+import asyncio
+from collections import deque
+import fcntl
+import json
+import os
+from pathlib import Path
+import secrets
+from shlex import quote
+import signal
+import subprocess
+import sys
+import time
+import uuid
+
+from adapters.cli_harnesses import ADAPTERS
+from .command_contracts import (
+    enrich_input_invalid, inspect_command_contract, json_type_name, list_command_contracts, validate_command_payload,
+)
+from .cli_protocol import TERMINAL_RESOURCE_FAILURES, terminal_protocol
+from .core import Caller, Controller, default_health_scope, suspect_diagnostics
+from .errors import DeliveryError, require
+from .github_flow import CANDIDATE_REVIEW_COMMANDS, validate_candidate_review_action
+from .home_security import ensure_private_home, require_private_home
+from .observability import correlation, identifier, operation_log, public_error, request_secrets
+from .permissions import require_supported_permission
+from .planned_handoff import assert_authority, authority_home_binding
+from .pr_sync import READY, READY_RECONCILE, SYNC
+from .runner import DISPATCH_MARKERS, PROOF_LINUX_TREE_ENDED, PROOF_NOT_STARTED, _launch_lock, request_cancel, write_json
+from .runner import __file__ as runner_file
+from .schemas import DEFAULT_CLI_WALL_SECONDS, execution_wall_limit
+from . import intent, macos_runner, stages
+from .storage import canonical, digest
+from .jobs import BRANCH_COMMANDS, Jobs
+from .merge_queue import COMMANDS as QUEUE_COMMANDS, validate_queue_payload
+from .release_flow import COMMANDS as RELEASE_COMMANDS
+from .resource_probes import AUTO_PROBE, CONFIG_CHECK_SECONDS, PROBE, ProbeAdapter, due_probe, read_bindings, validate_request as validate_probe
+from .serial_integration import COMMANDS as SERIAL_COMMANDS
+from .verification import COMMANDS as VERIFICATION_COMMANDS, RETRY as VERIFICATION_RETRY, validate_verification_payload
+
+MAX_FRAME = 2 * 1024 * 1024
+
+
+def default_home():
+    return Path(os.environ.get("COCO_HOME", Path.home() / ".agent" / "delivery"))
+
+
+class Daemon:
+    def __init__(self, home, resources=None):
+        self.home = Path(home)
+        ensure_private_home(self.home)
+        self.lock = (self.home / "daemon.lock").open("a")
+        try:
+            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            self.lock.close()
+            raise DeliveryError("AUTHORITY_CONFLICT", "A daemon already owns this state directory") from exc
+        credentials = self.home / "connections.json"
+        if not credentials.exists():
+            write_json(credentials, {secrets.token_urlsafe(32): {"identity": "local-operator", "role": "operator"}})
+            credentials.chmod(0o600)
+        self.credentials = credentials
+        self.core = Controller(home, resources)
+        self.jobs = Jobs(self.core)
+        self.resource_probes = ProbeAdapter(self.home, resources)
+        self.children = {}
+        self.macos_launches = set()
+        self.inflight = set()
+        self._event_cond = asyncio.Condition()
+        self._wait_connections = set()
+        self._dispatch_starts = {}
+        self.samples = deque(maxlen=1024)
+        self.stopping = False
+        self.stop_event = None
+
+    async def _notify_events(self):
+        async with self._event_cond:
+            self._event_cond.notify_all()
+
+    def _submit_job(self, *args, **kwargs):
+        before = self.jobs.running.copy()
+        result = self.jobs.submit(*args, **kwargs)
+        for job in self.jobs.running - before:
+            job.add_done_callback(lambda _: asyncio.create_task(self._notify_events()))
+        return result
+
+    async def project_wait(self, payload, caller):
+        scope = payload.get("scope_id")
+        if isinstance(scope, str) and scope.strip():
+            self.core.authorize(caller, scope, "project.wait")
+            require(
+                not (scope == "authority" or payload.get("include_authority") is True)
+                or (caller.role == "operator" and not caller.delegated),
+                "PERMISSION_REQUIRED",
+                "Authority events require operator access",
+            )
+        validate_command_payload("project.wait", payload)
+        timeout = intent.wait_timeout(payload)
+        deadline = time.monotonic() + timeout
+        async with self._event_cond:
+            while True:
+                result = self.core.execute("project.wait", {**payload, "timeout_seconds": 0}, caller)
+                if result["matched"] or result["gap_detected"]:
+                    return result
+                if self.stopping:
+                    return {**result, "timed_out": False, "stopped": True}
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return result
+                try:
+                    await asyncio.wait_for(self._event_cond.wait(), min(remaining, 0.25))
+                except TimeoutError:
+                    pass
+
+    async def dispatch(self, payload, caller):
+        response = self.core.execute("task.dispatch", payload, caller, daemon_managed=True)
+        result = response["result"]
+        if result["dispatch_state"] != "STARTING" or result["attempt"]["invocation"]["mode"] != "cli":
+            return response
+        if result["attempt"].get("run_id", stages.INITIAL_RUN_ID) != stages.run_id(self.core.project(payload["scope_id"])):
+            return response
+        key = (caller.identity, payload["request_id"])
+        task = self._dispatch_starts.get(key)
+        if task is None:
+            task = asyncio.create_task(self._finish_dispatch(payload["scope_id"], key, response, caller))
+            self._dispatch_starts[key] = task
+            self.inflight.add(task)
+            task.add_done_callback(self.inflight.discard)
+            task.add_done_callback(lambda _: self._dispatch_starts.pop(key, None))
+        return await asyncio.shield(task)
+
+    async def _finish_dispatch(self, scope, key, response, caller):
+        result = response["result"]
+        attempt = self.core.attempt(scope, result["attempt_id"])
+        if attempt["state"] == "STARTING":
+            await self.launch_attempt(attempt)
+        latest = self.core.attempt(scope, result["attempt_id"])
+        final_state = latest["state"] if latest["state"] in {"SUSPECT", "FAILED", "CANCELLED", "LOST"} else "STARTED"
+        started = {**response, "result": {**result, "dispatch_state": final_state, "attempt": latest}}
+        self.core.store.db.execute("UPDATE commands SET response=? WHERE caller=? AND request_id=?",
+                                   (canonical(started), *key))
+        return started
+
+    async def _run_thread(self, fn, *args):
+        task = asyncio.create_task(asyncio.to_thread(fn, *args))
+        self.inflight.add(task)
+        try:
+            return await task
+        finally:
+            self.inflight.discard(task)
+
+    def caller(self, token):
+        bindings = json.loads(self.credentials.read_text())
+        if token in bindings:
+            caller = Caller(**bindings[token])
+            if caller.role != "operator" and (caller.role != "leader" or caller.delegated):
+                stages.require_caller_run(self.core.project(caller.project_id), caller)
+            return caller
+        matches = [entry for entry in self.core.store.find("authority", "credential") if entry["token_digest"] == digest(token)]
+        require(len(matches) == 1, "AUTH_REQUIRED", "Unknown connection credential")
+        entry = matches[0]
+        project = self.core.project(entry["project_id"])
+        require(project["epoch"] == entry["epoch"], "AUTHORITY_LOST", "Credential belongs to an old authority")
+        caller = Caller(entry["identity"], entry["role"], entry["project_id"], entry["task_id"],
+                        entry.get("delegated", False), entry.get("run_id"))
+        stages.require_caller_run(project, caller)
+        if entry.get("delegated") or entry["role"] != "leader":
+            require(self.core.task(entry["project_id"], entry["task_id"]).get("current_attempt_id") == entry["attempt_id"],
+                    "PERMISSION_REQUIRED", "Credential belongs to an old attempt")
+        return caller
+
+    async def handle(self, reader, writer):
+        began = time.monotonic()
+        fallback = str(uuid.uuid4())
+        token_context = None
+        observed_scope, task_override, command, payload = None, None, None, {}
+        failure_type = None
+        stop_requested = False
+
+        def fields(record=None):
+            return correlation(observed_scope, payload if observed_scope else {}, record=record,
+                               store=self.core.store, operation_id=fallback, task_override=task_override)
+
+        try:
+            line = await asyncio.wait_for(reader.readline(), timeout=10)
+            require(len(line) <= MAX_FRAME, "INPUT_INVALID", "Request frame too large")
+            request = json.loads(line)
+            token = request["token"]
+            if isinstance(token, str):
+                token_context = request_secrets.set((token.encode(),))
+            caller = self.caller(token)
+            command, payload = request["command"], request["payload"]
+            require(isinstance(command, str) and isinstance(payload, dict), "INPUT_INVALID",
+                    "A command and object payload are required")
+            if command == "daemon.health" and "scope_id" not in payload:
+                inferred = default_health_scope(caller)
+                if inferred is not None:
+                    payload = {**payload, "scope_id": inferred}
+            if self.stopping and command not in {"daemon.health", "daemon.stop", "subagent.status", "project.status", "job.status", "project.wait"}:
+                raise DeliveryError("DAEMON_STOPPING", "Daemon is stopping and no longer accepting new mutations")
+            business = {key: value for key, value in payload.items() if key != "run_id"}
+            scope = payload.get("scope_id")
+            if command == "daemon.stop" and "scope_id" not in payload and caller.role == "operator" and not caller.delegated:
+                scope = "authority"
+            if isinstance(scope, str) and (caller.role == "operator" or caller.project_id == scope):
+                observed_scope = scope
+                if caller.delegated:
+                    task_override = caller.task_id
+            if command in {"command.contract", "command.list"}:
+                if "scope_id" not in payload:
+                    scope = default_health_scope(caller)
+                if not isinstance(scope, str) or not scope.strip():
+                    raise DeliveryError(
+                        "INPUT_INVALID",
+                        "Supply a non-empty scope_id",
+                        details={
+                            "field_path": "/scope_id",
+                            "missing_fields": ["/scope_id"] if "scope_id" not in payload else [],
+                            "type_errors": (
+                                []
+                                if "scope_id" not in payload
+                                else [{"field_path": "/scope_id", "expected_type": "string", "actual_type": json_type_name(scope)}]
+                            ),
+                        },
+                    )
+                self.core.authorize(caller, scope, command)
+                validate_command_payload(command, payload)
+                result = (list_command_contracts(payload.get("category")) if command == "command.list"
+                          else inspect_command_contract(payload["command"]))
+            elif command == "daemon.stop":
+                require(caller.role == "operator" and not caller.delegated,
+                        "PERMISSION_REQUIRED", "Stopping the daemon requires operator authority")
+                require(not payload.keys() - {"scope_id", "cancel_running"},
+                        "INPUT_INVALID", "Unexpected daemon.stop input")
+                if "scope_id" in payload:
+                    raw_scope = payload["scope_id"]
+                    require(isinstance(raw_scope, str) and bool(raw_scope.strip()),
+                            "INPUT_INVALID", "Explicit scope_id must be 'authority'")
+                    require(raw_scope == "authority",
+                            "PERMISSION_REQUIRED", "Stopping the daemon requires authority scope")
+                cancel_running = payload.get("cancel_running", False)
+                require(type(cancel_running) is bool, "INPUT_INVALID", "cancel_running must be a boolean")
+                self.stopping = True
+                await self._notify_events()
+                if cancel_running:
+                    self._cancel_open_attempts(caller)
+                if getattr(self, "_server", None) is not None:
+                    self._server.close()
+                (self.home / "delivery.sock").unlink(missing_ok=True)
+                pending = list(self.jobs.running) + list(self.inflight)
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                if self._wait_connections:
+                    await asyncio.gather(*self._wait_connections, return_exceptions=True)
+                stop_requested = True
+                result = {"stopped": True, "already_stopped": False}
+            elif command == "metrics.read":
+                require(isinstance(scope, str) and bool(scope.strip()), "INPUT_INVALID", "Explicit scope_id is required")
+                self.core.authorize(caller, scope, command)
+                require(not payload.keys() - {"scope_id", "task_id", "operation_id", "limit"}, "INPUT_INVALID",
+                        "Unexpected metrics filter")
+                task, operation = payload.get("task_id"), payload.get("operation_id")
+                limit = payload.get("limit", 100)
+                require(type(limit) is int and 0 < limit <= self.samples.maxlen
+                        and all(value is None or identifier(value) for value in (task, operation)),
+                        "INPUT_INVALID", "Use an explicit task or operation identifier and a valid sample limit")
+                samples = [sample for sample in self.samples if sample["project_id"] == scope
+                           and (task is None or sample["task_id"] == task)
+                           and (operation is None or sample["operation_id"] == operation)]
+                result = {"scope_id": scope, "samples": samples[-limit:]}
+            elif command == "doctor":
+                from .doctor import run_doctor
+                require(not business.keys() - {"scope_id", "request_id", "verify_github"},
+                        "INPUT_INVALID", "Unexpected doctor input")
+                scope = payload.get("scope_id")
+                require(isinstance(scope, str) and bool(scope.strip()), "INPUT_INVALID", "Explicit scope_id is required")
+                self.core.authorize(caller, scope, command)
+                if scope != "authority":
+                    assert_authority(self.core.project(scope))
+                verify = payload.get("verify_github", False)
+                require(type(verify) is bool and (scope != "authority" or not verify), "INPUT_INVALID",
+                        "GitHub verification requires a project scope and a boolean flag")
+                payload = {"request_id": str(uuid.uuid4()), **payload}
+                require(isinstance(payload["request_id"], str) and bool(payload["request_id"].strip()),
+                        "INPUT_INVALID", "request_id is required")
+                resource_source = self.core.resources.source if self.core.resources is not None else None
+                last_valid = self.core.resource_status
+                result = self._submit_job(command, payload, caller,
+                    lambda: run_doctor(self.home, scope, resource_source, last_valid, verify_github=verify))
+            elif command == "database.backup":
+                require(caller.role == "operator" and not caller.delegated and payload.get("scope_id") == "authority",
+                        "PERMISSION_REQUIRED", "Database backups require operator authority")
+                require(payload.keys() == {"scope_id", "request_id"} and isinstance(payload["request_id"], str)
+                        and bool(payload["request_id"].strip()), "INPUT_INVALID", "An explicit backup request ID is required")
+                from .storage import backup_database
+                backup_id = digest([caller.identity, payload["request_id"]])
+                result = self._submit_job(command, payload, caller, lambda: backup_database(self.home, backup_id))
+            elif command == "recover.github":
+                require(caller.role == "operator" and not caller.delegated,
+                        "PERMISSION_REQUIRED", "GitHub-only recovery requires operator authority")
+                from .recovery_github import recover_from_github, validate_github_recovery
+                validate_github_recovery(payload)
+                result = self._submit_job(command, payload, caller, lambda: recover_from_github(self.home, payload, caller))
+            elif command == stages.CREATE:
+                stages.validate_create(payload)
+                self.core.authorize(caller, scope, command)
+                require(scope != "authority" and caller.role in {"operator", "leader"} and not caller.delegated,
+                        "PERMISSION_REQUIRED", "Stage creation requires a project coordinator")
+                result = self._submit_job(command, payload, caller, lambda job_id: stages.create(self.home, payload, caller, job_id))
+            elif command == "workspace.prepare":
+                self.core.authorize(caller, payload["scope_id"], command)
+                assert_authority(self.core.project(payload["scope_id"]))
+                from .workspaces import prepare_workspace
+                from .storage import Store
+                def prepare():
+                    store = Store(self.home)
+                    try:
+                        return prepare_workspace(store, payload["scope_id"], payload["task_id"],
+                            expected_revision=payload["expected_revision"], branch=payload["branch"],
+                            base_commit=payload["base_commit"], expected_run_id=payload.get("run_id"))
+                    finally:
+                        store.close()
+                result = self._submit_job(command, payload, caller, prepare)
+            elif command in BRANCH_COMMANDS:
+                from .git_push import run_branch_push, run_branch_push_reconcile, validate_branch_payload
+                reconcile = command == "branch.push.reconcile"
+                validate_branch_payload(business, reconcile=reconcile)
+                scope = payload["scope_id"]
+                self.core.authorize(caller, scope, command)
+                require(scope != "authority", "PERMISSION_REQUIRED", "Branch operations require a project scope")
+                self.require_github_authority(scope)
+                task = self.core.task(scope, payload["task_id"])
+                if caller.delegated or caller.role not in {"operator", "leader"}:
+                    require(caller.task_id == task["task_id"] and caller.role == task["role"],
+                            "PERMISSION_REQUIRED", "Worker can operate only on its own task branch")
+                work = run_branch_push_reconcile if reconcile else run_branch_push
+                result = self._submit_job(command, payload, caller, lambda: work(self.home, business, caller))
+            elif command in SERIAL_COMMANDS | {"promotion.open", "promotion.open.reconcile"}:
+                from .github_runtime import run_github
+                if command in SERIAL_COMMANDS:
+                    from .serial_integration import validate_serial_payload
+                    validate_serial_payload(command, business)
+                else:
+                    from .release_flow import validate_release_payload
+                    validate_release_payload(command, business)
+                scope = payload["scope_id"]
+                self.core.authorize(caller, scope, command)
+                require(scope != "authority", "PERMISSION_REQUIRED", "Protected integration requires a project scope")
+                self.require_github_authority(scope)
+                result = self._submit_job(command, payload, caller, lambda: run_github(self.home, command, business, caller))
+            elif command in QUEUE_COMMANDS:
+                from .github_runtime import run_github
+                validate_queue_payload(command, business)
+                scope = payload["scope_id"]
+                self.core.authorize(caller, scope, command)
+                require(scope != "authority", "PERMISSION_REQUIRED", "Native merge queue requires a project scope")
+                self.require_github_authority(scope)
+                result = self._submit_job(command, payload, caller, lambda: run_github(self.home, command, business, caller))
+            elif command in VERIFICATION_COMMANDS:
+                from .github_runtime import run_github
+                validate_verification_payload(command, business)
+                scope = payload["scope_id"]
+                self.core.authorize(caller, scope, command)
+                require(scope != "authority", "PERMISSION_REQUIRED", "Combined verification requires a project scope")
+                if command == VERIFICATION_RETRY:
+                    require(caller.role == "operator" and not caller.delegated,
+                            "PERMISSION_REQUIRED", "An operator must apply the approved verification retry")
+                    require(isinstance(payload.get("run_id"), str) and payload["run_id"],
+                            "INPUT_INVALID", "Provide the current run ID for verification retry")
+                self.require_github_authority(scope)
+                result = self._submit_job(command, payload, caller, lambda: run_github(self.home, command, business, caller))
+            elif command in {"pr.open", "pr.open.reconcile", "pr.refresh", "pr.complete_ready", "github.capabilities",
+                             SYNC, READY, READY_RECONCILE,
+                             "review.request", "review.request.reconcile",
+                             "artifacts.fetch", "report.submit", "report.validate", "candidate.freeze"
+                             } | RELEASE_COMMANDS | CANDIDATE_REVIEW_COMMANDS:
+                from .github_runtime import run_github
+                if command in {"github.capabilities", "pr.complete_ready"}:
+                    if isinstance(scope, str) and scope.strip():
+                        self.core.authorize(caller, scope, command)
+                    validate_command_payload(command, payload)
+                if command in CANDIDATE_REVIEW_COMMANDS:
+                    validate_candidate_review_action(command, business)
+                    require(isinstance(payload.get("run_id"), str) and bool(payload["run_id"]),
+                            "INPUT_INVALID", "Provide the current run ID for Candidate Review")
+                if command in {"pr.open.reconcile", "review.request", "review.request.reconcile", SYNC, READY, READY_RECONCILE}:
+                    from .github_flow import validate_pr_action
+                    validate_pr_action(command, business)
+                if command in {SYNC, READY, READY_RECONCILE}:
+                    require(isinstance(payload.get("run_id"), str) and bool(payload["run_id"]),
+                            "INPUT_INVALID", "Provide the current run ID for the Test PR command")
+                if command == "release.smoke.observe":
+                    from .release_flow import validate_release_payload
+                    validate_release_payload(command, business)
+                self.core.authorize(caller, payload["scope_id"], command)
+                if command not in {"report.validate", "release.status", "github.capabilities"}:
+                    self.require_github_authority(payload["scope_id"])
+                if caller.delegated or caller.role not in {"operator", "leader"}:
+                    if not (caller.role == "integrate" and not caller.delegated
+                            and command in {"github.capabilities", "pr.complete_ready"}):
+                        require(payload.get("task_id") == caller.task_id, "PERMISSION_REQUIRED", "Worker may open only its own PR")
+                        if command in {READY, READY_RECONCILE}:
+                            require(caller.role == "test", "PERMISSION_REQUIRED", "Only the bound Test role can mark its PR ready")
+                run_payload = payload if command == "github.capabilities" else business
+                work = lambda: run_github(self.home, command, run_payload, caller)
+                result = (await self._run_thread(work) if command in {"report.validate", "release.status", "github.capabilities"}
+                          else self._submit_job(command, payload, caller, work))
+            elif command in {"handoff.authority", "handoff.prepare", "recover.apply",
+                             "handoff.keygen", "handoff.export", "handoff.import"}:
+                self.core.authorize(caller, payload["scope_id"], command)
+                require(caller.role == "operator" and not caller.delegated,
+                        "PERMISSION_REQUIRED", "Private handoff requires an operator connection")
+                if command in {"handoff.authority", "handoff.keygen", "handoff.import"}:
+                    require(payload["scope_id"] == "authority", "PERMISSION_REQUIRED", "Key creation and import use authority scope")
+                validate_command_payload(command, payload)
+                resource_source = self.core.resources.source if self.core.resources is not None else None
+                if command in {"handoff.authority", "handoff.prepare", "recover.apply"}:
+                    result = await self._run_thread(self.run_handoff_job, command, payload, caller, resource_source)
+                else:
+                    result = self._submit_job(command, payload, caller,
+                        lambda: self.run_handoff_job(command, payload, caller, resource_source))
+            elif command == "setup.github_apps":
+                require(caller.role == "operator" and payload["scope_id"] == "authority", "PERMISSION_REQUIRED", "Setup requires operator authority")
+                from adapters.github_auth import setup_github_apps
+                result = setup_github_apps(names=payload["names"], homepage=payload["homepage"], redirect_url=payload["redirect_url"],
+                    organization=payload.get("organization"), app_slugs=payload.get("app_slugs"))
+            elif command == PROBE:
+                if caller.role == "operator" and not caller.delegated and scope != "authority":
+                    raise DeliveryError("PERMISSION_REQUIRED", "resources.probe requires scope_id='authority'",
+                                        details={"expected_scope_id": "authority"})
+                require(caller.role == "operator" and not caller.delegated and scope == "authority",
+                        "PERMISSION_REQUIRED", "Resource probes require operator authority")
+                validate_probe(payload)
+                result = self.submit_resource_probe(command, payload, caller, [payload["option_id"]])
+            elif command == "resources.migrate":
+                self.core.authorize(caller, payload["scope_id"], command)
+                require(caller.role == "operator" and payload["scope_id"] == "authority", "PERMISSION_REQUIRED", "Only operator may explicitly migrate resources")
+                require(self.core.resources is not None, "RESOURCE_CONFIG_UNAVAILABLE", "No resource source")
+                from .resources import apply_migration
+                result = self._submit_job(command, payload, caller, lambda: apply_migration(payload.get("source", self.core.resources.source),
+                    expected_source_digest=payload["expected_source_digest"], backup_dir=self.home / "config-backups", to=payload.get("to", 1)))
+            elif command in {"specs.validate", "specs.snapshot"}:
+                scope = payload["scope_id"]
+                self.core.authorize(caller, scope, command)
+                require(caller.role in {"operator", "leader"}, "PERMISSION_REQUIRED", "Leader prepares specification snapshots")
+                project = self.core.project(scope)
+                assert_authority(project)
+                from .git_inputs import validate_git_specs, snapshot_git_specs
+                if command == "specs.validate":
+                    work = lambda: validate_git_specs(project["workspace"], project["spec_profile"], payload["dimensions"], payload["commit"])
+                    result = self._submit_job(command, payload, caller, work)
+                else:
+                    from .workspaces import registered_checkout_digest
+                    decisions = {d["decision_id"]: d for d in self.core.store.find(scope, "decision")}
+                    work = lambda: snapshot_git_specs(project["workspace"], project["spec_profile"], payload["dimensions"], payload["official_commit"], payload["changes"], decisions)
+                    result = self._submit_job(command, payload, caller, work,
+                                              spec_workspace_binding=registered_checkout_digest(project))
+            elif command == "project.wait":
+                self._wait_connections.add(asyncio.current_task())
+                result = await self.project_wait(payload, caller)
+            elif command == "task.dispatch":
+                result = await self.dispatch(payload, caller)
+            elif command == "subagent.start":
+                result = await self.start(payload, caller)
+            elif command == "resources.bootstrap_local":
+                from .resource_ops import probe_local_harnesses, resolve_bootstrap_targets
+                if not isinstance(scope, str) or not scope.strip():
+                    result = self.core.execute(command, payload, caller)
+                else:
+                    self.core.authorize(caller, scope, command)
+                    validate_command_payload(command, payload)
+                    previous = self.core.store.db.execute(
+                        "SELECT 1 FROM commands WHERE caller=? AND request_id=?",
+                        (caller.identity, payload["request_id"]),
+                    ).fetchone()
+                    preprobed = None
+                    if previous is None:
+                        if self.core.resources is not None:
+                            self.core.refresh_resources()
+                        targets, _, _, _ = resolve_bootstrap_targets(self.core, scope, payload, caller)
+                        preprobed = await self._run_thread(probe_local_harnesses, targets)
+                    result = self.core.execute(command, payload, caller, preprobed=preprobed)
+            elif command == "verification.materialize_local":
+                from .local_verification import execute_materialize_local
+                plan = self.core.prepare_materialize_local(payload, caller)
+                result = await self._run_thread(execute_materialize_local, plan)
+            elif command in {"project.policy.apply", "verification.local"} or command == "decision.submit" and payload.get("kind") == "project_policy":
+                result = await self._run_thread(self.run_policy_command, command, payload, caller)
+            else:
+                result = self.core.execute(command, payload, caller)
+            if command != "project.wait":
+                await self._notify_events()
+            record = result.get("result", result) if isinstance(result, dict) else None
+            binding = fields(record)
+            response = {"ok": True, "data": result}
+        except (DeliveryError, ValueError, KeyError, TypeError, TimeoutError) as exc:
+            if not isinstance(exc, DeliveryError):
+                if isinstance(exc, KeyError) and exc.args and isinstance(exc.args[0], str) and identifier(exc.args[0]):
+                    key_ptr = "/" + exc.args[0].replace("~", "~0").replace("/", "~1")
+                    exc = DeliveryError(
+                        "INPUT_INVALID",
+                        f"Supply the missing required fields: {key_ptr}",
+                        details={"field_path": key_ptr, "missing_fields": [key_ptr]},
+                    )
+                else:
+                    code = getattr(exc, "code", None) or "INPUT_INVALID"
+                    exc = DeliveryError(code, public_error(exc, {})["message"], details=getattr(exc, "details", None))
+            enrich_input_invalid(exc, command, payload)
+            binding = fields(getattr(exc, "details", None))
+            response = {"ok": False, "error": public_error(exc, binding)}
+            if getattr(exc, "code", None) == "HOME_NOT_PRIVATE":
+                response["error"].update(exc.details)
+        except Exception as exc:
+            binding = fields()
+            failure_type = type(exc).__name__
+            response = {"ok": False, "error": {"code": "INTERNAL_ERROR", "message": "Controller fault; inspect daemon log",
+                                               **binding}}
+        finally:
+            command_label = identifier(command) if observed_scope else None
+            if token_context is not None:
+                request_secrets.reset(token_context)
+        if command not in ("daemon.health", "metrics.read"):
+            summary = {"command": command_label,
+                       "status": "SUCCEEDED" if response["ok"] else "FAILED",
+                       "duration_ms": round((time.monotonic() - began) * 1000, 3)}
+            if not response["ok"]:
+                summary["error_code"] = response["error"]["code"]
+            if failure_type:
+                summary["failure_type"] = failure_type
+            if binding["project_id"] is not None:
+                self.samples.append({**binding, **summary})
+            operation_log("ipc.operation", binding, **summary)
+        try:
+            writer.write(json.dumps(response).encode() + b"\n")
+            await writer.drain()
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            finally:
+                self._wait_connections.discard(asyncio.current_task())
+                if stop_requested and self.stop_event is not None:
+                    self.stop_event.set()
+
+    def _cancel_open_attempts(self, caller):
+        for attempt_scope, attempt in self.core.store.all("attempt"):
+            if not stages.attempt_open(attempt) or attempt.get("state") == "SUSPECT":
+                continue
+            project = self.core.project(attempt_scope)
+            if (
+                project.get("control_status") == "RECOVERY_READ_ONLY"
+                or project.get("authority_status") in {"RELINQUISHED", "RECOVERY_READ_ONLY"}
+            ):
+                continue
+            if attempt.get("run_id", stages.INITIAL_RUN_ID) != stages.run_id(project):
+                continue
+            stage = {"run_id": attempt["run_id"]} if "run_id" in attempt else {}
+            updated = self.core.execute(
+                "subagent.cancel",
+                {
+                    "scope_id": attempt_scope,
+                    **stage,
+                    "request_id": f"daemon-stop-cancel:{attempt['attempt_id']}:{attempt['revision']}",
+                    "attempt_id": attempt["attempt_id"],
+                    "expected_revision": attempt["revision"],
+                },
+                caller,
+            )["result"]
+            if updated["invocation"]["mode"] == "cli" and updated["state"] == "CANCEL_REQUESTED":
+                folder = self.home / "spool" / updated["attempt_id"]
+                request_cancel(
+                    folder,
+                    confirm_not_started=updated.get("delegated_start") is True
+                    and not updated.get("handle")
+                    and not updated.get("reconciliation_error"),
+                )
+
+    def require_github_authority(self, scope):
+        project = self.core.project(scope)
+        assert_authority(project)
+        require_supported_permission(project)
+
+    def submit_resource_probe(self, command, payload, caller, option_ids):
+        status = self.core.resource_status or {}
+        return self._submit_job(command, payload, caller, lambda: self.resource_probes.collect(
+            payload["configuration_revision"], status.get("snapshot"), option_ids, payload.get("binding_revision")))
+
+    async def maintain_resource_probes(self):
+        caller = Caller("controller-resource-probes", "system")
+        last_error = None
+        while True:
+            try:
+                bindings = await asyncio.to_thread(read_bindings, self.home)
+            except DeliveryError as error:
+                if error.code != last_error:
+                    operation_log("resources.probe.config_invalid", {"project_id": "authority", "task_id": None,
+                                  "operation_id": PROBE}, error_code=error.code)
+                last_error = error.code
+            else:
+                last_error = None
+                snapshot = (self.core.resource_status or {}).get("snapshot")
+                if not self.stopping and bindings and snapshot is not None:
+                    if payload := due_probe(self.core.store, snapshot, bindings, time.time()):
+                        self.submit_resource_probe(AUTO_PROBE, payload, caller, payload["option_ids"])
+            await asyncio.sleep(CONFIG_CHECK_SECONDS)
+
+    def run_policy_command(self, command, payload, caller):
+        controller = Controller(self.home)
+        try:
+            return controller.execute(command, payload, caller)
+        finally:
+            controller.close()
+
+    def run_handoff_job(self, command, payload, caller, resource_source):
+        from .handoff import run_handoff
+        resources = None
+        if command == "recover.apply" and resource_source is not None:
+            from contextlib import closing
+            from .resources import ResourceManager
+            from .storage import Store
+            resources = ResourceManager(resource_source)
+            with closing(Store(self.home)) as store:
+                Controller.restore_resource_observations(store, resources)
+        return run_handoff(self.home, command, payload, caller=caller, resource_manager=resources)
+
+    async def start(self, payload, caller):
+        response = self.core.execute("subagent.start", payload, caller)
+        if response["result"].get("run_id", stages.INITIAL_RUN_ID) != stages.run_id(self.core.project(payload["scope_id"])):
+            return response  # An exact historical replay has no launch authority.
+        attempt = self.core.attempt(payload["scope_id"], payload["attempt_id"])
+        if attempt["state"] == "STARTING":
+            await self.launch_attempt(attempt)
+        return response
+
+    def _macos_launch_binding(self, project, attempt, *, register=False):
+        require(attempt["project_id"] == project["project_id"]
+                and stages.run_id(attempt) == stages.run_id(project) and attempt["epoch"] == project["epoch"],
+                "EVIDENCE_STALE", "macOS launch scope belongs to another project authority or run")
+        authority = authority_home_binding(self.core.store, register=register)
+        if authority is None:
+            return None
+        return {"version": 1, **authority, "project_id": project["project_id"],
+                "run_id": stages.run_id(project), "authority_epoch": project["epoch"]}
+
+    async def launch_attempt(self, attempt):
+        from .context import PLACEHOLDER
+        scope = attempt["project_id"]
+        folder = self.home / "spool" / attempt["attempt_id"]
+        status = {"attempt_id": attempt["attempt_id"], "state": attempt["state"]}
+        launch_blockers = (*DISPATCH_MARKERS, "cancel")
+        if (attempt["state"] != "STARTING" or attempt.get("cancel_requested")
+                or any((folder / name).exists() for name in launch_blockers)):
+            return status
+        try:
+            require_private_home(self.home)
+        except DeliveryError as exc:
+            if exc.code != "HOME_NOT_PRIVATE":
+                raise
+            if not self.home.is_symlink() and self.home.is_dir():
+                folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+                with _launch_lock(folder) as acquired:
+                    if acquired and not any((folder / name).exists() for name in DISPATCH_MARKERS):
+                        write_json(folder / "exit.json", {
+                            "attempt_id": attempt["attempt_id"], "exit_code": 127, "failure_class": "EXECUTION_FAILED",
+                            "not_started": True, "terminal_confirmed": True, "terminal_proof": PROOF_NOT_STARTED,
+                            "finished_at": time.time(),
+                        }, sync_directory=True)
+            raise
+        project = self.core.project(scope)
+        assert_authority(project)
+        stages.require_current_run(project, attempt.get("run_id", stages.INITIAL_RUN_ID))
+        if sys.platform == "darwin":
+            binding = self._macos_launch_binding(project, attempt, register=True)
+        task = self.core.task(scope, attempt["task_id"])
+        require(attempt.get("context_ref"), "CONTEXT_REQUIRED", "Attempt has no frozen context")
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        write_json(folder / "context.json", json.loads(self.core.store.object_get(scope, attempt["context_ref"])))
+        wall_seconds = attempt.get("max_execution_wall_seconds") or execution_wall_limit(task) or DEFAULT_CLI_WALL_SECONDS
+        argv = attempt["invocation"]["argv"]
+        plan = {"attempt_id": attempt["attempt_id"], "argv": argv,
+            "context_ref": attempt["context_ref"],
+            "context_placeholder": PLACEHOLDER if attempt["context_transport"] == "argv_inline" else None,
+            "cwd": attempt["workspace"], "wall_seconds": wall_seconds,
+            "log_limit": project["policy"].get("log_limit_bytes", 1024 * 1024)}
+        protocol_id = attempt.get("terminal_protocol")
+        protocol = terminal_protocol(protocol_id)
+        if protocol is not None and protocol.matches(self.core.harness_observation(attempt["option"]), argv):
+            plan["terminal_protocol"] = protocol_id
+        if adapter := attempt["invocation"].get("adapter"):
+            plan["adapter"] = adapter
+        write_json(folder / "plan.json", plan)
+        stage = {"run_id": attempt["run_id"]} if "run_id" in attempt else {}
+        credential = self.core.execute("credential.issue", {"scope_id": scope, **stage, "request_id": "worker-token:" + attempt["attempt_id"],
+            "role": task["role"], "identity": "worker:" + attempt["attempt_id"], "task_id": task["task_id"],
+            "attempt_id": attempt["attempt_id"]}, Caller("controller-runner", "operator"))["result"]["token"]
+        env = {key: value for key, value in os.environ.items() if key in {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT"}}
+        env.update(COCO_TOKEN=credential, COCO_HOME=str(self.home.resolve()))
+        argv = [sys.executable, str(Path(runner_file).resolve()), str(folder.resolve())]
+        if sys.platform == "darwin":
+            self.macos_launches.add(attempt["attempt_id"])
+            try:
+                with _launch_lock(folder) as acquired:
+                    if not acquired or any((folder / name).exists() for name in launch_blockers):
+                        return status
+                    intent = macos_runner.prepare(folder, [*argv, "--launchd"], write_json, controller_binding=binding)
+                await asyncio.to_thread(macos_runner.launch, folder, intent, env)
+            except OSError:
+                latest = self.core.attempt(scope, attempt["attempt_id"])
+                if stages.attempt_active(latest):
+                    self.quarantine(scope, latest, "macOS launchd dispatch remains unconfirmed")
+            finally:
+                self.macos_launches.discard(attempt["attempt_id"])
+            return status
+        with _launch_lock(folder) as acquired:
+            if not acquired or any((folder / name).exists() for name in launch_blockers):
+                return status
+            write_json(folder / "runner-dispatch.json", {
+                "attempt_id": attempt["attempt_id"], "dispatched_at": time.time(),
+            }, sync_directory=True)
+        # The wrapper owns its lifetime after launch. An asyncio subprocess
+        # transport can kill its child when the daemon's loop shuts down.
+        process = subprocess.Popen(argv, env=env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        self.children[attempt["attempt_id"]] = process
+        return status
+
+    async def reconcile(self):
+        if self.core.resources is None:
+            await self.reconcile_loop(asyncio.Event())
+        else:
+            from .config_watch import watch_config
+            async with watch_config(self.core.resources.source) as changed:
+                await self.reconcile_loop(changed)
+
+    async def reconcile_loop(self, changed):
+        while True:
+            changed.clear()
+            db = self.core.store.db
+            cursor = db.execute("SELECT max(seq) FROM events").fetchone()[0]
+            self.children = {attempt_id: child for attempt_id, child in self.children.items() if child.poll() is None}
+            if self.core.resources is not None:
+                self.core.refresh_resources()
+            for scope, attempt in self.core.store.all("attempt"):
+                if attempt["invocation"]["mode"] != "cli" or not stages.attempt_active(attempt):
+                    continue
+                try:
+                    await self.reconcile_attempt(scope, attempt)
+                except (ValueError, OSError, KeyError, TypeError) as exc:
+                    if (getattr(exc, "code", None) == "STATE_CONFLICT"
+                            or attempt.get("run_id", stages.INITIAL_RUN_ID) != stages.run_id(self.core.project(scope))):
+                        continue
+                    exit_path = self.home / "spool" / attempt["attempt_id"] / "exit.json"
+                    try:
+                        receipt = json.loads(exit_path.read_text())
+                    except (OSError, ValueError):
+                        receipt = None
+                    if isinstance(receipt, dict) and receipt.get("terminal_proof") == PROOF_NOT_STARTED:
+                        continue
+                    self.quarantine(scope, self.core.attempt(scope, attempt["attempt_id"]), public_error(exc, {})["message"])
+            if db.execute("SELECT max(seq) FROM events").fetchone()[0] != cursor:
+                await self._notify_events()
+            try:
+                await asyncio.wait_for(changed.wait(), timeout=0.2)
+            except TimeoutError:
+                pass
+
+    def quarantine(self, scope, attempt, reason):
+        if attempt["state"] == "SUSPECT" and attempt.get("reconciliation_error") == reason:
+            return
+        self.core.store.db.execute("BEGIN IMMEDIATE")
+        try:
+            attempt.update(state="SUSPECT", reconciliation_error=reason, suspect_diagnostics=suspect_diagnostics(attempt))
+            self.core.store.put(scope, "attempt", attempt["attempt_id"], attempt, attempt["revision"])
+            binding = correlation(scope, {}, record=attempt)
+            self.core.store.event(scope, "attempt.suspect", {"attempt_id": attempt["attempt_id"], "reason": reason, **binding})
+            self.core.store.db.execute("COMMIT")
+        except BaseException:
+            self.core.store.db.execute("ROLLBACK")
+            raise
+
+    async def reconcile_attempt(self, scope, attempt):
+        folder = self.home / "spool" / attempt["attempt_id"]
+        if not self.stopping and attempt.get("delegated_start") and attempt["state"] == "STARTING" and not (folder / "receipt.json").exists():
+            await self.launch_attempt(attempt)
+            attempt = self.core.attempt(scope, attempt["attempt_id"])
+        if attempt["state"] == "CANCEL_REQUESTED" or attempt.get("cancel_requested"):
+            request_cancel(folder, confirm_not_started=attempt.get("delegated_start") is True
+                           and not attempt.get("handle") and not attempt.get("reconciliation_error"))
+        if not folder.exists():
+            return
+        caller = Caller("controller-runner", "operator")
+        stage = {"run_id": attempt["run_id"]} if "run_id" in attempt else {}
+        launch_context = None
+        if sys.platform == "darwin" and (folder / macos_runner.INTENT).exists():
+            binding = self._macos_launch_binding(self.core.project(scope), attempt)
+            launch_context = macos_runner.recovery_intent(folder, binding)
+            if launch_context is None:
+                self.quarantine(scope, attempt, "macOS launch identity remains unconfirmed")
+                return
+        can_bind = launch_context is None or (launch_context[0] and launch_context[2] is not None)
+        awaiting_bind = attempt["state"] == "STARTING" or (
+            attempt["state"] == "SUSPECT" and not attempt.get("handle") and launch_context is not None)
+        if can_bind and awaiting_bind and (folder / "child.json").exists():
+            attempt = self.core.execute("subagent.bind", {"scope_id": scope, **stage, "request_id": "bind-" + attempt["attempt_id"],
+                "attempt_id": attempt["attempt_id"], "expected_revision": attempt["revision"], "handle": {"spool": attempt["attempt_id"]}}, caller)["result"]
+        exit_path = folder / "exit.json"
+        if not exit_path.exists():
+            scope_bound = (folder / macos_runner.SCOPE).exists()
+            if (folder / "receipt.json").exists() or scope_bound:
+                with (folder / "launch.lock").open("a") as lock:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        return
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                if not exit_path.exists() and not (sys.platform == "darwin" and scope_bound):
+                    self.quarantine(scope, attempt, "Wrapper exited without a terminal receipt")
+                    return
+            elif not exit_path.exists():
+                if (folder / macos_runner.INTENT).exists() and attempt["attempt_id"] not in self.macos_launches:
+                    self.quarantine(scope, attempt, "macOS launchd dispatch remains unconfirmed")
+                elif sys.platform != "darwin" and (folder / "runner-dispatch.json").exists():
+                    child = self.children.get(attempt["attempt_id"])
+                    if ((child is None or child.poll() is not None)
+                            and not exit_path.exists() and not (folder / "receipt.json").exists()):
+                        self.quarantine(scope, attempt, "Runner dispatch remains unconfirmed")
+                return
+        missing_receipt = not exit_path.exists()
+        exit_info = None if missing_receipt else json.loads(exit_path.read_text())
+        if not missing_receipt and not isinstance(exit_info, dict):
+            self.quarantine(scope, attempt, "Process termination receipt is invalid")
+            return
+        confirmed = not missing_receipt and exit_info.get("terminal_confirmed") is True
+        if sys.platform == "linux":
+            proof = exit_info.get("terminal_proof")
+            no_process = exit_info.get("failure_class") == "CANCELLED_BEFORE_START"
+            confirmed = (confirmed and exit_info.get("attempt_id") == attempt["attempt_id"]
+                         and (no_process or proof in {PROOF_LINUX_TREE_ENDED, PROOF_NOT_STARTED}))
+        elif sys.platform == "darwin":
+            if launch_context is not None:
+                exit_info = await asyncio.to_thread(macos_runner.confirm_exit, folder, exit_info, write_json,
+                                                     intent_context=launch_context, cancelled=attempt.get("cancel_requested") is True)
+                if exit_info is macos_runner.WRAPPER_ACTIVE:
+                    return
+                attempt = self.core.attempt(scope, attempt["attempt_id"])
+                if not stages.attempt_active(attempt):
+                    return
+                confirmed = exit_info is not None
+            else:
+                confirmed = (confirmed and exit_info.get("terminal_proof") == PROOF_NOT_STARTED
+                             and exit_info.get("attempt_id") == attempt["attempt_id"]
+                             and exit_info.get("failure_class") in {
+                                 "CANCELLED_BEFORE_START", "EXECUTION_FAILED", "START_NOT_CREATED", "CONTEXT_INPUT_INVALID",
+                             })
+        if not confirmed:
+            self.quarantine(scope, attempt, "Process tree termination remains unconfirmed")
+            return
+        if missing_receipt:
+            self.core.execute("subagent.confirm_exit", {"scope_id": scope, **stage, "request_id": "exit-" + attempt["attempt_id"],
+                "attempt_id": attempt["attempt_id"], "expected_revision": attempt["revision"], "receipt_missing": True,
+                "evidence_ref": str(folder / macos_runner.MISSING_EXIT_PROOF), "failure_class": exit_info.get("failure_class")}, caller)
+            return
+        cancelled = attempt["state"] == "CANCEL_REQUESTED" or attempt.get("cancel_requested")
+        failure = exit_info.get("failure_class", "EXECUTION_FAILED")
+        trusted_adapter = attempt["invocation"].get("adapter") in ADAPTERS
+        if failure in TERMINAL_RESOURCE_FAILURES:
+            if cancelled:
+                failure = "CANCELLED"
+            elif not (exit_info["exit_code"] > 0 and (
+                trusted_adapter
+                or (sys.platform == "linux" and terminal_protocol(attempt.get("terminal_protocol")) is not None
+                    and exit_info.get("terminal_proof") == PROOF_LINUX_TREE_ENDED)
+            )):
+                failure = "EXECUTION_FAILED"
+        if exit_info["exit_code"] == 0 and not exit_info.get("failure_class") and not cancelled:
+            manifest = {}
+            if not exit_info.get("result_harvest_failed") and (folder / "result.json").exists():
+                try:
+                    manifest = json.loads((folder / "result.json").read_text())
+                except (ValueError, UnicodeError):
+                    manifest = {}
+            task = self.core.task(scope, attempt["task_id"])
+            self.core.execute("task.submit_result", {"scope_id": scope, **stage, "request_id": "result-" + attempt["attempt_id"],
+                "attempt_id": attempt["attempt_id"], "expected_revision": task["task_revision"], "manifest": manifest,
+                "execution_ended": True, "exit_code": exit_info["exit_code"]}, caller)
+        else:
+            non_start = {"not_started": True} if (exit_info.get("not_started") is True
+                        or exit_info.get("terminal_proof") == PROOF_NOT_STARTED) else {}
+            extra = {}
+            if isinstance(exit_info.get("error"), str) and exit_info["error"].strip():
+                extra["error"] = exit_info["error"]
+            if isinstance(exit_info.get("diagnostic_ref"), str) and exit_info["diagnostic_ref"]:
+                extra["diagnostic_ref"] = exit_info["diagnostic_ref"]
+            self.core.execute("subagent.confirm_exit", {"scope_id": scope, **stage, "request_id": "exit-" + attempt["attempt_id"],
+                "attempt_id": attempt["attempt_id"], "expected_revision": attempt["revision"], "exit_code": exit_info["exit_code"],
+                "evidence_ref": str(folder / "exit.json"), "failure_class": failure, **non_start, **extra}, caller)
+
+    async def serve(self):
+        socket = self.home / "delivery.sock"
+        # Lock ownership proves no live daemon owns this stale socket.
+        if socket.exists():
+            socket.unlink()
+        server = await asyncio.start_unix_server(self.handle, path=str(socket), limit=MAX_FRAME)
+        self._server = server
+        socket.chmod(0o600)
+        stop = asyncio.Event()
+        self.stop_event = stop
+        loop = asyncio.get_running_loop()
+
+        def request_stop():
+            self.stopping = True
+            stop.set()
+            loop.create_task(self._notify_events())
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(sig, request_stop)
+        tasks = [asyncio.create_task(self.reconcile()), asyncio.create_task(stop.wait())]
+        if self.core.resources is not None:
+            tasks.append(asyncio.create_task(self.maintain_resource_probes()))
+        try:
+            async with server:
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    task.result()
+        finally:
+            self.stopping = True
+            await self._notify_events()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            pending = list(self.jobs.running) + list(self.inflight) + list(self._wait_connections)
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            self.core.close()
+            socket.unlink(missing_ok=True)
+            self.lock.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Run the local delivery daemon with a private 0700 state directory.")
+    parser.add_argument("--home", type=Path, default=default_home(),
+                        help="Private, owner-only 0700 state directory. Set permissions with chmod 700 <HOME>.")
+    parser.add_argument("--resources", type=Path, default=Path.home() / ".agent" / "resources" / "orchestrator.json")
+    args = parser.parse_args()
+    if os.name != "posix":
+        parser.error("POSIX daemon supported; Windows transport is not yet verified")
+    try:
+        asyncio.run(Daemon(args.home, args.resources).serve())
+    except DeliveryError as error:
+        message = str(error)
+        if error.code == "HOME_NOT_PRIVATE":
+            message += f". Use a private directory you own and run chmod 700 {quote(str(args.home))}"
+        print(f"{error.code}: {' '.join(message.splitlines())}", file=sys.stderr)
+        raise SystemExit(1) from None
+
+
+if __name__ == "__main__":
+    main()

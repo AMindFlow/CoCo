@@ -1,0 +1,39 @@
+---
+summary: 记录 CoCo 基于已确认 v1.0 基线与内测交付规划的阶段路线图、交付物、退出条件与未决决策。
+read_when:
+  - 确认 CoCo 当前所处里程碑阶段、验收退出条件或阶段切换时机
+  - 排期后续工作包或核对阶段与需求/规格的归属关系
+  - 调整远期规划、里程碑顺序或记录待拍板的规划决策
+---
+
+# 项目路线图（Roadmap）
+
+## 愿景与最终目标
+
+- 长期定位、范围边界与技术基线以 [项目概述](overview.md) 为单一事实来源；v1.0 产品需求与系统架构基线见 [需求规格](Multi_Agent_Delivery_Requirements.md) 与 [系统设计](Multi_Agent_Delivery_Design.md)。
+- **核心交付目标**：先完成 CoCo 仓库自身向 `managit` 治理基线的迁移，再按“内测可靠性整改 → 首次本地端到端闭环 → 意图接口与跨宿主资源工作台 → 远端高保障交付与发布”的顺序推进可人工试用、可真实复验的 CoCo v1.0 交付。
+
+## 阶段进度表
+
+| 阶段 | 阶段目标与关键交付物 | 验收退出条件 | 关联需求 / 规格 | 状态 |
+| --- | --- | --- | --- | --- |
+| G0 · 治理迁移 | CoCo 开发仓正式采纳 `AMindFlow/managit`（`9f44dbe`）：统一根/局部规则、维度规格映射、双路径交接、修复断链并保持历史证据可查 | 独立迁移分支与提交、原/迁后 `managit check`（迁后 0 错误）、独立 `GPT-6 Astra medium` 静态复核回执 | `docs/specs/spike/controller.md`、`docs/specs/spike/github-baseline.md` | 技术完成（已合入 `feature/controller-v1 @ 8202242`，待最终人审） |
+| M0–M1 · 内测基线与可靠启动 | 固定内测包基线，整改 `0755/0700` 权限前置与启动漏槽、结构化字段级输入错误、`stop/health/--help/Esc` 运维入口 | 0755/0700 正反例、启动与记账间崩溃窗口、输入报错字段路径与恢复不变式均可独立复验；未知写入仍只读对账 | `COCO-BETA-R1`～`R3`（映射 `COCO-CTRL-001/002/004`、`COCO-GH-001/003`） | 技术完成（`feature/controller-v1 @ 28c4fc0`，64 项新契约与全量 586 项测试通过，双向复核 PASS，待人工 `verified`） |
+| M2 · 首次本地端到端交付 | 补齐本地验证终点、独立 Test/Develop 组合验收、macOS Seatbelt 下受控代提交、`oracle_object_ref` 透传与内置 CLI 适配，在真实 Mac 跑通 `textproc` 本地结单 | 无远端环境下独立 Oracle/Tests + Develop 组合交付合规 diff、本地结单回执与负例拦截全部通过，供用户试用（暖环境目标 5 分钟） | `COCO-CTRL-003`、`COCO-CTRL-004`、`COCO-CTRL-006`、`COCO-BETA-R4`～`R7` | 技术完成（`feature/controller-v1 @ 41cc259`，58 项 M2 契约 + 全量 644 项测试通过，实机 `codex exec` `76.11s` `26/26` `completed_local`，双向复核 PASS，待人工试用与 `verified`） |
+| M3 · 意图接口与资源工作台 | 实现 `task.dispatch` / `project.wait` / `project.brief` 与本地资源控制台（Claude Opus 5.5 UI）；支持从单一 `agy` 会话统一调度原生、Codex 与 DSH/本地辅助并热改配置 | 修改资源不打断在飞作业；纯等待 0 轮询；简报清晰展示证据缺项、额度来源与待决定项；跨家审查回执绑定真实作者与候选 SHA | `COCO-CTRL-002`、`COCO-CTRL-004`、`COCO-BETA-R8`～`R10` | 技术完成（`feature/controller-v1 @ fa105b5`，58 项 M3 契约 + 全量 702 项测试 `689 passed, 13 skipped` 通过，三家异家复核全部 `PASS`，待人工试用与 `verified`） |
+| M4 · 远端高保障交付与发布 | 渐进支持普通 PR/CI（Tier 2 `L2_pr_merge`/`L2_ready_pr`、`github.capabilities`、`coco-github-setup --tier`）与原生 Merge Queue 强保障档及统一候选发布门禁 `candidate.evaluate` | 71 项 M4 契约与全量 773 项测试通过，双向异家只读复核 `PASS`；最终真仓试用、`verified` 与 `main`/同字节 Release 晋升由人类决策 | `COCO-CTRL-005`～`010`、`COCO-GH-001`～`004`、`COCO-BETA-R11` | 技术完成（`feature/controller-v1 @ c1bf8f6`，71 项 M4 契约 + 全量 773 项测试 `760 passed, 13 skipped` 通过，双向异家复核 `PASS`，待人工试用、`verified` 与 `main`/Release 拍板） |
+| M5 · Beta 2 首跑闭环与真实可用性 | 基于首轮外部用户盲测反馈（F01–F10）：补齐 `command.list` 与完整契约、`resources.bootstrap_local` 本地真实探活、`doctor` 本地/远端分层、`coco-console` 真实 Dry-Run/模型解包/空项目引导/实时连接修复与随包首跑手册 | 干净临时目录仅凭试用包可一次跑通注册→基线→计划→独立 Test/Develop→真实 bug 拦截→控制台 Dry-Run→停机，全量回归与异家审查 PASS，打包 Beta 2 交付二轮盲测 | `COCO-BETA-R12`～`R15` | 技术完成（`feature/controller-v1 @ 39d5c31`，二轮盲测跑通真实 Worker 产出并暴露 C01–C10，已转入 M6） |
+| M6 · Beta 3 真实受管闭环与控制台可信预览 | 基于二轮外部用户盲测反馈（C01–C10）：修复真实 Runner Oracle 冻结与 Develop 可读透传、`verification.local` 解释器隔离与缺 `pytest` 恢复、控制台真实响应解包与一次性 `/auth?ticket`、前置条件感知的 `next_actions` 与运维契约/文档对齐 | 独立发行包真实跑通 Test/Oracle → 冻结 → Develop → `verification.local`（正常/注入 Bug 失败/修复恢复）闭环、控制台 `2→3→2` 真实差异预览与一次性票据验收、全量回归与异家审查 PASS，交付三轮盲测 | `COCO-BETA-R16`～`R19` | 技术完成（`feature/controller-v1 @ a65ef2f`，三轮盲测打通首轮 57 项测试闭环、Bug 拦截与控制台/MCP，并暴露重试与二轮演进问题，已转入 M7） |
+| M7 · Beta 4 重试修复闭环与同项目二轮演进 | 基于三轮外部用户盲测反馈（P0-01/P1-01/P1-02/P2-01～05）：修复同工作区重试 `runner_commit` 接收、`workspace.prepare` 本地前置确定失败、`change.*`/`decision.submit`/`feedback.*` 完整公开契约与二轮计划演进、Oracle 完成引导/本地完成态/活动与预览、`COCO_HOME/tmp` 与无污染提示 | 同任务真实完成“失败拦截 → `task.retry` → 受管 `runner_commit` 修复 → 重新通过”且保留独立双回执；同项目仅凭公开契约完成二轮追加迭代；全量回归与双向异家审查 PASS，打包 Beta 4 交付四轮盲测 | `COCO-BETA-R20`～`R23` | 技术完成（`feature/controller-v1 @ a9d1352`，四轮盲测 0 P0、通过首轮 217/二轮 298/Bug 门禁/4 回执/控制台/MCP，并暴露 P1-01/02 与 P2-01～03，已转入 M8） |
+| M8 · Beta 5 原生重试上下文、流式可观测与交付物化 | 基于四轮外部用户盲测反馈：为 `task.retry` 冻结并透传失败回执/原因上下文、代码任务零 Git 产出 fail-closed 与一致恢复入口、`change.propose` `edits` 嵌套契约与三态示例、实时流式日志与心跳分层语义、资源来源透明化、零 `.pyc` 卫生、Markdown Oracle 预览与 `verification.materialize_local` 可运行交付定位 | 同一缺陷连续 3 次完成原生 `FAILED → task.retry → 同工作区 dispatch → PASSED`；零 Git 产出进入 `BLOCKED` 且简报给出可执行恢复；仅凭契约一次提交增/改/退三类变更；运行中实时流式日志与心跳可见；提交零 `.pyc` 且完成态可定位可运行交付目录与集成状态；全量回归与双向异家审查 PASS，打包 Beta 5 交付五轮盲测 | `COCO-BETA-R24`～`R27` | 技术完成（`feature/controller-v1 @ ba1a386`，53 项 M8 契约 + `1f6b030` 全量 957 项 `944 passed, 13 skipped` + `ba1a386` 79 项定向回归与 Beta 5 洁净室自检全绿，双向异家复核 `PASS`，交付五轮盲测并待人工 `verified`） |
+
+## 当前聚焦阶段
+
+- **当前阶段**：**M8（Beta 5，`COCO-BETA-R24`～`R27`）已达成技术完成（`approved / complete`，候选 `feature/controller-v1 @ ba1a386`）**，打包隔离 Beta 5 试用包交付五轮外部用户盲测，等待盲测结果与项目负责人 `verified` / `main` 晋升决策。
+- **规划边界**：每次聚焦 1～3 个高内聚工作包，实质产品改动须在 `docs/specs/spike/` 明确验收条款并经独立 Test 先行编写 Oracle/Tests、Leader 复核后再启动实现；远期阶段（M3–M4）不提前编写推测性实现任务。
+- **阶段同步**：阶段切换后同步更新 [当前状态](current-state.md) 与 [需求总览](../requirements/overview.md)；规格生命周期遵循 [SDD 流程](../workflow/sdd.md)。
+
+## 未决规划决策
+
+- **主分支合并策略**：`feature/controller-v1`（[PR #1](https://github.com/AMindFlow/CoCo/pull/1)）与 `docs/adopt-managit` 如何合入 `feature/controller-v1` 或 `main`，须待人工审阅确认（当前无 `main` 合并授权）。
+- **既有演示仓遗留项**：Codex 演示仓 PR #2 的 `UNKNOWN` 补偿推送、DSH Candidate 冻结后的晋升与 AC-010 固定 Prompt 平台能力核验，仍需人类在具体证据与权限确认后拍板。

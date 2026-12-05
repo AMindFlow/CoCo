@@ -1,0 +1,198 @@
+"""deliveryctl: JSON command interface to the one local authority."""
+import argparse
+import asyncio
+import fcntl
+import json
+import os
+from pathlib import Path
+from shlex import quote
+import subprocess
+import sys
+import time
+import uuid
+
+from controller.command_contracts import enrich_input_invalid
+from controller.daemon import default_home
+from controller.errors import DeliveryError
+from controller.home_security import ensure_private_home
+from .client import request
+
+
+COMMAND_HELP = """\
+Setup & Ops
+  daemon.start, daemon.health, daemon.stop, command.list, command.contract, doctor
+  deliveryctl daemon.start
+  deliveryctl command.list --payload '{"category":"project"}'
+  deliveryctl command.contract --payload '{"command":"project.register"}'
+
+Project & Plan
+  project.register, baseline.confirm, plan.commit, run.start, project.status, project.brief
+  deliveryctl project.register --payload '{"scope_id":"demo","request_id":"register-demo","expected_absent":true,"repository_id":"local-demo","name":"Demo","target_branch":"main","workspace":"."}'
+  deliveryctl project.status --payload '{"scope_id":"demo"}'
+
+Resources & Execution
+  resources.bootstrap_local, resources.diagnose, harness.probe, task.dispatch, project.wait
+  deliveryctl resources.bootstrap_local --payload '{"scope_id":"authority","request_id":"bootstrap-local"}'
+  deliveryctl resources.diagnose --payload '{"scope_id":"authority","role":"develop"}'
+
+Verification & Release
+  verification.local, candidate.evaluate
+  deliveryctl command.contract --payload '{"command":"verification.local"}'
+  deliveryctl project.brief --payload '{"scope_id":"demo"}'
+"""
+
+
+def _daemon_unavailable(home):
+    return DeliveryError(
+        "IO_ERROR",
+        f"Cannot connect to the daemon endpoint at {home / 'delivery.sock'}. "
+        f"Start it with deliveryd --home {quote(str(home))} or "
+        f"deliveryctl --home {quote(str(home))} daemon.start.",
+    )
+
+
+def _daemon_lock_held(home):
+    lock = Path(home) / "daemon.lock"
+    try:
+        stream = lock.open("r")
+    except FileNotFoundError:
+        return False
+    with stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(stream, fcntl.LOCK_UN)
+        return False
+
+
+def _validate_stop_payload(payload):
+    if not isinstance(payload, dict):
+        raise DeliveryError("INPUT_INVALID", "Payload must be an object")
+    if payload.keys() - {"scope_id", "cancel_running"}:
+        raise DeliveryError("INPUT_INVALID", "Unexpected daemon.stop input")
+    if "scope_id" in payload:
+        scope = payload["scope_id"]
+        if not isinstance(scope, str) or not scope.strip():
+            raise DeliveryError("INPUT_INVALID", "Explicit scope_id must be 'authority'")
+        if scope != "authority":
+            raise DeliveryError("PERMISSION_REQUIRED", "Stopping the daemon requires authority scope")
+    if "cancel_running" in payload and type(payload["cancel_running"]) is not bool:
+        raise DeliveryError("INPUT_INVALID", "cancel_running must be a boolean")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     epilog=COMMAND_HELP)
+    parser.add_argument("--home", type=Path, default=default_home())
+    parser.add_argument("--json", action="store_true", help="JSON output (also the default)")
+    parser.add_argument("command", help="domain.action or domain action")
+    parser.add_argument("action", nargs="?")
+    parser.add_argument("--payload", default="{}", help="JSON object; use @path for a UTF-8 JSON file")
+    parser.add_argument("--resources", type=Path)
+    parser.add_argument("--source", type=Path)
+    parser.add_argument("--to", type=int, default=1)
+    migration = parser.add_mutually_exclusive_group()
+    migration.add_argument("--dry-run", action="store_true")
+    migration.add_argument("--apply", action="store_true")
+    parser.add_argument("--expected-source-digest")
+    parser.add_argument("--request-id")
+    args = parser.parse_args()
+    command = args.command + ("." + args.action.replace("-", "_") if args.action else "")
+    payload = {}
+    try:
+        if command == "daemon.start":
+            ensure_private_home(args.home)
+            try:
+                result = asyncio.run(request("daemon.health", {"scope_id": "authority"}, home=args.home))
+            except (FileNotFoundError, ConnectionRefusedError):
+                argv = [sys.executable, "-m", "controller.daemon", "--home", str(args.home)]
+                if args.resources:
+                    argv.extend(["--resources", str(args.resources)])
+                with (args.home / "daemon.log").open("ab") as log:
+                    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+                for _ in range(100):
+                    if process.poll() is not None:
+                        raise DeliveryError("DAEMON_START_FAILED", "See daemon.log")
+                    try:
+                        result = asyncio.run(request("daemon.health", {"scope_id": "authority"}, home=args.home))
+                        break
+                    except (FileNotFoundError, ConnectionRefusedError):
+                        time.sleep(0.05)
+                else:
+                    raise DeliveryError("DAEMON_START_UNKNOWN", "Daemon readiness unknown; inspect daemon.log before retrying")
+        elif command == "daemon.stop":
+            raw = Path(args.payload[1:]).read_text() if args.payload.startswith("@") else args.payload
+            payload = json.loads(raw)
+            if not isinstance(payload, dict):
+                raise DeliveryError("INPUT_INVALID", "Payload must be an object")
+            sock = args.home / "delivery.sock"
+            if not sock.exists() and not _daemon_lock_held(args.home):
+                _validate_stop_payload(payload)
+                result = {"stopped": True, "already_stopped": True}
+            elif not sock.exists():
+                raise _daemon_unavailable(args.home)
+            else:
+                try:
+                    result = asyncio.run(request("daemon.stop", payload, home=args.home))
+                except (FileNotFoundError, ConnectionRefusedError):
+                    if _daemon_lock_held(args.home):
+                        raise _daemon_unavailable(args.home) from None
+                    _validate_stop_payload(payload)
+                    result = {"stopped": True, "already_stopped": True}
+                else:
+                    if result.get("already_stopped") is False:
+                        deadline = time.monotonic() + 5.0
+                        while time.monotonic() < deadline:
+                            if not sock.exists() and not _daemon_lock_held(args.home):
+                                break
+                            time.sleep(0.025)
+                        else:
+                            raise DeliveryError(
+                                "DAEMON_STOP_TIMEOUT",
+                                "Daemon did not release socket and lock within 5 seconds",
+                            )
+        else:
+            raw = Path(args.payload[1:]).read_text() if args.payload.startswith("@") else args.payload
+            payload = json.loads(raw)
+            if command == "doctor" and isinstance(payload, dict):
+                payload.setdefault("scope_id", "authority")
+                if args.request_id:
+                    payload.setdefault("request_id", args.request_id)
+            if command.startswith("resources."):
+                payload.setdefault("scope_id", "authority")
+                if args.source:
+                    payload["source"] = str(args.source)
+                if command == "resources.migrate":
+                    if not (args.dry_run or args.apply):
+                        raise DeliveryError("INPUT_INVALID", "Migration requires --dry-run or --apply")
+                    command = "resources.migrate_plan" if args.dry_run else command
+                    payload["to"] = args.to
+                    if args.apply:
+                        if not args.expected_source_digest:
+                            raise DeliveryError("INPUT_INVALID", "Migration apply requires --expected-source-digest")
+                        payload.update(expected_source_digest=args.expected_source_digest, request_id=args.request_id or str(uuid.uuid4()))
+            if command == "database.inspect_schema":
+                from controller.storage import inspect_database
+                if payload not in ({}, {"scope_id": "authority"}):
+                    raise DeliveryError("INPUT_INVALID", "The database inspection uses the local authority database")
+                result = inspect_database(args.home)
+            else:
+                if not (args.home / "delivery.sock").exists():
+                    raise _daemon_unavailable(args.home)
+                try:
+                    result = asyncio.run(request(command, payload, home=args.home))
+                except (FileNotFoundError, ConnectionRefusedError):
+                    raise _daemon_unavailable(args.home) from None
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    except (DeliveryError, OSError, ValueError) as exc:
+        if isinstance(exc, DeliveryError) and exc.code == "INPUT_INVALID":
+            enrich_input_invalid(exc, command, payload if isinstance(payload, dict) else {})
+        fields = getattr(exc, "details", {})
+        error = {"code": getattr(exc, "code", "IO_ERROR"), "message": str(exc), **fields}
+        print(json.dumps({"error": error}, ensure_ascii=False), file=sys.stderr)
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

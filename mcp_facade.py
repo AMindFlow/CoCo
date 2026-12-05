@@ -1,0 +1,131 @@
+"""Official MCP SDK facade. Disconnecting it cannot stop deliveryd."""
+import argparse
+import json
+import os
+import warnings
+
+warnings.filterwarnings("ignore", message=r"Field 'lifespan' has an incomplete definition.*", category=UserWarning)
+
+from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
+from cli.client import request
+from controller.errors import DeliveryError
+
+server = FastMCP("CoCo Delivery")
+
+
+@server.tool()
+async def delivery_command(command: str, payload: dict) -> dict:
+    """Call a scoped delivery command. Mutations require request_id and expected revision.
+
+    Scope and authority are bound to COCO_TOKEN, never to a role supplied in payload.
+    First local run: discover commands with command.list, then use resources.bootstrap_local,
+    project.register, baseline.confirm, plan.commit, run.start, task.dispatch,
+    verification.local, and project.brief.
+    Read project.status/task.get/events.read before planning a mutation.
+    Poll branch.push jobs with job.status. Use branch.push.reconcile with the
+    original_request_id to observe an unknown push without repeating it.
+    Protected PR integration and promotion also use job.status and explicit
+    reconciliation with original_request_id after an unknown outcome.
+    Native merge queue uses merge_queue.start, merge_queue.advance and
+    merge_queue.reconcile. Poll job.status to find the durable queue operation.
+    Use verification.prepare and verification.observe for independent Test/Develop PRs.
+    Use verification.reconcile with the verification_id after an unknown ref push.
+    Poll doctor jobs with job.status to read the configuration checklist.
+    Use metrics.read with an explicit scope_id for recent local request timings.
+    """
+    try:
+        if not os.environ.get("COCO_TOKEN"):
+            raise DeliveryError("AUTH_REQUIRED", "MCP requires an explicitly scoped COCO_TOKEN")
+        return await request(command, payload, token=os.environ["COCO_TOKEN"])
+    except DeliveryError as error:
+        raise ToolError(json.dumps({"code": error.code, "message": str(error), **error.details}, ensure_ascii=False)) from None
+
+
+@server.tool()
+async def delivery_command_list(category: str | None = None) -> dict:
+    """List public commands, optionally filtered by category."""
+    return await delivery_command("command.list", {} if category is None else {"category": category})
+
+
+@server.tool()
+async def delivery_command_contract(command: str) -> dict:
+    """Read the input contract and example for a public command."""
+    return await delivery_command("command.contract", {"command": command})
+
+
+@server.tool()
+async def delivery_project_status(project_id: str) -> dict:
+    """Return current project summary without synchronous external calls."""
+    return await delivery_command("project.status", {"scope_id": project_id})
+
+
+@server.tool()
+async def delivery_events_read(project_id: str, cursor: int | None = None, limit: int = 100,
+                               session_id: str | None = None) -> list:
+    """Read durable Inbox events after an explicit or bound session cursor."""
+    payload = {"scope_id": project_id, "limit": limit}
+    if cursor is not None:
+        payload["cursor"] = cursor
+    if session_id is not None:
+        payload["session_id"] = session_id
+    return await delivery_command("events.read", payload)
+
+
+@server.tool()
+async def delivery_task_dispatch(project_id: str, request_id: str, task_id: str, expected_revision: int,
+                                 config_groups: list[str], run_id: str | None = None,
+                                 workspace_prepare: dict | None = None, ordered_option_ids: list[str] | None = None,
+                                 constraints: dict | None = None, allow_cross_group: bool | None = None,
+                                 selection_reason: str | None = None, max_attempts_per_candidate: int | None = None,
+                                 max_total_attempts: int | None = None, invocation: dict | None = None) -> dict:
+    """Prepare and dispatch a task using the approved resource pool."""
+    payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
+    return await delivery_command("task.dispatch", {"scope_id": project_id, **payload})
+
+
+@server.tool()
+async def delivery_project_wait(project_id: str, after_cursor: int | None = None, session_id: str | None = None,
+                                timeout_seconds: float = 30.0, limit: int = 100, event_types: list[str] | None = None,
+                                task_ids: list[str] | None = None, attempt_ids: list[str] | None = None,
+                                include_authority: bool = False, ack_consumed: bool = False) -> dict:
+    """Wait for matching durable events or a cursor gap."""
+    payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
+    return await delivery_command("project.wait", {"scope_id": project_id, **payload})
+
+
+@server.tool()
+async def delivery_project_brief(project_id: str, include_details: bool = False, target_sha: str | None = None,
+                                 contributions: dict | None = None) -> dict:
+    """Read the project's evidence, open gaps, and pending decisions."""
+    payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
+    return await delivery_command("project.brief", {"scope_id": project_id, **payload})
+
+
+@server.tool()
+async def delivery_github_capabilities(project_id: str, target_branch: str | None = None,
+                                       run_id: str | None = None) -> dict:
+    """Probe repository GitHub protection, merge queue availability, and supported tiers read-only."""
+    payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
+    return await delivery_command("github.capabilities", {"scope_id": project_id, **payload})
+
+
+@server.tool()
+async def delivery_candidate_evaluate(project_id: str, candidate_id: str, target: str = "Release",
+                                      release_target: str | None = None, current_main_sha: str | None = None,
+                                      expected_binding: dict | None = None, decision_refs: list[str] | None = None,
+                                      required_human_ac: list[str] | None = None,
+                                      observation_ref: str | None = None) -> dict:
+    """Evaluate frozen candidate integrity, verifier evidence, human acceptance, and release eligibility."""
+    payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
+    return await delivery_command("candidate.evaluate", {"scope_id": project_id, **payload})
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="delivery-mcp", description=__doc__)
+    parser.parse_args(argv)
+    server.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()

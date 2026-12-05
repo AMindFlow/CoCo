@@ -13,11 +13,12 @@ CoCo 由角色 Skill、独立运行的本地 Controller、CLI/MCP 和 Harness �
 
 ## 当前状态
 
-当前工作区包含 v1.0 规格、开发规则和组件目录占位。产品尚不可安装运行。实施从 M0 开始，验证实际选用的 Harness、会话等待与恢复、项目规范接入和 GitHub Review 身份。
+当前开发版本已有本地 Controller、CLI/MCP、资源与规格模块、受控进程 Runner 和四角色 Skill。安装及公开命令见[本地运行](docs/project/Local_Runtime.md)。项目可用 `verification.prepare` 和 `verification.observe` 核验独立 Test 与 Develop PR 的组合结果。命令参数及未知推送的对账方式见[组合验证](docs/project/Local_Runtime.md#组合验证)。GitHub 工程闭环、迁移和真实端到端验收仍在实施，尚未达到 v1.0 完成定义。
 
 ## 开发入口
 
-- [实现交接](docs/project/Implementation_Handoff.md) 提供启动步骤、职责分工与里程碑。
-- [需求规格](docs/project/Multi_Agent_Delivery_Requirements.md) 定义产品范围、行为和验收条件。
-- [系统设计](docs/project/Multi_Agent_Delivery_Design.md) 定义组件、状态协议、工程门禁与恢复策略。
-- [开发规则](AGENTS.md) 说明在本仓库工作的约定。
+- **项目基线与跨会话续作**：先读[跨会话交接](docs/.agent/handoff.md)（特性分支见 `docs/.agent/handoffs/`）与[当前状态](docs/project/current-state.md)；长期范围见[项目概述](docs/project/overview.md)与[项目路线图](docs/project/roadmap.md)。
+- **历史换宿主快照**：[2026-12-02 接续交接](docs/project/Continuation_Handoff.md)（归档源码、脱敏证据与历史停点）。
+- **需求与规格入口**：[需求总览](docs/requirements/overview.md)、[规格目录规则](docs/specs/AGENTS.md)。
+- **v1.0 设计基线**：[实现交接](docs/project/Implementation_Handoff.md)、[需求规格](docs/project/Multi_Agent_Delivery_Requirements.md)、[系统设计](docs/project/Multi_Agent_Delivery_Design.md)。
+- **开发规则**：[AGENTS.md](AGENTS.md)（按 `managit` 治理基线路由 `docs/workflow/` 与 `docs/.agent/conventions/`）。

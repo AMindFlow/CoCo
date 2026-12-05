@@ -1,0 +1,58 @@
+FFFF                                                                     [100%]
+=================================== FAILURES ===================================
+_________ test_portable_handoff_activates_once_with_source_unreachable _________
+tests/test_portable_handoff_contract.py:258: in test_portable_handoff_activates_once_with_source_unreachable
+    signer = pair_signer(pair)
+             ^^^^^^^^^^^^^^^^^
+tests/test_portable_handoff_contract.py:183: in pair_signer
+    signer = pair.source.cli("handoff.authority", scope_id="authority", request_id="signer", signing_identity=True)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/test_transport_contract.py:73: in cli
+    assert result.returncode == 0, result.stderr
+E   AssertionError: {"error": {"code": "INPUT_INVALID", "message": "Unexpected fields in the planned handoff request", "project_id": "authority", "task_id": null, "operation_id": "signer"}}
+E
+E   assert 1 == 0
+E    +  where 1 = CompletedProcess(args=['<local-path>', '--home', '/var/folders/g5/...cted fields in the planned handoff request", "project_id": "authority", "task_id": null, "operation_id": "signer"}}\n').returncode
+_________ test_portable_handoff_needs_quiescence_and_the_paired_signer _________
+tests/test_portable_handoff_contract.py:342: in test_portable_handoff_needs_quiescence_and_the_paired_signer
+    signer = pair_signer(pair)
+             ^^^^^^^^^^^^^^^^^
+tests/test_portable_handoff_contract.py:183: in pair_signer
+    signer = pair.source.cli("handoff.authority", scope_id="authority", request_id="signer", signing_identity=True)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/test_transport_contract.py:73: in cli
+    assert result.returncode == 0, result.stderr
+E   AssertionError: {"error": {"code": "INPUT_INVALID", "message": "Unexpected fields in the planned handoff request", "project_id": "authority", "task_id": null, "operation_id": "signer"}}
+E
+E   assert 1 == 0
+E    +  where 1 = CompletedProcess(args=['<local-path>', '--home', '/var/folders/g5/...cted fields in the planned handoff request", "project_id": "authority", "task_id": null, "operation_id": "signer"}}\n').returncode
+_ test_portable_handoff_restarts_at_the_original_authority_transition[before-apply-commit] _
+tests/test_portable_handoff_contract.py:431: in test_portable_handoff_restarts_at_the_original_authority_transition
+    pair_signer(pair)
+tests/test_portable_handoff_contract.py:183: in pair_signer
+    signer = pair.source.cli("handoff.authority", scope_id="authority", request_id="signer", signing_identity=True)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/test_transport_contract.py:73: in cli
+    assert result.returncode == 0, result.stderr
+E   AssertionError: {"error": {"code": "INPUT_INVALID", "message": "Unexpected fields in the planned handoff request", "project_id": "authority", "task_id": null, "operation_id": "signer"}}
+E
+E   assert 1 == 0
+E    +  where 1 = CompletedProcess(args=['<local-path>', '--home', '/var/folders/g5/...cted fields in the planned handoff request", "project_id": "authority", "task_id": null, "operation_id": "signer"}}\n').returncode
+_ test_portable_handoff_restarts_at_the_original_authority_transition[after-apply-commit] _
+tests/test_portable_handoff_contract.py:431: in test_portable_handoff_restarts_at_the_original_authority_transition
+    pair_signer(pair)
+tests/test_portable_handoff_contract.py:183: in pair_signer
+    signer = pair.source.cli("handoff.authority", scope_id="authority", request_id="signer", signing_identity=True)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/test_transport_contract.py:73: in cli
+    assert result.returncode == 0, result.stderr
+E   AssertionError: {"error": {"code": "INPUT_INVALID", "message": "Unexpected fields in the planned handoff request", "project_id": "authority", "task_id": null, "operation_id": "signer"}}
+E
+E   assert 1 == 0
+E    +  where 1 = CompletedProcess(args=['<local-path>', '--home', '/var/folders/g5/...cted fields in the planned handoff request", "project_id": "authority", "task_id": null, "operation_id": "signer"}}\n').returncode
+=========================== short test summary info ============================
+FAILED tests/test_portable_handoff_contract.py::test_portable_handoff_activates_once_with_source_unreachable
+FAILED tests/test_portable_handoff_contract.py::test_portable_handoff_needs_quiescence_and_the_paired_signer
+FAILED tests/test_portable_handoff_contract.py::test_portable_handoff_restarts_at_the_original_authority_transition[before-apply-commit]
+FAILED tests/test_portable_handoff_contract.py::test_portable_handoff_restarts_at_the_original_authority_transition[after-apply-commit]
+4 failed in 8.12s
