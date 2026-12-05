@@ -158,13 +158,11 @@ class SerialIntegration:
         require(callable(getattr(self.adapter, "merge_pull_request_at_base", None)), code,
                 "The protected target needs a merge operation that checks the expected base atomically")
         if command == "pr.integrate":
-            if standard_pr:
-                task, pr = self.github._task_pr(scope, ident)
-                require(task["task_revision"] == expected, "STATE_CONFLICT", "Task input revision changed")
-                lookup = self.github._pr_observation_inputs(scope, task, pr)
-            else:
-                lookup = self.github._prepare_read(scope, "pr.refresh", {"task_id": ident}, project, expected)
+            lookup = self.github._prepare_read(scope, "pr.refresh", {"task_id": ident}, project, expected)
             task, pr, attempt = (lookup[key] for key in ("task", "pr", "attempt"))
+            if standard_pr:
+                require(task.get("deliver_to", "pr") == "pr", "MERGE_POLICY_MISMATCH",
+                        "Tier 2 protected PR integration requires PR task delivery")
             require(task["state"] in {"OUTPUT_READY", "VERIFYING"} and task.get("output_manifest_ref")
                     and attempt.get("terminal_confirmed") and attempt["state"] == "SUCCEEDED"
                     and all(dependency_satisfied(self.store.get(scope, "task", dep), task) for dep in task["dependencies"]),

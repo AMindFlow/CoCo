@@ -486,11 +486,11 @@ class Controller:
         workspace = Path(p["workspace"]).resolve(strict=True)
         require(workspace.is_dir(), "INPUT_INVALID", "workspace must be a directory")
         policy = p.get("policy", {})
-        permission = require_supported_permission({"policy": policy})
-        project_policy.validate_review_prompt_policy(policy.get("github"))
         if isinstance(policy, dict):
+            project_policy.validate_review_prompt_policy(policy.get("github"))
             project_policy.validate_github_delivery_policy(policy.get("github"))
             project_policy.validate_release_policy(policy.get("release"))
+        permission = require_supported_permission({"policy": policy})
         profile = validate_profile(p.get("spec_profile", {"profile_id": "dimension-sdd-v1",
             "issue_link_required_for_implementation": False,
             "oracle_independence": policy.get("oracle_independence", "separate_attempt")}))

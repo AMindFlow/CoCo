@@ -148,6 +148,12 @@ def _missing_protection(error):
             and error.details.get("status") == 404)
 
 
+def _missing_rules_or_queue(error):
+    return (_missing_protection(error)
+            or error.code in {"GITHUB_HTTP_ERROR", "GITHUB_PROTECTION_UNAVAILABLE"}
+            and error.details.get("status") == 403)
+
+
 def _sha(value):
     return isinstance(value, str) and bool(re.fullmatch("[0-9a-f]{40}|[0-9a-f]{64}", value))
 
@@ -414,15 +420,26 @@ class GitHubFlow:
         policy = project.get("policy", {}).get("github", {})
         tier = policy.get("delivery_tier", "tier3")
         merge_policy = policy.get("merge_policy", "L1_merge_queue")
-        shared = (policy.get("identity_mode") == "shared_app"
-                  or getattr(self.adapter, "identity_mode", "distinct_role_apps") == "shared_app")
+        adapter_mode = getattr(self.adapter, "identity_mode", None)
+        policy_mode = policy.get("identity_mode")
+        shared = policy_mode == "shared_app" or adapter_mode == "shared_app"
+        identity_mismatch = (
+            adapter_mode is not None
+            and (policy_mode or "distinct_role_apps") != adapter_mode
+        )
         actual = self._capability_protection(target)
         rules = actual.get("active_rules", [])
         protection = actual.get("protection") or {}
         status = actual.get("required_status_checks") or {}
         registered = _required_checks(status)
+        if target.startswith("phase/"):
+            check_keys = ("integration_checks",)
+        elif target == _require_branch(project["target_branch"]):
+            check_keys = ("integration_checks",) if policy.get("integration_checks") else ("promotion_checks",)
+        else:
+            check_keys = ("promotion_checks",)
         configured = {}
-        for key in ("integration_checks", "promotion_checks"):
+        for key in check_keys:
             for check in policy.get(key) or []:
                 name, app = (check, None) if isinstance(check, str) else (check["name"], check.get("app_id"))
                 configured[name, app] = {"context": name, "app_id": app}
@@ -457,17 +474,27 @@ class GitHubFlow:
             if native_queue and not shared:
                 supported.append("tier3_native_queue")
         reasons = []
+        if identity_mismatch:
+            reasons.append("IDENTITY_MODE_MISMATCH")
         if tier == "tier3" and not native_queue:
             reasons.append("NATIVE_MERGE_QUEUE_UNAVAILABLE")
         if missing:
             reasons.append("MISSING_REQUIRED_CHECKS")
         if tier == "tier3" and shared:
             reasons.append("SHARED_APP_FORBIDDEN_FOR_TIER3")
+        if not classic:
+            reasons.append("CLASSIC_PROTECTION_REQUIRED")
+        elif not permits_merge_commit:
+            reasons.append("LINEAR_HISTORY_FORBIDDEN")
+        if classic and not strict:
+            reasons.append("STRICT_STATUS_CHECKS_REQUIRED")
+        if classic and not registered and not missing:
+            reasons.append("REQUIRED_CHECKS_EMPTY")
         selected = "tier3_native_queue" if tier == "tier3" else tier
         effective = "PROTECTION_INCOMPLETE"
-        if selected in supported:
+        if selected in supported and not identity_mismatch:
             effective = "READY"
-        elif tier == "tier3" and "tier2_standard_pr" in supported:
+        elif tier == "tier3" and "tier2_standard_pr" in supported and not identity_mismatch:
             effective = "DEGRADATION_DECISION_REQUIRED"
         return {
             "target_branch": target, "native_merge_queue_available": native_queue,
@@ -487,7 +514,7 @@ class GitHubFlow:
             try:
                 actual = read_native(target)
             except (DeliveryError, delivery.DeliveryError) as error:
-                if not _missing_protection(error) and error.code not in {
+                if not _missing_rules_or_queue(error) and error.code not in {
                     "GITHUB_QUEUE_PROTECTION_UNVERIFIED", "GITHUB_QUEUE_APP_ACTOR_REQUIRED", "GITHUB_QUEUE_READ_UNAVAILABLE",
                 }:
                     raise
@@ -506,13 +533,15 @@ class GitHubFlow:
             try:
                 actual["active_rules"] = read_rules(target)
             except (DeliveryError, delivery.DeliveryError) as error:
-                if not _missing_protection(error):
+                if not _missing_rules_or_queue(error):
                     raise
         return actual
 
     def _pr_review_source(self, scope, policy, facts):
         if facts["review"]["status"] == "PASS":
             return "github_review"
+        if facts["review"].get("code") == "REVIEW_BLOCKED":
+            raise _error("INTEGRATION_PR_GATE_BLOCKED", "Remote GitHub review explicitly blocked the current PR head")
         if policy.get("allow_local_review_fallback") is True:
             from .intent import _evaluate_reviews
 
@@ -1244,9 +1273,7 @@ class GitHubFlow:
                         "Ready PR completion requires Tier 2 L2_ready_pr policy and PR delivery")
                 require(task["state"] in {"OUTPUT_READY", "VERIFYING"} and task.get("output_manifest_ref"),
                         "INTEGRATION_PR_GATE_BLOCKED", "The task needs output ready for PR completion")
-                require(task["task_revision"] == expected, "STATE_CONFLICT", "Task input revision changed")
-            else:
-                require(pr["revision"] == expected, "STATE_CONFLICT", "PR revision changed")
+            require(pr["revision"] == expected, "STATE_CONFLICT", "PR revision changed")
             selection = None
             if "checkout_evidence" in payload:
                 try:

@@ -10,8 +10,9 @@ from adapters.github import GitHubAdapter, ROLE_PERMISSIONS, role_app_permission
 from adapters.github_auth import InstallationTokenProvider
 
 from .delivery import DeliveryError as GitHubError
+from .errors import DeliveryError
 from .home_security import inspect_private_home
-from .permissions import permission_view
+from .permissions import permission_view, require_github_identity_mode
 from .resources import READER_VERSIONS, ResourceManager
 from .storage import Store
 
@@ -119,7 +120,16 @@ def _github_checks(config, project, verify_remote):
             yield _check("github.apps", "BLOCKED", reason=error.code, **app_setup)
 
     authenticated = None
+    if provider and project:
+        identity_mode = getattr(provider, "identity_mode", "distinct_role_apps")
+        try:
+            require_github_identity_mode(project, identity_mode)
+        except DeliveryError as error:
+            yield _check("github.apps", "BLOCKED", reason=error.code, **app_setup)
+            provider = None
     if provider:
+        identity_mode = getattr(provider, "identity_mode", "distinct_role_apps")
+        mode = {"identity_mode": identity_mode} if identity_mode == "shared_app" else {}
         configured = provider.configuration_summary(repository_id)
         for role in ROLE_PERMISSIONS:
             required = role_app_permissions(role)
@@ -135,7 +145,7 @@ def _github_checks(config, project, verify_remote):
                 try:
                     identities = provider.identities(repository_id, permissions_by_role={role: required})
                     adapter = GitHubAdapter.for_repository_id(repository_id, role=role, identities=identities,
-                                                              token_provider=provider)
+                                                              token_provider=provider, **mode)
                 except GitHubError as error:
                     yield _github_role_failure(provider, role, required, error)
                 else:

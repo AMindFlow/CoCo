@@ -17,7 +17,7 @@ from .errors import DeliveryError, require
 from .github_flow import _require_branch, _required_text, _requires_pr, _sha, _write_transaction
 from .outputs import validate_git_changes
 from .planned_handoff import assert_authority
-from .permissions import require_supported_permission
+from .permissions import require_github_identity_mode, require_supported_permission
 from . import pr_sync
 from .storage import Store, canonical, digest
 from .workspaces import validate_workspace
@@ -256,6 +256,9 @@ class GitBranchPush:
     def _identity(self, pin):
         if self.provider is None:
             self.provider = InstallationTokenProvider(self.store.root / "github-apps.json")
+        project = self.store.get(pin["scope_id"], "project", pin["scope_id"])
+        identity_mode = getattr(self.provider, "identity_mode", "distinct_role_apps")
+        require_github_identity_mode(project, identity_mode)
         identities = self.provider.identities(pin["repository_id"], permissions_by_role={pin["role"]: pin["permissions"]})
         identity = identities[pin["role"]]
         return identities, {key: identity[key] for key in ("app_id", "installation_id")}
@@ -325,8 +328,10 @@ class GitBranchPush:
         identities, identity = self._identity(pin)
         require(all(pin[key] == value for key, value in identity.items()), "BRANCH_REMOTE_CONFLICT",
                 "Configured role App differs from the prepared operation")
+        identity_mode = getattr(self.provider, "identity_mode", "distinct_role_apps")
+        mode = {"identity_mode": identity_mode} if identity_mode == "shared_app" else {}
         return self.adapter_factory(pin["repository_id"], role=pin["role"], identities=identities,
-                                    token_provider=self.provider)
+                                    token_provider=self.provider, **mode)
 
     def _deliver(self, operation, pin, caller, request, *, scratch=None):
         dispatched = scratch is None

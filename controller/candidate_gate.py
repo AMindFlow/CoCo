@@ -395,16 +395,28 @@ def evaluate_candidate_in_store(store, scope, candidate_id, payload=None):
     by_ref = {row["authority_ref"]: row for row in candidate_approvals if row.get("authority_ref")}
     valid_acceptances = [row for row in candidate_approvals if row.get("decision") in {"accepted", "accepted_hold"}]
     valid_releases = [row for row in candidate_approvals if row.get("decision") == "release"]
-    control_acc = by_ref.get(control.get("acceptance_ref")) if isinstance(control, dict) else None
-    latest_acceptance = (
-        control_acc if control_acc in valid_acceptances
-        else (valid_acceptances[-1] if valid_acceptances else None)
-    )
+    if isinstance(control, dict):
+        control_acc = by_ref.get(control.get("acceptance_ref"))
+        latest_acceptance = control_acc if control_acc in valid_acceptances else None
+        control_rel = by_ref.get(control.get("release_approval_ref"))
+        active_release = control_rel if control_rel in valid_releases else None
+    else:
+        latest_acceptance = valid_acceptances[-1] if valid_acceptances else None
+        if latest_acceptance is not None:
+            acc_index = candidate_approvals.index(latest_acceptance)
+            trailing_releases = [
+                row for idx, row in enumerate(candidate_approvals)
+                if idx > acc_index and row in valid_releases
+            ]
+            active_release = trailing_releases[-1] if trailing_releases else None
+        else:
+            active_release = None
     has_rejection = any(row.get("decision") == "rejected" for row in candidate_approvals) or (
         isinstance(control, dict) and control.get("status") == "REJECTED"
     )
+    has_release_approval = active_release is not None
     is_held = bool(latest_acceptance and latest_acceptance.get("decision") == "accepted_hold")
-    hold = bool(is_held and not valid_releases and not has_rejection)
+    hold = bool(is_held and not has_release_approval and not has_rejection)
 
     def _result(*, eligible, verdict, blocking_reasons):
         return {
@@ -539,7 +551,6 @@ def evaluate_candidate_in_store(store, scope, candidate_id, payload=None):
 
     # 7. Release gate checks (Release)
     approval_mode = project_policy.release_approval_mode(project.get("policy", {}), error_code="INPUT_INVALID")
-    has_release_approval = bool(valid_releases)
     release_authorized = has_release_approval or (not is_held and approval_mode == "acceptance_implies_release")
     if not release_authorized:
         return _result(
@@ -549,11 +560,7 @@ def evaluate_candidate_in_store(store, scope, candidate_id, payload=None):
         )
 
     policy_target = policy_release.get("release_target")
-    control_rel = by_ref.get(control.get("release_approval_ref")) if isinstance(control, dict) else None
-    latest_release = (
-        control_rel if control_rel in valid_releases
-        else (valid_releases[-1] if valid_releases else None)
-    )
+    latest_release = active_release
     authorizing = latest_release if latest_release is not None else latest_acceptance
     approved_target = authorizing.get("release_target")
     acceptance_target = latest_acceptance.get("release_target")

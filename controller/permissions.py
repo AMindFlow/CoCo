@@ -19,7 +19,7 @@ def permission_view(project):
     policy = project.get("policy", {})
     if not isinstance(policy, dict):
         return {"permission_mode": None, "permission_status": "INPUT_INVALID", "permission_boundary": _BLOCKED_BOUNDARY}
-    github = policy.get("github", {})
+    github = policy.get("github") if isinstance(policy.get("github"), dict) else {}
     shared = github.get("identity_mode") == "shared_app"
     if shared:
         require(github.get("delivery_tier", "tier3") == "tier2_standard_pr", "GITHUB_ROLE_IDENTITY_SHARED",
@@ -46,15 +46,18 @@ def permission_view(project):
 
 
 def require_distinct_role_apps(project, identity_mode):
-    require(identity_mode != "shared_app" and project.get("policy", {}).get("github", {}).get("identity_mode") != "shared_app",
+    policy = project.get("policy") if isinstance(project.get("policy"), dict) else {}
+    github = policy.get("github") if isinstance(policy.get("github"), dict) else {}
+    require(identity_mode != "shared_app" and github.get("identity_mode") != "shared_app",
             "GITHUB_ROLE_IDENTITY_SHARED", "Candidate, promotion, release, and native queue operations require distinct role Apps")
 
 
 def require_github_identity_mode(project, identity_mode):
-    policy = project.get("policy", {}).get("github", {})
-    configured = policy.get("identity_mode", "distinct_role_apps")
+    policy = project.get("policy") if isinstance(project.get("policy"), dict) else {}
+    github = policy.get("github") if isinstance(policy.get("github"), dict) else {}
+    configured = github.get("identity_mode", "distinct_role_apps")
     if "shared_app" in (configured, identity_mode):
-        require(configured == identity_mode and policy.get("delivery_tier") == "tier2_standard_pr",
+        require(configured == identity_mode and github.get("delivery_tier") == "tier2_standard_pr",
                 "GITHUB_ROLE_IDENTITY_SHARED", "Shared GitHub Apps require explicit Tier 2 policy and App configuration")
 
 

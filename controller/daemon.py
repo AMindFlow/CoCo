@@ -398,7 +398,8 @@ class Daemon:
                         require(payload.get("task_id") == caller.task_id, "PERMISSION_REQUIRED", "Worker may open only its own PR")
                         if command in {READY, READY_RECONCILE}:
                             require(caller.role == "test", "PERMISSION_REQUIRED", "Only the bound Test role can mark its PR ready")
-                work = lambda: run_github(self.home, command, business, caller)
+                run_payload = payload if command in {"github.capabilities", "pr.complete_ready"} else business
+                work = lambda: run_github(self.home, command, run_payload, caller)
                 result = (await self._run_thread(work) if command in {"report.validate", "release.status", "github.capabilities"}
                           else self._submit_job(command, payload, caller, work))
             elif command in {"handoff.authority", "handoff.prepare", "recover.apply",

@@ -95,7 +95,7 @@ def _queue_protection(adapter, target, prefix):
     except (DeliveryError, delivery.DeliveryError) as error:
         if error.code == "GITHUB_QUEUE_PROTECTION_UNVERIFIED" or (
                 error.code in {"GITHUB_HTTP_ERROR", "GITHUB_PROTECTION_UNAVAILABLE"}
-                and error.details.get("status") == 404):
+                and error.details.get("status") in {403, 404}):
             raise DeliveryError("GITHUB_QUEUE_PROTECTION_UNVERIFIED", str(error),
                                 details={**error.details, **details}) from None
         raise

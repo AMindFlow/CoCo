@@ -183,8 +183,6 @@ class ReleaseFlow:
             "GITHUB_ROLE_IDENTITY_SHARED",
             "shared_app identity_mode cannot be used for promotion or release",
         )
-        if command == "release.status":
-            return self._status(scope, candidate_id)
         project = self.store.get(scope, "project", scope)
         github_policy = (project.get("policy") or {}).get("github") or {}
         require(
@@ -192,6 +190,8 @@ class ReleaseFlow:
             "GITHUB_ROLE_IDENTITY_SHARED",
             "shared_app identity_mode cannot be used for promotion or release",
         )
+        if command == "release.status":
+            return self._status(scope, candidate_id)
         request = payload["request_id"]
         expected = payload["expected_revision"]
         fingerprint = digest({"command": command, "payload": payload})

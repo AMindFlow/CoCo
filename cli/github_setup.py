@@ -302,7 +302,7 @@ def main():
                     print(json.dumps({"actor": actor, **plan.preview()}, indent=2, ensure_ascii=False))
                     if apply and plan.operations:
                         _confirm(f"Apply {plan.tier} to {plan.name} · refs/heads/{plan.branch} · as {actor}?")
-                        apply_baseline(plan, checks, gate_prefix, gate_app, actor)
+                        apply_baseline(plan, checks, gate_prefix, gate_app, actor, tier=args.tier)
                         print(f"Verified {plan.tier} protection for {plan.name} · refs/heads/{plan.branch}")
                     elif tty and not plan.operations:
                         print("GitHub readback matches the baseline.")

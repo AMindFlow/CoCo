@@ -256,7 +256,16 @@ def plan_baseline(name, business_checks, gate_prefix=None, gate_app=None, tier="
         gh(f"{endpoint}/branches/{ref}")
 
     expected = ruleset_payload(branch)
-    active = gh(f"{endpoint}/rules/branches/{ref}", pages=True)
+    if tier == "tier2":
+        try:
+            active = gh(f"{endpoint}/rules/branches/{ref}", pages=True)
+        except GitHubError as exc:
+            if re.search(r"\bHTTP (?:403|404)\b", str(exc)):
+                active = []
+            else:
+                raise
+    else:
+        active = gh(f"{endpoint}/rules/branches/{ref}", pages=True)
     _check_active_rules(active, desired, tier)
     queues = [rule for rule in active if rule["type"] == "merge_queue"]
     if len(queues) > 1:
@@ -279,8 +288,8 @@ def plan_baseline(name, business_checks, gate_prefix=None, gate_app=None, tier="
                 sorted(active, key=lambda rule: (rule["ruleset_id"], rule["type"])), tier)
 
 
-def apply_baseline(plan, business_checks, gate_prefix=None, gate_app=None, actor=None, tier="tier3"):
-    if tier not in ("tier3", plan.tier):
+def apply_baseline(plan, business_checks, gate_prefix=None, gate_app=None, actor=None, tier=None):
+    if tier is not None and tier != plan.tier:
         raise SetupError("The selected tier differs from the approved plan. Run a fresh preview.")
     tier = plan.tier
     if gh("user")["login"] != actor:

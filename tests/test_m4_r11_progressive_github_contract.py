@@ -79,7 +79,12 @@ def tier2(case, mode="L2_pr_merge", **changes):
     case.remote.branches["trunk"] = case.base
     case.remote.pulls[1] = case.remote.pr(1, "trunk", "feature/dev", case.base, case.head, case.tested)
     case.remote.protection["restrictions"] = None
-    update(case, "github_pr", "dev", base_ref="trunk")
+    pr_seed = {**case.store.get("p", "github_pr", "dev"), "base_ref": "trunk"}
+    pr_seed.pop("revision", None)
+    case.store.db.execute(
+        "UPDATE records SET data=? WHERE scope='p' AND kind='github_pr' AND id='dev'",
+        (json.dumps(pr_seed),),
+    )
     case.remote.checks[case.head] += [check("integration", case.head), check("promotion", case.head)]
 
 
@@ -343,6 +348,13 @@ def test_shared_app_cannot_enter_candidate_promotion_or_release(case, name):
 
 def test_tier2_standard_branch_integration_completes_task(case):
     tier2(case)
+    rejects(
+        "STATE_CONFLICT",
+        case.flow.execute,
+        "pr.integrate",
+        {**payload("stale-merge"), "expected_revision": 99},
+        case.operator,
+    )
     result = case.phase()["result"]
     task = case.store.get("p", "task", "dev")
     assert (task["state"], task["completion_tier"], task["delivery_outcome"]) == ("DONE", "pr", "completed_pr")
@@ -436,6 +448,13 @@ def test_tier2_unknown_merge_is_reconciled_without_replay(case):
 
 def test_ready_pr_closes_without_merge_and_remains_human_pending(case):
     tier2(case, "L2_ready_pr")
+    rejects(
+        "STATE_CONFLICT",
+        GitHubFlow(case.store, case.remote).execute,
+        "pr.complete_ready",
+        {**payload("stale-ready"), "expected_revision": 99},
+        case.caller,
+    )
     ready(case)
     task = case.store.get("p", "task", "dev")
     assert (task["state"], task["completion_tier"], task["delivery_outcome"]) == (
