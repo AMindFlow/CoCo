@@ -2261,6 +2261,42 @@ def test_r27_3_materialize_local_over_live_daemon_avoids_sqlite_thread_affinity_
             assert (out_dir / "src" / "__init__.py").is_file()
             assert (out_dir / "tests" / "test_port.py").is_file()
             assert git(repo, "rev-parse", "main") == base_sha
+
+            # Multi-commit retried task chain: recommended_integration_commands emits range base..tip and applies cleanly!
+            git(repo, "checkout", "branch-dev")
+            (repo / "src" / "__init__.py").write_text("def parse_port(v):\n    return int(str(v).strip())\n", encoding="utf-8")
+            git(repo, "add", "src/__init__.py")
+            git(repo, "commit", "-m", "retry fix")
+            dev_sha2 = git(repo, "rev-parse", "HEAD")
+            git(repo, "checkout", "-b", "branch-combine-2", test_sha)
+            git(repo, "merge", "--no-edit", "--no-ff", dev_sha2)
+            combined_tree2 = git(repo, "rev-parse", "HEAD^{tree}")
+            git(repo, "checkout", "main")
+            git(repo, "branch", "-D", "branch-combine-2")
+
+            store = Store(daemon.home)
+            try:
+                store.put("live-mat", "local_verification", "vid-live-0002", {
+                    "verification_id": "vid-live-0002",
+                    "status": "PASSED",
+                    "created_at": 2.0,
+                    "base_commit": base_sha,
+                    "test_commit": test_sha,
+                    "develop_commit": dev_sha2,
+                    "combined_tree": combined_tree2,
+                }, None)
+            finally:
+                store.close()
+
+            brief_multi = daemon.cli("project.brief", scope_id="live-mat")
+            lds_multi = brief_multi["local_delivery_summary"]
+            assert lds_multi["integrated_into_target_branch"] is False
+            rec_cmds = lds_multi["recommended_integration_commands"]
+            assert f"git cherry-pick {base_sha}..{dev_sha2}" in rec_cmds, rec_cmds
+            for cmd in rec_cmds:
+                git(repo, *cmd.split()[1:])
+            brief_after = daemon.cli("project.brief", scope_id="live-mat")
+            assert brief_after["local_delivery_summary"]["integrated_into_target_branch"] is True
         finally:
             daemon.close()
 

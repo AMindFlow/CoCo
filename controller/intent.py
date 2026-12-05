@@ -760,7 +760,46 @@ def _build_local_delivery_summary(store, scope, project, tasks, verifications):
         if latest_vid
         else None
     )
-    recommended_cmds = [] if integrated else [f"git cherry-pick {item['commit']}" for item in verified_commits]
+    def _cherry_pick_spec(item):
+        commit = item["commit"]
+        task_rec = task_by_id.get(item.get("task_id"))
+        base = (
+            (task_rec.get("worktree_base_commit") if isinstance(task_rec, dict) else None)
+            or (latest_passed.get("base_commit") if isinstance(latest_passed, dict) else None)
+        )
+        if isinstance(base, str) and workspace:
+            base_sha = base.strip().lower()
+            if (
+                re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base_sha)
+                and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit)
+            ):
+                anc = _git_readonly(workspace, "merge-base", "--is-ancestor", base_sha, commit)
+                if anc and anc.returncode == 0:
+                    count_proc = _git_readonly(workspace, "rev-list", "--count", f"{base_sha}..{commit}", "--")
+                    if count_proc and count_proc.returncode == 0:
+                        try:
+                            if int(count_proc.stdout.strip()) > 1:
+                                return f"{base_sha}..{commit}"
+                        except ValueError:
+                            pass
+        return commit
+
+    def _is_strict_ancestor(older, newer):
+        if older == newer or not workspace:
+            return False
+        if not (
+            re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", older)
+            and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", newer)
+        ):
+            return False
+        anc = _git_readonly(workspace, "merge-base", "--is-ancestor", older, newer)
+        return bool(anc and anc.returncode == 0)
+
+    tip_commits = [
+        item for item in verified_commits
+        if not any(_is_strict_ancestor(item["commit"], other["commit"]) for other in verified_commits)
+    ]
+    recommended_cmds = [] if integrated else [f"git cherry-pick {_cherry_pick_spec(item)}" for item in tip_commits]
     if integrated:
         integration_note = f"已验收本地提交已并入 {target_branch}，目标分支当前包含本次本地交付内容。"
     else:
