@@ -486,7 +486,7 @@ class GitHubFlow:
             reasons.append("CLASSIC_PROTECTION_REQUIRED")
         elif not permits_merge_commit:
             reasons.append("LINEAR_HISTORY_FORBIDDEN")
-        if classic and not strict:
+        if classic and not strict and (tier == "tier2_standard_pr" or not native_queue):
             reasons.append("STRICT_STATUS_CHECKS_REQUIRED")
         if classic and not registered and not missing:
             reasons.append("REQUIRED_CHECKS_EMPTY")
