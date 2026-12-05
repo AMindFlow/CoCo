@@ -31,8 +31,8 @@ read_when:
 
 1. **环境与真实资源探活**：确保 `COCO_HOME` 已执行 `chmod 700` 且 `deliveryd` 运行中；通过 `command.list` 查阅公开命令，以 `"scope_id": "authority"` 执行 `resources.bootstrap_local` 探活本机 CLI 宿主，并运行 `doctor` 核实本地阶段检查通过（非数字 `repository_id` 的本地项目不阻断于 `remote_github` 检查）。
 2. **基线与计划**：按 `project.register` → `baseline.confirm` → `plan.commit`（确保 Test 与 Develop 的 `owned_paths` 互不相交并设置 `"deliver_to": "local"`）→ `run.start` 顺序推进，必要时用 `project.brief` 检查 `next_actions` 与阻断项。
-3. **Oracle 优先派发与本地验收**：通过 `task.dispatch` 先派发 Test 产出独立 Oracle 与可执行测试，完成 `oracle.register`（或 `oracle.draft` + `oracle.review`）冻结后再派发 Develop；两者产出就绪后调用 `verification.local` 组合验证并查看 `project.brief`（含失败用例与命令摘要）。
-4. **可视化复核与收尾**：启动 `coco-console --home "$COCO_HOME" --host 127.0.0.1 --port 0 --project <project_id>` 复核资源池与交付简报，结束后执行 `daemon.stop`（`"scope_id": "authority"`）。
+3. **Oracle 优先派发与本地验收**：通过 `task.dispatch` 先派发 Test 产出独立 Oracle 与可执行测试；`task.dispatch` 携带 `workspace_prepare` 会递增 `task_revision`，冻结前通过 `task.get` 或 `project.brief` 读取当前 `task_revision` 完成 `oracle.register`（或 `oracle.draft` + `oracle.review`）后再派发 Develop；两者产出就绪后调用 `verification.local`（可按需传入 `python_executable` 隔离目标项目 `pytest` 虚拟环境）组合验证并查看 `project.brief`（含失败用例与命令摘要）。
+4. **可视化复核与收尾**：启动 `coco-console --home "$COCO_HOME" --host 127.0.0.1 --port 0 --project <project_id>` 复核资源池与交付简报，结束后执行 `daemon.stop`（仅传 `{"scope_id":"authority"}`，不可附加 `request_id`）。
 
 ```bash
 # 关键编排检查点示例
@@ -43,5 +43,5 @@ deliveryctl --home "$COCO_HOME" project.brief \
 deliveryctl --home "$COCO_HOME" verification.local \
   --payload '{"scope_id":"demo","request_id":"verify-1","test_task_id":"t-test","develop_task_id":"t-dev"}'
 deliveryctl --home "$COCO_HOME" daemon.stop \
-  --payload '{"scope_id":"authority","request_id":"stop-1"}'
+  --payload '{"scope_id":"authority"}'
 ```

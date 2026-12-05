@@ -243,6 +243,7 @@ class ConsoleServer:
         self.port = port
         self.default_project = default_project
         self.ticket = secrets.token_urlsafe(32)
+        self._ticket_redeemed = False
         cookie_secret = secrets.token_bytes(32)
         self.session_cookie = hmac.new(
             cookie_secret, self.ticket.encode("utf-8"), hashlib.sha256
@@ -746,12 +747,28 @@ class ConsoleServer:
             if method not in {"GET", "HEAD"}:
                 await self._send_json(writer, 405, {"code": "METHOD_NOT_ALLOWED", "message": "Use GET"})
                 return
-            provided = (qs.get("ticket") or [""])[0]
+            tickets = qs.get("ticket") or []
+            provided = tickets[0] if len(tickets) == 1 else ""
             if not provided or not hmac.compare_digest(provided, self.ticket):
                 await self._send_json(
                     writer,
                     403,
                     {"code": "AUTH_REQUIRED", "message": "Invalid console authentication ticket"},
+                    head_only=head_only,
+                )
+                return
+            if self._ticket_redeemed:
+                await self._send_json(
+                    writer,
+                    403,
+                    {
+                        "code": "AUTH_REQUIRED",
+                        "message": (
+                            "One-time console authentication ticket has already been used; "
+                            "restart coco-console or continue in your authenticated browser session"
+                        ),
+                    },
+                    head_only=head_only,
                 )
                 return
             location = (
@@ -759,18 +776,21 @@ class ConsoleServer:
                 if self.default_project
                 else "/"
             )
+            response_headers = {
+                "Location": location,
+                "Cache-Control": "no-store",
+                "Content-Security-Policy": CSP_HEADER,
+            }
+            if method == "GET":
+                self._ticket_redeemed = True
+                response_headers["Set-Cookie"] = (
+                    f"{SESSION_COOKIE_NAME}={self.session_cookie}; "
+                    "HttpOnly; SameSite=Strict; Path=/"
+                )
             await self._send_response(
                 writer,
                 303,
-                {
-                    "Location": location,
-                    "Set-Cookie": (
-                        f"{SESSION_COOKIE_NAME}={self.session_cookie}; "
-                        "HttpOnly; SameSite=Strict; Path=/"
-                    ),
-                    "Cache-Control": "no-store",
-                    "Content-Security-Policy": CSP_HEADER,
-                },
+                response_headers,
                 b"",
                 head_only=head_only,
                 scrub=False,

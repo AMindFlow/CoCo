@@ -853,6 +853,11 @@ class Controller:
         require(type(per_candidate) is int and per_candidate > 0, "INPUT_INVALID", "Positive candidate attempt limit required")
         maximum = p.get("max_total_attempts", len(ids))
         require(type(maximum) is int and 0 < maximum <= len(ids) * per_candidate, "INPUT_INVALID", "Attempt budget must be positive and bounded by chain")
+        if task["state"] == "READY" and task.get("retry_local_verification_id") and p["selection_reason"] == "task.dispatch":
+            chain = self.store.get(scope, "chain", task["current_chain_id"])
+            require(ids[0] == chain["options"][chain["cursor"]]["option_id"], "STATE_CONFLICT",
+                    "Retry must select the current option from the approved chain")
+            return chain
         chain_id = p.get("chain_id", str(uuid.uuid4()))
         return self.store.put(scope, "chain", chain_id, {"chain_id": chain_id, "task_id": task["task_id"],
             "task_revision": task["task_revision"], "options": [by_id[key] for key in ids], "cursor": 0,
@@ -969,6 +974,7 @@ class Controller:
                 attempt["terminal_protocol"] = protocol_id
         attempt["plan_digest"] = digest(attempt)
         result = self.store.put(scope, "attempt", attempt_id, attempt, None)
+        task.pop("retry_local_verification_id", None)
         task.update(state="ACTIVE", current_attempt_id=attempt_id, current_chain_id=chain["chain_id"])
         self.save(scope, "task", task["task_id"], task)
         return result
@@ -1324,16 +1330,30 @@ class Controller:
         self.current(task, p)
         require(bool(task.get("current_attempt_id")), "STATE_CONFLICT", "No previous attempt to retry")
         attempt = self.attempt(scope, task["current_attempt_id"])
-        require(attempt["state"] in {"FAILED", "CANCELLED", "LOST"} and attempt.get("terminal_confirmed") is True, "OPERATION_UNKNOWN", "Previous execution remains unresolved")
-        require((task["state"] == "BLOCKED" or (task["state"] == "READY" and attempt["state"] == "CANCELLED")) and bool(p.get("reason")),
+        failed_verification = None
+        if task["state"] == "OUTPUT_READY" and attempt["state"] == "SUCCEEDED":
+            receipts = [row for row in self.store.find(scope, local_verification.KIND)
+                        if row["develop_attempt_id"] == attempt["attempt_id"]]
+            if receipts and all(row["status"] == "FAILED" for row in receipts):
+                failed_verification = receipts[-1]["verification_id"]
+        require(attempt.get("terminal_confirmed") is True
+                and (attempt["state"] in {"FAILED", "CANCELLED", "LOST"} or failed_verification),
+                "OPERATION_UNKNOWN", "Previous execution remains unresolved")
+        require((task["state"] == "BLOCKED" or (task["state"] == "READY" and attempt["state"] == "CANCELLED")
+                 or failed_verification) and bool(p.get("reason")),
                 "STATE_CONFLICT", "Retry requires a blocked or pre-launch-cancelled task and disposition")
-        require(attempt.get("failure_class") in {"RESULT_INVALID", "EXECUTION_FAILED", "EXECUTION_TIMEOUT", "PERMISSION_BLOCKED"}
+        require(failed_verification
+                or attempt.get("failure_class") in {"RESULT_INVALID", "EXECUTION_FAILED", "EXECUTION_TIMEOUT", "PERMISSION_BLOCKED"}
                 or attempt["state"] in {"CANCELLED", "LOST"}
                 or attempt.get("suspect_resolution", {}).get("resolution") == "confirmed_not_started",
                 "FALLBACK_NOT_ALLOWED", "Resource failures follow the approved fallback protocol")
         chain = self.store.get(scope, "chain", task["current_chain_id"])
         prior = self._require_attempt_budget(scope, task, chain)
         require(sum(a["option_id"] == attempt["option_id"] for a in prior) < chain["max_attempts_per_candidate"], "RETRY_EXHAUSTED", "Candidate retry budget exhausted")
+        if failed_verification:
+            for field in ("output_manifest_ref", "required_object_refs", "verified_git_commits", "rules_snapshot_ref"):
+                task.pop(field, None)
+            task["retry_local_verification_id"] = failed_verification
         task.update(state="READY", retry_reason=p["reason"])
         return self.save(scope, "task", task["task_id"], task)
 
@@ -1379,7 +1399,15 @@ class Controller:
 
     def _new_oracle(self, scope, p):
         task = self.task(scope, p["task_id"])
-        require(p["expected_revision"] == task["task_revision"], "STATE_CONFLICT", "Task inputs changed")
+        if type(p["expected_revision"]) is not int:
+            raise DeliveryError("INPUT_INVALID", "expected_revision must be an integer",
+                                details={"field_path": "/expected_revision"})
+        if p["expected_revision"] != task["task_revision"]:
+            raise DeliveryError("STATE_CONFLICT", "Task inputs changed", details={
+                "revision_field": "task_revision", "expected_revision": p["expected_revision"],
+                "actual_revision": task["task_revision"],
+                "recoverable_action": "Read task.get or project.brief and retry with the current task_revision.",
+            })
         tasks = self._oracle_target_tasks(scope, [task["task_id"], *p.get("target_task_ids", [])], task["effective_specs_digest"])
         author = self.attempt(scope, p["author_attempt_id"])
         author_task = self.task(scope, author["task_id"])
@@ -1387,10 +1415,30 @@ class Controller:
                 and author_task["task_revision"] == author["task_revision"] and not author_task.get("policy_revalidation"),
                 "ORACLE_NOT_READY", "Successful Test author for the current Test input is required")
         require(author_task["effective_specs_digest"] == task["effective_specs_digest"], "EVIDENCE_STALE", "Oracle author baseline differs")
-        self.store.object_get(scope, p["content_ref"])
-        result_manifest = json.loads(self.store.object_get(scope, author["result_ref"]))
-        require(any(output == {"kind": "object", "ref": p["content_ref"]} for output in result_manifest["outputs"]),
-                "ORACLE_NOT_READY", "Oracle must be an output of the independent author")
+        content_ref = p["content_ref"]
+        output_manifest_ref = (author_task.get("output_manifest_ref")
+                               if author_task.get("current_attempt_id") == author["attempt_id"] else None)
+        result_manifest = json.loads(self.store.object_get(scope, output_manifest_ref or author["result_ref"]))
+        outputs = [output for output in result_manifest["outputs"] if isinstance(output, dict)]
+        # Only the adopted manifest can attest references produced by Git output resolution.
+        if not output_manifest_ref:
+            outputs = [{"kind": output.get("kind"), "ref": output.get("ref")} for output in outputs]
+        if not any((output.get("kind") == "object" and output.get("ref") == content_ref)
+                   or (output.get("source_kind") == "git_commit"
+                       and content_ref in (output.get("required_object_refs") or ())) for output in outputs):
+            available_refs = {}
+            for output in outputs:
+                if output.get("kind") == "object" and isinstance(output.get("ref"), str):
+                    available_refs[output["ref"]] = None
+                for ref in output.get("required_object_refs") or ():
+                    if isinstance(ref, str):
+                        available_refs[ref] = None
+            raise DeliveryError("ORACLE_NOT_READY", "Oracle must be an output of the independent author", details={
+                "author_attempt_id": author["attempt_id"], "provided_content_ref": content_ref,
+                "available_output_refs": list(available_refs),
+                "recoverable_action": "Read output_manifest_ref from task.get and pass one of available_output_refs as content_ref.",
+            })
+        self.store.object_get(scope, content_ref)
         executor = {"execution_handle_ref": canonical(author["handle"]), "requested_model": author["requested_model"],
                     "requested_effort": author["requested_effort"], "configuration_revision": author["configuration_revision"],
                     "launch_plan_ref": author["plan_digest"], "harness_family": author.get("observed_harness_family")}

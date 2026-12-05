@@ -2,13 +2,14 @@
 from collections import Counter
 import json
 import re
+import shlex
 import uuid
 
 from adapters.cli_harnesses import _ADAPTER_BY_HARNESS, resolve_cli_invocation
 from . import stages
 from .candidate_gate import evaluate_candidate_in_store
 from .command_contracts import SENSITIVE_FIELD_NAMES
-from .context import PLACEHOLDER, task_context
+from .context import PLACEHOLDER, dependency_satisfied, task_context, task_profile
 from .errors import DeliveryError, require
 from .home_security import require_private_home
 from .observability import request_secrets
@@ -377,7 +378,156 @@ def _resource_summary(core):
 
 def _cli_command(command, payload_dict):
     encoded = json.dumps(payload_dict, ensure_ascii=False, separators=(",", ":"))
-    return f"deliveryctl {command} --payload '{encoded}'"
+    return f"deliveryctl {command} --payload {shlex.quote(encoded)}"
+
+
+def _oracle_required(store, project, task):
+    if task.get("role") != "develop" or task.get("kind") != "change":
+        return False
+    try:
+        profile = task_profile(store, project, task)
+    except (DeliveryError, KeyError, TypeError):
+        profile = project.get("spec_profile") or {}
+    return bool(profile.get("oracle_required_before_delegated_implementation", True))
+
+
+def _is_frozen_oracle(oracle):
+    return (
+        isinstance(oracle, dict)
+        and oracle.get("state") not in {"draft", "rejected"}
+        and not oracle.get("blocking_reasons")
+    )
+
+
+def _task_has_frozen_oracle(task, oracles_by_id):
+    oracle_id = task.get("oracle_ref")
+    if not oracle_id or task.get("policy_revalidation"):
+        return False
+    oracle = oracles_by_id.get(oracle_id)
+    if not _is_frozen_oracle(oracle):
+        return False
+    task_ids = oracle.get("task_ids")
+    if task_ids is not None and task["task_id"] not in task_ids:
+        return False
+    return oracle.get("effective_specs_digest") == task.get("effective_specs_digest")
+
+
+def _first_output_ref(store, scope, task):
+    manifest_ref = task.get("output_manifest_ref")
+    if not isinstance(manifest_ref, str) or not manifest_ref:
+        return None
+    try:
+        manifest = json.loads(store.object_get(scope, manifest_ref))
+    except (DeliveryError, ValueError, TypeError):
+        return None
+    outputs = manifest.get("outputs") if isinstance(manifest, dict) else None
+    if not isinstance(outputs, list):
+        return None
+    for item in outputs:
+        if isinstance(item, dict) and item.get("kind") == "object":
+            ref = item.get("ref")
+            if isinstance(ref, str) and ref.strip():
+                return ref.strip()
+    for item in outputs:
+        if isinstance(item, dict):
+            ref = item.get("ref")
+            if isinstance(ref, str) and ref.strip():
+                return ref.strip()
+    return None
+
+
+def _next_oracle_id(oracles_by_id):
+    version = 1
+    while f"oracle-v{version}" in oracles_by_id:
+        version += 1
+    return f"oracle-v{version}"
+
+
+def _ready_task_sort_key(task):
+    role = task.get("role")
+    kind = task.get("kind")
+    if role == "test" and kind == "analysis":
+        return 0
+    if role == "test":
+        return 1
+    if role == "develop":
+        return 2
+    return 3
+
+
+def _matching_verifications(verifications, dev_task):
+    dev_id = dev_task["task_id"]
+    dev_attempt = dev_task.get("current_attempt_id")
+    dev_output = dev_task.get("output_manifest_ref")
+    matches = []
+    for record in verifications:
+        if record.get("develop_task_id") != dev_id:
+            continue
+        rec_attempt = record.get("develop_attempt_id")
+        rec_output = record.get("develop_output_ref")
+        if dev_attempt and rec_attempt:
+            if rec_attempt == dev_attempt:
+                matches.append(record)
+        elif dev_output and rec_output and rec_output == dev_output:
+            matches.append(record)
+    return matches
+
+
+def _failed_verification_detail(record):
+    failure_class = record.get("failure_class") or "VERIFICATION_FAILED"
+    failed_cases = [str(case).strip() for case in (record.get("failed_cases") or []) if str(case).strip()]
+    missing_cases = [str(case).strip() for case in (record.get("missing_required_cases") or []) if str(case).strip()]
+    if failed_cases:
+        shown = ", ".join(failed_cases[:3])
+        if len(failed_cases) > 3:
+            shown += f" 等共 {len(failed_cases)} 项"
+        return f"{failure_class}: {shown}"
+    if missing_cases:
+        shown = ", ".join(missing_cases[:3])
+        if len(missing_cases) > 3:
+            shown += f" 等共 {len(missing_cases)} 项"
+        return f"{failure_class} (missing: {shown})"
+    return str(failure_class)
+
+
+def _attempt_confirmed_succeeded(attempt_by_id, task):
+    attempt_id = task.get("current_attempt_id")
+    if not attempt_id:
+        return False
+    attempt = attempt_by_id.get(attempt_id)
+    return (
+        isinstance(attempt, dict)
+        and attempt.get("state") == "SUCCEEDED"
+        and attempt.get("terminal_confirmed") is True
+        and attempt.get("task_id") == task.get("task_id")
+        and attempt.get("task_revision") == task.get("task_revision")
+    )
+
+
+def _eligible_verify_test_task(tasks, dev_task, attempt_by_id):
+    candidates = []
+    dev_oracle_ref = dev_task.get("oracle_ref")
+    for task in tasks:
+        if (
+            task.get("role") != "test"
+            or task.get("state") not in {"OUTPUT_READY", "DONE"}
+            or task.get("kind") in {"analysis", "document", "release-operation"}
+            or task.get("pending_change_id")
+            or task.get("policy_revalidation")
+            or task.get("baseline_ref") != dev_task.get("baseline_ref")
+            or task.get("effective_specs_digest") != dev_task.get("effective_specs_digest")
+            or not task.get("verified_git_commits")
+            or not _attempt_confirmed_succeeded(attempt_by_id, task)
+        ):
+            continue
+        test_oracle_ref = task.get("oracle_ref")
+        if test_oracle_ref and test_oracle_ref != dev_oracle_ref:
+            continue
+        candidates.append(task)
+    if not candidates:
+        return None
+    candidates.sort(key=lambda task: (0 if task.get("kind") == "verification" else 1))
+    return candidates[0]
 
 
 def project_brief(core, scope, payload):
@@ -457,6 +607,13 @@ def project_brief(core, scope, payload):
         if cross_review["status"] == "review_pending":
             gaps.append({"code": "CROSS_REVIEW_PENDING"})
 
+    resource_summary = _resource_summary(core)
+    enabled_groups = [
+        name for name, info in (resource_summary.get("groups") or {}).items()
+        if info.get("enabled", True)
+    ]
+    default_group = enabled_groups[0] if enabled_groups else "<group>"
+
     next_actions = []
     run_id = summary["run_id"]
     if summary["state"] == "DRAFT":
@@ -526,6 +683,12 @@ def project_brief(core, scope, payload):
             ),
         })
     else:
+        task_by_id = {task["task_id"]: task for task in tasks}
+        oracles_by_id = {oracle["oracle_id"]: oracle for oracle in oracles}
+        attempt_by_id = {attempt["attempt_id"]: attempt for attempt in attempts}
+        open_attempt_tasks = {
+            attempt["task_id"] for attempt in attempts if stages.attempt_open(attempt)
+        }
         draft_oracles = [oracle for oracle in oracles if oracle.get("state") == "draft"]
         if draft_oracles:
             first_oracle = draft_oracles[0]
@@ -545,12 +708,106 @@ def project_brief(core, scope, payload):
                     },
                 ),
             })
-        ready_tasks = [task for task in tasks if task.get("state") == "READY"]
-        if summary["state"] == "EXECUTING" and ready_tasks:
-            first_ready = ready_tasks[0]
+        else:
+            for oracle_task in tasks:
+                if (
+                    oracle_task.get("role") != "test"
+                    or oracle_task.get("kind") != "analysis"
+                    or oracle_task.get("state") != "OUTPUT_READY"
+                    or oracle_task.get("pending_change_id")
+                    or oracle_task.get("policy_revalidation")
+                    or not oracle_task.get("current_attempt_id")
+                ):
+                    continue
+                author_attempt_id = oracle_task["current_attempt_id"]
+                author_attempt = attempt_by_id.get(author_attempt_id)
+                if (
+                    not author_attempt
+                    or author_attempt.get("state") != "SUCCEEDED"
+                    or author_attempt.get("task_revision") != oracle_task.get("task_revision")
+                ):
+                    continue
+                if any(
+                    o.get("author_attempt_id") == author_attempt_id and o.get("state") == "rejected"
+                    for o in oracles
+                ):
+                    continue
+                specs_digest = oracle_task.get("effective_specs_digest")
+                has_oracle_for_specs = any(
+                    (o.get("state") == "draft" or _is_frozen_oracle(o))
+                    and o.get("effective_specs_digest") == specs_digest
+                    for o in oracles
+                )
+                active_devs_for_specs = [
+                    task for task in tasks
+                    if task.get("role") == "develop"
+                    and task.get("kind") == "change"
+                    and task.get("state") not in {"DONE", "SUPERSEDED", "CANCELLED"}
+                    and not task.get("pending_change_id")
+                    and not task.get("policy_revalidation")
+                    and task.get("effective_specs_digest") == specs_digest
+                ]
+                unpinned_devs = [
+                    task for task in active_devs_for_specs
+                    if _oracle_required(store, project, task)
+                    and not _task_has_frozen_oracle(task, oracles_by_id)
+                ]
+                if not unpinned_devs and has_oracle_for_specs:
+                    continue
+                content_ref = _first_output_ref(store, scope, oracle_task)
+                if not content_ref:
+                    continue
+                target_task_ids = [
+                    task["task_id"] for task in (unpinned_devs or active_devs_for_specs)
+                ]
+                register_payload = {
+                    "scope_id": scope,
+                    "run_id": run_id,
+                    "request_id": "oracle-register-1",
+                    "task_id": oracle_task["task_id"],
+                    "expected_revision": oracle_task.get("task_revision", 1),
+                    "author_attempt_id": author_attempt_id,
+                    "oracle_id": _next_oracle_id(oracles_by_id),
+                    "content_ref": content_ref,
+                    "review_ref": "<review-ref-from-object.put>",
+                }
+                if target_task_ids:
+                    register_payload["target_task_ids"] = target_task_ids
+                next_actions.append({
+                    "code": "REGISTER_ORACLE",
+                    "summary": (
+                        f"独立 Test 任务 {oracle_task['task_id']} 已提交 Oracle 产出，"
+                        "请先写入审阅对象并通过 oracle.register 冻结后再派发 Develop"
+                    ),
+                    "command": _cli_command("oracle.register", register_payload),
+                })
+                break
+
+        eligible_ready = []
+        if summary["state"] == "EXECUTING" and summary.get("control_status", "RUNNING") == "RUNNING":
+            for task in tasks:
+                if (
+                    task.get("state") != "READY"
+                    or task.get("pending_change_id")
+                    or task.get("policy_revalidation")
+                    or task["task_id"] in open_attempt_tasks
+                ):
+                    continue
+                deps = task.get("dependencies") or []
+                if not all(
+                    dep in task_by_id and dependency_satisfied(task_by_id[dep], task)
+                    for dep in deps
+                ):
+                    continue
+                if _oracle_required(store, project, task) and not _task_has_frozen_oracle(task, oracles_by_id):
+                    continue
+                eligible_ready.append(task)
+            eligible_ready.sort(key=_ready_task_sort_key)
+        if eligible_ready:
+            first_ready = eligible_ready[0]
             next_actions.append({
                 "code": "DISPATCH_TASK",
-                "summary": f"存在 {len(ready_tasks)} 项就绪任务，请通过 task.dispatch 派发执行",
+                "summary": f"存在 {len(eligible_ready)} 项满足前置条件的就绪任务，建议先通过 task.dispatch 派发 {first_ready['task_id']}",
                 "command": _cli_command(
                     "task.dispatch",
                     {
@@ -559,28 +816,80 @@ def project_brief(core, scope, payload):
                         "request_id": "dispatch-1",
                         "task_id": first_ready["task_id"],
                         "expected_revision": first_ready.get("task_revision", 1),
-                        "config_groups": ["<group>"],
+                        "config_groups": [default_group],
                     },
                 ),
             })
-        output_ready = [task for task in tasks if task.get("state") == "OUTPUT_READY"]
-        if output_ready:
-            test_id = next((t["task_id"] for t in tasks if t.get("role") == "test"), "<test-task-id>")
-            dev_id = next((t["task_id"] for t in output_ready if t.get("role") == "develop"), "<develop-task-id>")
+
+        retry_failed_devs = []
+        verify_pairs = []
+        for task in tasks:
+            if (
+                task.get("state") != "OUTPUT_READY"
+                or task.get("role") != "develop"
+                or task.get("kind") != "change"
+                or task.get("pending_change_id")
+                or task.get("policy_revalidation")
+            ):
+                continue
+            matched_vers = _matching_verifications(verifications, task)
+            has_passed = any(record.get("status") == "PASSED" for record in matched_vers)
+            if has_passed:
+                continue
+            failed_vers = [record for record in matched_vers if record.get("status") == "FAILED"]
+            if failed_vers:
+                retry_failed_devs.append((task, failed_vers[-1]))
+                continue
+            if not task.get("verified_git_commits") or not _attempt_confirmed_succeeded(attempt_by_id, task):
+                continue
+            if _oracle_required(store, project, task) and not _task_has_frozen_oracle(task, oracles_by_id):
+                continue
+            verify_test = _eligible_verify_test_task(tasks, task, attempt_by_id)
+            if verify_test is not None:
+                verify_pairs.append((verify_test, task))
+
+        if retry_failed_devs:
+            failed_dev, failed_ver = retry_failed_devs[0]
+            detail = _failed_verification_detail(failed_ver)
+            next_actions.append({
+                "code": "RETRY_FAILED_VERIFICATION",
+                "summary": (
+                    f"任务 {failed_dev['task_id']} 当前产出的本地验收失败（{detail}），"
+                    "请先通过 task.retry 退回修复后再重新验收"
+                ),
+                "command": _cli_command(
+                    "task.retry",
+                    {
+                        "scope_id": scope,
+                        "run_id": run_id,
+                        "request_id": f"retry-{failed_dev['task_id']}-1",
+                        "task_id": failed_dev["task_id"],
+                        "expected_revision": failed_dev["revision"],
+                        "reason": f"Fix local verification failure ({detail})",
+                    },
+                ),
+            })
+
+        if verify_pairs:
+            verify_test, verify_dev = verify_pairs[0]
             next_actions.append({
                 "code": "VERIFY_LOCAL",
-                "summary": f"存在 {len(output_ready)} 项待验收产出，请执行 verification.local 或 task.complete",
+                "summary": (
+                    f"独立测试任务 {verify_test['task_id']} 与实现任务 {verify_dev['task_id']} "
+                    "均已就绪，请执行 verification.local 组合验证"
+                ),
                 "command": _cli_command(
                     "verification.local",
                     {
                         "scope_id": scope,
                         "run_id": run_id,
                         "request_id": "verify-1",
-                        "test_task_id": test_id,
-                        "develop_task_id": dev_id,
+                        "test_task_id": verify_test["task_id"],
+                        "develop_task_id": verify_dev["task_id"],
                     },
                 ),
             })
+
         blocked_tasks = [task for task in tasks if task.get("state") == "BLOCKED"]
         if blocked_tasks:
             next_actions.append({
@@ -646,6 +955,6 @@ def project_brief(core, scope, payload):
             "verified_evidence": {"tasks": [task for task in task_views if task["state"] == "DONE"],
                                   "local_verifications": verification_views},
             "evidence_gaps": gaps, "pending_decisions": decisions, "next_actions": next_actions,
-            "resource_summary": _resource_summary(core),
+            "resource_summary": resource_summary,
             "candidate_evaluations": candidate_evaluations,
             "cross_review_summary": cross_review, "details": details, "markdown": markdown})

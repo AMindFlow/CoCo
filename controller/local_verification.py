@@ -2,7 +2,6 @@
 
 import ast
 from hashlib import sha256
-from importlib.metadata import version
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -97,13 +96,28 @@ def _settings(payload):
                 "INPUT_INVALID", "Test targets must be repository-relative pytest paths")
     wall = payload.get("wall_seconds", DEFAULT_CLI_WALL_SECONDS)
     require(0 < wall <= 86400, "INPUT_INVALID", "wall_seconds must be finite, positive and at most 86400")
-    return {"required_cases": payload.get("required_cases"), "test_targets": targets, "wall_seconds": wall}
+    settings = {"required_cases": payload.get("required_cases"), "test_targets": targets, "wall_seconds": wall}
+    python_executable = payload.get("python_executable")
+    if python_executable is not None:
+        if not isinstance(python_executable, str) or not python_executable.strip() or "\0" in python_executable:
+            raise DeliveryError("INPUT_INVALID", "python_executable must be a non-empty path without NUL characters",
+                                details={"field_path": "/python_executable"})
+        settings["python_executable"] = python_executable
+    return settings
 
 
 def prepare_and_execute(core, scope, payload, caller):
     settings = _settings(payload)
     store = core.store
     project = core.project(scope)
+    workspace = Path(project["workspace"]).resolve()
+    executable = settings.get("python_executable")
+    if executable is not None:
+        if not Path(executable).is_absolute():
+            executable = str(workspace / executable)
+        if not os.access(executable, os.X_OK) or not Path(executable).is_file():
+            raise DeliveryError("INPUT_INVALID", "python_executable must be an existing executable file",
+                                details={"field_path": "/python_executable"})
     test = core.task(scope, payload["test_task_id"])
     develop = core.task(scope, payload["develop_task_id"])
     require(test["role"] == "test" and test["state"] in {"OUTPUT_READY", "DONE"}
@@ -115,7 +129,6 @@ def prepare_and_execute(core, scope, payload, caller):
     require(test["baseline_ref"] == develop["baseline_ref"]
             and test["effective_specs_digest"] == develop["effective_specs_digest"],
             "DEPENDENCY_UNSATISFIED", "Test and Develop must use the same baseline and effective specs")
-    workspace = Path(project["workspace"]).resolve()
     test_paths = [(workspace / path).resolve() for path in test["owned_paths"]]
     develop_paths = [(workspace / path).resolve() for path in develop["owned_paths"]]
     require(not any(a.is_relative_to(b) or b.is_relative_to(a) for a in test_paths for b in develop_paths),
@@ -141,7 +154,7 @@ def prepare_and_execute(core, scope, payload, caller):
     if _find(store, scope, KIND, verification_id):
         return verification_id, checkout, tasks, attempts, oracle, None
     require(develop["state"] == "OUTPUT_READY", "DEPENDENCY_UNSATISFIED", "Develop output must be awaiting verification")
-    evidence = _run(workspace, inputs, settings)
+    evidence = _run(workspace, inputs, settings, executable)
     return verification_id, checkout, tasks, attempts, oracle, {**inputs, **evidence, "verification_id": verification_id}
 
 
@@ -183,7 +196,35 @@ def _matches(case, required):
     return case == required or case.endswith(f"::{required}") or name == required or name.endswith(f"::{required}")
 
 
-def _run(workspace, inputs, settings):
+def _select_pytest(workspace, executable, env):
+    if executable is not None:
+        candidates = [executable]
+    else:
+        candidates = [sys.executable]
+        for folder in (".venv", "venv"):
+            path = workspace / folder / "bin" / "python"
+            if os.access(path, os.X_OK) and path.is_file():
+                candidates.append(str(path))
+    for candidate in candidates:
+        try:
+            probe = subprocess.run([candidate, "-m", "pytest", "--version"], cwd=workspace, env=env,
+                                   capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.TimeoutExpired, UnicodeError) as error:
+            stderr = str(error)
+        else:
+            if probe.returncode == 0:
+                lines = probe.stdout.strip().splitlines()
+                return candidate, lines[0].split()[-1] if lines else ""
+            stderr = probe.stderr
+    raise DeliveryError("TEST_RUNNER_UNAVAILABLE", f"pytest is unavailable in {candidate}", details={
+        "python_executable": candidate, "stderr": stderr,
+        "recoverable_action": "Install pytest into your project test venv and pass its interpreter path via "
+                              f"python_executable (for example: {candidate} -m pip install pytest, "
+                              "or pass python_executable to verification.local).",
+    })
+
+
+def _run(workspace, inputs, settings, executable):
     root, common = _repo(str(workspace))
     temp_parent = Path(gettempdir()).resolve()
     require(not temp_parent.is_relative_to(root), "WORKSPACE_CONFLICT",
@@ -198,6 +239,7 @@ def _run(workspace, inputs, settings):
         env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ}
         env.update(HOME=str(scratch), TMPDIR=str(scratch), PYTHONDONTWRITEBYTECODE="1",
                    PYTHONPYCACHEPREFIX=str(scratch / "pycache"))
+        executable, pytest_version = _select_pytest(workspace, executable, env)
         git_env = {**env, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_OPTIONAL_LOCKS": "0"}
 
         def git(*args, check=True):
@@ -206,14 +248,14 @@ def _run(workspace, inputs, settings):
 
         junit = evidence_dir / "junit.xml"
         targets = settings["test_targets"]
-        command = [sys.executable, "-m", "pytest", "-q", "--junitxml=../evidence/junit.xml",
+        command = [executable, "-m", "pytest", "-q", "--junitxml=../evidence/junit.xml",
                    "-p", "no:cacheprovider", "--", *targets]
         base, test, develop = (inputs[f"{role}_commit"] for role in ("base", "test", "develop"))
         evidence = {"input_order": ["test", "develop"], "combined_tree": None, "command": command,
                     "isolation_mode": "temporary_git_repository", "test_targets": targets,
                     "wall_seconds": settings["wall_seconds"], "exit_code": None, "stdout": "", "stderr": "",
                     "tool_versions": {"git": os.fsdecode(git("--version").stdout).strip(),
-                                      "python": sys.version.split()[0], "pytest": version("pytest")},
+                                      "python": sys.version.split()[0], "pytest": pytest_version},
                     "passed_cases": [], "failed_cases": [], "skipped_cases": [], "tree_mutated": False}
         git("init", "--template=", f"--object-format={'sha256' if len(base) == 64 else 'sha1'}")
         (repo / ".git" / "objects" / "info" / "alternates").write_text(str(common / "objects") + "\n", encoding="utf-8")

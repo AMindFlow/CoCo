@@ -22,8 +22,12 @@ description: 在 CoCo 中协调指定项目的交付，或执行 Controller 派�
 
 在干净环境中针对单个本地 Git 仓库完成端到端首跑闭环（所有命令可按需替换占位路径与 `<...>` 值后直接执行）：
 
+- **模型配置建议**：本地首跑默认推荐 `gpt-6-astra`（`effort: "medium"`）兼顾吞吐与稳定性；遇到复杂核心逻辑或高难度调试时可按需切换为 `gpt-6.2-sol`（`effort: "high"`）。
+- **CLI `scope_id` 与 MCP `project_id` 字段映射**：`deliveryctl` CLI 命令及通用 MCP `delivery_command` 统一在 payload 中使用 `scope_id`（authority 级命令如 `resources.bootstrap_local`、`daemon.stop` 传 `"authority"`，项目级命令传项目 ID 如 `"demo"`）；专用 MCP 工具（如 `delivery_project_status`、`delivery_project_brief`、`delivery_project_wait`、`delivery_events_read`、`delivery_task_dispatch`）则使用顶层参数 `project_id`，由 MCP Facade 自动映射为底层 `scope_id`。
+- **测试环境与 CoCo 运行环境隔离**：建议将 CoCo 自身运行 `.venv` 与目标项目的 `pytest` 测试虚拟环境（例如 `demo-venv/bin/python` 或目标仓库 `.venv/bin/python`）保持独立隔离；调用 `verification.local` 时可通过可选字段 `python_executable` 显式指定项目测试解释器（未传入时优先检测当前解释器是否安装 `pytest`，否则自动探测目标仓库 `.venv/bin/python` 与 `venv/bin/python`）。
+
 ```bash
-# 1. 初始化私有状态目录（必须 0700）与最小资源配置
+# 1. 初始化私有状态目录（必须 0700）与最小资源配置（推荐 gpt-6-astra / medium，按需可切至 gpt-6.2-sol / high）
 export COCO_HOME="$HOME/.agent/delivery"
 mkdir -p "$COCO_HOME"
 chmod 700 "$COCO_HOME"
@@ -34,8 +38,8 @@ cat > "$COCO_HOME/resources.json" <<'EOF'
     "default": {
       "maxConcurrent": 2,
       "pool": {
-        "test": [{"model": "gpt-6.2-sol", "effort": "high", "harness": "codex"}],
-        "develop": [{"model": "gpt-6.2-sol", "effort": "high", "harness": "codex"}]
+        "test": [{"model": "gpt-6-astra", "effort": "medium", "harness": "codex"}],
+        "develop": [{"model": "gpt-6-astra", "effort": "medium", "harness": "codex"}]
       }
     }
   }
@@ -72,25 +76,28 @@ deliveryctl --home "$COCO_HOME" task.dispatch \
   --payload '{"scope_id":"demo","request_id":"disp-oracle-1","task_id":"t-oracle","expected_revision":1,"config_groups":["default"],"workspace_prepare":{"branch":"coco/t-oracle","base_commit":"<base_sha>"}}'
 deliveryctl --home "$COCO_HOME" task.dispatch \
   --payload '{"scope_id":"demo","request_id":"disp-test-1","task_id":"t-test","expected_revision":1,"config_groups":["default"],"workspace_prepare":{"branch":"coco/t-test","base_commit":"<base_sha>"}}'
-# 等待 t-oracle 完成并提交结果后，通过 task.get 读取其产出清单中的 <oracle_content_ref>，
+# 注意：task.dispatch 携带 workspace_prepare 会将任务的 task_revision 从 1 递增为 2，切勿写死 expected_revision=1。
+# 等待 t-oracle 完成并提交结果后，通过 task.get 或 project.brief（其 next_actions 会自动带入实时值）
+# 读取当前 task_revision、current_attempt_id 与产出清单中的 <oracle_content_ref>，
 # 再由 Leader 写入审阅意见对象 <review_ref> 并调用 oracle.register 冻结 Oracle：
 deliveryctl --home "$COCO_HOME" task.get \
   --payload '{"scope_id":"demo","task_id":"t-oracle"}'
 deliveryctl --home "$COCO_HOME" object.put \
   --payload '{"scope_id":"demo","request_id":"obj-review-1","content":"Leader reviewed and approved oracle."}'
 deliveryctl --home "$COCO_HOME" oracle.register \
-  --payload '{"scope_id":"demo","request_id":"oracle-reg-1","task_id":"t-oracle","expected_revision":1,"author_attempt_id":"<oracle_attempt_id>","oracle_id":"oracle-v1","content_ref":"<oracle_content_ref_from_t_oracle_manifest>","review_ref":"<review_ref>","target_task_ids":["t-dev"]}'
+  --payload '{"scope_id":"demo","request_id":"oracle-reg-1","task_id":"t-oracle","expected_revision":<task_revision>,"author_attempt_id":"<oracle_attempt_id>","oracle_id":"oracle-v1","content_ref":"<oracle_content_ref_from_t_oracle_manifest>","review_ref":"<review_ref>","target_task_ids":["t-dev"]}'
 
 # 6. 派发独立 Develop 任务（自动注入已冻结的 oracle_object_ref），完成后组合验证
 deliveryctl --home "$COCO_HOME" task.dispatch \
   --payload '{"scope_id":"demo","request_id":"disp-dev-1","task_id":"t-dev","expected_revision":1,"config_groups":["default"],"workspace_prepare":{"branch":"coco/t-dev","base_commit":"<base_sha>"}}'
+# 若目标项目使用独立测试虚拟环境（与 CoCo 运行 .venv 隔离），可传入可选参数 python_executable（如 demo-venv/bin/python）：
 deliveryctl --home "$COCO_HOME" verification.local \
-  --payload '{"scope_id":"demo","request_id":"verify-1","test_task_id":"t-test","develop_task_id":"t-dev"}'
+  --payload '{"scope_id":"demo","request_id":"verify-1","test_task_id":"t-test","develop_task_id":"t-dev","python_executable":"/path/to/demo-venv/bin/python"}'
 deliveryctl --home "$COCO_HOME" project.brief \
   --payload '{"scope_id":"demo","include_details":true}'
 coco-console --home "$COCO_HOME" --host 127.0.0.1 --port 0 --project demo
 
-# 7. 优雅停止本机守护进程
+# 7. 优雅停止本机守护进程（daemon.stop 仅接受 scope_id 与可选 cancel_running，勿传 request_id）
 deliveryctl --home "$COCO_HOME" daemon.stop \
   --payload '{"scope_id":"authority"}'
 ```

@@ -110,6 +110,20 @@
     SUSPECT_OPERATOR_RECONCILIATION_REQUIRED: ['对账可疑执行', '需操作员只读确认真实状态，不会自动重试。'],
     UNKNOWN_REMOTE_RECONCILIATION_REQUIRED: ['对账未知远端操作', '结果未知的外部操作须先只读核对，不会自动重放。'],
   };
+  // project.brief.next_actions codes -> short guidance shown under the server-provided summary + command.
+  const NEXT_ACTION_NOTES = {
+    CONFIRM_BASELINE: '基线确认前不会提交计划或启动受管 Worker。',
+    COMMIT_PLAN: '先提交 Test 与 Develop 任务，Oracle 验收依据由 Test 分析任务产出。',
+    START_RUN: '启动后就绪任务才会进入派发队列。',
+    REGISTER_ORACLE: 'Test 分析任务的产出已就绪，但当前规格尚无 Oracle：先登记 Oracle 草案，经 Leader 审阅冻结后才会派发 Develop。expected_revision 须与当前 task_revision 一致。',
+    REVIEW_ORACLE: '接受后它才成为 Develop 的验收合同；请将 review_ref 替换为真实的审阅对象引用。',
+    DISPATCH_TASK: '请将 config_groups 替换为可用资源组；也可在“资源”页先做零占额路由预演。',
+    VERIFY_LOCAL: '在独立 Test 产出上验证 Develop 产出；失败会留下用例与命令摘要。',
+    RETRY_FAILED_VERIFICATION: '该 Develop attempt 已有 FAILED 的本地验证回执：重复 verification.local 只会复现失败。先以 task.retry 重新派发 Develop，产出就绪后再验证。',
+    RESOLVE_BLOCKED_TASK: '先只读查看受阻原因，再决定 task.retry 或 subagent.next_fallback。',
+    RECONCILE_SUSPECT: '需操作员只读确认真实状态与隔离，不会自动重试。',
+    RECONCILE_UNKNOWN_REMOTE: '结果未知的外部操作须先只读核对，不会自动重放。',
+  };
   // Machine availability / exclusion codes -> readable Chinese reason + actionable hint.
   const REASONS = {
     NO_POSITIVE_SIGNAL: { label: '尚无正向可用信号', tone: 'warn', hint: '宿主尚未被本机真实探活确认。请在 authority 范围运行 resources.bootstrap_local，或用 harness.observe 记录宿主观测。' },
@@ -194,9 +208,11 @@
       h('ol', { class: 'guide__steps' }, steps.map((s) => h('li', { class: 'guide__step' },
         h('div', { class: 'guide__text' },
           h('span', { class: 'guide__summary' }, s.summary),
-          s.code ? h('span', { class: 'badge badge--outline' }, h('span', { class: 'code' }, s.code)) : null),
+          s.code ? h('span', { class: 'badge badge--outline' }, h('span', { class: 'code' }, s.code)) : null,
+          s.primary ? h('span', { class: 'badge' }, '首选') : null),
         s.command ? cmdBlock(s.command, '复制命令：' + s.summary) : null,
-        s.note ? h('p', { class: 'guide__note' }, s.note) : null))),
+        s.note ? h('p', { class: 'guide__note' }, s.note) : null,
+        s.extra || null))),
       foot ? h('p', { class: 'guide__foot' }, foot) : null);
   }
   const bootstrapSteps = () => [
@@ -399,6 +415,12 @@
       clearTimeout(timer);
       if (signal) signal.removeEventListener('abort', relay);
     }
+  }
+  // Mutating POST /api/... handlers answer the deliveryd envelope {"accepted": true, "result": {...}};
+  // older daemons and the offline demo answer the flat result object. Always read the inner object.
+  function unwrapResult(raw) {
+    if (!isObj(raw)) return {};
+    return isObj(raw.result) ? raw.result : raw;
   }
   function errData(error) {
     const d = error && error.data;
@@ -695,7 +717,7 @@
       });
       state.conflict = null;
       $('cf-panel').hidden = true;
-      state.dry = { fp, result: isObj(result) ? result : {} };
+      state.dry = { fp, result: unwrapResult(result) };
       renderDiffPanel();
       setEdStatus('差异已生成，零落盘。确认无误后可原子应用。');
     } catch (error) {
@@ -716,11 +738,12 @@
         expected_configuration_revision: state.baseRevision,
         changes: buildChanges(), dry_run: false,
       });
-      const r = isObj(result) ? result : {};
+      const r = unwrapResult(result);
       state.staged = { groups: {}, options: {} };
       state.baseRevision = null;
       invalidateDry();
-      setEdStatus('已原子应用 · 新修订 ' + shortRev(r.configuration_revision) + (r.backup_ref ? ' · 备份 ' + r.backup_ref : '') + '。在飞执行保持原冻结修订。');
+      const newRev = pick(r.configuration_revision, r.target_configuration_revision);
+      setEdStatus('已原子应用 · 新修订 ' + shortRev(newRev) + (r.backup_ref ? ' · 备份 ' + r.backup_ref : '') + '。在飞执行保持原冻结修订。');
       await loadSnapshot({ restart: false });
     } catch (error) {
       handleUpdateError(error);
@@ -784,7 +807,8 @@
     status.textContent = '正在预演（零占额）…';
     try {
       const result = await api('POST', '/api/route-preview', body);
-      const r = isObj(result) ? (isObj(result.route_preview) ? result.route_preview : result) : {};
+      const inner = unwrapResult(result);
+      const r = isObj(inner.route_preview) ? inner.route_preview : inner;
       state.route = { request: body, result: r };
       status.textContent = '预演完成 · 未预留任何名额。';
       renderRoute();
@@ -819,7 +843,7 @@
     status.textContent = '正在原子预留名额并派发…';
     try {
       const result = await api('POST', '/api/dispatch', body);
-      const r = isObj(result) ? (isObj(result.result) ? result.result : result) : {};
+      const r = unwrapResult(result);
       const dState = r.dispatch_state || (isObj(r.attempt) ? r.attempt.state : undefined) || r.state;
       const actionNote = isObj(r.host_action)
         ? ' · 下一步：宿主执行 ' + (r.host_action.begin_command || 'subagent.begin')
@@ -1370,11 +1394,27 @@
   // brief.next_actions + empty-project guard: DRAFT / BASELINED with no tasks and no Oracle is "not started", never "all clear".
   function renderNextActions(b, ps, tasks, oracles) {
     const box = $('dl-next');
-    const actions = (Array.isArray(b.next_actions) ? b.next_actions : []).filter(isObj).map((a) => ({
-      code: a.code ? String(a.code) : '',
-      summary: String(pick(a.summary, a.message, a.title, a.code, '下一步')),
-      command: a.command,
-    }));
+    const actions = (Array.isArray(b.next_actions) ? b.next_actions : []).filter(isObj).map((a, index, all) => {
+      const code = a.code ? String(a.code) : '';
+      const failed = (Array.isArray(a.failed_cases) ? a.failed_cases : []).map(caseName).filter(Boolean);
+      const failureText = pick(a.failure_summary, a.failure_class);
+      return {
+        code,
+        summary: String(pick(a.summary, a.message, a.title, a.code, '下一步')),
+        command: a.command,
+        primary: index === 0 && all.length > 1,
+        note: [a.note, a.hint, NEXT_ACTION_NOTES[code.toUpperCase()]].find((v) => typeof v === 'string' && v.trim()),
+        extra: [
+          refList(a),
+          failed.length || failureText
+            ? h('p', { class: 'guide__note' },
+              failureText ? '失败摘要：' + showValue(failureText) : '失败用例：',
+              failed.slice(0, 5).map((n) => [' ', h('span', { class: 'mono' }, n)]),
+              failed.length > 5 ? ' 等 ' + failed.length + ' 项' : null)
+            : null,
+        ].filter(Boolean),
+      };
+    });
     const stateCode = String(ps.state || '').toUpperCase();
     const draft = stateCode === 'DRAFT';
     const unplanned = stateCode === 'BASELINED' && !tasks.length && !oracles.length;
@@ -1701,6 +1741,15 @@
           ],
           resource_summary: resource,
           cross_review_summary: { target_sha: SHA, status: 'review_pending', covered_scopes: ['core'], pending_scopes: ['ui', 'shared'] },
+          next_actions: [
+            { code: 'RETRY_FAILED_VERIFICATION', summary: 'r9-brief 当前 attempt 的本地验证 FAILED（2 项失败用例），请先 task.retry 重新派发 Develop',
+              command: "deliveryctl task.retry --payload '{\"scope_id\":\"coco-m3\",\"run_id\":\"run-m3-r10\",\"request_id\":\"retry-1\",\"task_id\":\"r9-brief\",\"expected_revision\":4,\"reason\":\"local verification FAILED: test_count_gaps_excludes_decisions\"}'",
+              task_id: 'r9-brief', verification_id: 'lv-r9-brief-02',
+              failed_cases: ['tests/test_brief_contract.py::test_count_gaps_excludes_decisions', 'tests/test_brief_contract.py::test_count_markdown_warns_empty_project'] },
+            { code: 'REVIEW_ORACLE', summary: '存在 1 项草稿 Oracle 等待 Leader 审阅，请执行 oracle.review',
+              command: "deliveryctl oracle.review --payload '{\"scope_id\":\"coco-m3\",\"run_id\":\"run-m3-r10\",\"request_id\":\"oracle-review-1\",\"oracle_id\":\"oracle-r9-brief\",\"expected_revision\":1,\"review_ref\":\"<review-object-ref>\",\"outcome\":\"accepted\"}'",
+              oracle_id: 'oracle-r9-brief' },
+          ],
           details: {
             local_verifications: [
               { verification_id: 'lv-r9-brief-02', status: 'FAILED', failure_class: 'VERIFICATION_TESTS_FAILED', exit_code: 1,
@@ -1855,8 +1904,8 @@
         return clone({ overview: overview(), brief: pid ? brief(pid) : null, cursor: d.cursor });
       }
       if (method === 'POST' && url.pathname === '/api/route-preview') return clone(routePreview(body || {}));
-      if (method === 'POST' && url.pathname === '/api/resources/update') return clone(update(body || {}));
-      if (method === 'POST' && url.pathname === '/api/dispatch') return clone(dispatch(body || {}));
+      if (method === 'POST' && url.pathname === '/api/resources/update') return clone({ accepted: true, result: update(body || {}) });
+      if (method === 'POST' && url.pathname === '/api/dispatch') return clone({ accepted: true, result: dispatch(body || {}) });
       return fail(404, { code: 'NOT_FOUND', message: path });
     }
     function externalEdit() {

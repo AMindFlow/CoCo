@@ -41,13 +41,9 @@ COMMAND_CONTRACTS = {
     for name in """
  project.attach project.policy.apply project.policy.get
  subagent.plan_chain subagent.reserve subagent.begin subagent.start subagent.bind
- subagent.cancel subagent.confirm_exit subagent.status subagent.reconcile_suspect
- subagent.report_start_failure subagent.waiting subagent.resume subagent.next_fallback
- events.read events.ack metrics.read
+ subagent.report_start_failure metrics.read
  decision.submit credential.issue checkpoint.create checkpoint.list
- resources.recheck_failure resources.candidates
- resources.inspect_schema resources.validate resources.migrate_plan resources.reload
- resources.migrate session.bind session.yield session.status
+ resources.recheck_failure resources.migrate session.bind session.yield
  change.propose change.apply change.get feedback.record feedback.get
  stage.get stage.list stage.create resume.brief recover.plan recover.github
  database.inspect_schema database.backup specs.validate specs.snapshot
@@ -69,6 +65,7 @@ COMMAND_CONTRACTS = {
 _SCOPE = {"scope_id": "string"}
 _WRITE = _SCOPE | {"request_id": "string"}
 _CAS = _WRITE | {"expected_revision": "integer"}
+_ATTEMPT_CAS = _CAS | {"attempt_id": "string"}
 _RUN = {"run_id": "string"}
 _DEMO_COMMIT = "a" * 40
 _DEMO_DIGEST = "b" * 64
@@ -151,6 +148,79 @@ COMMAND_CONTRACTS.update({
         scope_kind="project", revision_field="revision",
         example_payload={"scope_id": "demo", "request_id": "retry-inspect", "task_id": "inspect",
                          "expected_revision": 3, "reason": "Retry after correcting the input."}, domain_validated=True),
+    "subagent.status": _contract(
+        _SCOPE | {"attempt_id": "string"}, category="subagent", summary="Read an attempt's execution state.",
+        scope_kind="project", example_payload={"scope_id": "demo", "attempt_id": "attempt-1"}),
+    "subagent.cancel": _contract(
+        _ATTEMPT_CAS, _RUN, category="subagent", summary="Cancel a pending attempt or request active cancellation.",
+        scope_kind="project", revision_field="revision",
+        example_payload={"scope_id": "demo", "request_id": "cancel-attempt", "attempt_id": "attempt-1",
+                         "expected_revision": 1}),
+    "subagent.confirm_exit": _contract(
+        _ATTEMPT_CAS | {"evidence_ref": "string"},
+        _RUN | {"exit_code": "integer", "failure_class": "string", "not_started": "boolean",
+                "receipt_missing": "boolean"},
+        category="subagent", summary="Confirm termination with an exit code, or let the Runner attest a missing receipt.",
+        scope_kind="project", revision_field="revision", domain_validated=True,
+        example_payload={"scope_id": "demo", "request_id": "confirm-exit", "attempt_id": "attempt-1",
+                         "expected_revision": 3, "evidence_ref": _DEMO_DIGEST, "exit_code": 0}),
+    "subagent.reconcile_suspect": _contract(
+        _ATTEMPT_CAS | {"resolution": "string", "isolation_attestation": "string", "evidence_ref": "string"}, _RUN,
+        category="subagent", summary="Reconcile a SUSPECT attempt with stored evidence and operator attestation.",
+        scope_kind="project", revision_field="revision", domain_validated=True,
+        example_payload={"scope_id": "demo", "request_id": "reconcile-attempt", "attempt_id": "attempt-1",
+                         "expected_revision": 3, "resolution": "confirmed_terminated", "evidence_ref": _DEMO_DIGEST,
+                         "isolation_attestation": "Confirmed the execution scope has terminated."}),
+    "subagent.next_fallback": _contract(
+        _ATTEMPT_CAS, _RUN, category="subagent", summary="Advance the approved fallback chain after a resource failure.",
+        scope_kind="project", revision_field="revision",
+        example_payload={"scope_id": "demo", "request_id": "next-fallback", "attempt_id": "attempt-1",
+                         "expected_revision": 4}),
+    "subagent.waiting": _contract(
+        _ATTEMPT_CAS | {"reason": "string", "request_ref": "string", "unblock_condition": "string"}, _RUN,
+        category="subagent", summary="Record a wait for authentication, approval, or clarification.",
+        scope_kind="project", revision_field="revision", domain_validated=True,
+        example_payload={"scope_id": "demo", "request_id": "record-wait", "attempt_id": "attempt-1",
+                         "expected_revision": 3, "reason": "approval", "request_ref": _DEMO_DIGEST,
+                         "unblock_condition": "The host confirms approval."}),
+    "subagent.resume": _contract(
+        _ATTEMPT_CAS | {"wait_request_ref": "string", "handle": "string", "host_event_ref": "string"}, _RUN,
+        category="subagent", summary="Resume a native attempt using a host event for its current input request.",
+        scope_kind="project", revision_field="revision", domain_validated=True,
+        example_payload={"scope_id": "demo", "request_id": "resume-attempt", "attempt_id": "attempt-1",
+                         "expected_revision": 4, "wait_request_ref": _DEMO_DIGEST, "handle": "native:worker-1",
+                         "host_event_ref": "c" * 64}),
+    "events.read": _contract(
+        _SCOPE, {"session_id": "string", "cursor": "integer", "limit": "integer"},
+        category="events", summary="Read durable events after a cursor or an owned session's consumed cursor.",
+        example_payload={"scope_id": "demo", "cursor": 0}, domain_validated=True),
+    "events.ack": _contract(
+        _CAS | {"session_id": "string", "cursor": "integer"}, _RUN | {"consumed": "boolean"},
+        category="events", summary="Advance the displayed or consumed cursor of an owned session.",
+        scope_kind="project", revision_field="revision", domain_validated=True,
+        example_payload={"scope_id": "demo", "request_id": "ack-events", "expected_revision": 1,
+                         "session_id": "session-1", "cursor": 0, "consumed": True}),
+    "resources.candidates": _contract(
+        _SCOPE | {"role": "string", "config_groups": "array"}, {"constraints": "object", "task_id": "string"},
+        category="resources", summary="List eligible resource candidates for a role and configuration groups.",
+        example_payload={"scope_id": "authority", "role": "test", "config_groups": ["local"]},
+        domain_validated=True),
+    "resources.reload": _contract(
+        _SCOPE, category="resources", summary="Refresh the configured resource inventory.",
+        scope_kind="authority", example_payload={"scope_id": "authority"}, domain_validated=True),
+    "resources.inspect_schema": _contract(
+        _SCOPE, {"source": "string"}, category="resources", summary="Inspect resource schema support and source diagnostics.",
+        scope_kind="authority", example_payload={"scope_id": "authority"}, domain_validated=True),
+    "resources.validate": _contract(
+        _SCOPE, {"source": "string"}, category="resources", summary="Validate a resource configuration source.",
+        scope_kind="authority", example_payload={"scope_id": "authority"}, domain_validated=True),
+    "resources.migrate_plan": _contract(
+        _SCOPE, {"source": "string", "to": "integer"},
+        category="resources", summary="Preview a resource schema migration.",
+        scope_kind="authority", example_payload={"scope_id": "authority", "to": 1}, domain_validated=True),
+    "session.status": _contract(
+        _SCOPE | {"session_id": "string"}, category="session", summary="Read an owned session and its event cursors.",
+        scope_kind="project", example_payload={"scope_id": "demo", "session_id": "session-1"}),
     "resources.diagnose": _contract(
         _SCOPE | {"role": "string"}, {"config_groups": "array", "constraints": "object", "task_id": "string"},
         category="resources", summary="Explain resource eligibility and capacity for a role.",
@@ -232,7 +302,8 @@ COMMAND_CONTRACTS["oracle.register"] = _contract(
 COMMAND_CONTRACTS["verification.local"] = _contract(
     {"scope_id": "string", "request_id": "string", "test_task_id": "string", "develop_task_id": "string"},
     {"run_id": "string", "expected_test_commit": "string", "expected_develop_commit": "string",
-     "required_cases": "array", "test_targets": "array", "wall_seconds": "number"}, reject_unknown=True,
+     "required_cases": "array", "test_targets": "array", "wall_seconds": "number",
+     "python_executable": "string"}, reject_unknown=True,
     category="verification", summary="Run independent Test and Develop evidence checks locally.",
     scope_kind="project", example_payload={"scope_id": "demo", "request_id": "verify-demo",
                                            "test_task_id": "tests", "develop_task_id": "implement"})
@@ -349,6 +420,8 @@ def validate_command_payload(command, payload):
     types = []
     for name, meta in contract["fields"].items():
         if name in payload:
+            if command == "verification.local" and name == "python_executable" and payload[name] is None:
+                continue
             actual = json_type_name(payload[name])
             expected = meta["type"]
             if (actual != expected and (expected, actual) != ("number", "integer")
