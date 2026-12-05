@@ -196,7 +196,7 @@ def _matches(case, required):
     return case == required or case.endswith(f"::{required}") or name == required or name.endswith(f"::{required}")
 
 
-def _select_pytest(workspace, executable, env):
+def _select_pytest(workspace, probe_cwd, executable, env):
     if executable is not None:
         candidates = [executable]
     else:
@@ -207,15 +207,27 @@ def _select_pytest(workspace, executable, env):
                 candidates.append(str(path))
     for candidate in candidates:
         try:
-            probe = subprocess.run([candidate, "-m", "pytest", "--version"], cwd=workspace, env=env,
+            probe = subprocess.run([candidate, "-m", "pytest", "--version"], cwd=probe_cwd, env=env,
                                    capture_output=True, text=True, timeout=15)
         except (OSError, subprocess.TimeoutExpired, UnicodeError) as error:
             stderr = str(error)
         else:
             if probe.returncode == 0:
-                lines = probe.stdout.strip().splitlines()
-                return candidate, lines[0].split()[-1] if lines else ""
-            stderr = probe.stderr
+                lines = [line.strip() for line in probe.stdout.splitlines() if line.strip()]
+                if lines and "pytest" in lines[0].lower() and len(lines[0].split()) >= 2:
+                    pytest_version = lines[0].split()[-1]
+                    py_version = sys.version.split()[0]
+                    try:
+                        py_probe = subprocess.run(
+                            [candidate, "-c", "import sys; print(sys.version.split()[0])"],
+                            cwd=probe_cwd, env=env, capture_output=True, text=True, timeout=15,
+                        )
+                        if py_probe.returncode == 0 and py_probe.stdout.strip():
+                            py_version = py_probe.stdout.strip().splitlines()[0].strip()
+                    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+                        pass
+                    return candidate, pytest_version, py_version
+            stderr = probe.stderr or probe.stdout
     raise DeliveryError("TEST_RUNNER_UNAVAILABLE", f"pytest is unavailable in {candidate}", details={
         "python_executable": candidate, "stderr": stderr,
         "recoverable_action": "Install pytest into your project test venv and pass its interpreter path via "
@@ -239,7 +251,7 @@ def _run(workspace, inputs, settings, executable):
         env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ}
         env.update(HOME=str(scratch), TMPDIR=str(scratch), PYTHONDONTWRITEBYTECODE="1",
                    PYTHONPYCACHEPREFIX=str(scratch / "pycache"))
-        executable, pytest_version = _select_pytest(workspace, executable, env)
+        executable, pytest_version, python_version = _select_pytest(workspace, scratch, executable, env)
         git_env = {**env, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_OPTIONAL_LOCKS": "0"}
 
         def git(*args, check=True):
@@ -255,7 +267,7 @@ def _run(workspace, inputs, settings, executable):
                     "isolation_mode": "temporary_git_repository", "test_targets": targets,
                     "wall_seconds": settings["wall_seconds"], "exit_code": None, "stdout": "", "stderr": "",
                     "tool_versions": {"git": os.fsdecode(git("--version").stdout).strip(),
-                                      "python": sys.version.split()[0], "pytest": pytest_version},
+                                      "python": python_version, "pytest": pytest_version},
                     "passed_cases": [], "failed_cases": [], "skipped_cases": [], "tree_mutated": False}
         git("init", "--template=", f"--object-format={'sha256' if len(base) == 64 else 'sha1'}")
         (repo / ".git" / "objects" / "info" / "alternates").write_text(str(common / "objects") + "\n", encoding="utf-8")

@@ -470,11 +470,13 @@ def _fetch_oracle(context: dict) -> str | None:
     if not isinstance(receipt, dict) or receipt.get("kind") != "git_commit" or not isinstance(receipt.get("objects"), list):
         return content
     patches = [
-        _ipc_request("object.get", {"scope_id": context["project_id"], "object_ref": item["ref"]})["content"]
+        _ipc_request("object.get", {"scope_id": context["project_id"], "object_ref": item["ref"].strip()})["content"]
         for item in receipt["objects"]
-        if isinstance(item, dict) and item.get("kind") == "patch" and isinstance(item.get("ref"), str)
+        if isinstance(item, dict) and item.get("kind") == "patch"
+        and isinstance(item.get("ref"), str) and item["ref"].strip()
     ]
-    return "\n\n".join(patches) if patches else content
+    joined = "\n\n".join(patch for patch in patches if isinstance(patch, str) and patch.strip())
+    return joined if joined else content
 
 
 def _put_object(context: dict, content: str) -> str:

@@ -109,9 +109,9 @@ def prepare_dispatch(core, scope, payload, daemon_managed):
         require(option_ids, "RESOURCE_UNAVAILABLE", "No available role candidates")
     require(all(option_id in options for option_id in option_ids),
             "RESOURCE_UNAVAILABLE", "Chain must contain available role candidates")
-    per_candidate = payload.get("max_attempts_per_candidate", 1)
+    per_candidate = payload.get("max_attempts_per_candidate", 3)
     require(type(per_candidate) is int and per_candidate > 0, "INPUT_INVALID", "Positive candidate attempt limit required")
-    maximum = payload.get("max_total_attempts", len(option_ids))
+    maximum = payload.get("max_total_attempts", len(option_ids) * per_candidate)
     require(type(maximum) is int and 0 < maximum <= len(option_ids) * per_candidate,
             "INPUT_INVALID", "Attempt budget must be positive and bounded by chain")
     option = options[option_ids[0]]
@@ -158,9 +158,17 @@ def launch_payload(scope, attempt, prefix):
 
 def task_dispatch(core, scope, payload, caller, prepared):
     candidate_set, option_ids, reserve, context, daemon_managed, _ = prepared
-    chain = core.subagent_plan_chain(scope, {"selection_reason": "task.dispatch", **payload,
+    per_candidate = payload.get("max_attempts_per_candidate", 3)
+    maximum = payload.get("max_total_attempts", len(option_ids) * per_candidate)
+    chain = core.subagent_plan_chain(scope, {
+        "selection_reason": "task.dispatch",
+        "max_attempts_per_candidate": per_candidate,
+        "max_total_attempts": maximum,
+        **payload,
         "expected_revision": reserve["expected_revision"],
-        "ordered_option_ids": option_ids, "source_candidate_set_id": candidate_set}, caller)
+        "ordered_option_ids": option_ids,
+        "source_candidate_set_id": candidate_set,
+    }, caller)
     attempt = core.subagent_reserve(scope, {**reserve, "chain_id": chain["chain_id"]}, caller, prepared_context=context)
     action = None
     if attempt["state"] == "QUEUED":
@@ -504,7 +512,59 @@ def _attempt_confirmed_succeeded(attempt_by_id, task):
     )
 
 
-def _eligible_verify_test_task(tasks, dev_task, attempt_by_id):
+def _git_output_base_commit(store, scope, task):
+    commits = task.get("verified_git_commits") or []
+    manifest_ref = task.get("output_manifest_ref")
+    if not commits or not manifest_ref:
+        return None
+    commit = commits[-1]
+    try:
+        manifest = json.loads(store.object_get(scope, manifest_ref))
+    except (DeliveryError, ValueError, TypeError):
+        return None
+    outputs = manifest.get("outputs") if isinstance(manifest, dict) else None
+    if not isinstance(outputs, list):
+        return None
+    for item in outputs:
+        if isinstance(item, dict) and item.get("source_kind") == "git_commit" and item.get("commit") == commit:
+            ref = item.get("ref")
+            if not isinstance(ref, str) or not ref:
+                continue
+            try:
+                receipt = json.loads(store.object_get(scope, ref))
+            except (DeliveryError, ValueError, TypeError):
+                continue
+            base = receipt.get("base_commit") if isinstance(receipt, dict) else None
+            if receipt.get("commit") == commit and isinstance(base, str) and base.strip():
+                return base
+    return None
+
+
+def _default_base_commit(project, tasks):
+    for task in tasks:
+        base = task.get("worktree_base_commit")
+        if isinstance(base, str) and base.strip():
+            return base
+    workspace = project.get("workspace")
+    if isinstance(workspace, str) and workspace.strip():
+        import subprocess
+        try:
+            proc = subprocess.run(
+                ["git", "-C", workspace, "rev-parse", "HEAD"],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            sha = proc.stdout.strip()
+            if proc.returncode == 0 and re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", sha):
+                return sha
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return "<base-commit>"
+
+
+def _eligible_verify_test_task(store, scope, tasks, dev_task, attempt_by_id):
+    dev_base = _git_output_base_commit(store, scope, dev_task)
+    if not dev_base:
+        return None
     candidates = []
     dev_oracle_ref = dev_task.get("oracle_ref")
     for task in tasks:
@@ -522,6 +582,8 @@ def _eligible_verify_test_task(tasks, dev_task, attempt_by_id):
             continue
         test_oracle_ref = task.get("oracle_ref")
         if test_oracle_ref and test_oracle_ref != dev_oracle_ref:
+            continue
+        if _git_output_base_commit(store, scope, task) != dev_base:
             continue
         candidates.append(task)
     if not candidates:
@@ -569,7 +631,7 @@ def project_brief(core, scope, payload):
         if code:
             gaps.append({"code": code, "task_id": task["task_id"]})
     for attempt in attempts:
-        if attempt["state"] == "SUSPECT":
+        if attempt.get("state") == "SUSPECT" and attempt.get("attempt_id"):
             gaps.append({"code": "ATTEMPT_SUSPECT", "attempt_id": attempt["attempt_id"]})
             decisions.append({"code": "SUSPECT_OPERATOR_RECONCILIATION_REQUIRED", "attempt_id": attempt["attempt_id"]})
     for operation in unknown:
@@ -683,11 +745,13 @@ def project_brief(core, scope, payload):
             ),
         })
     else:
-        task_by_id = {task["task_id"]: task for task in tasks}
-        oracles_by_id = {oracle["oracle_id"]: oracle for oracle in oracles}
-        attempt_by_id = {attempt["attempt_id"]: attempt for attempt in attempts}
+        task_by_id = {task["task_id"]: task for task in tasks if "task_id" in task}
+        oracles_by_id = {oracle["oracle_id"]: oracle for oracle in oracles if "oracle_id" in oracle}
+        attempt_by_id = {attempt["attempt_id"]: attempt for attempt in attempts if "attempt_id" in attempt}
         open_attempt_tasks = {
-            attempt["task_id"] for attempt in attempts if stages.attempt_open(attempt)
+            attempt["task_id"]
+            for attempt in attempts
+            if "task_id" in attempt and "state" in attempt and stages.attempt_open(attempt)
         }
         draft_oracles = [oracle for oracle in oracles if oracle.get("state") == "draft"]
         if draft_oracles:
@@ -805,20 +869,31 @@ def project_brief(core, scope, payload):
             eligible_ready.sort(key=_ready_task_sort_key)
         if eligible_ready:
             first_ready = eligible_ready[0]
+            dispatch_payload = {
+                "scope_id": scope,
+                "run_id": run_id,
+                "request_id": "dispatch-1",
+                "task_id": first_ready["task_id"],
+                "expected_revision": first_ready.get("task_revision", 1),
+                "config_groups": [default_group],
+            }
+            needs_workspace = (
+                not first_ready.get("workspace")
+                and (
+                    first_ready.get("kind") in {"change", "document"}
+                    or bool(first_ready.get("owned_paths"))
+                    or (first_ready.get("role") == "test" and first_ready.get("kind") == "verification")
+                )
+            )
+            if needs_workspace:
+                dispatch_payload["workspace_prepare"] = {
+                    "branch": f"coco/{first_ready['task_id']}",
+                    "base_commit": _default_base_commit(project, tasks),
+                }
             next_actions.append({
                 "code": "DISPATCH_TASK",
                 "summary": f"存在 {len(eligible_ready)} 项满足前置条件的就绪任务，建议先通过 task.dispatch 派发 {first_ready['task_id']}",
-                "command": _cli_command(
-                    "task.dispatch",
-                    {
-                        "scope_id": scope,
-                        "run_id": run_id,
-                        "request_id": "dispatch-1",
-                        "task_id": first_ready["task_id"],
-                        "expected_revision": first_ready.get("task_revision", 1),
-                        "config_groups": [default_group],
-                    },
-                ),
+                "command": _cli_command("task.dispatch", dispatch_payload),
             })
 
         retry_failed_devs = []
@@ -844,18 +919,43 @@ def project_brief(core, scope, payload):
                 continue
             if _oracle_required(store, project, task) and not _task_has_frozen_oracle(task, oracles_by_id):
                 continue
-            verify_test = _eligible_verify_test_task(tasks, task, attempt_by_id)
+            verify_test = _eligible_verify_test_task(store, scope, tasks, task, attempt_by_id)
             if verify_test is not None:
                 verify_pairs.append((verify_test, task))
 
         if retry_failed_devs:
             failed_dev, failed_ver = retry_failed_devs[0]
             detail = _failed_verification_detail(failed_ver)
-            next_actions.append({
+            budget_exhausted = False
+            chain_id = failed_dev.get("current_chain_id")
+            cur_attempt = attempt_by_id.get(failed_dev.get("current_attempt_id"))
+            if chain_id and isinstance(cur_attempt, dict):
+                try:
+                    chain = store.get(scope, "chain", chain_id)
+                except DeliveryError:
+                    chain = None
+                if isinstance(chain, dict):
+                    prior = [
+                        a for a in attempts
+                        if a.get("task_id") == failed_dev["task_id"]
+                        and a.get("task_revision") == failed_dev.get("task_revision")
+                        and not a.get("not_started")
+                    ]
+                    same_opt = sum(1 for a in prior if a.get("option_id") == cur_attempt.get("option_id"))
+                    if (
+                        len(prior) >= chain.get("max_total_attempts", 1)
+                        or same_opt >= chain.get("max_attempts_per_candidate", 1)
+                    ):
+                        budget_exhausted = True
+            retry_action = {
                 "code": "RETRY_FAILED_VERIFICATION",
                 "summary": (
                     f"任务 {failed_dev['task_id']} 当前产出的本地验收失败（{detail}），"
-                    "请先通过 task.retry 退回修复后再重新验收"
+                    + (
+                        "当前链重试预算已用尽，请先修订任务输入或提高 max_attempts_per_candidate/max_total_attempts 预算后再重试"
+                        if budget_exhausted
+                        else "请先通过 task.retry 退回修复后再重新验收"
+                    )
                 ),
                 "command": _cli_command(
                     "task.retry",
@@ -868,7 +968,14 @@ def project_brief(core, scope, payload):
                         "reason": f"Fix local verification failure ({detail})",
                     },
                 ),
-            })
+            }
+            if budget_exhausted:
+                retry_action["retry_budget_exhausted"] = True
+                retry_action["note"] = (
+                    "当前执行链已达 max_attempts_per_candidate 或 max_total_attempts 上限，"
+                    "直接调用 task.retry 会触发 RETRY_EXHAUSTED；请修订任务输入或以更高重试预算重新规划执行。"
+                )
+            next_actions.append(retry_action)
 
         if verify_pairs:
             verify_test, verify_dev = verify_pairs[0]
