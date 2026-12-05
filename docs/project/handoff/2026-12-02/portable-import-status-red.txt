@@ -1,0 +1,13 @@
+F                                                                        [100%]
+=================================== FAILURES ===================================
+_________ test_portable_handoff_needs_quiescence_and_the_paired_signer _________
+tests/test_portable_handoff_contract.py:381: in test_portable_handoff_needs_quiescence_and_the_paired_signer
+    assert damaged["status"] == "FAILED" and damaged["error"]["code"] == "RECOVERY_AUTHENTICATION_FAILED", damaged
+E   AssertionError: {'command': 'handoff.import', 'error': {'code': 'RECOVERY_AUTHENTICATION_FAILED', 'message': 'Handoff authentication f...', ...}, 'job_id': 'f8a5e062-fa18-41f2-b32e-e77ddf31af63', 'operation_id': 'f8a5e062-fa18-41f2-b32e-e77ddf31af63', ...}
+E   assert ('UNKNOWN' == 'FAILED'
+E
+E     - FAILED
+E     + UNKNOWN)
+=========================== short test summary info ============================
+FAILED tests/test_portable_handoff_contract.py::test_portable_handoff_needs_quiescence_and_the_paired_signer
+1 failed, 3 deselected in 5.01s

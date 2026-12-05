@@ -12,8 +12,8 @@ read_when:
 角色 Prompt、allowed_paths、文档中的审批状态是行为合同，不能单独形成安全隔离。
 共享 OS 用户及凭据时，Agent 可能通过 shell 绕过工具层；不承诺强进程隔离。
 真实隔离需 Runtime 沙箱、文件系统权限、凭据分离及 GitHub 服务端规则共同支持。
-实际核验结果统一放在 [PoC 矩阵](../specs/spike/phase-0/refs/poc-matrix.md)，不在多份文档复制状态。
-DSH 配置与认证分层要求见 [接入合同](../specs/spike/phase-0/refs/dsh-binding.md)；解耦不等于同用户下的秘密读取隔离。
+当前运行时能力与受控边界核验入口见 [本地运行](../project/Local_Runtime.md) 与 [验证合同](../specs/spike/controller-v1/design.md)（原 Phase 0 探针矩阵与 DSH 接入草案已由 v1.0 契约替代），不在多份文档复制状态。
+DSH 配置与认证分层要求见 [验证合同](../specs/spike/controller-v1/design.md#内建-cli-适配)；解耦不等于同用户下的秘密读取隔离。
 
 ## 人工批准来源
 
@@ -44,9 +44,10 @@ Agent 不能通过 MCP 的布尔字段自行声称人类已批准，也不能只
 5. Code Review 自动触发、完成证据和 SHA 关联需独立核验；不把“没有评论”设为通过。
 6. Coordinator、Implementer 与管理员凭据分离，只给必要仓库和操作权限。
 
+管理员可运行 [GitHub 基线配置命令](../project/Local_Runtime.md#配置-github-仓库基线) 应用和回读分支规则。
+
 这是一份待配置要求，不代表策略已生效。Agent 不擅自改变规则、visibility、套餐或关闭门禁。
-当前只准备 `docs-integrity` 文档 CI，远端成功运行后才将该准确名称作为候选 Required Check。
-它不替代后续类型、行为、协议、故障或产品验收检查；没有 CI 时不能将不存在的 check 配成必需项并宣称可交付。
+CoCo 自身的 [`controller-tests`](../../.github/workflows/test.yml) 在 `pull_request` 和 `merge_group` 上运行。管理员应从目标仓库的实际运行核对必需 job 名、来源及两类事件的结果，并按部署阶段与晋升目标配置程序 gate。[原生队列配置](../project/Multi_Agent_Delivery_Design.md#e3-phase-branch-与合并队列)
 不可用能力进入阻塞或人类明确接受的降级，不自动自建替代 Merge Queue。
 
 ## 外部条件

@@ -1,0 +1,17 @@
+{
+  "id": 7297161630,
+  "issue_url": "https://api.github.com/repos/AMindFlow/CoCo-demo-codex/issues/1",
+  "html_url": "https://github.com/AMindFlow/CoCo-demo-codex/pull/1#issuecomment-7297161630",
+  "created_at": "2026-12-01T01:09:47Z",
+  "updated_at": "2026-12-01T01:10:29Z",
+  "user": {
+    "id": 199175422,
+    "login": "chatgpt-codex-connector[bot]",
+    "type": "Bot"
+  },
+  "performed_via_github_app": {
+    "id": 1144995,
+    "slug": "chatgpt-codex-connector"
+  },
+  "body": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"9d99ee9cc3aff7b8590d625bb7e1d4a486518548\",\"has_any_findings\":false,\"has_unresolved_findings\":false,\"status\":\"completed\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->"
+}

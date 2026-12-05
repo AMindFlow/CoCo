@@ -1,0 +1,352 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<meta name="referrer" content="no-referrer">
+<title>CoCo · 资源与交付工作台</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/assets/styles.css">
+<script src="/assets/app.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#workspace">跳到工作区</a>
+
+<header class="masthead">
+  <div class="masthead__brand">
+    <span class="wordmark" aria-label="CoCo">Co<em>Co</em></span>
+    <span class="masthead__rule" aria-hidden="true"></span>
+    <span class="masthead__title">资源与交付工作台</span>
+    <span class="masthead__sub mono">R10 · 127.0.0.1</span>
+  </div>
+  <div class="masthead__status">
+    <span id="mode-tag" class="mode-tag">连接中</span>
+    <span id="link-state" class="link" data-state="idle" role="status" aria-live="polite">
+      <i class="link__dot" aria-hidden="true"></i><span id="link-text">正在建立本机连接</span>
+    </span>
+  </div>
+</header>
+
+<div id="banner" class="banner" role="alert" hidden>
+  <div class="banner__inner">
+    <strong id="banner-title" class="banner__title"></strong>
+    <p id="banner-body" class="banner__body"></p>
+    <button id="banner-action" class="btn btn--small" type="button">重新连接</button>
+  </div>
+</div>
+
+<main id="workspace" class="shell" tabindex="-1">
+  <nav class="tabs" role="tablist" aria-label="工作区">
+    <button id="tab-resources" class="tabs__tab" role="tab" type="button" aria-selected="true" aria-controls="pane-resources">资源调度</button>
+    <button id="tab-delivery" class="tabs__tab" role="tab" type="button" aria-selected="false" aria-controls="pane-delivery" tabindex="-1">交付判断</button>
+    <span class="tabs__spacer" aria-hidden="true"></span>
+    <span class="tabs__hint">期望配置与实际观测分列；未知读数一律显示“未知”。</span>
+  </nav>
+
+  <!-- ============ 资源调度 ============ -->
+  <section id="pane-resources" class="pane" role="tabpanel" aria-labelledby="tab-resources">
+    <div class="heading">
+      <div>
+        <p class="eyebrow">Resource Workbench</p>
+        <h1>模型与资源调度</h1>
+        <p class="lede">配置修改只约束新预留、重试与排队准入；在飞执行保留启动时冻结的模型、修订与上下文。</p>
+      </div>
+      <span id="rev-badge" class="revision mono" title="配置修订">修订 —</span>
+    </div>
+
+    <dl class="telemetry" aria-label="调度遥测">
+      <div class="telemetry__cell"><dt>受管执行</dt><dd id="t-active" class="num">—</dd></div>
+      <div class="telemetry__cell"><dt>待派排队</dt><dd id="t-queued" class="num">—</dd></div>
+      <div class="telemetry__cell"><dt>宿主预留名额</dt><dd id="t-reserve" class="num">—</dd></div>
+      <div class="telemetry__cell"><dt>配置修订</dt><dd id="t-revision" class="num num--small">—</dd></div>
+      <div class="telemetry__cell telemetry__cell--cursor"><dt>实时游标</dt><dd><span id="t-cursor" class="num num--small">SEQ —</span><span id="t-cursor-state" class="cursor-state">待连接</span></dd></div>
+    </dl>
+
+    <p id="load-diagnostic" class="callout callout--warn" hidden></p>
+    <div id="res-guide" class="guide-slot" role="status" aria-live="polite" hidden></div>
+
+    <div class="layout">
+      <div class="stack">
+        <article class="card" aria-labelledby="pool-title">
+          <header class="card__head">
+            <div><h2 id="pool-title">资源组与容量</h2><small>期望配置 vs 实际观测 · 有效上限 = 并发上限 − 宿主预留</small></div>
+            <span id="pool-count" class="meta mono"></span>
+          </header>
+          <div class="table-wrap">
+            <table class="tbl tbl--pool">
+              <thead>
+                <tr class="tbl__group">
+                  <th scope="col" rowspan="2">资源组</th>
+                  <th scope="colgroup" colspan="3" class="tbl__band">期望配置</th>
+                  <th scope="colgroup" colspan="5" class="tbl__band tbl__band--observed">实际观测</th>
+                  <th scope="col" rowspan="2"><span class="sr-only">操作</span></th>
+                </tr>
+                <tr>
+                  <th scope="col">状态</th>
+                  <th scope="col" class="r">并发</th>
+                  <th scope="col" class="r">宿主预留</th>
+                  <th scope="col" class="r">有效上限</th>
+                  <th scope="col">占用 <span class="legend mono">预留·运行·未知</span></th>
+                  <th scope="col" class="r">排队</th>
+                  <th scope="col" class="r">可准入</th>
+                  <th scope="col">额度观测</th>
+                </tr>
+              </thead>
+              <tbody id="pool-body"><tr><td colspan="10" class="empty">正在读取资源快照…</td></tr></tbody>
+            </table>
+          </div>
+          <p class="card__foot">额度余量只展示真实读数；无采集来源时记为“未知”，不会推算或补全。宿主外启动与其他客户端占用不计入受管名额。</p>
+        </article>
+
+        <article class="card" aria-labelledby="profile-title">
+          <header class="card__head">
+            <div><h2 id="profile-title">模型档位</h2><small>模型 · 推理档 · 宿主 · 本机可用性；开关仅暂存，经差异预览后原子应用</small></div>
+            <span id="staged-count" class="badge badge--bloom" hidden></span>
+          </header>
+          <div class="table-wrap">
+            <table class="tbl">
+              <thead><tr><th scope="col">模型 · 推理档</th><th scope="col">宿主 · 可用性</th><th scope="col">角色</th><th scope="col">资源组</th><th scope="col">受管派发</th></tr></thead>
+              <tbody id="profile-body"><tr><td colspan="5" class="empty">正在读取模型档位…</td></tr></tbody>
+            </table>
+          </div>
+        </article>
+
+        <article class="card" aria-labelledby="rp-title">
+          <header class="card__head">
+            <div><h2 id="rp-title">路由预演</h2><small>列出合格候选与排除原因 · 不写入、不占名额</small></div>
+            <span class="badge badge--ink">零占额预演</span>
+          </header>
+          <form id="rp-form" class="card__body" novalidate>
+            <div class="formgrid">
+              <label class="field">项目<select id="rp-project"></select></label>
+              <label class="field">执行角色<select id="rp-role"></select></label>
+              <label class="field field--wide">任务 ID <span class="field__opt">可选</span><input id="rp-task" type="text" autocomplete="off" spellcheck="false" placeholder="例如 work"></label>
+            </div>
+            <fieldset class="groups">
+              <legend>参与预演的资源组</legend>
+              <div id="rp-groups" class="groups__list"></div>
+            </fieldset>
+            <div class="controls">
+              <button id="rp-submit" class="btn btn--primary" type="submit">预演路由</button>
+              <span id="rp-status" class="status-text" aria-live="polite"></span>
+            </div>
+          </form>
+          <div id="rp-result" class="rp-result" aria-live="polite" hidden></div>
+          <div id="dp-box" class="dispatch" hidden>
+            <h3>授权派发</h3>
+            <p class="note">派发会真实原子预留项目、账户组与本地端点的名额；名额满时进入排队。预演结果不保证启动时仍有容量。</p>
+            <div class="formgrid">
+              <label class="field">首选候选<select id="dp-option"></select></label>
+              <label class="check check--confirm"><input id="dp-confirm" type="checkbox">我确认以操作员身份发起 task.dispatch</label>
+            </div>
+            <div class="controls">
+              <button id="dp-submit" class="btn" type="button" disabled>派发到受管 Worker</button>
+              <span id="dp-status" class="status-text" aria-live="polite"></span>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <div class="stack">
+        <article class="card card--editor" aria-labelledby="ed-title">
+          <header class="card__head">
+            <div><h2 id="ed-title">原子配置编辑</h2><small>expected revision 校验 · 冲突即拒写</small></div>
+            <span id="ed-base" class="revision revision--quiet mono" title="编辑基于的配置修订">基于 —</span>
+          </header>
+          <form id="ed-form" class="card__body" novalidate>
+            <label class="field">资源组<select id="ed-group"></select></label>
+            <label class="check spacer"><input id="ed-enabled" type="checkbox">允许该组承接新启动</label>
+            <div class="formgrid spacer">
+              <label class="field">并发上限 <span class="field__key mono">maxConcurrent</span><input id="ed-max" type="number" min="0" max="256" step="1" inputmode="numeric" required></label>
+              <label class="field">宿主预留 <span class="field__key mono">hostReserve</span><input id="ed-reserve" type="number" min="0" max="256" step="1" inputmode="numeric" required></label>
+            </div>
+            <p id="ed-effective" class="effective mono" aria-live="polite"></p>
+            <p id="ed-stale" class="callout callout--warn" hidden></p>
+            <div class="controls">
+              <button id="ed-dryrun" class="btn" type="button">差异预览 (Dry-Run)</button>
+              <button id="ed-apply" class="btn btn--primary" type="button" disabled>原子应用到新启动</button>
+              <button id="ed-reset" class="btn btn--ghost" type="button">清除暂存</button>
+            </div>
+            <div id="ed-status" class="status-text" aria-live="polite"></div>
+            <p class="note">在飞 attempt 保留其冻结的 option、configuration_revision 与 context_ref；降低上限或停用只影响新预留、重试与排队准入，不会中断或释放正在运行的 Worker。</p>
+            <button id="demo-external" class="btn btn--ghost btn--small demo-only" type="button" hidden>演示：模拟外部编辑 orchestrator.json</button>
+          </form>
+
+          <section id="ed-diff" class="diff-panel" aria-label="差异预览" hidden></section>
+
+          <section id="cf-panel" class="conflict" aria-labelledby="cf-title" hidden>
+            <h3 id="cf-title">配置冲突 · RESOURCE_CONFIG_CONFLICT</h3>
+            <p class="conflict__lede">磁盘上的 orchestrator.json 已被其他客户端修改，本次写入已被拒绝，未落盘。</p>
+            <dl class="kv">
+              <div><dt>期望修订</dt><dd id="cf-expected" class="mono"></dd></div>
+              <div><dt>实际修订</dt><dd id="cf-actual" class="mono"></dd></div>
+            </dl>
+            <div id="cf-diff"></div>
+            <div id="cf-groups"></div>
+            <div class="controls">
+              <button id="cf-reload" class="btn btn--alert" type="button">重新读取最新配置</button>
+              <span class="note">重读后保留你的暂存意图，需重新预览差异再应用。</span>
+            </div>
+          </section>
+        </article>
+
+        <article class="card" aria-labelledby="att-title">
+          <header class="card__head">
+            <div><h2 id="att-title">在飞与排队</h2><small>每个 attempt 冻结启动时的模型与配置修订</small></div>
+            <span id="att-count" class="meta mono"></span>
+          </header>
+          <div class="card__body card__body--flush">
+            <h3 class="list-title">执行中</h3>
+            <ul id="att-active" class="attempts"></ul>
+            <h3 class="list-title">排队待准入</h3>
+            <ul id="att-queued" class="attempts"></ul>
+          </div>
+        </article>
+
+        <article class="card" aria-labelledby="ev-title">
+          <header class="card__head">
+            <div><h2 id="ev-title">事件流</h2><small>快照 + 游标；断档自动重取快照</small></div>
+          </header>
+          <ol id="ev-list" class="events" aria-live="polite"><li class="empty">尚无新事件</li></ol>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 交付判断 ============ -->
+  <section id="pane-delivery" class="pane" role="tabpanel" aria-labelledby="tab-delivery" hidden>
+    <div class="heading">
+      <div>
+        <p class="eyebrow">Delivery Brief</p>
+        <h1>交付判断</h1>
+        <p class="lede">技术证据缺口由程序继续补齐；需要人的决定单独列出，不会被自动代办。</p>
+      </div>
+      <label class="field field--inline">项目<select id="dl-project"></select></label>
+    </div>
+
+    <p id="dl-empty" class="callout" hidden>选择一个项目以加载交付简报。</p>
+
+    <div id="dl-body">
+      <article class="card baseline" aria-labelledby="bl-title">
+        <header class="card__head">
+          <div><h2 id="bl-title">已确认基线与交付路径</h2><small id="bl-meta"></small></div>
+          <span id="bl-state" class="badge"></span>
+        </header>
+        <div class="card__body">
+          <p id="bl-name" class="baseline__name"></p>
+          <p id="bl-goal" class="baseline__goal"></p>
+          <ol id="dl-flow" class="flow" aria-label="交付层级"></ol>
+          <p id="bl-note" class="note"></p>
+        </div>
+      </article>
+
+      <div id="dl-next" class="guide-slot" role="status" aria-live="polite" hidden></div>
+
+      <div class="split" role="group" aria-label="证据缺口与人的决定（严格分离）">
+        <article class="card card--gaps" aria-labelledby="gap-title">
+          <header class="card__head">
+            <div><h2 id="gap-title">技术证据缺口</h2><small>evidence_gaps · 由 Worker 与 Controller 继续补证</small></div>
+            <span id="gap-count" class="badge badge--warn"></span>
+          </header>
+          <ul id="gap-list" class="gaps"></ul>
+        </article>
+        <article class="card card--decisions" aria-labelledby="dec-title">
+          <header class="card__head">
+            <div><h2 id="dec-title">需要人的决定</h2><small>pending_decisions · 仅项目负责人可裁决</small></div>
+            <span id="dec-count" class="badge badge--bloom"></span>
+          </header>
+          <ul id="dec-list" class="decisions"></ul>
+        </article>
+      </div>
+
+      <div class="layout layout--delivery">
+        <div class="stack">
+          <article id="vf-card" class="card card--failed" aria-labelledby="vf-title" hidden>
+            <header class="card__head">
+              <div><h2 id="vf-title">失败的本地验证</h2><small>verification.local · 失败用例与实际执行命令，无需查询 SQLite</small></div>
+              <span id="vf-count" class="badge badge--alert"></span>
+            </header>
+            <ul id="vf-list" class="vfails"></ul>
+          </article>
+
+          <article class="card" aria-labelledby="tk-title">
+            <header class="card__head">
+              <div><h2 id="tk-title">任务与证据覆盖</h2><small>deliver_to · completion_tier · delivery_outcome</small></div>
+              <div id="tk-counts" class="chips"></div>
+            </header>
+            <div class="table-wrap">
+              <table class="tbl">
+                <thead><tr><th scope="col">任务</th><th scope="col">状态</th><th scope="col">交付目标</th><th scope="col">完成层级</th><th scope="col">交付结果</th></tr></thead>
+                <tbody id="tk-body"></tbody>
+              </table>
+            </div>
+          </article>
+
+          <article class="card" aria-labelledby="ve-title">
+            <header class="card__head">
+              <div><h2 id="ve-title">已验证证据</h2><small>verified_evidence · 仅收录绑定账本的回执</small></div>
+            </header>
+            <ul id="ve-list" class="evidence"></ul>
+          </article>
+        </div>
+
+        <div class="stack">
+          <article class="card" aria-labelledby="or-title">
+            <header class="card__head">
+              <div><h2 id="or-title">Oracle</h2><small>独立验收合同 · 草案须 Leader 审阅</small></div>
+            </header>
+            <ul id="or-list" class="oracles"></ul>
+          </article>
+
+          <article class="card" aria-labelledby="cr-title">
+            <header class="card__head">
+              <div><h2 id="cr-title">异家交叉审查</h2><small>仅采纳精确匹配候选 SHA 的通过回执</small></div>
+              <span id="cr-status" class="badge"></span>
+            </header>
+            <div class="card__body">
+              <dl class="kv kv--stack">
+                <div><dt>候选 SHA</dt><dd id="cr-sha" class="mono sha"></dd></div>
+              </dl>
+              <div class="coverage">
+                <div><h3>已覆盖范围</h3><ul id="cr-covered" class="scopes scopes--ok"></ul></div>
+                <div><h3>待覆盖范围</h3><ul id="cr-pending" class="scopes scopes--pending"></ul></div>
+              </div>
+              <p class="note">规则：Gemini → GPT · GPT → Gemini · Claude → GPT 或 Gemini；同家族换推理档或换会话不计覆盖，换 SHA 自动回到待审。</p>
+            </div>
+          </article>
+
+          <article class="card" aria-labelledby="rs-title">
+            <header class="card__head">
+              <div><h2 id="rs-title">资源摘要</h2><small>resource_summary</small></div>
+            </header>
+            <dl id="rs-list" class="kv kv--stack card__body"></dl>
+          </article>
+        </div>
+      </div>
+
+      <article class="card raw" aria-labelledby="raw-title">
+        <header class="card__head">
+          <div><h2 id="raw-title">原始简报</h2><small>project.brief 结构化字段与中文 Markdown</small></div>
+        </header>
+        <div class="card__body">
+          <details class="raw__block">
+            <summary>Markdown 简报</summary>
+            <pre id="raw-md" class="raw__pre"></pre>
+          </details>
+          <details class="raw__block">
+            <summary>结构化 JSON</summary>
+            <pre id="raw-json" class="raw__pre raw__pre--json"></pre>
+          </details>
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <footer class="footer">
+    <p><strong>关闭或刷新此浏览器标签页不会停止 deliveryd 或任何在飞 Worker。</strong>控制台只绑定本机回环，浏览器不持有守护进程生命周期，也不接收供应商凭据。</p>
+    <p id="footer-mode" class="mono"></p>
+  </footer>
+</main>
+</body>
+</html>

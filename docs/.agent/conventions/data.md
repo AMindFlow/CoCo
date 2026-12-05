@@ -1,63 +1,63 @@
 ---
-summary: Prevents destructive, irreversible, or backward-incompatible changes to persisted state.
+summary: 防范对持久化状态造成破坏性、不可逆或向后不兼容的改动，并明确高风险数据变更门槛。
 read_when:
-  - changing schemas, migrations, seed data, fixtures, or persisted-state formats
-  - changing import/export behavior, storage paths, retention, or user-owned data
-  - planning destructive or backward-incompatible data changes
+  - 修改 Schema、数据迁移、种子数据、Fixture 或持久化数据格式
+  - 修改导入导出行为、存储路径、数据保留策略或用户自有数据
+  - 规划破坏性或向后不兼容的数据变更
 ---
 
-# Data And Migration Safety
+# 数据与迁移安全规范
 
-## Rules
+## 规则
 
-- Do not create destructive migrations without explicit user approval.
-- Prefer backward-compatible migrations.
-- Do not drop, rename, overwrite, truncate, or rewrite persisted data unless explicitly required.
-- Do not modify production-like data, seed data, or fixtures unless the task requires it.
-- Do not change data contracts without updating relevant specs and validation.
-- Do not change storage paths or retention behavior without documenting migration and rollback implications.
+- 未经用户明确批准，不创建破坏性数据迁移。
+- 优先采用向后兼容的迁移方案。
+- 除非任务明确要求，否则不删除、重命名、覆盖、截断或重写持久化数据。
+- 除非任务明确需要，否则不修改类生产数据、种子数据或基准 Fixture。
+- 修改数据契约时，同步更新相关规格文档与验证检查。
+- 修改存储路径或保留策略前，须明确记录迁移方式与回滚影响。
 
-## Schema Changes
+## Schema 变更要求
 
-For schema changes, define:
+涉及 Schema 变更时，须同时明确：
 
-- forward migration
-- backward compatibility behavior
-- rollback notes
-- validation query or test
+- 正向迁移方案
+- 向后兼容行为
+- 回滚说明
+- 验证查询或验证测试
 
-## Import And Export Changes
+## 导入导出变更要求
 
-For import/export changes, define:
+涉及导入/导出变更时，须同时明确：
 
-- input format
-- output format
-- malformed data behavior
-- idempotency expectations
-- compatibility with existing data
+- 输入格式
+- 输出格式
+- 畸形或非法数据的处理行为
+- 幂等性预期
+- 与既有历史数据的兼容性
 
-## High-Risk Data Changes
+## 高风险数据变更
 
-Classify the task as high-risk when it involves:
+命中以下任一项即归类为[高风险变更](validation.md)：
 
-- destructive migrations
-- irreversible transformations
-- production config
-- user-owned data
-- financial records
-- auth/session data
-- permission data
-- audit logs
-- bulk data rewrites
+- 破坏性迁移
+- 不可逆数据转换
+- 生产环境配置
+- 用户自有数据
+- 财务记录
+- 认证/会话数据
+- 权限数据
+- 审计日志
+- 批量数据重写
 
-High-risk data changes require explicit user approval before implementation.
+高风险数据变更实施前必须获得用户明确批准。
 
-## Completion Evidence Additions
+## 完成证据补充
 
-When this file applies, report:
+适用本规范时，交付报告中须补充：
 
-- data structures or persisted state affected
-- migration or compatibility strategy
-- validation performed
-- rollback notes
-- unresolved data risks
+- 受影响的数据结构或持久化状态
+- 迁移或兼容策略
+- 已执行的验证结果
+- 回滚说明
+- 尚未解决的数据风险

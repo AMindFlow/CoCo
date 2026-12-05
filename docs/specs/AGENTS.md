@@ -1,58 +1,29 @@
 ---
-summary: Defines directory, artifact, human-gate, traceability, and growth rules for shared SDD specifications.
+summary: 定义 docs/specs 下 spike、official、superseded 三个目录的按维度单文件组织、条目标注及历史切片兼容规则。
 read_when:
-  - creating, changing, or closing an SDD artifact set
-  - deciding whether work needs spec.md, design.md, tasks.md, or decisions.md
-  - starting implementation or changing a spec lifecycle class
-  - splitting a large task set or routing spec references and plan artifacts
+  - 在 docs/specs 下新增、编辑、晋升或废弃维度规格文件
+  - 确定规格条目应归属 spike、official 还是 superseded 目录
+  - 记录规格关联的 Issue 来源、验收条件或设计决定
 ---
 
-# AGENTS.md
+# 规格目录规则
 
-## Scope
+每个维度在各目录最多一个 Markdown 文件。同一维度沿用文件名和条目编号。
 
-This directory contains shared human-agent SDD artifacts. The files are human-readable canonical sources that agents read by task purpose.
+| 位置 | 记录内容 |
+| --- | --- |
+| `spike/<维度>.md` | 待讨论、实现或验证的改动。 |
+| `official/<维度>.md` | 现行正式生效规格（须经人类验收并明确晋升）。 |
+| `superseded/<维度>.md` | 曾正式提出、后来放弃或替换的条目。记录原条目、原因或触发撤销的 Issue。有后续条目时加链接。 |
 
-## Rules
+每条规格写清要求、Issue 来源（或现行批准记录来源）和验收条件。规格之间有共同约束时，链接到相关条目。设计决定与所属规格放在同一个文件里，可写明参考的其他条目。
 
-- `docs/workflow/sdd.md` is canonical for review, implementation, promotion, archival, and replacement transitions. Apply it before changing states or starting implementation.
-- Each feature slice lives under exactly one lifecycle path: `docs/specs/<spike|official|archived|superseded>/<feature-slice-name>/`.
-- Use `docs/workflow/sdd.md` for lifecycle paths and the default location for new specs.
-- Use the review and implementation fields defined by `docs/workflow/sdd.md`.
-- Do not promote, archive, or supersede a spec without explicit human direction.
-- Create `spec.md` first. It owns the problem, requirements, scope, constraints, observable failure behavior, and acceptance criteria.
-- Create `design.md` when the technical approach or validation design needs review. It owns architecture, interfaces, data flow, failure handling, migration, and validation strategy.
-- Create `tasks.md` when work needs sequencing, dependency tracking, or progress state. It owns execution routing and progress directly or through routed phase checklists.
-- Create `decisions.md` only for non-obvious choices with plausible alternatives and meaningful consequences. Do not log routine implementation choices.
-- Use matching templates under `docs/templates/`; omit non-applicable sections instead of filling them with noise.
-- Standard SDD artifacts do not use discovery frontmatter. Select them by lifecycle directory, feature-slice name, and standard filename.
-- Keep reusable template metadata only while a file is under `docs/templates/`; remove it when instantiating an artifact.
-- Normalize accepted Plan Mode output into the canonical files. Store raw output under `artifacts/plan-mode/` only for unique diagrams, research, external approval, high-risk audit evidence, or an explicit user request.
-- Put split reference docs under `refs/`; route every nonstandard file and retained artifact explicitly from the canonical file that uses it.
-- Do not treat directory presence as a reading checklist: read `spec.md` for requirements, `design.md` for implementation or validation planning, `tasks.md` for execution state, and `decisions.md` when rationale matters.
-- Do not add scoped `AGENTS.md` files to individual spec directories by default.
-- Add one only when the directory has durable execution rules that cannot live clearly in its canonical artifacts.
-- Prefer updating the existing unverified spike for the same feature slice over creating parallel specs.
-- Do not read `archived/` or `superseded/` by default; follow `docs/workflow/sdd.md` for allowed historical-use cases.
-- Keep artifacts usable by humans first; split supporting detail into `refs/` before the document budget in `docs/.agent/conventions/docs.md` is crossed.
-- Use project-relative links only.
-- Do not use any artifact as a worklog or duplicate another artifact's canonical content.
-- Do not add a spec-local `AGENTS.md` merely to list or route artifacts.
+条目随 PR 晋升至 `official/<维度>.md` 时，须在同一 PR 中清理 `spike/<维度>.md` 内已晋升的对应条目（无剩余待定条目时移除该 `spike` 文件）；移入 `superseded/<维度>.md` 时，须在同一 PR 中同步移除 `official/<维度>.md` 或 `spike/<维度>.md` 中的对应现行/草稿条目；上述两类变更均须同步更新[需求总览](../requirements/overview.md)的状态与关联规格，确保同一条目不在多处并存。
 
-## Identifier And Traceability Rules
+使用[规格模板](../templates/spec.md)（复制到 `docs/specs/{spike,official,superseded}/<维度>.md` 时移除模板顶部的 YAML frontmatter 及使用说明注释，并替换尖括号占位提示）。批准、生效和验收见 [SDD 流程](../workflow/sdd.md)。
 
-- Use `R-nnn` for requirements, `AC-nnn` for acceptance criteria, `Tnnn` for tasks, and `D-nnn` for decisions.
-- IDs are unique within one spec directory, not across the project.
-- Once referenced, do not renumber or reuse an ID. Append new IDs; retain cancelled items with their original ID and mark them cancelled.
-- Treat links as many-to-many: one requirement may map to several criteria or tasks, and one criterion or task may cover several requirements.
-- Use IDs only when cross-artifact traceability adds value. A small spec with no cross-file references may omit them.
+## 历史切片兼容边界（G0 迁移保留）
 
-## Large Task Sets
-
-- Keep one `tasks.md` checklist while it remains within the active document budget.
-- Before crossing that budget, keep `tasks.md` as the execution index and move phase or workstream checklists to `tasks/<nn>-<phase-name>.md`.
-- Keep active task, blockers, phase routing, cross-phase dependencies, and final completion gates in `tasks.md`.
-- Store each task checkbox in exactly one canonical file; never copy phase checkboxes into the index.
-- Keep task IDs unique and stable across the entire spec directory.
-- Read `tasks.md` first, then only the active or dependency-relevant phase file; do not scan all task files by default.
-- Split by independently verifiable phase or workstream, not arbitrary line ranges, and do not store live task state under `refs/`.
+- `docs/specs/spike/controller-v1/` 与 `docs/specs/spike/github-baseline-setup/` 为采用 `managit` 前建立的历史功能切片目录（含原验证合同、任务与 `evidence/`），保留原路径供历史链接、批准溯源与证据回查，不再作为新规格的编写入口。
+- 活跃条目已映射到单文件维度规格 [controller.md](spike/controller.md) 与 [github-baseline.md](spike/github-baseline.md)，并保留各自真实状态（`approved / in_progress`、`approved / complete`），**不得因迁移自动晋升 `official/` 或 `verified`**。
+- `docs/specs/archived/` 仅保留既有空目录占位，默认不读取；后续新规格严格使用单文件 `docs/specs/{spike,official,superseded}/<维度>.md`。
