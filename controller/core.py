@@ -443,6 +443,12 @@ class Controller:
                 if command == "subagent.resume":
                     fields["host_event_ref"] = result["input_resume"]["host_event_ref"]
             seq = self.store.event(scope, command, {"request_id": identifier(request), "caller": identifier(caller.identity), **fields})
+            if command in {
+                "subagent.reserve", "subagent.begin", "subagent.start", "subagent.bind",
+                "subagent.report_start_failure", "subagent.reconcile_suspect",
+                "subagent.cancel", "subagent.waiting", "subagent.resume", "subagent.confirm_exit",
+            }:
+                result = _attempt_view(result, store_root=self.store.root)
             response = {"accepted": True, "result": result, "events_cursor": seq}
             db.execute("INSERT INTO commands VALUES(?,?,?,?)", (caller.identity, request, fingerprint, canonical(response)))
             db.execute("COMMIT")
