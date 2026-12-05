@@ -7,7 +7,7 @@ import json
 import math
 import os
 import secrets
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import stat
 import sys
 import time
@@ -27,6 +27,7 @@ from .home_security import require_private_home
 from .jobs import PHASE_INTEGRATION_COMMANDS, TASK_WRITE_COMMANDS
 from .observability import correlation, identifier
 from .permissions import permission_view, require_supported_permission
+from .recovery import _machine_path
 from .resources import RESOURCE_FAILURES, resource_selection
 from .storage import Store, canonical, digest
 from .specs import ACTIVATION_OBSERVATION, validate_profile, validate_oracle
@@ -1617,7 +1618,27 @@ class Controller:
                 "available_output_refs": list(available_refs),
                 "recoverable_action": "Read output_manifest_ref from task.get and pass one of available_output_refs as content_ref.",
             })
-        self.store.object_get(scope, content_ref)
+        content = self.store.object_get(scope, content_ref)
+        document = {}
+        if "document_path" in p:
+            path = p["document_path"]
+            relative = PurePosixPath(path)
+            normalized_path = relative.as_posix()
+            if (not relative.parts or relative.is_absolute() or ".." in relative.parts
+                    or "\\" in path or "\x00" in path or _machine_path(normalized_path)):
+                raise DeliveryError("INPUT_INVALID", "Oracle document_path must be a relative POSIX file path",
+                                    details={"field_path": "/document_path"})
+            patch_refs = intent._git_patch_refs(content)
+            if patch_refs and not any(
+                normalized_path == patch_path
+                for ref in patch_refs
+                for patch_path, _ in intent._extract_patch_sections(
+                    self.store.object_get(scope, ref).decode("utf-8", errors="replace"), include_empty=True,
+                )
+            ):
+                raise DeliveryError("INPUT_INVALID", "Oracle document_path is absent from the commit patch",
+                                    details={"field_path": "/document_path"})
+            document["oracle_document_path"] = normalized_path
         executor = {"execution_handle_ref": canonical(author["handle"]), "requested_model": author["requested_model"],
                     "requested_effort": author["requested_effort"], "configuration_revision": author["configuration_revision"],
                     "launch_plan_ref": author["plan_digest"], "harness_family": author.get("observed_harness_family")}
@@ -1626,7 +1647,7 @@ class Controller:
             "task_revision": task["task_revision"], "task_input_digest": input_digests[task["task_id"]],
             "effective_specs_digest": task["effective_specs_digest"], "profile_revision": task["spec_workflow_profile"]["revision"],
             "author_attempt_id": author["attempt_id"], "executor": executor,
-            "oracle_content_ref": p["content_ref"], "oracle_content_sha256": p["content_ref"],
+            "oracle_content_ref": p["content_ref"], "oracle_content_sha256": p["content_ref"], **document,
             "state": "draft", "blocking_reasons": ["LEADER_REVIEW_REQUIRED"], "review": None, "ready_event_id": None}, tasks
 
     def _record_oracle_review(self, scope, oracle, review_ref, outcome, caller):

@@ -78,6 +78,10 @@ _ATTEMPT_CAS = _CAS | {"attempt_id": "string"}
 _RUN = {"run_id": "string"}
 _DEMO_COMMIT = "a" * 40
 _DEMO_DIGEST = "b" * 64
+_ORACLE_DOCUMENT_PATH_SUMMARY = (
+    "Optional repository-relative POSIX path to the Oracle document. For a Git commit receipt, "
+    "the path must appear in the commit's patch and selects the document shown in the project brief."
+)
 
 COMMAND_CONTRACTS.update({
     "change.propose": _contract(
@@ -467,9 +471,10 @@ COMMAND_CONTRACTS["oracle.register"] = _contract(
     {name: "integer" if name == "expected_revision" else "string" for name in (
         "scope_id", "request_id", "task_id", "expected_revision", "author_attempt_id",
         "content_ref", "review_ref", "oracle_id")},
-    {"run_id": "string", "target_task_ids": "array"}, reject_unknown=True,
+    {"run_id": "string", "target_task_ids": "array", "document_path": "string"}, reject_unknown=True,
     category="oracle", summary="Register an independently authored and reviewed Test Oracle.",
     scope_kind="project", revision_field="task_revision",
+    field_summaries={"document_path": _ORACLE_DOCUMENT_PATH_SUMMARY},
     example_payload={"scope_id": "demo", "request_id": "register-oracle", "task_id": "tests",
                      "expected_revision": 1, "author_attempt_id": "attempt-1", "content_ref": _DEMO_DIGEST,
                      "review_ref": "c" * 64, "oracle_id": "oracle-1"},
@@ -507,9 +512,10 @@ COMMAND_CONTRACTS["verification.materialize_local"] = _contract(
 COMMAND_CONTRACTS["oracle.draft"] = _contract(
     {"scope_id": "string", "request_id": "string", "task_id": "string", "expected_revision": "integer",
      "author_attempt_id": "string", "content_ref": "string", "oracle_id": "string"},
-    {"run_id": "string", "target_task_ids": "array"}, reject_unknown=True,
+    {"run_id": "string", "target_task_ids": "array", "document_path": "string"}, reject_unknown=True,
     category="oracle", summary="Record a Test Oracle draft for independent review.",
     scope_kind="project", revision_field="task_revision",
+    field_summaries={"document_path": _ORACLE_DOCUMENT_PATH_SUMMARY},
     example_payload={"scope_id": "demo", "request_id": "draft-oracle", "task_id": "tests",
                      "expected_revision": 1, "author_attempt_id": "attempt-1", "content_ref": _DEMO_DIGEST,
                      "oracle_id": "oracle-1"})

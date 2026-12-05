@@ -31,7 +31,8 @@ read_when:
 deliveryctl --home "$COCO_HOME" credential.issue \
   --payload '{"scope_id":"demo","request_id":"mint-demo-leader","role":"leader","identity":"demo-leader"}'
 
-# 2. 携带显式 COCO_TOKEN 与 --home 启动 MCP（--home 优先于 COCO_HOME 环境变量，省略时兼容 COCO_HOME；无 token 报 AUTH_REQUIRED）
+# 2. 携带显式 COCO_TOKEN 与 --home 启动 MCP（--home 优先于 COCO_HOME 环境变量，省略时兼容 COCO_HOME；
+#    省略 COCO_TOKEN 时 stdio `initialize` 握手仍可建立，但全部 MCP 工具调用（tools/call）均会 fail-closed 拒绝并报 AUTH_REQUIRED，零越权读取）
 COCO_TOKEN="<issued_token>" delivery-mcp --home "$COCO_HOME"
 
 # 3. 通过 MCP stdio 调用项目作用域工具（如 delivery_command_list、delivery_project_status、delivery_project_brief）；

@@ -37,11 +37,11 @@ cat > "$COCO_HOME/resources.json" <<'EOF'
 {
   "schemaVersion": 1,
   "groups": {
-    "default": {
+    "local": {
       "maxConcurrent": 2,
       "pool": {
-        "test": [{"model": "gpt-6-astra", "effort": "medium", "harness": "codex"}],
-        "develop": [{"model": "gpt-6-astra", "effort": "medium", "harness": "codex"}]
+        "test": [{"model": "gpt-6-astra", "effort": "medium", "harness": "codex_exec"}],
+        "develop": [{"model": "gpt-6-astra", "effort": "medium", "harness": "codex_exec"}]
       }
     }
   }
@@ -76,9 +76,9 @@ deliveryctl --home "$COCO_HOME" run.start \
 
 # 5. 先派发独立 Test 任务产出行为 Oracle 与独立测试，再由 Leader 冻结 Oracle
 deliveryctl --home "$COCO_HOME" task.dispatch \
-  --payload '{"scope_id":"demo","request_id":"disp-oracle-1","task_id":"t-oracle","expected_revision":1,"config_groups":["default"],"workspace_prepare":{"branch":"coco/t-oracle","base_commit":"<base_sha>"}}'
+  --payload '{"scope_id":"demo","request_id":"disp-oracle-1","task_id":"t-oracle","expected_revision":1,"config_groups":["local"],"workspace_prepare":{"branch":"coco/t-oracle","base_commit":"<base_sha>"}}'
 deliveryctl --home "$COCO_HOME" task.dispatch \
-  --payload '{"scope_id":"demo","request_id":"disp-test-1","task_id":"t-test","expected_revision":1,"config_groups":["default"],"workspace_prepare":{"branch":"coco/t-test","base_commit":"<base_sha>"}}'
+  --payload '{"scope_id":"demo","request_id":"disp-test-1","task_id":"t-test","expected_revision":1,"config_groups":["local"],"workspace_prepare":{"branch":"coco/t-test","base_commit":"<base_sha>"}}'
 # 注意：task.dispatch 携带 workspace_prepare 会将任务的 task_revision 从 1 递增为 2，切勿写死 expected_revision=1。
 # 等待 t-oracle 完成并提交结果后，通过 task.get 或 project.brief（其 next_actions 会自动带入实时值）
 # 读取当前 task_revision、current_attempt_id 与产出清单中的 <oracle_content_ref>，
@@ -99,7 +99,7 @@ deliveryctl --home "$COCO_HOME" task.complete \
 
 # 6. 派发独立 Develop 任务（自动注入已冻结的 oracle_object_ref），完成后组合验证
 deliveryctl --home "$COCO_HOME" task.dispatch \
-  --payload '{"scope_id":"demo","request_id":"disp-dev-1","task_id":"t-dev","expected_revision":1,"config_groups":["default"],"workspace_prepare":{"branch":"coco/t-dev","base_commit":"<base_sha>"}}'
+  --payload '{"scope_id":"demo","request_id":"disp-dev-1","task_id":"t-dev","expected_revision":1,"config_groups":["local"],"workspace_prepare":{"branch":"coco/t-dev","base_commit":"<base_sha>"}}'
 # 若目标项目使用独立测试虚拟环境（与 CoCo 运行 .venv 隔离），可传入可选参数 python_executable（如 demo-venv/bin/python）；
 # 临时验证目录与 TMPDIR 会自动隔离在 $COCO_HOME/tmp 下并在返回后清理：
 deliveryctl --home "$COCO_HOME" verification.local \

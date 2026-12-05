@@ -1266,7 +1266,9 @@
         if (!isObj(d) || d.oracle_id === undefined || d.oracle_id !== id) continue;
         merged = { ...merged,
           oracle_preview: pick(merged.oracle_preview, d.oracle_preview),
-          oracle_document_ref: pick(merged.oracle_document_ref, d.oracle_document_ref) };
+          oracle_document_ref: pick(merged.oracle_document_ref, d.oracle_document_ref),
+          oracle_document_path: pick(merged.oracle_document_path, d.oracle_document_path),
+          oracle_candidate_paths: pick(merged.oracle_candidate_paths, d.oracle_candidate_paths) };
       }
     }
     return merged;
@@ -1300,13 +1302,15 @@
     return body.replace(/^(?:[ \t]*\n)+/, '').replace(/\s+$/, '');
   }
   // Plain text only: the server-scrubbed preview is placed via text nodes, never parsed as markup.
-  function oraclePreview(text, documentRef) {
+  function oraclePreview(text, documentRef, documentPath) {
     let clipped = text.split('\n').slice(0, PREVIEW_MAX_LINES).join('\n');
     if (clipped.length > PREVIEW_MAX_CHARS) clipped = clipped.slice(0, PREVIEW_MAX_CHARS);
     const truncated = clipped.length < text.length;
+    const pathText = typeof documentPath === 'string' && documentPath.trim() ? documentPath.trim() : '';
     return h('div', { class: 'oracle__preview' },
       h('p', { class: 'oracle__preview-label' }, 'Oracle 正文预览',
         h('span', { class: 'oracle__preview-fmt' }, 'Markdown'),
+        pathText ? h('span', { class: 'oracle__preview-path', title: pathText }, pathText) : null,
         truncated ? h('span', { class: 'oracle__preview-more', title: documentRef ? String(documentRef) : null }, ' · 已截断，完整正文请用 object.get 读取 oracle_document_ref') : null),
       h('pre', { class: 'oracle__preview-text', tabindex: '0', 'aria-label': 'Oracle 正文预览（Markdown 纯文本）' },
         truncated ? clipped.replace(/\s+$/, '') + '\n…' : clipped));
@@ -1503,7 +1507,7 @@
             o.task_id ? ['任务 ', h('span', { class: 'mono' }, o.task_id)] : null,
             o.revision !== undefined ? ['  · 修订 ', h('span', { class: 'mono' }, String(o.revision))] : null,
             o.oracle_document_ref ? [o.task_id || o.revision !== undefined ? '  · ' : '', '正文 ', h('span', { class: 'mono', title: String(o.oracle_document_ref) }, shortId(o.oracle_document_ref))] : null),
-          preview ? oraclePreview(preview, o.oracle_document_ref) : null);
+          preview ? oraclePreview(preview, o.oracle_document_ref, o.oracle_document_path) : null);
       })
       : h('li', { class: 'all-clear' }, '尚无 Oracle 记录。'));
 

@@ -1,12 +1,14 @@
 """Project-level dispatch, event waiting, and review evidence."""
+from codecs import escape_decode
 from collections import Counter
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shlex
 import stat
 import subprocess
+from urllib.parse import quote
 import uuid
 
 from adapters.cli_harnesses import _ADAPTER_BY_HARNESS, resolve_cli_invocation
@@ -21,7 +23,7 @@ from .recovery import _SECRET_TEXT, _transaction
 from .resources import RESOURCE_FAILURES
 from .runner import _NAMED_CREDENTIAL, redact_text
 from .schemas import task_attempt_limit
-from .storage import canonical
+from .storage import canonical, digest
 from .workspaces import _branch_ref, prepare_workspace, registered_checkout_digest, validate_workspace, workspace_receipt
 
 
@@ -36,25 +38,10 @@ _DANGLING_CREDENTIAL = re.compile(rb"""(?ix)
        [ \t]*[:=][ \t]*(?:(?:Bearer|Basic)[ \t]*)?(?=["'},;\]&#]|$)
 """)
 _RESOURCE_FALLBACK_CLASSES = frozenset(RESOURCE_FAILURES)
-_DIFF_METADATA_PREFIXES = (
-    "diff --git ",
-    "new file mode ",
-    "deleted file mode ",
-    "old mode ",
-    "new mode ",
-    "index ",
-    "--- ",
-    "+++ ",
-    "@@ ",
-    "similarity index ",
-    "dissimilarity index ",
-    "rename from ",
-    "rename to ",
-    "copy from ",
-    "copy to ",
-    "Binary files ",
-    "\\ No newline at end of file",
-)
+_SAME_GIT_DIFF_PATH = re.compile(r'(?:a/(.+) b/\1|"a/(.+)" "b/\2")')
+_GIT_PATH_ESCAPE = re.compile(rb'\\(?:[0-3][0-7]{2}|[abfnrtv"\\])')
+_MARKDOWN_SUFFIXES = (".md", ".markdown")
+_GENERIC_ORACLE_TOKENS = {"oracle", "test", "doc", "docs", "spec", "readme", "round", "md", "markdown"}
 
 
 def require_ready(task, payload):
@@ -500,6 +487,11 @@ def _resource_summary(core):
 def _cli_command(command, payload_dict):
     encoded = json.dumps(payload_dict, ensure_ascii=False, separators=(",", ":"))
     return f"deliveryctl {command} --payload {shlex.quote(encoded)}"
+
+
+def _brief_request_id(action, scope, run_id, *parts):
+    binding = ":".join(quote(str(part), safe="") for part in (scope, run_id, *parts))
+    return f"brief-{action}:{binding}"
 
 
 def _oracle_required(store, project, task):
@@ -1030,7 +1022,33 @@ def _scrub_unterminated_secrets(text):
     )
 
 
-def _extract_patch_body(patch_text):
+def _git_patch_refs(raw):
+    try:
+        receipt = json.loads(raw)
+    except ValueError:
+        return []
+    if not isinstance(receipt, dict) or receipt.get("kind") != "git_commit":
+        return []
+    objects = receipt.get("objects")
+    if not isinstance(objects, list):
+        return []
+    return [
+        item["ref"].strip() for item in objects
+        if isinstance(item, dict) and item.get("kind") == "patch"
+        and isinstance(item.get("ref"), str) and item["ref"].strip()
+    ]
+
+
+def _git_patch_path(path):
+    path = path.rstrip("\t")
+    if path.startswith('"') and path.endswith('"'):
+        path = _GIT_PATH_ESCAPE.sub(lambda match: escape_decode(match[0])[0], path[1:-1].encode()).decode(
+            "utf-8", errors="replace",
+        )
+    return path
+
+
+def _extract_patch_sections(patch_text, *, include_empty=False):
     sections = []
     current_path = ""
     current_lines = []
@@ -1039,24 +1057,31 @@ def _extract_patch_body(patch_text):
 
     def flush():
         nonlocal current_lines, current_has_added
-        if current_has_added:
-            body = "\n".join(current_lines).strip()
-            if body:
-                sections.append((current_path, body))
+        body = "\n".join(current_lines).strip() if current_has_added else ""
+        if body or (include_empty and current_path):
+            sections.append((PurePosixPath(current_path).as_posix(), body))
         current_lines = []
         current_has_added = False
 
-    for line in patch_text.splitlines():
+    for line in patch_text.split("\n"):
+        line = line.removesuffix("\r")
         if line.startswith("diff --git "):
             flush()
             in_hunk = False
-            parts = line.split()
-            current_path = parts[-1].removeprefix("b/") if len(parts) >= 4 else ""
+            # Git omits the ---/+++ lines for binary or mode-only changes. Its
+            # same-path header can contain spaces even when it is unquoted.
+            match = _SAME_GIT_DIFF_PATH.fullmatch(line.removeprefix("diff --git "))
+            current_path = ""
+            if match:
+                current_path = match[1] if match[1] is not None else _git_patch_path(f'"{match[2]}"')
             continue
-        if not in_hunk and line.startswith("+++ "):
-            target = line[4:].strip()
+        if not in_hunk and line.startswith(("--- ", "+++ ")):
+            target = _git_patch_path(line[4:])
             if target != "/dev/null":
-                current_path = target.removeprefix("b/")
+                current_path = target.removeprefix("b/" if line.startswith("+++ ") else "a/")
+            continue
+        if not in_hunk and line.startswith(("rename to ", "copy to ")):
+            current_path = _git_patch_path(line.split(" ", 2)[2])
             continue
         if line.startswith("@@ ") and " @@" in line[3:]:
             in_hunk = True
@@ -1074,14 +1099,22 @@ def _extract_patch_body(patch_text):
             continue
         elif line == "":
             current_lines.append("")
-        elif line.startswith(_DIFF_METADATA_PREFIXES):
-            in_hunk = False
     flush()
-    if not sections:
-        return patch_text
-    md_sections = [body for path, body in sections if path.lower().endswith((".md", ".markdown"))]
-    other_sections = [body for path, body in sections if not path.lower().endswith((".md", ".markdown"))]
-    return "\n\n".join(md_sections + other_sections)
+    return sections
+
+
+def _oracle_path_affinity(path, identities):
+    stem = Path(path).stem.casefold()
+    tokens = set(re.findall(r"[^\W_]+", path.casefold())) - _GENERIC_ORACLE_TOKENS
+    return (
+        stem in identities and stem not in _GENERIC_ORACLE_TOKENS,
+        len(tokens & (set(re.findall(r"[^\W_]+", " ".join(identities))) - _GENERIC_ORACLE_TOKENS)),
+    )
+
+
+def _natural_path_key(path):
+    return tuple(int(part) if index % 2 else part
+                 for index, part in enumerate(re.split(r"([0-9]+)", path.casefold())))
 
 
 def _verification_stdout_excerpt(record, *, max_chars=1200):
@@ -1099,42 +1132,77 @@ def _verification_stdout_excerpt(record, *, max_chars=1200):
     return scrubbed[:head_len].rstrip() + "\n...\n" + scrubbed[-tail_len:].lstrip()
 
 
-def _resolve_oracle_preview(store, scope, oracle, *, max_chars=600):
+def _resolve_oracle_document(store, scope, oracle, *, max_chars=600, prior_md_hashes=None, author_task_id=None):
     content_ref = oracle.get("oracle_content_ref")
     if not isinstance(content_ref, str) or not content_ref.strip():
-        return None, None
+        return None, None, None, []
     content_ref = content_ref.strip()
     try:
         raw = store.object_get(scope, content_ref)
     except (DeliveryError, OSError):
-        return content_ref, None
+        return content_ref, None, None, []
+
     document_ref = content_ref
-    doc_raw = raw
-    is_git_patch = False
-    try:
-        parsed = json.loads(raw.decode("utf-8"))
-    except (UnicodeError, ValueError, TypeError):
-        parsed = None
-    if isinstance(parsed, dict) and parsed.get("kind") == "git_commit" and isinstance(parsed.get("objects"), list):
-        for item in parsed["objects"]:
-            if isinstance(item, dict) and item.get("kind") == "patch":
-                patch_ref = item.get("ref")
-                if isinstance(patch_ref, str) and patch_ref.strip():
-                    document_ref = patch_ref.strip()
-                    try:
-                        doc_raw = store.object_get(scope, document_ref)
-                    except (DeliveryError, OSError):
-                        return document_ref, None
-                    is_git_patch = True
-                    break
-    text = doc_raw.decode("utf-8", errors="replace")
-    if is_git_patch:
-        text = _extract_patch_body(text)
+    selected_path = None
+    candidate_paths = []
+    patch_refs = _git_patch_refs(raw)
+    if patch_refs:
+        bound_path = oracle.get("oracle_document_path")
+        if bound_path:
+            bound_path = PurePosixPath(bound_path).as_posix()
+        patches = {}
+        sections = []
+        for ref in patch_refs:
+            try:
+                patch = store.object_get(scope, ref).decode("utf-8", errors="replace")
+            except (DeliveryError, OSError):
+                continue
+            patches[ref] = patch
+            sections.extend((ref, path, body) for path, body in
+                            _extract_patch_sections(patch, include_empty=bool(bound_path)))
+        if not patches:
+            return patch_refs[0], None, None, []
+
+        markdown = [
+            (ref, path, body, digest(body.strip()))
+            for ref, path, body in sections if body and path.casefold().endswith(_MARKDOWN_SUFFIXES)
+        ]
+        candidate_paths = list(dict.fromkeys(path for _, path, _, _ in markdown))
+        pinned = next((section for section in sections if section[1] == bound_path), None)
+        if pinned:
+            document_ref, selected_path, text = pinned
+        elif markdown:
+            identities = {value.casefold() for value in (oracle.get("oracle_id"), author_task_id) if value}
+            document_ref, selected_path, text, _ = max(
+                markdown,
+                key=lambda section: (
+                    _oracle_path_affinity(section[1], identities),
+                    prior_md_hashes is None or section[3] not in prior_md_hashes,
+                    "oracle" in section[1].casefold(),
+                    _natural_path_key(section[1]),
+                    section[1],
+                ),
+            )
+        else:
+            document_ref = next(iter(patches))
+            text = "\n\n".join(body for _, _, body in sections if body) or patches[document_ref]
+        if prior_md_hashes is not None:
+            prior_md_hashes.update(body_hash for _, _, _, body_hash in markdown)
+    else:
+        text = raw.decode("utf-8", errors="replace")
     scrubbed = _scrub_unterminated_secrets(_brief_view(text)).strip()
     if len(scrubbed) > max_chars:
         preview = scrubbed[:max_chars].rstrip() + "..."
     else:
         preview = scrubbed
+    return document_ref, preview, selected_path, candidate_paths
+
+
+def _resolve_oracle_preview(store, scope, oracle, *, max_chars=600, prior_md_hashes=None, author_task_id=None):
+    document_ref, preview, _, _ = _resolve_oracle_document(
+        store, scope, oracle, max_chars=max_chars,
+        prior_md_hashes=prior_md_hashes, author_task_id=author_task_id,
+    )
     return document_ref, preview
 
 
@@ -1254,6 +1322,7 @@ def project_brief(core, scope, payload):
     next_actions = []
     run_id = summary["run_id"]
     if summary["state"] == "DRAFT":
+        revision = project.get("baseline_revision", 0)
         next_actions.append({
             "code": "CONFIRM_BASELINE",
             "summary": "项目尚未确认需求基线（DRAFT），请先通过 baseline.confirm 确认需求基线",
@@ -1262,8 +1331,8 @@ def project_brief(core, scope, payload):
                 {
                     "scope_id": scope,
                     "run_id": run_id,
-                    "request_id": "baseline-1",
-                    "expected_revision": project.get("baseline_revision", 0),
+                    "request_id": f"baseline-{scope}-r{project.get('baseline_revision', 0)}",
+                    "expected_revision": revision,
                     "baseline": {"requirements": ["..."]},
                     "raw_message": "Approve baseline",
                     "actor_id": "owner",
@@ -1271,6 +1340,7 @@ def project_brief(core, scope, payload):
             ),
         })
     elif summary["state"] == "BASELINED" and not tasks:
+        revision = project.get("plan_revision", 0)
         next_actions.append({
             "code": "COMMIT_PLAN",
             "summary": "尚未提交任务计划与验收依据（0 个任务、0 项 Oracle），请先通过 plan.commit 提交任务计划",
@@ -1279,8 +1349,8 @@ def project_brief(core, scope, payload):
                 {
                     "scope_id": scope,
                     "run_id": run_id,
-                    "request_id": "plan-1",
-                    "expected_revision": project.get("plan_revision", 0),
+                    "request_id": f"plan-{scope}-r{project.get('plan_revision', 0)}",
+                    "expected_revision": revision,
                     "baseline_ref": project.get("baseline_ref") or "",
                     "tasks": [
                         {
@@ -1306,6 +1376,7 @@ def project_brief(core, scope, payload):
             ),
         })
     elif summary["state"] == "BASELINED" and tasks:
+        revision = project.get("control_revision", 0)
         next_actions.append({
             "code": "START_RUN",
             "summary": "任务计划已提交，请通过 run.start 启动项目执行",
@@ -1314,8 +1385,8 @@ def project_brief(core, scope, payload):
                 {
                     "scope_id": scope,
                     "run_id": run_id,
-                    "request_id": "run-start-1",
-                    "expected_revision": project.get("control_revision", 0),
+                    "request_id": f"run-start-{scope}-{run_id}-r{project.get('control_revision', 0)}",
+                    "expected_revision": revision,
                 },
             ),
         })
@@ -1331,6 +1402,7 @@ def project_brief(core, scope, payload):
         draft_oracles = [oracle for oracle in oracles if oracle.get("state") == "draft"]
         if draft_oracles:
             first_oracle = draft_oracles[0]
+            revision = first_oracle["revision"]
             next_actions.append({
                 "code": "REVIEW_ORACLE",
                 "summary": f"存在 {len(draft_oracles)} 项草稿 Oracle 等待 Leader 审阅，请执行 oracle.review",
@@ -1339,9 +1411,9 @@ def project_brief(core, scope, payload):
                     {
                         "scope_id": scope,
                         "run_id": run_id,
-                        "request_id": "oracle-review-1",
+                        "request_id": f"oracle-review-{scope}-{first_oracle['oracle_id']}-r{first_oracle.get('revision', 1)}",
                         "oracle_id": first_oracle["oracle_id"],
-                        "expected_revision": first_oracle.get("revision", 1),
+                        "expected_revision": revision,
                         "review_ref": "<review-object-ref>",
                         "outcome": "accepted",
                     },
@@ -1402,7 +1474,6 @@ def project_brief(core, scope, payload):
                 register_payload = {
                     "scope_id": scope,
                     "run_id": run_id,
-                    "request_id": "oracle-register-1",
                     "task_id": oracle_task["task_id"],
                     "expected_revision": oracle_task.get("task_revision", 1),
                     "author_attempt_id": author_attempt_id,
@@ -1412,6 +1483,10 @@ def project_brief(core, scope, payload):
                 }
                 if target_task_ids:
                     register_payload["target_task_ids"] = target_task_ids
+                register_payload["request_id"] = (
+                    f"oracle-register-{scope}-{oracle_task['task_id']}-{author_attempt_id[:8]}"
+                    f"-r{oracle_task.get('task_revision', 1)}"
+                )
                 next_actions.append({
                     "code": "REGISTER_ORACLE",
                     "summary": (
@@ -1447,7 +1522,6 @@ def project_brief(core, scope, payload):
             dispatch_payload = {
                 "scope_id": scope,
                 "run_id": run_id,
-                "request_id": "dispatch-1",
                 "task_id": first_ready["task_id"],
                 "expected_revision": first_ready.get("task_revision", 1),
                 "config_groups": [default_group],
@@ -1473,6 +1547,12 @@ def project_brief(core, scope, payload):
                         project, tasks, target_task=first_ready, oracles=oracles,
                         verifications=verifications, attempts=attempts),
                 }
+            task_attempts = sum(1 for a in attempts if a.get("task_id") == first_ready["task_id"])
+            payload_hash = digest(dispatch_payload)[:8]
+            dispatch_payload["request_id"] = (
+                f"dispatch-{scope}-{first_ready['task_id']}-r{first_ready.get('task_revision', 1)}"
+                f"-a{task_attempts}-{payload_hash}"
+            )
             next_actions.append({
                 "code": "DISPATCH_TASK",
                 "summary": f"存在 {len(eligible_ready)} 项满足前置条件的就绪任务，建议先通过 task.dispatch 派发 {first_ready['task_id']}",
@@ -1527,7 +1607,10 @@ def project_brief(core, scope, payload):
                     {
                         "scope_id": scope,
                         "run_id": run_id,
-                        "request_id": f"retry-{scope}-{failed_dev['task_id']}-{failed_dev.get('current_attempt_id') or 'none'}-r{failed_dev['revision']}",
+                        "request_id": _brief_request_id(
+                            "retry-verification", scope, run_id, failed_dev["task_id"],
+                            failed_dev.get("current_attempt_id"), failed_dev["revision"],
+                        ),
                         "task_id": failed_dev["task_id"],
                         "expected_revision": failed_dev["revision"],
                         "reason": f"Fix local verification failure ({detail})",
@@ -1544,6 +1627,10 @@ def project_brief(core, scope, payload):
 
         if verify_pairs:
             verify_test, verify_dev = verify_pairs[0]
+            test_commit = verify_test["verified_git_commits"][-1]
+            develop_commit = verify_dev["verified_git_commits"][-1]
+            test_sha = (verify_test.get("verified_git_commits") or ["none"])[-1][:8]
+            dev_sha = (verify_dev.get("verified_git_commits") or ["none"])[-1][:8]
             next_actions.append({
                 "code": "VERIFY_LOCAL",
                 "summary": (
@@ -1555,9 +1642,13 @@ def project_brief(core, scope, payload):
                     {
                         "scope_id": scope,
                         "run_id": run_id,
-                        "request_id": "verify-1",
+                        "request_id": (
+                            f"verify-{scope}-{verify_test['task_id']}-{verify_dev['task_id']}-{test_sha}-{dev_sha}"
+                        ),
                         "test_task_id": verify_test["task_id"],
                         "develop_task_id": verify_dev["task_id"],
+                        "expected_test_commit": test_commit,
+                        "expected_develop_commit": develop_commit,
                     },
                 ),
             })
@@ -1622,7 +1713,7 @@ def project_brief(core, scope, payload):
                     {
                         "scope_id": scope,
                         "run_id": run_id,
-                        "request_id": f"complete-{oracle_task['task_id']}-1",
+                        "request_id": f"complete-{scope}-{oracle_task['task_id']}-r{oracle_task['revision']}",
                         "task_id": oracle_task["task_id"],
                         "expected_revision": oracle_task["revision"],
                         "review_ref": review_ref,
@@ -1710,7 +1801,10 @@ def project_brief(core, scope, payload):
                     {
                         "scope_id": scope,
                         "run_id": run_id,
-                        "request_id": f"retry-{scope}-{blocked_task['task_id']}-{blocked_attempt.get('attempt_id') or 'none'}-r{blocked_task['revision']}",
+                        "request_id": _brief_request_id(
+                            "retry-blocked", scope, run_id, blocked_task["task_id"],
+                            blocked_attempt["attempt_id"], blocked_task["revision"],
+                        ),
                         "task_id": blocked_task["task_id"],
                         "expected_revision": blocked_task["revision"],
                         "reason": f"Retry blocked task {blocked_task['task_id']} after {failure_label}{detail_suffix}",
@@ -1730,7 +1824,10 @@ def project_brief(core, scope, payload):
                     {
                         "scope_id": scope,
                         "run_id": run_id,
-                        "request_id": f"retry-{scope}-{missing_task['task_id']}-{missing_task.get('current_attempt_id') or 'none'}-r{missing_task['revision']}",
+                        "request_id": _brief_request_id(
+                            "retry-no-git", scope, run_id, missing_task["task_id"],
+                            missing_task.get("current_attempt_id"), missing_task["revision"],
+                        ),
                         "task_id": missing_task["task_id"],
                         "expected_revision": missing_task["revision"],
                         "reason": f"Retry {missing_task['task_id']} after missing verified Git output (no_git_output)",
@@ -1751,7 +1848,9 @@ def project_brief(core, scope, payload):
                     {
                         "scope_id": scope,
                         "run_id": run_id,
-                        "request_id": f"fallback-{scope}-{fb_task['task_id']}-{fb_attempt['attempt_id']}-r{fb_attempt['revision']}",
+                        "request_id": _brief_request_id(
+                            "fallback", scope, run_id, fb_task["task_id"], fb_attempt["attempt_id"], fb_attempt["revision"],
+                        ),
                         "attempt_id": fb_attempt["attempt_id"],
                         "expected_revision": fb_attempt["revision"],
                     },
@@ -1769,6 +1868,7 @@ def project_brief(core, scope, payload):
         ]
         if suspect_attempts:
             first_suspect = suspect_attempts[0]
+            revision = first_suspect["revision"]
             next_actions.append({
                 "code": "RECONCILE_SUSPECT",
                 "summary": "存在 SUSPECT 状态执行，请由 operator 核实隔离后执行 subagent.reconcile_suspect",
@@ -1777,9 +1877,9 @@ def project_brief(core, scope, payload):
                     {
                         "scope_id": scope,
                         "run_id": run_id,
-                        "request_id": "reconcile-1",
+                        "request_id": f"reconcile-{scope}-{first_suspect['attempt_id'][:12]}-r{first_suspect.get('revision', 1)}",
                         "attempt_id": first_suspect["attempt_id"],
-                        "expected_revision": first_suspect.get("revision", 1),
+                        "expected_revision": revision,
                         "resolution": "confirmed_terminated",
                         "isolation_attestation": "<attestation>",
                         "evidence_ref": "<object-ref>",
@@ -1825,9 +1925,15 @@ def project_brief(core, scope, payload):
     details = None
     if payload.get("include_details"):
         oracle_details = []
+        prior_md_hashes = set()
+        # Store.find returns records in insertion order, including after review updates.
         for record in oracles:
-            doc_ref, preview = _resolve_oracle_preview(store, scope, record)
-            oracle_details.append({
+            author = attempts_by_id.get(record.get("author_attempt_id"), {})
+            author_task_id = author.get("task_id") or (record.get("task_ids") or [None])[0]
+            doc_ref, preview, selected_path, candidate_paths = _resolve_oracle_document(
+                store, scope, record, prior_md_hashes=prior_md_hashes, author_task_id=author_task_id,
+            )
+            detail = {
                 **_fields(
                     record,
                     "oracle_id",
@@ -1841,7 +1947,12 @@ def project_brief(core, scope, payload):
                 ),
                 "oracle_document_ref": doc_ref,
                 "oracle_preview": preview,
-            })
+            }
+            if selected_path is not None:
+                detail["oracle_document_path"] = selected_path
+            if candidate_paths or doc_ref != record.get("oracle_content_ref"):
+                detail["oracle_candidate_paths"] = candidate_paths
+            oracle_details.append(detail)
         details = {
             "tasks_full": tasks,
             "oracles": oracle_details,
