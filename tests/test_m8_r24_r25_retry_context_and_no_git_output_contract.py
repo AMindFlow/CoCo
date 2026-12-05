@@ -544,3 +544,67 @@ def test_project_brief_emits_executable_retry_blocked_task_and_next_fallback(req
         assert_missing_git_brief(request.getfixturevalue('delivery'))
     else:
         assert_resource_fallback(request.getfixturevalue('delivery'))
+
+
+def test_m8_hardening_redaction_stream_non_utf8_retry_reason_and_chain_reuse(delivery, tmp_path):
+    from adapters.cli_harnesses import _run_streamed
+    from controller.context import _retry_text
+
+    # P1-3: unterminated Bearer quote, hyphenated x-api-key, secret & private_key redaction.
+    for sample, leaked in (
+        ('Authorization: Bearer "unterminated_secret_12345', 'unterminated_secret_12345'),
+        ("AssertionError: assert {'x-api-key': 'supersecretvalue12345", 'supersecretvalue12345'),
+        ("AssertionError: assert {'secret': 'supersecretvalue12345'}", 'supersecretvalue12345'),
+        ("AssertionError: assert {'private_key': 'supersecretvalue12345'}", 'supersecretvalue12345'),
+    ):
+        redacted = _retry_text(sample)
+        assert leaked not in redacted, (sample, redacted)
+
+    # P1-4: _run_streamed tolerates invalid UTF-8 bytes without SIGPIPE or UnicodeDecodeError.
+    proc = _run_streamed(
+        [sys.executable, '-c', 'import sys; sys.stdout.buffer.write(b"ok\\n\\xff\\n"); sys.stdout.buffer.flush()'],
+        str(tmp_path),
+    )
+    assert proc.returncode == 0
+    assert 'ok' in proc.stdout
+
+    # P2-3: task.retry rejects non-string and whitespace-only reason with INPUT_INVALID /reason.
+    p = delivery()
+    _, _, _ = failed_pair(p)
+    old = p.get('impl')
+    for bad_reason in (123, ['x'], '   '):
+        with pytest.raises(DeliveryError) as bad:
+            p.write('task.retry', task_id='impl', expected_revision=old['revision'], reason=bad_reason)
+        assert bad.value.code == 'INPUT_INVALID'
+        assert bad.value.details.get('field_path') == '/reason'
+
+    # P1-5: task.dispatch with custom selection_reason still reuses approved retry chain.
+    retry(p)
+    cur = p.get('impl')
+    dispatched = p.write(
+        'task.dispatch', task_id='impl', expected_revision=cur['task_revision'],
+        config_groups=['g'], selection_reason='custom retry reason',
+        invocation={'mode': 'native', 'tool': 'invoke_subagent', 'arguments': {'task_id': 'impl'}},
+    )
+    assert dispatched['chain_id'] == cur['current_chain_id']
+    assert dispatched['attempt']['chain_id'] == cur['current_chain_id']
+
+
+def test_m8_hardening_no_git_output_propagates_error_and_diagnostic_ref_to_attempt(local_delivery, checkout, tmp_path):
+    repo, base = checkout
+    p = ExecutionProject(local_delivery, repo, kind='change')
+    p.prepare(base)
+    invocation, _ = worker(tmp_path, 'codex_exec')
+    current = p.read('task.get', task_id='work')
+    dispatched = p.write('task.dispatch', task_id='work', expected_revision=current['task_revision'],
+                         config_groups=['g'], invocation=invocation,
+                         max_attempts_per_candidate=3, max_total_attempts=3)
+    ended = p.wait_for_attempt(dispatched['attempt_id'], TERMINAL)
+    assert ended['state'] == 'FAILED' and ended['failure_class'] == 'RESULT_INVALID'
+    assert 'no_git_output' in str(ended.get('error') or ''), ended
+    assert isinstance(ended.get('diagnostic_ref'), str) and len(ended['diagnostic_ref']) == 64, ended
+    brief = p.read('project.brief')
+    action, payload = action_payload(brief, 'task.retry', code='RETRY_BLOCKED_TASK')
+    assert 'no_git_output' in action['summary']
+    assert f"r{p.read('task.get', task_id='work')['revision']}" in payload['request_id']
+

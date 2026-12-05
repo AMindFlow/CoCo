@@ -121,7 +121,8 @@ def _retry_context(store, scope, task):
     from .local_verification import KIND, _find
 
     reason, prior_id = task.get("retry_reason"), task.get("retry_from_attempt_id")
-    retry = {"retry_reason": _retry_text(reason) if reason else reason, "prior_attempt_id": prior_id}
+    safe_reason = _retry_text(str(reason))[:1200].rstrip() if reason else reason
+    retry = {"retry_reason": safe_reason, "prior_attempt_id": prior_id}
     if prior_id and (prior := _find(store, scope, "attempt", prior_id)) is not None:
         retry["prior_verified_commits"] = prior.get("verified_git_commits") or []
         if failure := prior.get("failure_class"):
@@ -130,6 +131,8 @@ def _retry_context(store, scope, task):
             if isinstance(error, dict):
                 error = error.get("message") or error.get("code") or ""
             retry["prior_error"] = _retry_text(str(error))[:1200].rstrip()
+        if diag := prior.get("diagnostic_ref"):
+            retry["prior_diagnostic_ref"] = diag
     if task.get("workspace") and task.get("worktree_base_commit"):
         try:
             retry["worktree_head"] = _git_value(task["workspace"], "rev-parse", "--verify", "HEAD^{commit}")
@@ -142,7 +145,7 @@ def _retry_context(store, scope, task):
                                            "test_task_id", "develop_task_id", "develop_commit", "test_commit")}
         for category in ("passed", "failed", "skipped"):
             failure[category + "_count"] = len(rec.get(category + "_cases") or [])
-        cases = [_retry_text(case) for case in (rec.get("failed_cases") or [])[:25]]
+        cases = [_retry_text(str(case))[:240] for case in (rec.get("failed_cases") or [])[:25]]
         lines = _retry_text("\n".join(rec.get(stream) or "" for stream in ("stdout", "stderr"))).splitlines()
         summaries = [line for line in lines if line.startswith("FAILED ")]
         assertions = [line for line in lines if "AssertionError" in line]
@@ -153,20 +156,42 @@ def _retry_context(store, scope, task):
     return retry
 
 
-def _fit_failure_excerpt(context, budget):
-    failure = context["retry_context"].get("failed_verification")
-    if failure is None:
+def _trim_string_to_budget(context, container, key, budget):
+    value = container.get(key)
+    if not isinstance(value, str) or not value:
         return
-    excerpt = failure["failure_excerpt"]
-    fixed_bytes = len(canonical(context).encode("utf-8")) - len(canonical(excerpt).encode("utf-8"))
-    low, high = 0, len(excerpt)
+    total = len(canonical(context).encode("utf-8"))
+    if total <= budget:
+        return
+    fixed_bytes = total - len(canonical(value).encode("utf-8"))
+    low, high = 0, len(value)
     while low < high:
         mid = (low + high + 1) // 2
-        if fixed_bytes + len(canonical(excerpt[:mid]).encode("utf-8")) <= budget:
+        if fixed_bytes + len(canonical(value[:mid]).encode("utf-8")) <= budget:
             low = mid
         else:
             high = mid - 1
-    failure["failure_excerpt"] = excerpt[:low].rstrip()
+    container[key] = value[:low].rstrip()
+
+
+def _fit_retry_context(context, budget):
+    retry = context.get("retry_context")
+    if not isinstance(retry, dict):
+        return
+    failure = retry.get("failed_verification")
+    if isinstance(failure, dict):
+        _trim_string_to_budget(context, failure, "failure_excerpt", budget)
+        if len(canonical(context).encode("utf-8")) > budget:
+            cases = list(failure.get("failed_cases") or [])
+            while len(cases) > 1 and len(canonical(context).encode("utf-8")) > budget:
+                cases.pop()
+                failure["failed_cases"] = cases
+            if len(canonical(context).encode("utf-8")) > budget and cases:
+                failure["failed_cases"] = [cases[0][:80]]
+    if len(canonical(context).encode("utf-8")) > budget:
+        _trim_string_to_budget(context, retry, "prior_error", budget)
+    if len(canonical(context).encode("utf-8")) > budget:
+        _trim_string_to_budget(context, retry, "retry_reason", budget)
 
 
 def task_context(store, project, task, attempt):
@@ -206,7 +231,7 @@ def task_context(store, project, task, attempt):
     if task.get("retry_reason") or task.get("retry_from_attempt_id"):
         context["retry_context"] = _retry_context(store, project["project_id"], task)
         if len(canonical(context).encode("utf-8")) > budget:
-            _fit_failure_excerpt(context, budget)
+            _fit_retry_context(context, budget)
     require(len(canonical(context).encode("utf-8")) <= budget, "CONTEXT_BUDGET_EXCEEDED",
             "Required task inputs exceed the configured context budget; narrow the task or explicitly revise its budget")
     return context

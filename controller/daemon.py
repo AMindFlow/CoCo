@@ -481,6 +481,8 @@ class Daemon:
                         targets, _, _, _ = resolve_bootstrap_targets(self.core, scope, payload, caller)
                         preprobed = await self._run_thread(probe_local_harnesses, targets)
                     result = self.core.execute(command, payload, caller, preprobed=preprobed)
+            elif command == "verification.materialize_local":
+                result = await self._run_thread(self.core.execute, command, payload, caller)
             elif command in {"project.policy.apply", "verification.local"} or command == "decision.submit" and payload.get("kind") == "project_policy":
                 result = await self._run_thread(self.run_policy_command, command, payload, caller)
             else:
@@ -883,9 +885,14 @@ class Daemon:
         else:
             non_start = {"not_started": True} if (exit_info.get("not_started") is True
                         or exit_info.get("terminal_proof") == PROOF_NOT_STARTED) else {}
+            extra = {}
+            if isinstance(exit_info.get("error"), str) and exit_info["error"].strip():
+                extra["error"] = exit_info["error"]
+            if isinstance(exit_info.get("diagnostic_ref"), str) and exit_info["diagnostic_ref"]:
+                extra["diagnostic_ref"] = exit_info["diagnostic_ref"]
             self.core.execute("subagent.confirm_exit", {"scope_id": scope, **stage, "request_id": "exit-" + attempt["attempt_id"],
                 "attempt_id": attempt["attempt_id"], "expected_revision": attempt["revision"], "exit_code": exit_info["exit_code"],
-                "evidence_ref": str(folder / "exit.json"), "failure_class": failure, **non_start}, caller)
+                "evidence_ref": str(folder / "exit.json"), "failure_class": failure, **non_start, **extra}, caller)
 
     async def serve(self):
         socket = self.home / "delivery.sock"

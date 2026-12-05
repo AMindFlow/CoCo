@@ -281,7 +281,7 @@ COMMAND_CONTRACTS.update({
     "subagent.confirm_exit": _contract(
         _ATTEMPT_CAS | {"evidence_ref": "string"},
         _RUN | {"exit_code": "integer", "failure_class": "string", "not_started": "boolean",
-                "receipt_missing": "boolean"},
+                "receipt_missing": "boolean", "error": "string", "diagnostic_ref": "string"},
         category="subagent", summary="Confirm termination with an exit code, or let the Runner attest a missing receipt.",
         scope_kind="project", revision_field="revision", domain_validated=True,
         example_payload={"scope_id": "demo", "request_id": "confirm-exit", "attempt_id": "attempt-1",

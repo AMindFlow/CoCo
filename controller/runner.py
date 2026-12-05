@@ -37,16 +37,21 @@ _LINUX_WAIT_ALL = 0x40000000  # Linux __WALL includes clone children.
 _URL_CREDENTIALS = re.compile(rb"(?i)(\b(?:https?|ssh)://)[^/@\s]+(@)")
 _NAMED_CREDENTIAL = re.compile(rb"""(?ix)
     ((?<![\w-])["']?(?:coco[_-]?token|github[_-]?token|gh[_-]?token|access[_-]?token|token
-       |(?:x[_-])?api[_ -]?key|password|passwd|client[_-]?secret|authorization)["']?
+       |(?:x[_-])?api[_ -]?key|password|passwd|client[_-]?secret|secret|private[_-]?key
+       |access[_-]?key|credential|authorization)["']?
        [ \t]*[:=][ \t]*(?:(?:Bearer|Basic)[ \t]+)?)
-    ("(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s"'},;\]&#]+)
+    ("(?:\\.|[^"\\\r\n])*(?:"|(?=\r?$))|'(?:\\.|[^'\\\r\n])*(?:'|(?=\r?$))|(?!(?:Bearer|Basic)[ \t])[^\s"'},;\]&#]+)
 """)
 
 
 def redact(data, sensitive=()):
     def named(match):
-        quote = match[2][:1] if match[2].startswith((b'"', b"'")) else b""
-        return match[1] + quote + _REDACTED + quote
+        val = match[2]
+        if val.startswith(b'"'):
+            return match[1] + (b'"[REDACTED]"' if val.endswith(b'"') and len(val) >= 2 else b'"[REDACTED]')
+        if val.startswith(b"'"):
+            return match[1] + (b"'[REDACTED]'" if val.endswith(b"'") and len(val) >= 2 else b"'[REDACTED]")
+        return match[1] + _REDACTED
 
     data = _NAMED_CREDENTIAL.sub(named, data)
     data = _URL_CREDENTIALS.sub(lambda match: match[1] + _REDACTED + match[2], data)
@@ -301,7 +306,10 @@ async def _supervise_linux(process, folder, wall_seconds):
     return None, 0
 
 
-def _read_adapter_failure(folder, plan):
+_HEX_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _read_adapter_outcome(folder, plan, sensitive=()):
     if plan.get("adapter") not in ADAPTERS:
         return None
     path = folder / "adapter-outcome.json"
@@ -324,7 +332,16 @@ def _read_adapter_failure(folder, plan):
     if not isinstance(data, dict):
         return None
     failure_class = data.get("failure_class")
-    return failure_class if isinstance(failure_class, str) and failure_class in ADAPTER_FAILURE_CLASSES else None
+    if not (isinstance(failure_class, str) and failure_class in ADAPTER_FAILURE_CLASSES):
+        return None
+    result = {"failure_class": failure_class}
+    reason = data.get("reason")
+    if isinstance(reason, str) and reason.strip():
+        result["error"] = redact_text(reason.strip(), sensitive)[:1200]
+    diag = data.get("diagnostic_ref")
+    if isinstance(diag, str) and _HEX_DIGEST_RE.fullmatch(diag):
+        result["diagnostic_ref"] = diag
+    return result
 
 
 async def _run_linux_process(process, folder, plan, sensitive, exchange, protocol):
@@ -356,8 +373,8 @@ async def _run_linux_process(process, folder, plan, sensitive, exchange, protoco
         outcome["failure_class"] = terminal.failure
     if (ended and not failure and not outcome.get("failure_class") and process.returncode > 0
             and not (folder / "cancel").exists()):
-        if adapter_failure := _read_adapter_failure(folder, plan):
-            outcome["failure_class"] = adapter_failure
+        if adapter_outcome := _read_adapter_outcome(folder, plan, sensitive):
+            outcome.update(adapter_outcome)
     if exchange and ended:
         if not failure and process.returncode == 0 and not (folder / "cancel").exists():
             try:
@@ -536,8 +553,8 @@ async def _run_locked(folder, *, launchd):
             await asyncio.sleep(0.02)
     if (not outcome.get("failure_class") and process.returncode is not None and process.returncode > 0
             and not (folder / "cancel").exists()):
-        if adapter_failure := _read_adapter_failure(folder, plan):
-            outcome["failure_class"] = adapter_failure
+        if adapter_outcome := _read_adapter_outcome(folder, plan, sensitive):
+            outcome.update(adapter_outcome)
     record_exit({"exit_code": process.returncode, "terminal_confirmed": group_ended,
                  "finished_at": time.time(), **outcome})
 

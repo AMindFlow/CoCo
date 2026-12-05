@@ -28,9 +28,7 @@ from .workspaces import _branch_ref, prepare_workspace, registered_checkout_dige
 _RETRYABLE_FAILURE_CLASSES = frozenset({
     "RESULT_INVALID", "EXECUTION_FAILED", "EXECUTION_TIMEOUT", "PERMISSION_BLOCKED",
 })
-_RESOURCE_FALLBACK_CLASSES = frozenset(RESOURCE_FAILURES) | frozenset({
-    "RESOURCE_UNAVAILABLE", "RESOURCE_QUOTA", "RATE_LIMIT",
-})
+_RESOURCE_FALLBACK_CLASSES = frozenset(RESOURCE_FAILURES)
 _DIFF_METADATA_PREFIXES = (
     "diff --git ",
     "new file mode ",
@@ -139,6 +137,21 @@ def prepare_dispatch(core, scope, payload, daemon_managed):
                 "INPUT_INVALID", "Unique nonempty option chain required")
     else:
         option_ids = list(options)
+        if task.get("current_chain_id"):
+            try:
+                existing_chain = core.store.get(scope, "chain", task["current_chain_id"])
+            except DeliveryError:
+                existing_chain = None
+            if (
+                isinstance(existing_chain, dict)
+                and existing_chain.get("task_revision") == task.get("task_revision")
+                and isinstance(existing_chain.get("options"), list)
+                and type(existing_chain.get("cursor")) is int
+                and 0 <= existing_chain["cursor"] < len(existing_chain["options"])
+            ):
+                active_opt = existing_chain["options"][existing_chain["cursor"]].get("option_id")
+                if active_opt in options:
+                    option_ids = [active_opt, *[oid for oid in option_ids if oid != active_opt]]
         require(option_ids, "RESOURCE_UNAVAILABLE", "No available role candidates")
     require(all(option_id in options for option_id in option_ids),
             "RESOURCE_UNAVAILABLE", "Chain must contain available role candidates")
@@ -201,7 +214,7 @@ def task_dispatch(core, scope, payload, caller, prepared):
         "expected_revision": reserve["expected_revision"],
         "ordered_option_ids": option_ids,
         "source_candidate_set_id": candidate_set,
-    }, caller)
+    }, caller, reuse_current_chain=True)
     attempt = core.subagent_reserve(scope, {**reserve, "chain_id": chain["chain_id"]}, caller, prepared_context=context)
     action = None
     if attempt["state"] == "QUEUED":
@@ -606,7 +619,7 @@ def _git_readonly(workspace, *args):
 
 
 def _target_branch_head(workspace, target_branch):
-    candidates = [f"refs/heads/{target_branch}^{{commit}}", f"{target_branch}^{{commit}}", "HEAD^{commit}"]
+    candidates = [f"refs/heads/{target_branch}^{{commit}}", f"{target_branch}^{{commit}}"]
     for rev in candidates:
         proc = _git_readonly(workspace, "rev-parse", "--verify", "--quiet", rev)
         if proc and proc.returncode == 0:
@@ -631,13 +644,16 @@ def _commit_integrated(workspace, target_head, sha):
 
 
 def _existing_materialized_dir(store_root, scope, verification_id):
+    from .local_verification import _safe_delivery_scope
+
     if not isinstance(verification_id, str) or len(verification_id) < 12:
         return None
-    base = Path(store_root)
+    safe_scope = _safe_delivery_scope(scope)
+    base = Path(store_root).resolve()
     for rel in (
         Path("deliveries"),
-        Path("deliveries") / scope,
-        Path("deliveries") / scope / verification_id[:12],
+        Path("deliveries") / safe_scope,
+        Path("deliveries") / safe_scope / verification_id[:12],
     ):
         try:
             st = os.lstat(base / rel)
@@ -645,7 +661,7 @@ def _existing_materialized_dir(store_root, scope, verification_id):
             return None
         if not stat.S_ISDIR(st.st_mode):
             return None
-    return str((base / "deliveries" / scope / verification_id[:12]).resolve())
+    return str((base / "deliveries" / safe_scope / verification_id[:12]).resolve())
 
 
 def _build_local_delivery_summary(store, scope, project, tasks, verifications):
@@ -722,16 +738,19 @@ def _build_local_delivery_summary(store, scope, project, tasks, verifications):
     workspace = project.get("workspace")
     target_head = _target_branch_head(workspace, target_branch)
 
-    tree_matched = False
+    tree_covered_commits = set()
     if target_head and latest_passed and latest_passed.get("combined_tree"):
         tree_proc = _git_readonly(workspace, "rev-parse", "--verify", "--quiet", f"{target_head}^{{tree}}")
         if tree_proc and tree_proc.returncode == 0:
             if tree_proc.stdout.strip().lower() == str(latest_passed["combined_tree"]).lower():
-                tree_matched = True
+                for sha_key in ("test_commit", "develop_commit"):
+                    sha = latest_passed.get(sha_key)
+                    if isinstance(sha, str) and sha.strip():
+                        tree_covered_commits.add(sha.strip().lower())
 
-    integrated = bool(verified_commits) and bool(target_head) and (
-        tree_matched
-        or all(_commit_integrated(workspace, target_head, item["commit"]) for item in verified_commits)
+    integrated = bool(verified_commits) and bool(target_head) and all(
+        item["commit"] in tree_covered_commits or _commit_integrated(workspace, target_head, item["commit"])
+        for item in verified_commits
     )
 
     latest_vid = latest_passed.get("verification_id") if isinstance(latest_passed, dict) else None
@@ -819,9 +838,9 @@ def _eligible_verify_test_task(store, scope, tasks, dev_task, attempt_by_id):
 
 
 _UNTERMINATED_SECRET_RE = re.compile(
-    r'(?i)(["\']?(?:password|passwd|secret|client_secret|token|coco_token|github_token|gh_token|'
-    r'access_token|api_key|private_key|access_key|authorization|bearer|credential)["\']?'
-    r'\s*[:=]\s*)(?:"((?:\\.|[^"\r\n])*)(?=\r?$)|\'((?:\\.|[^\'\r\n])*)(?=\r?$))',
+    r'(?i)(["\']?(?:password|passwd|secret|client[_-]?secret|token|coco[_-]?token|github[_-]?token|gh[_-]?token|'
+    r'access[_-]?token|(?:x[_-])?api[_ -]?key|private[_-]?key|access[_-]?key|authorization|bearer|credential)["\']?'
+    r'\s*[:=]\s*(?:(?:Bearer|Basic)[ \t]+)?)(?:"((?:\\.|[^"\r\n])*)(?=\r?$)|\'((?:\\.|[^\'\r\n])*)(?=\r?$))',
     re.MULTILINE,
 )
 
@@ -1322,7 +1341,7 @@ def project_brief(core, scope, payload):
                     {
                         "scope_id": scope,
                         "run_id": run_id,
-                        "request_id": f"retry-{failed_dev['task_id']}-1",
+                        "request_id": f"retry-{scope}-{failed_dev['task_id']}-{failed_dev.get('current_attempt_id') or 'none'}-r{failed_dev['revision']}",
                         "task_id": failed_dev["task_id"],
                         "expected_revision": failed_dev["revision"],
                         "reason": f"Fix local verification failure ({detail})",
@@ -1491,7 +1510,11 @@ def project_brief(core, scope, payload):
         if retry_blocked_tasks:
             blocked_task, blocked_attempt = retry_blocked_tasks[0]
             failure_label = blocked_attempt.get("failure_class") or blocked_attempt.get("state") or "BLOCKED"
-            err_text = canonical(blocked_attempt.get("result_error")) if blocked_attempt.get("result_error") else ""
+            err_parts = [
+                canonical(blocked_attempt.get("result_error")) if blocked_attempt.get("result_error") else "",
+                str(blocked_attempt.get("error") or ""),
+            ]
+            err_text = " ".join(err_parts)
             detail_suffix = ": no_git_output" if "no_git_output" in err_text else ""
             next_actions.append({
                 "code": "RETRY_BLOCKED_TASK",
@@ -1504,7 +1527,7 @@ def project_brief(core, scope, payload):
                     {
                         "scope_id": scope,
                         "run_id": run_id,
-                        "request_id": f"retry-{blocked_task['task_id']}-1",
+                        "request_id": f"retry-{scope}-{blocked_task['task_id']}-{blocked_attempt.get('attempt_id') or 'none'}-r{blocked_task['revision']}",
                         "task_id": blocked_task["task_id"],
                         "expected_revision": blocked_task["revision"],
                         "reason": f"Retry blocked task {blocked_task['task_id']} after {failure_label}{detail_suffix}",
@@ -1524,7 +1547,7 @@ def project_brief(core, scope, payload):
                     {
                         "scope_id": scope,
                         "run_id": run_id,
-                        "request_id": f"retry-{missing_task['task_id']}-1",
+                        "request_id": f"retry-{scope}-{missing_task['task_id']}-{missing_task.get('current_attempt_id') or 'none'}-r{missing_task['revision']}",
                         "task_id": missing_task["task_id"],
                         "expected_revision": missing_task["revision"],
                         "reason": f"Retry {missing_task['task_id']} after missing verified Git output (no_git_output)",
@@ -1545,7 +1568,7 @@ def project_brief(core, scope, payload):
                     {
                         "scope_id": scope,
                         "run_id": run_id,
-                        "request_id": f"fallback-{fb_task['task_id']}-1",
+                        "request_id": f"fallback-{scope}-{fb_task['task_id']}-{fb_attempt['attempt_id']}-r{fb_attempt['revision']}",
                         "attempt_id": fb_attempt["attempt_id"],
                         "expected_revision": fb_attempt["revision"],
                     },

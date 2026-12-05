@@ -562,8 +562,10 @@ def _git_head(workspace: str) -> str | None:
 
 
 def _is_cache_path(path: str) -> bool:
-    parts = path.split("/")
-    return (any(part in {"__pycache__", ".pytest_cache"} for part in parts[:-1])
+    parts = [part for part in path.split("/") if part]
+    if not parts:
+        return False
+    return (any(part in {"__pycache__", ".pytest_cache"} for part in parts)
             or parts[-1] == ".DS_Store" or parts[-1].endswith((".pyc", ".pyo")))
 
 
@@ -581,7 +583,9 @@ def _detect_outputs(context: dict, *, head_before: str | None, text_output: str 
         ):
             return [{"kind": "worktree_changes", "ref": "worktree"}]
         head_after = _git_head(workspace)
-        baseline = head_before or (context.get("inputs") or {}).get("instruction_source_commit")
+        baseline = (head_before
+                    or (context.get("retry_context") or {}).get("worktree_head")
+                    or (context.get("inputs") or {}).get("instruction_source_commit"))
         if head_after and baseline and head_after != baseline:
             return [{"kind": "git_commit", "ref": head_after}]
         if _requires_git_output(context):
@@ -607,29 +611,66 @@ def _write_empty_output(outcome_path: Path, context: dict, adapter: str, text_ou
     _write_outcome(outcome_path, "RESULT_INVALID", reason, diagnostic_ref=diagnostic_ref)
 
 
+_STDERR_RETAIN_LIMIT = 131072
+
+
 def _run_streamed(cmd: list[str], workspace: str) -> subprocess.CompletedProcess[str]:
     stdout, stderr = [], []
     errors = []
 
-    def forward(source, destination, lines):
+    def forward(source, destination, lines, *, max_chars: int | None = None):
+        retained = 0
         try:
             with source:
                 for line in source:
-                    destination.write(line)
-                    destination.flush()
-                    lines.append(line)
+                    try:
+                        destination.write(line)
+                        destination.flush()
+                    except OSError:
+                        pass
+                    if max_chars is None:
+                        lines.append(line)
+                    elif retained < max_chars:
+                        take = line[: max_chars - retained]
+                        lines.append(take)
+                        retained += len(take)
         except (OSError, ValueError) as error:
             errors.append(error)
 
-    with subprocess.Popen(cmd, cwd=workspace, env=_safe_env(), stdin=subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1) as proc:
-        readers = (Thread(target=forward, args=(proc.stdout, sys.stdout, stdout), daemon=True),
-                   Thread(target=forward, args=(proc.stderr, sys.stderr, stderr), daemon=True))
+    proc = subprocess.Popen(
+        cmd,
+        cwd=workspace,
+        env=_safe_env(),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+    readers = (
+        Thread(target=forward, args=(proc.stdout, sys.stdout, stdout), daemon=True),
+        Thread(target=forward, args=(proc.stderr, sys.stderr, stderr), kwargs={"max_chars": _STDERR_RETAIN_LIMIT}, daemon=True),
+    )
+    try:
         for reader in readers:
             reader.start()
         returncode = proc.wait()
+    except BaseException:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
         for reader in readers:
-            reader.join()
+            if reader.is_alive():
+                reader.join(timeout=1.0)
+        raise
+    for reader in readers:
+        reader.join(timeout=2.0)
     if errors:
         raise errors[0]
     return subprocess.CompletedProcess(cmd, returncode, "".join(stdout), "".join(stderr))

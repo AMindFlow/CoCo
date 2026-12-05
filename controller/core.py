@@ -75,11 +75,12 @@ def suspect_diagnostics(attempt):
     }
 
 
-def _heartbeat_at(path):
+def _heartbeat_at(path, *, dir_fd=None):
     limit = 16384
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        with os.fdopen(os.open(path, flags), "rb") as stream:
+        fd = os.open(path, flags, dir_fd=dir_fd)
+        with os.fdopen(fd, "rb") as stream:
             st = os.fstat(stream.fileno())
             if not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= limit:
                 return None
@@ -104,22 +105,31 @@ def _attempt_view(attempt, *, store_root=None):
     spool_bytes = {"stdout": 0, "stderr": 0}
     last_spool_write_at = last_heartbeat_at = None
     attempt_id = attempt.get("attempt_id")
-    if store_root is not None and isinstance(attempt_id, str) and attempt_id:
+    if (store_root is not None and isinstance(attempt_id, str) and attempt_id
+            and attempt_id not in {".", ".."} and "/" not in attempt_id and "\\" not in attempt_id):
         spool_root = Path(store_root) / "spool"
         folder = spool_root / attempt_id
         if folder.parent == spool_root:
-            for name, filename in (("stdout", "stdout.log"), ("stderr", "stderr.log")):
-                path = folder / filename
+            dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                dir_fd = os.open(folder, dir_flags)
+            except OSError:
+                dir_fd = None
+            if dir_fd is not None:
                 try:
-                    st = os.lstat(path)
-                except OSError:
-                    continue
-                if stat.S_ISREG(st.st_mode):
-                    spool_logs[name] = str(path)
-                    spool_bytes[name] = st.st_size
-                    if st.st_size > 0 and (last_spool_write_at is None or st.st_mtime > last_spool_write_at):
-                        last_spool_write_at = st.st_mtime
-            last_heartbeat_at = _heartbeat_at(folder / "heartbeat.json")
+                    for name, filename in (("stdout", "stdout.log"), ("stderr", "stderr.log")):
+                        try:
+                            st = os.lstat(filename, dir_fd=dir_fd)
+                        except OSError:
+                            continue
+                        if stat.S_ISREG(st.st_mode):
+                            spool_logs[name] = str(folder / filename)
+                            spool_bytes[name] = st.st_size
+                            if st.st_size > 0 and (last_spool_write_at is None or st.st_mtime > last_spool_write_at):
+                                last_spool_write_at = st.st_mtime
+                    last_heartbeat_at = _heartbeat_at("heartbeat.json", dir_fd=dir_fd)
+                finally:
+                    os.close(dir_fd)
     # max preserves the first candidate when timestamps tie.
     activity = (("spool_output", last_spool_write_at), ("heartbeat", last_heartbeat_at),
                 ("attempt_lifecycle", max(lifecycle_ts, default=None)))
@@ -898,7 +908,7 @@ class Controller:
     def _capacity_scope(self):
         return {"capacity_scope": "controller_local", **authority_identity(self.store, register=False)}
 
-    def subagent_plan_chain(self, scope, p, caller):
+    def subagent_plan_chain(self, scope, p, caller, *, reuse_current_chain=False):
         task = self.task(scope, p["task_id"])
         require(p.get("expected_revision") == task["task_revision"], "STATE_CONFLICT", "Task input revision changed")
         require(bool(p.get("selection_reason")), "INPUT_INVALID", "Selection reason required")
@@ -919,13 +929,18 @@ class Controller:
         require(type(per_candidate) is int and per_candidate > 0, "INPUT_INVALID", "Positive candidate attempt limit required")
         maximum = p.get("max_total_attempts", len(ids))
         require(type(maximum) is int and 0 < maximum <= len(ids) * per_candidate, "INPUT_INVALID", "Attempt budget must be positive and bounded by chain")
-        retry_from = task.get("retry_from_attempt_id")
-        retrying = (retry_from == task.get("current_attempt_id") if retry_from else task.get("retry_local_verification_id"))
-        if task["state"] == "READY" and retrying and p["selection_reason"] == "task.dispatch":
+        if (reuse_current_chain or p["selection_reason"] == "task.dispatch") and task["state"] == "READY" and task.get("current_chain_id"):
             chain = self.store.get(scope, "chain", task["current_chain_id"])
-            require(ids[0] == chain["options"][chain["cursor"]]["option_id"], "STATE_CONFLICT",
-                    "Retry must select the current option from the approved chain")
-            return chain
+            if chain.get("task_revision") == task["task_revision"]:
+                prior = [a for a in self.store.find(scope, "attempt")
+                         if a["task_id"] == task["task_id"] and a["task_revision"] == task["task_revision"]
+                         and a.get("began_at") and not a.get("not_started")]
+                retry_from = task.get("retry_from_attempt_id")
+                retrying = (retry_from == task.get("current_attempt_id") if retry_from else bool(task.get("retry_local_verification_id")))
+                if prior or retrying or chain.get("cursor", 0) > 0:
+                    require(ids[0] == chain["options"][chain["cursor"]]["option_id"], "STATE_CONFLICT",
+                            "Retry must select the current option from the approved chain")
+                    return chain
         chain_id = p.get("chain_id", str(uuid.uuid4()))
         return self.store.put(scope, "chain", chain_id, {"chain_id": chain_id, "task_id": task["task_id"],
             "task_revision": task["task_revision"], "options": [by_id[key] for key in ids], "cursor": 0,
@@ -1296,6 +1311,11 @@ class Controller:
             succeeded = p["exit_code"] == 0 and task["state"] == "OUTPUT_READY" and bool(attempt.get("result_ref"))
             state = "SUCCEEDED" if succeeded else "FAILED"
             attempt.update(exit_code=p["exit_code"], failure_class=p.get("failure_class", "EXECUTION_FAILED"))
+            if caller.identity == "controller-runner":
+                if isinstance(p.get("error"), str) and p["error"].strip():
+                    attempt["error"] = p["error"].strip()[:1200]
+                if isinstance(p.get("diagnostic_ref"), str) and len(p["diagnostic_ref"]) == 64:
+                    attempt["diagnostic_ref"] = p["diagnostic_ref"]
         attempt.update(state="CANCELLED" if cancelled else state, terminal_confirmed=True, exit_evidence=p["evidence_ref"])
         if p.get("not_started") is True or p.get("failure_class") == "CANCELLED_BEFORE_START":
             attempt["not_started"] = True
@@ -1410,10 +1430,16 @@ class Controller:
                 failed_verification = receipts[-1]["verification_id"]
         missing_git_output = (successful_output and task["kind"] in {"change", "verification"}
                               and bool(task.get("worktree_base_commit")) and not task.get("verified_git_commits"))
+        reason = p.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            raise DeliveryError("INPUT_INVALID", "Retry reason must be a nonempty string", details={
+                "field_path": "/reason",
+                "recoverable_action": "Supply a nonempty string reason explaining why the task is being retried.",
+            })
         require(attempt["state"] in {"FAILED", "CANCELLED", "LOST"} or failed_verification or missing_git_output,
                 "STATE_CONFLICT", "Previous attempt has no retryable outcome")
         require((task["state"] == "BLOCKED" or (task["state"] == "READY" and attempt["state"] == "CANCELLED")
-                 or failed_verification or missing_git_output) and bool(p.get("reason")),
+                 or failed_verification or missing_git_output),
                 "STATE_CONFLICT", "Retry requires a retryable task and disposition")
         require(failed_verification or missing_git_output
                 or attempt.get("failure_class") in {"RESULT_INVALID", "EXECUTION_FAILED", "EXECUTION_TIMEOUT", "PERMISSION_BLOCKED"}
@@ -1423,14 +1449,17 @@ class Controller:
         chain = self.store.get(scope, "chain", task["current_chain_id"])
         prior = self._require_attempt_budget(scope, task, chain)
         require(sum(a["option_id"] == attempt["option_id"] for a in prior) < chain["max_attempts_per_candidate"], "RETRY_EXHAUSTED", "Candidate retry budget exhausted")
-        if failed_verification or missing_git_output:
-            for field in ("output_manifest_ref", "required_object_refs", "verified_git_commits", "rules_snapshot_ref"):
-                task.pop(field, None)
+        for field in ("output_manifest_ref", "required_object_refs", "verified_git_commits", "rules_snapshot_ref"):
+            task.pop(field, None)
         if failed_verification:
             task["retry_local_verification_id"] = failed_verification
+            task["retry_from_attempt_id"] = attempt["attempt_id"]
+        elif attempt.get("not_started") is True and task.get("retry_local_verification_id"):
+            pass  # Cancelling an unstarted retry preserves the failed verification context.
         else:
             task.pop("retry_local_verification_id", None)
-        task.update(state="READY", retry_from_attempt_id=attempt["attempt_id"], retry_reason=p["reason"])
+            task["retry_from_attempt_id"] = attempt["attempt_id"]
+        task.update(state="READY", retry_reason=reason.strip())
         return self.save(scope, "task", task["task_id"], task)
 
     def task_complete(self, scope, p, caller):

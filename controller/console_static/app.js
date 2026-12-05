@@ -1274,12 +1274,29 @@
   const PREVIEW_MAX_LINES = 14;
   const PREVIEW_MAX_CHARS = 900;
   // Normalise the Markdown body for display. Historical receipts may still carry a raw git patch:
-  // keep only its added document lines so the first screen is the body, never diff headers.
+  // only strip unified diff headers when both a `diff --git ` header and a `@@ ` hunk header exist,
+  // and never drop added content lines (including `++ ...` inside hunk bodies).
   function previewBody(raw) {
     const src = String(raw).replace(/\r\n?/g, '\n');
-    const body = /^diff --git /.test(src)
-      ? src.split('\n').filter((l) => l.startsWith('+') && !l.startsWith('+++ ')).map((l) => l.slice(1)).join('\n')
-      : src;
+    let body = src;
+    if (/^diff --git /.test(src) && /^@@ /m.test(src)) {
+      const out = [];
+      let inHunk = false;
+      for (const line of src.split('\n')) {
+        if (line.startsWith('diff --git ')) {
+          inHunk = false;
+          continue;
+        }
+        if (line.startsWith('@@ ')) {
+          inHunk = true;
+          continue;
+        }
+        if (!inHunk) continue;
+        if (line.startsWith('+')) out.push(line.slice(1));
+        else if (line.startsWith(' ')) out.push(line.slice(1));
+      }
+      if (out.length) body = out.join('\n');
+    }
     return body.replace(/^(?:[ \t]*\n)+/, '').replace(/\s+$/, '');
   }
   // Plain text only: the server-scrubbed preview is placed via text nodes, never parsed as markup.

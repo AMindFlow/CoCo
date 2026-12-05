@@ -1,10 +1,12 @@
 """Combine independently adopted Git outputs and record actual local pytest evidence."""
 
 import ast
+import fcntl
 from hashlib import sha256
 import json
 import os
 from pathlib import Path, PurePosixPath
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory, gettempdir
@@ -272,8 +274,45 @@ def _combine_tree(repo, common, inputs, git):
     return None
 
 
+def _safe_delivery_scope(scope):
+    if (
+        isinstance(scope, str)
+        and scope
+        and scope not in {".", ".."}
+        and "/" not in scope
+        and "\\" not in scope
+        and "\0" not in scope
+        and (Path("deliveries") / scope).parent == Path("deliveries")
+    ):
+        return scope
+    return digest(str(scope))
+
+
+def materialized_delivery_path(store_root, scope, verification_id):
+    return Path(store_root).resolve() / "deliveries" / _safe_delivery_scope(scope) / verification_id[:12]
+
+
+def _normalize_platform_root_symlinks(path):
+    if sys.platform != "darwin":
+        return path
+    parts = path.parts
+    if len(parts) >= 2 and parts[0] == "/" and parts[1] in {"tmp", "var", "etc"}:
+        alias = Path("/", parts[1])
+        if alias.is_symlink():
+            return Path(alias.resolve(), *parts[2:])
+    return path
+
+
+def _target_receipt_path(deliveries_root, resolved_target):
+    return deliveries_root / ".targets" / (sha256(str(resolved_target).encode("utf-8")).hexdigest() + ".json")
+
+
 def materialize_local(core, scope, p, caller):
+    require(not caller.delegated and caller.role in {"operator", "leader"},
+            "PERMISSION_REQUIRED", "Materializing local delivery requires operator or project leader access")
     project = core.project(scope)
+    require(project.get("control_status") != "RECOVERY_READ_ONLY",
+            "AUTHORITY_LOST", "Recovery remains read-only")
     if p.get("verification_id") is not None:
         record = core.store.get(scope, KIND, p["verification_id"])
         require(record["status"] == "PASSED", "STATE_CONFLICT", "Local verification must have passed")
@@ -283,55 +322,99 @@ def materialize_local(core, scope, p, caller):
         # Store.find returns insertion order; break timestamp ties by that order.
         record = max(enumerate(passed), key=lambda item: (item[1].get("created_at", 0), item[0]))[1]
     checkout_root = Path(project["workspace"]).resolve()
-    if "output_dir" in p:
+    coco_home = core.store.root.resolve()
+    deliveries_root = coco_home / "deliveries"
+    targets_root = deliveries_root / ".targets"
+    explicit_output = "output_dir" in p
+    if explicit_output:
         raw = p["output_dir"]
         require(isinstance(raw, str) and raw.strip() and "\0" not in raw,
                 "INPUT_INVALID", "output_dir must be a nonempty path")
-        output_dir = Path(raw).expanduser().absolute()
+        expanded = Path(raw).expanduser()
+        require(expanded.is_absolute() and ".." not in expanded.parts,
+                "INPUT_INVALID", "output_dir must be an absolute path without '..' segments")
+        output_dir = _normalize_platform_root_symlinks(expanded)
     else:
-        output_dir = (core.store.root / "deliveries" / scope / record["verification_id"][:12]).absolute()
+        output_dir = materialized_delivery_path(coco_home, scope, record["verification_id"])
 
-    def protect_checkout():
-        message = "Materialization output_dir must be outside the registered project checkout"
+    def protect_target():
+        message = "Materialization output_dir must be a non-symlink path outside the checkout and CoCo state"
         require(not any(path.is_symlink() for path in (output_dir, *output_dir.parents)),
                 "WORKSPACE_CONFLICT", message)
         resolved = output_dir.resolve()
         require(not resolved.is_relative_to(checkout_root) and not checkout_root.is_relative_to(resolved),
-                "WORKSPACE_CONFLICT", message)
+                "WORKSPACE_CONFLICT", "Materialization output_dir must be outside the registered project checkout")
+        require(resolved != coco_home and not coco_home.is_relative_to(resolved),
+                "WORKSPACE_CONFLICT", "Materialization output_dir cannot overwrite or contain COCO_HOME")
+        if resolved.is_relative_to(coco_home):
+            require(resolved != deliveries_root and resolved.is_relative_to(deliveries_root)
+                    and not resolved.is_relative_to(targets_root),
+                    "WORKSPACE_CONFLICT", "Inside COCO_HOME, output_dir must be a subdirectory under deliveries/")
+        if os.path.lexists(output_dir):
+            st = os.lstat(output_dir)
+            require(stat.S_ISDIR(st.st_mode), "WORKSPACE_CONFLICT",
+                    "Materialization output_dir cannot overwrite an existing non-directory file")
+            if explicit_output and not resolved.is_relative_to(deliveries_root):
+                receipt = _target_receipt_path(deliveries_root, resolved)
+                is_empty = not any(output_dir.iterdir())
+                if not is_empty and not receipt.is_file():
+                    raise DeliveryError(
+                        "WORKSPACE_CONFLICT",
+                        "Refusing to overwrite an existing non-empty directory not materialized by CoCo; "
+                        "choose a new or empty output_dir.",
+                    )
+        return resolved
 
-    protect_checkout()
+    resolved_target = protect_target()
     _, common = _repo(str(checkout_root))
-    with TemporaryDirectory(prefix="coco-local-materialize-",
-                            dir=_verification_tmp_parent(core.store.root, checkout_root)) as directory:
-        repo = Path(directory) / "repo"
-        repo.mkdir()
-        env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ}
-        env.update(HOME=directory, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_OPTIONAL_LOCKS="0")
-
-        def git(*args, check=True):
-            return _git(repo, "-c", "user.name=CoCo Local Verification", "-c", "user.email=local-verification@example.invalid",
-                        "-c", "commit.gpgsign=false", *args, env=env, check=check)
-
-        merge = _combine_tree(repo, common, record, git)
-        require(merge is None, "EVIDENCE_STALE", "Verified commits no longer combine cleanly")
-        tree = git("rev-parse", "HEAD^{tree}").stdout.decode("ascii").strip()
-        require(tree == record["combined_tree"], "EVIDENCE_STALE", "Materialized tree differs from verified evidence")
-        protect_checkout()
-        output_dir.parent.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(prefix=".coco-materialize-", dir=output_dir.parent) as staging:
-            fresh = Path(staging) / "tree"
-            fresh.mkdir()
-            git("checkout-index", "-a", f"--prefix={fresh}/")
-            protect_checkout()
-            previous = Path(staging) / "previous"
-            if output_dir.exists():
-                output_dir.rename(previous)
+    temp_parent = _verification_tmp_parent(coco_home, checkout_root)
+    lock_dir = temp_parent if temp_parent is not None else Path(gettempdir())
+    lock_path = Path(lock_dir) / f"coco-materialize-{sha256(str(resolved_target).encode('utf-8')).hexdigest()[:16]}.lock"
+    try:
+        with lock_path.open("a+") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
             try:
-                fresh.rename(output_dir)
-            except OSError:
-                if previous.exists():
-                    previous.rename(output_dir)
-                raise
+                with TemporaryDirectory(prefix="coco-local-materialize-", dir=temp_parent) as directory:
+                    repo = Path(directory) / "repo"
+                    repo.mkdir()
+                    env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ}
+                    env.update(HOME=directory, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_OPTIONAL_LOCKS="0")
+
+                    def git(*args, check=True):
+                        return _git(repo, "-c", "user.name=CoCo Local Verification", "-c", "user.email=local-verification@example.invalid",
+                                    "-c", "commit.gpgsign=false", *args, env=env, check=check)
+
+                    merge = _combine_tree(repo, common, record, git)
+                    require(merge is None, "EVIDENCE_STALE", "Verified commits no longer combine cleanly")
+                    tree = git("rev-parse", "HEAD^{tree}").stdout.decode("ascii").strip()
+                    require(tree == record["combined_tree"], "EVIDENCE_STALE", "Materialized tree differs from verified evidence")
+                    resolved_target = protect_target()
+                    output_dir.parent.mkdir(parents=True, exist_ok=True)
+                    with TemporaryDirectory(prefix=".coco-materialize-", dir=output_dir.parent) as staging:
+                        fresh = Path(staging) / "tree"
+                        fresh.mkdir()
+                        git("checkout-index", "-a", f"--prefix={fresh}/")
+                        resolved_target = protect_target()
+                        previous = Path(staging) / "previous"
+                        if os.path.lexists(output_dir):
+                            output_dir.rename(previous)
+                        try:
+                            fresh.rename(output_dir)
+                        except OSError:
+                            if os.path.lexists(previous):
+                                previous.rename(output_dir)
+                            raise
+                    if explicit_output and not resolved_target.is_relative_to(deliveries_root):
+                        targets_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+                        _target_receipt_path(deliveries_root, resolved_target).write_text(
+                            canonical({"output_dir": str(resolved_target), "scope_id": scope,
+                                       "verification_id": record["verification_id"]}),
+                            encoding="utf-8",
+                        )
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    except OSError as exc:
+        raise DeliveryError("WORKSPACE_CONFLICT", f"Failed to materialize delivery directory: {exc}") from exc
     resolved_output = str(output_dir.resolve())
     return {"verification_id": record["verification_id"], "combined_tree": record["combined_tree"],
             "output_dir": resolved_output, "materialized_delivery_dir": resolved_output,

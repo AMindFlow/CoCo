@@ -169,8 +169,15 @@ def propose_change(core, scope, p, caller):
     raw_message_ref = core.store.object_put(scope, _text(p, "raw_message"))
     edits = {}
     additions = {}
-    require(isinstance(p.get("edits", []), list) and isinstance(p.get("new_tasks", []), list),
-            "INPUT_INVALID", "Task edits and additions must be lists")
+    if not isinstance(p.get("edits", []), list):
+        raise DeliveryError("INPUT_INVALID", "edits must be a list", details={
+            "field_path": "/edits", "recoverable_action": "Supply edits as a JSON array of edit objects.",
+        })
+    if not isinstance(p.get("new_tasks", []), list):
+        raise DeliveryError("INPUT_INVALID", "new_tasks must be a list", details={
+            "field_path": "/new_tasks", "recoverable_action": "Supply new_tasks as a JSON array of task objects.",
+        })
+    _EDIT_ALLOWED_KEYS = frozenset({"task_id", "expected_task_revision", "patch", "retire"})
     for idx, edit in enumerate(p.get("edits", [])):
         def invalid_edit(message, suffix, action):
             raise DeliveryError("INPUT_INVALID", message, details={
@@ -180,11 +187,20 @@ def propose_change(core, scope, p, caller):
         if not isinstance(edit, dict):
             invalid_edit("An edit must be an object", "",
                          "Each entry in edits must be an object with task_id, expected_task_revision, and either patch or retire: true.")
+        extra_keys = sorted(edit.keys() - _EDIT_ALLOWED_KEYS)
+        if extra_keys:
+            invalid_edit(
+                f"Unsupported fields in edit: {', '.join(extra_keys)}",
+                f"/{extra_keys[0]}",
+                "Use only task_id, expected_task_revision, and either patch (object) or retire (boolean) inside each edit.",
+            )
         task_id = edit.get("task_id")
         if not isinstance(task_id, str) or not task_id.strip():
             invalid_edit("task_id is required", "/task_id", "Supply a nonempty task_id from task.get or project.status.")
+        if task_id in edits:
+            invalid_edit("Duplicate task_id in edits", "/task_id", "Include each task_id at most once in edits.")
         revision = edit.get("expected_task_revision")
-        if task_id in edits or type(revision) is not int or revision <= 0:
+        if type(revision) is not int or revision <= 0:
             invalid_edit("Each edit must pin a distinct task input revision", "/expected_task_revision",
                          "Read task.get or project.status for the task's current task_revision and supply a positive integer expected_task_revision.")
         retire = edit.get("retire", False)

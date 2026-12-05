@@ -2060,3 +2060,124 @@ def test_r27_3_real_app_js_renders_local_delivery_summary_retry_blocked_note_and
     assert any(note.strip() for note in rendered_blocked["dl_next"]["notes"]), (
         f"Expected built-in NEXT_ACTION_NOTES['RETRY_BLOCKED_TASK'] guidance note in #dl-next: {rendered_blocked['dl_next']}"
     )
+
+    # 4) Ordinary Markdown starting with `diff --git ` (no hunk) and `++ literal` inside raw patch are preserved.
+    md_edge = deepcopy(base_brief)
+    md_edge["details"]["oracles"][0]["oracle_preview"] = "diff --git note in ordinary markdown\n- keep this line"
+    rendered_md_edge = _run_delivery_app_js_in_node(md_edge, project_id="m8-ui")
+    assert "diff --git note in ordinary markdown" in rendered_md_edge["or_list"]["text"]
+
+    raw_patch_edge = deepcopy(base_brief)
+    raw_patch_edge["details"]["oracles"][0]["oracle_preview"] = (
+        "diff --git a/spec.md b/spec.md\n--- /dev/null\n+++ b/spec.md\n@@ -0,0 +1,2 @@\n+# Spec\n+++ literal plusplus\n"
+    )
+    rendered_patch_edge = _run_delivery_app_js_in_node(raw_patch_edge, project_id="m8-ui")
+    assert "++ literal plusplus" in rendered_patch_edge["or_list"]["text"]
+
+
+def test_m8_hardening_replay_with_cache_materialize_guards_duplicate_edit_and_branch_resolution(m8_delivery, tmp_path):
+    p = m8_delivery
+    _, _, review_ref = p.freeze_object_oracle()
+
+    # P1-1: commit_worktree_output idempotent replay succeeds even when untracked __pycache__/*.pyc stays on disk.
+    attempt = p.dispatch("t-test")
+    begun = p.write(
+        "subagent.begin", attempt_id=attempt["attempt_id"], expected_revision=attempt["revision"],
+        ticket=attempt["ticket"], plan_digest=attempt["plan_digest"],
+    )
+    running = p.write(
+        "subagent.bind", attempt_id=begun["attempt_id"], expected_revision=begun["revision"],
+        handle="m8-hardening:test",
+    )
+    task_rec = p.get("t-test")
+    wt = Path(task_rec["workspace"])
+    (wt / "tests").mkdir(parents=True, exist_ok=True)
+    (wt / "tests" / "test_port.py").write_text(PORT_TEST_SUITE, encoding="utf-8")
+    (wt / "tests" / "__pycache__").mkdir(parents=True, exist_ok=True)
+    (wt / "tests" / "__pycache__" / "test_port.cpython-315.pyc").write_bytes(b"\x00pyc")
+    project = p.h.controller.project(p.scope)
+    first = commit_worktree_output(p.h.controller.store, project, task_rec, running)
+    replay = commit_worktree_output(p.h.controller.store, project, task_rec, running)
+    assert replay["commit"] == first["commit"]
+
+    # P2-4: duplicate task_id in edits reports /edits/1/task_id.
+    proj = p.read("project.status")["project"]
+    with pytest.raises(DeliveryError) as dup_err:
+        p.write(
+            "change.propose",
+            change_id="dup-edit",
+            expected_plan_revision=proj["plan_revision"],
+            expected_baseline_revision=proj["baseline_revision"],
+            raw_message="Duplicate edit",
+            actor_id="owner",
+            edits=[
+                {"task_id": "t-dev", "expected_task_revision": 1, "patch": {"goal": "A"}},
+                {"task_id": "t-dev", "expected_task_revision": 1, "patch": {"goal": "B"}},
+            ],
+        )
+    assert dup_err.value.code == "INPUT_INVALID"
+    assert dup_err.value.details.get("field_path") == "/edits/1/task_id"
+
+    # P0-1 + P1-2: materialize_local protects COCO_HOME, existing regular files, non-empty unrelated dirs, relative/.. paths.
+    p_test_rec = p.get("t-test")
+    p.write(
+        "task.submit_result", attempt_id=running["attempt_id"], expected_revision=p_test_rec["task_revision"],
+        execution_ended=True, exit_code=0,
+        manifest={
+            "schema_version": 1, "project_id": p.scope, "task_id": "t-test",
+            "task_revision": p_test_rec["task_revision"], "task_brief_digest": p_test_rec["brief_digest"],
+            "attempt_id": running["attempt_id"], "authority_epoch": proj["epoch"],
+            "outcome": "OUTPUT_READY", "outputs": [{"kind": "git_commit", "ref": first["commit"]}],
+        },
+    )
+    p.produce_git("t-dev", {"src/__init__.py": PORT_IMPL_GOOD})
+    verified = p.verify_local()
+    assert verified["status"] == "PASSED"
+    p.complete_oracle_task(review_ref)
+
+    user_file = tmp_path / "important.txt"
+    user_file.write_text("do not delete", encoding="utf-8")
+    user_dir = tmp_path / "important-dir"
+    user_dir.mkdir()
+    (user_dir / "keep.txt").write_text("keep me", encoding="utf-8")
+
+    for forbidden in (
+        str(p.coco_home),
+        str(p.coco_home / "projects"),
+        str(p.coco_home / "deliveries"),
+        str(user_file),
+        str(user_dir),
+    ):
+        with pytest.raises(DeliveryError) as exc:
+            p.read("verification.materialize_local", output_dir=forbidden)
+        assert exc.value.code == "WORKSPACE_CONFLICT", (forbidden, exc.value.code)
+    assert user_file.read_text(encoding="utf-8") == "do not delete"
+    assert (user_dir / "keep.txt").read_text(encoding="utf-8") == "keep me"
+
+    for invalid in ("relative/out", str(tmp_path / "a" / ".." / "b")):
+        with pytest.raises(DeliveryError) as exc:
+            p.read("verification.materialize_local", output_dir=invalid)
+        assert exc.value.code == "INPUT_INVALID", (invalid, exc.value.code)
+
+    # Explicit /tmp path works on macOS (despite /tmp -> /private/tmp OS symlink) and allows CoCo re-materialization.
+    tmp_target = Path("/tmp") / f"coco-m8-mat-test-{os.getpid()}"
+    try:
+        m1 = _unwrap_result(p.read("verification.materialize_local", output_dir=str(tmp_target)))
+        assert m1["combined_tree"] == verified["combined_tree"]
+        m2 = _unwrap_result(p.read("verification.materialize_local", output_dir=str(tmp_target)))
+        assert m2["combined_tree"] == verified["combined_tree"]
+    finally:
+        shutil.rmtree(tmp_target, ignore_errors=True)
+
+    # Unresolved configured target_branch must NOT silently fall back to HEAD.
+    stored_proj = p.h.controller.store.get(p.scope, "project", p.scope)
+    p.h.controller.store.put(
+        p.scope, "project", p.scope,
+        {**stored_proj, "target_branch": "nonexistent-branch"}, stored_proj["revision"],
+    )
+    brief_missing_branch = p.read("project.brief")
+    lds = brief_missing_branch["local_delivery_summary"]
+    assert lds["target_branch"] == "nonexistent-branch"
+    assert lds["target_branch_head"] is None
+    assert lds["integrated_into_target_branch"] is False
+

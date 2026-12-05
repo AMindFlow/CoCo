@@ -227,19 +227,27 @@ def _is_authorized_prior_chain(store, root, project_id, task, attempt_id, base, 
     return steps > 0
 
 
+def _has_non_cache_status(raw):
+    if not raw:
+        return False
+    files, _ = _worktree_changes(raw)
+    return any(not (entry["status"] == "added" and _is_cache_artifact(entry["filename"])) for entry in files)
+
+
 def _require_clean_replay(root, head, parent):
-    if _worktree_status(root):
+    if _has_non_cache_status(_worktree_status(root)):
         with TemporaryDirectory() as directory:
             index_env = {"GIT_INDEX_FILE": str(Path(directory) / "index")}
             _git(root, "read-tree", head, env_overrides=index_env)
-            clean_against_head = not _git(
+            clean_against_head = not _has_non_cache_status(_git(
                 root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=no",
                 "--ignore-submodules=none", env_overrides={**index_env, "GIT_OPTIONAL_LOCKS": "0"},
-            ).stdout
+            ).stdout)
         index_at_parent = _git_value(root, "write-tree") == _git_value(root, "rev-parse", parent + "^{tree}")
         if clean_against_head and index_at_parent:
             _git(root, "read-tree", "--reset", head)
-    require(not _worktree_status(root), "WORKSPACE_HEAD_CHANGED", "Worktree HEAD differs from its pinned base")
+    require(not _has_non_cache_status(_worktree_status(root)), "WORKSPACE_HEAD_CHANGED",
+            "Worktree HEAD differs from its pinned base")
 
 
 def commit_worktree_output(store, project, task, attempt):
