@@ -216,7 +216,7 @@ def _select_pytest(workspace, probe_cwd, executable, env):
                 lines = [line.strip() for line in probe.stdout.splitlines() if line.strip()]
                 if lines and "pytest" in lines[0].lower() and len(lines[0].split()) >= 2:
                     pytest_version = lines[0].split()[-1]
-                    py_version = sys.version.split()[0]
+                    py_version = sys.version.split()[0] if candidate == sys.executable else "unknown"
                     try:
                         py_probe = subprocess.run(
                             [candidate, "-c", "import sys; print(sys.version.split()[0])"],

@@ -15,6 +15,7 @@ from .home_security import require_private_home
 from .observability import request_secrets
 from .recovery import _SECRET_TEXT, _transaction
 from .runner import redact_text
+from .schemas import task_attempt_limit
 from .storage import canonical
 from .workspaces import _branch_ref, prepare_workspace, registered_checkout_digest, validate_workspace, workspace_receipt
 
@@ -939,11 +940,14 @@ def project_brief(core, scope, payload):
                         a for a in attempts
                         if a.get("task_id") == failed_dev["task_id"]
                         and a.get("task_revision") == failed_dev.get("task_revision")
+                        and a.get("began_at")
                         and not a.get("not_started")
                     ]
                     same_opt = sum(1 for a in prior if a.get("option_id") == cur_attempt.get("option_id"))
+                    chain_limit = chain.get("max_total_attempts", 1)
+                    total_limit = min(task_attempt_limit(failed_dev) or chain_limit, chain_limit)
                     if (
-                        len(prior) >= chain.get("max_total_attempts", 1)
+                        len(prior) >= total_limit
                         or same_opt >= chain.get("max_attempts_per_candidate", 1)
                     ):
                         budget_exhausted = True
@@ -1004,7 +1008,10 @@ def project_brief(core, scope, payload):
                 "summary": f"存在 {len(blocked_tasks)} 项阻塞任务，请查看状态并执行 task.retry 或 subagent.next_fallback",
                 "command": _cli_command("project.status", {"scope_id": scope}),
             })
-        suspect_attempts = [attempt for attempt in attempts if attempt.get("state") == "SUSPECT"]
+        suspect_attempts = [
+            attempt for attempt in attempts
+            if attempt.get("state") == "SUSPECT" and attempt.get("attempt_id")
+        ]
         if suspect_attempts:
             first_suspect = suspect_attempts[0]
             next_actions.append({
