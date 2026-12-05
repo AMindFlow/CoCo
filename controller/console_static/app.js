@@ -117,6 +117,7 @@
     START_RUN: '启动后就绪任务才会进入派发队列。',
     REGISTER_ORACLE: 'Test 分析任务的产出已就绪，但当前规格尚无 Oracle：先登记 Oracle 草案，经 Leader 审阅冻结后才会派发 Develop。expected_revision 须与当前 task_revision 一致。',
     REVIEW_ORACLE: '接受后它才成为 Develop 的验收合同；请将 review_ref 替换为真实的审阅对象引用。',
+    COMPLETE_ORACLE_TASK: 'Oracle 已冻结，但产出它的 Test 分析任务仍停在 OUTPUT_READY。执行 task.complete 收尾即可：命令已带真实的 task_id、expected_revision 与 review_ref，无需替换占位符；收尾后该任务记为 DONE，不会重新派发。',
     DISPATCH_TASK: '请将 config_groups 替换为可用资源组；也可在“资源”页先做零占额路由预演。',
     VERIFY_LOCAL: '在独立 Test 产出上验证 Develop 产出；失败会留下用例与命令摘要。',
     RETRY_FAILED_VERIFICATION: '该 Develop attempt 已有 FAILED 的本地验证回执：重复 verification.local 只会复现失败。先以 task.retry 重新派发 Develop，产出就绪后再验证。',
@@ -199,12 +200,13 @@
       h('code', { class: 'cmd__text' }, text),
       h('button', { class: 'cmd__copy', type: 'button', 'data-copy': text, 'aria-label': label || '复制命令' }, '复制'));
   }
-  function guideBlock({ tone, eyebrow, title, body, steps = [], foot }) {
+  function guideBlock({ tone, eyebrow, title, body, facts = [], steps = [], foot }) {
     return h('div', { class: cls('guide', tone && tone.split(' ').map((t) => 'guide--' + t).join(' ')) },
       h('div', { class: 'guide__lead' },
         eyebrow ? h('p', { class: 'guide__eyebrow' }, eyebrow) : null,
         h('p', { class: 'guide__title' }, title),
-        body ? h('p', { class: 'guide__body' }, body) : null),
+        body ? h('p', { class: 'guide__body' }, body) : null,
+        facts.length ? h('ul', { class: 'guide__facts' }, facts.map((f) => h('li', { class: 'guide__fact' }, f))) : null),
       h('ol', { class: 'guide__steps' }, steps.map((s) => h('li', { class: 'guide__step' },
         h('div', { class: 'guide__text' },
           h('span', { class: 'guide__summary' }, s.summary),
@@ -1252,6 +1254,62 @@
       return at('pending', index === targetIndex ? '本轮目标 · 待达成' : '待达成');
     });
   }
+  // project.brief(include_details=True) may carry oracle_preview / oracle_document_ref on detail entries keyed by oracle_id.
+  function withOracleDetails(o, details) {
+    if (!isObj(details)) return o;
+    const id = pick(o.oracle_id, o.id);
+    let merged = o;
+    for (const list of Object.values(details)) {
+      if (!Array.isArray(list)) continue;
+      for (const d of list) {
+        if (!isObj(d) || d.oracle_id === undefined || d.oracle_id !== id) continue;
+        merged = { ...merged,
+          oracle_preview: pick(merged.oracle_preview, d.oracle_preview),
+          oracle_document_ref: pick(merged.oracle_document_ref, d.oracle_document_ref) };
+      }
+    }
+    return merged;
+  }
+  const PREVIEW_MAX_LINES = 14;
+  const PREVIEW_MAX_CHARS = 900;
+  // Plain text only: the server-scrubbed preview is placed via text nodes, never parsed as markup.
+  function oraclePreview(text) {
+    let clipped = text.split('\n').slice(0, PREVIEW_MAX_LINES).join('\n');
+    if (clipped.length > PREVIEW_MAX_CHARS) clipped = clipped.slice(0, PREVIEW_MAX_CHARS);
+    const truncated = clipped.length < text.length;
+    return h('div', { class: 'oracle__preview' },
+      h('p', { class: 'oracle__preview-label' }, 'Oracle 正文预览', truncated ? h('span', { class: 'oracle__preview-more' }, ' · 已截断，完整正文见下方结构化 JSON') : null),
+      h('pre', { class: 'oracle__preview-text' }, truncated ? clipped.replace(/\s+$/, '') + '\n…' : clipped));
+  }
+  // project_summary.local_delivery_complete: every live task is DONE locally with 0 gaps / 0 decisions.
+  function localDoneBlock(b, ps, tasks) {
+    const live = tasks.filter((t) => !['CANCELLED', 'SUPERSEDED'].includes(String(t.state || '').toUpperCase()));
+    const done = live.filter((t) => String(t.state || '').toUpperCase() === 'DONE').length;
+    const gaps = listify(b.evidence_gaps, 'code').length;
+    const decisions = listify(b.pending_decisions, 'code').length;
+    const runState = ps.state ? String(ps.state) : 'EXECUTING';
+    const contract = (command) => "deliveryctl command.contract --payload '" + JSON.stringify({ command }) + "'";
+    return guideBlock({
+      tone: 'done',
+      eyebrow: 'Local Delivery Complete · 本地交付已完成',
+      title: '全部本地任务已完成',
+      body: '本轮没有仍在执行的工作：全部任务均已 DONE（completed_local），技术证据缺口与待决事项均为 0。'
+        + '顶层运行态保持 ' + runState + ' 只是让项目继续开放：可用 change.propose 追加同项目的下一轮迭代，或冻结候选进入人工验收与发布。',
+      facts: [
+        [h('b', null, done + ' / ' + live.length), ' 任务 DONE'],
+        [h('span', { class: 'mono' }, 'completed_local')],
+        ['缺口 ', h('b', null, String(gaps)), ' · 待决 ', h('b', null, String(decisions))],
+        ['运行态 ', h('span', { class: 'mono' }, runState), ' · 保持开放'],
+      ],
+      steps: [
+        { summary: '追加同项目的下一轮迭代', code: 'change.propose', command: contract('change.propose'),
+          note: '先查看 change.propose 的必填字段；提案经 decision.submit 裁决、change.apply 应用后，新任务在同一项目中继续派发。' },
+        { summary: '或冻结候选，进入人工验收 / 发布', code: 'candidate.freeze', command: contract('candidate.freeze'),
+          note: '技术完成不等于人工验收：只有项目负责人可将候选标记 verified、合入 main 或批准发布。' },
+      ],
+      foot: '控制台只提供复制，不会代为执行命令；请在终端以操作员身份运行。',
+    });
+  }
   function renderBrief() {
     const empty = $('dl-empty');
     const body = $('dl-body');
@@ -1275,8 +1333,12 @@
     $('bl-goal').hidden = !$('bl-goal').textContent;
     setText($('bl-meta'), [pick(ps.project_id, state.projectId), ps.run_id ? 'run ' + ps.run_id : null, ps.target_branch ? '→ ' + ps.target_branch : null].filter(Boolean).join(' · '));
     const st = $('bl-state');
-    st.className = cls('badge', STATE_TONE[ps.state] && 'badge--' + STATE_TONE[ps.state]);
-    st.textContent = ps.state ? (STATE_LABELS[ps.state] || ps.state) : '';
+    const localDone = ps.local_delivery_complete === true;
+    st.className = cls('badge', localDone ? 'badge--done' : STATE_TONE[ps.state] && 'badge--' + STATE_TONE[ps.state]);
+    st.textContent = localDone
+      ? '本地已完成' + (ps.state ? ' · ' + ps.state : '')
+      : ps.state ? (STATE_LABELS[ps.state] || ps.state) : '';
+    st.title = localDone ? '全部本地任务已完成（completed_local）；顶层运行态保持开放以便追加迭代或进入候选验收。' : '';
     fill($('dl-flow'), deriveTiers(ps, tasks).map((t) => h('li', { 'data-state': t.state, 'aria-current': t.state === 'current' ? 'step' : null },
       h('span', { class: 'flow__tier' }, t.tier), h('span', { class: 'flow__label' }, t.label), h('span', { class: 'flow__state' }, t.text))));
     const confirmed = ps.baseline_confirmed === true || (ps.baseline_confirmed === undefined && Boolean(ps.baseline_ref));
@@ -1350,7 +1412,9 @@
       : h('li', { class: 'all-clear' }, '尚无绑定账本的已验证证据。'));
 
     fill($('or-list'), oracles.length
-      ? oracles.map((o) => {
+      ? oracles.map((base) => {
+        const o = withOracleDetails(base, b.details);
+        const preview = typeof o.oracle_preview === 'string' ? o.oracle_preview.trim() : '';
         const s = String(pick(o.state, o.status, '')).toLowerCase();
         const badge = s === 'accepted' || s === 'reviewed'
           ? h('span', { class: 'badge' }, '已审')
@@ -1361,7 +1425,9 @@
           h('span', { class: 'oracle__id' }, String(pick(o.oracle_id, o.id, 'oracle'))), badge,
           h('span', { class: 'oracle__meta' },
             o.task_id ? ['任务 ', h('span', { class: 'mono' }, o.task_id)] : null,
-            o.revision !== undefined ? ['  · 修订 ', h('span', { class: 'mono' }, String(o.revision))] : null));
+            o.revision !== undefined ? ['  · 修订 ', h('span', { class: 'mono' }, String(o.revision))] : null,
+            o.oracle_document_ref ? [o.task_id || o.revision !== undefined ? '  · ' : '', '正文 ', h('span', { class: 'mono', title: String(o.oracle_document_ref) }, shortId(o.oracle_document_ref))] : null),
+          preview ? oraclePreview(preview) : null);
       })
       : h('li', { class: 'all-clear' }, '尚无 Oracle 记录。'));
 
@@ -1419,14 +1485,16 @@
     const draft = stateCode === 'DRAFT';
     const unplanned = stateCode === 'BASELINED' && !tasks.length && !oracles.length;
     const notStarted = draft || unplanned;
-    if (!actions.length && !notStarted) { box.hidden = true; box.replaceChildren(); return { notStarted }; }
+    const localDone = ps.local_delivery_complete === true && !notStarted;
+    if (!actions.length && !notStarted && !localDone) { box.hidden = true; box.replaceChildren(); return { notStarted }; }
+    if (localDone && !actions.length) { fill(box, localDoneBlock(b, ps, tasks)); box.hidden = false; return { notStarted }; }
     const steps = actions.length ? actions : [{
       code: draft ? 'BASELINE_CONFIRMATION_REQUIRED' : 'PLAN_COMMIT_REQUIRED',
       summary: draft ? '确认项目基线（先查看 baseline.confirm 的必填字段）' : '提交任务计划与 Oracle 验收依据（先查看 plan.commit 的必填字段）',
       command: "deliveryctl command.contract --payload '" + JSON.stringify({ command: draft ? 'baseline.confirm' : 'plan.commit' }) + "'",
     }];
-    fill(box, guideBlock({
-      tone: notStarted ? '' : 'soft',
+    fill(box, localDone ? localDoneBlock(b, ps, tasks) : null, guideBlock({
+      tone: notStarted ? '' : localDone ? 'soft compact' : 'soft',
       eyebrow: notStarted ? 'Not Started · 尚未开始' : 'Next Actions · 下一步',
       title: draft ? '尚未确认项目基线' : unplanned ? '尚未建立任务计划与验收依据' : '建议的下一步',
       body: draft

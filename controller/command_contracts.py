@@ -42,9 +42,8 @@ COMMAND_CONTRACTS = {
  project.attach project.policy.apply project.policy.get
  subagent.plan_chain subagent.reserve subagent.begin subagent.start subagent.bind
  subagent.report_start_failure metrics.read
- decision.submit credential.issue checkpoint.create checkpoint.list
+ credential.issue checkpoint.create checkpoint.list
  resources.recheck_failure resources.migrate session.bind session.yield
- change.propose change.apply change.get feedback.record feedback.get
  stage.get stage.list stage.create resume.brief recover.plan recover.github
  database.inspect_schema database.backup specs.validate specs.snapshot
  setup.github_apps branch.push branch.push.reconcile pr.open pr.open.reconcile pr.refresh
@@ -71,6 +70,50 @@ _DEMO_COMMIT = "a" * 40
 _DEMO_DIGEST = "b" * 64
 
 COMMAND_CONTRACTS.update({
+    "change.propose": _contract(
+        _WRITE | {"change_id": "string", "expected_plan_revision": "integer",
+                  "expected_baseline_revision": "integer", "raw_message": "string", "actor_id": "string"},
+        {"new_tasks": "array", "edits": "array"},
+        category="change", summary="Propose a revision-pinned plan change for human approval.",
+        scope_kind="project", revision_field="plan_revision", domain_validated=True,
+        example_payload={"scope_id": "demo", "request_id": "propose-round-2", "change_id": "round-2",
+                         "expected_plan_revision": 1, "expected_baseline_revision": 1,
+                         "raw_message": "Add a second inspection task.", "actor_id": "human",
+                         "new_tasks": [{"task_id": "inspect-2", "role": "develop", "kind": "analysis",
+                                        "goal": "Inspect the checkout.", "owned_paths": [], "dependencies": []}]}),
+    "change.apply": _contract(
+        _CAS | {"change_id": "string", "decision_ref": "string"},
+        category="change", summary="Apply the approved plan change.",
+        scope_kind="project", revision_field="revision", domain_validated=True,
+        example_payload={"scope_id": "demo", "request_id": "apply-round-2", "change_id": "round-2",
+                         "expected_revision": 1, "decision_ref": "approve-round-2"}),
+    "change.get": _contract(
+        _SCOPE | {"change_id": "string"}, category="change", summary="Read a plan change proposal.",
+        scope_kind="project", domain_validated=True,
+        example_payload={"scope_id": "demo", "change_id": "round-2"}),
+    "decision.submit": _contract(
+        _CAS | {"decision_id": "string", "kind": "string", "raw_message": "string", "actor_id": "string"},
+        {"change_id": "string", "proposal_digest": "string", "task_ids": "array"},
+        category="decision", summary="Record human approval of the exact plan change.",
+        scope_kind="project", revision_field="baseline_revision", domain_validated=True,
+        example_payload={"scope_id": "demo", "request_id": "approve-round-2", "decision_id": "approve-round-2",
+                         "expected_revision": 1, "kind": "change_plan", "raw_message": "Approve this plan change.",
+                         "actor_id": "human", "change_id": "round-2", "proposal_digest": _DEMO_DIGEST,
+                         "task_ids": ["inspect-2"]}),
+    "feedback.record": _contract(
+        _WRITE | {"feedback_id": "string", "expected_plan_revision": "integer", "candidate_id": "string",
+                  "candidate_digest": "string", "category": "string", "raw_message": "string", "actor_id": "string"},
+        {"requirement_ids": "array", "related_task_ids": "array", "environment": "string",
+         "observable_behavior": "string"},
+        category="feedback", summary="Record feedback against a frozen candidate.",
+        scope_kind="project", revision_field="plan_revision", domain_validated=True,
+        example_payload={"scope_id": "demo", "request_id": "record-feedback", "feedback_id": "feedback-1",
+                         "expected_plan_revision": 1, "candidate_id": "candidate-1", "candidate_digest": _DEMO_DIGEST,
+                         "category": "question", "raw_message": "Clarify the inspection result.", "actor_id": "human"}),
+    "feedback.get": _contract(
+        _SCOPE | {"feedback_id": "string"}, category="feedback", summary="Read recorded candidate feedback.",
+        scope_kind="project", domain_validated=True,
+        example_payload={"scope_id": "demo", "feedback_id": "feedback-1"}),
     "command.list": _contract(
         {}, _SCOPE | {"category": "string"}, reject_unknown=True,
         category="command", summary="List public commands, optionally filtered by category.",

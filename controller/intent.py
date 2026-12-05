@@ -593,6 +593,41 @@ def _eligible_verify_test_task(store, scope, tasks, dev_task, attempt_by_id):
     return candidates[0]
 
 
+def _resolve_oracle_preview(store, scope, oracle, *, max_chars=600):
+    content_ref = oracle.get("oracle_content_ref")
+    if not isinstance(content_ref, str) or not content_ref.strip():
+        return None, None
+    content_ref = content_ref.strip()
+    try:
+        raw = store.object_get(scope, content_ref)
+    except (DeliveryError, OSError):
+        return content_ref, None
+    document_ref = content_ref
+    doc_raw = raw
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, ValueError, TypeError):
+        parsed = None
+    if isinstance(parsed, dict) and parsed.get("kind") == "git_commit" and isinstance(parsed.get("objects"), list):
+        for item in parsed["objects"]:
+            if isinstance(item, dict) and item.get("kind") == "patch":
+                patch_ref = item.get("ref")
+                if isinstance(patch_ref, str) and patch_ref.strip():
+                    document_ref = patch_ref.strip()
+                    try:
+                        doc_raw = store.object_get(scope, document_ref)
+                    except (DeliveryError, OSError):
+                        return document_ref, None
+                    break
+    text = doc_raw.decode("utf-8", errors="replace")
+    scrubbed = _brief_view(text[: max_chars + 4096]).strip()
+    if len(scrubbed) > max_chars:
+        preview = scrubbed[:max_chars].rstrip() + "..."
+    else:
+        preview = scrubbed
+    return document_ref, preview
+
+
 def project_brief(core, scope, payload):
     store = core.store
     with _transaction(store.db):
@@ -605,7 +640,7 @@ def project_brief(core, scope, payload):
         candidates = store.find(scope, "candidate")
         controls = {record["candidate_id"]: record for record in store.find(scope, "candidate_control")}
         approvals = {record.get("authority_ref"): record for record in store.find(scope, "approval")}
-        unknown = list(store.db.execute("SELECT id FROM outbox WHERE scope=? AND status='UNKNOWN'", (scope,)))
+        unknown = list(store.db.execute("SELECT id, kind FROM outbox WHERE scope=? AND status='UNKNOWN'", (scope,)))
     summary = _fields(project, "project_id", "name", "state", "control_status", "target_branch", "baseline_ref")
     summary.setdefault("name", scope)
     summary.setdefault("state", project.get("control_status", "UNKNOWN"))
@@ -637,7 +672,16 @@ def project_brief(core, scope, payload):
             decisions.append({"code": "SUSPECT_OPERATOR_RECONCILIATION_REQUIRED", "attempt_id": attempt["attempt_id"]})
     for operation in unknown:
         gaps.append({"code": "OUTBOX_OPERATION_UNKNOWN", "operation_id": operation["id"]})
-        decisions.append({"code": "UNKNOWN_REMOTE_RECONCILIATION_REQUIRED", "operation_id": operation["id"]})
+        if operation["kind"] == "workspace.prepare":
+            decisions.append({
+                "code": "UNKNOWN_LOCAL_WORKSPACE_RECONCILIATION_REQUIRED",
+                "operation_id": operation["id"],
+            })
+        else:
+            decisions.append({
+                "code": "UNKNOWN_REMOTE_RECONCILIATION_REQUIRED",
+                "operation_id": operation["id"],
+            })
     candidate_evaluations = []
     for candidate in candidates:
         candidate_id = candidate["candidate_id"]
@@ -669,6 +713,26 @@ def project_brief(core, scope, payload):
         cross_review = _evaluate_reviews(payload["target_sha"], reviews, payload.get("contributions"))
         if cross_review["status"] == "review_pending":
             gaps.append({"code": "CROSS_REVIEW_PENDING"})
+
+    active_tasks = [
+        task for task in tasks
+        if task.get("state") not in {"SUPERSEDED", "CANCELLED"}
+    ]
+    local_delivery_complete = (
+        summary["state"] == "EXECUTING"
+        and bool(active_tasks)
+        and all(
+            task.get("state") == "DONE"
+            and (
+                task.get("completion_tier") == "local"
+                or task.get("delivery_outcome") == "completed_local"
+            )
+            for task in active_tasks
+        )
+        and not gaps
+        and not decisions
+    )
+    summary["local_delivery_complete"] = local_delivery_complete
 
     resource_summary = _resource_summary(core)
     enabled_groups = [
@@ -1001,6 +1065,74 @@ def project_brief(core, scope, payload):
                 ),
             })
 
+        completable_oracles = []
+        for oracle_task in tasks:
+            if (
+                oracle_task.get("role") != "test"
+                or oracle_task.get("kind") != "analysis"
+                or oracle_task.get("state") != "OUTPUT_READY"
+                or oracle_task.get("pending_change_id")
+                or oracle_task.get("policy_revalidation")
+                or oracle_task["task_id"] in open_attempt_tasks
+                or not oracle_task.get("current_attempt_id")
+                or "revision" not in oracle_task
+            ):
+                continue
+            deps = oracle_task.get("dependencies") or []
+            if not all(
+                dep in task_by_id and dependency_satisfied(task_by_id[dep], oracle_task)
+                for dep in deps
+            ):
+                continue
+            author_attempt_id = oracle_task["current_attempt_id"]
+            author_attempt = attempt_by_id.get(author_attempt_id)
+            if (
+                not author_attempt
+                or author_attempt.get("state") != "SUCCEEDED"
+                or author_attempt.get("task_revision") != oracle_task.get("task_revision")
+            ):
+                continue
+            matched_oracle = None
+            for oracle in oracles:
+                if (
+                    oracle.get("author_attempt_id") == author_attempt_id
+                    and oracle.get("state") == "frozen"
+                    and _is_frozen_oracle(oracle)
+                    and oracle.get("effective_specs_digest") == oracle_task.get("effective_specs_digest")
+                ):
+                    review = oracle.get("review")
+                    review_ref = review.get("evidence_ref") if isinstance(review, dict) else None
+                    if (
+                        isinstance(review, dict)
+                        and review.get("outcome") == "accepted"
+                        and isinstance(review_ref, str)
+                        and review_ref.strip()
+                    ):
+                        matched_oracle = (oracle, review_ref.strip())
+                        break
+            if matched_oracle is not None:
+                completable_oracles.append((oracle_task, matched_oracle[0], matched_oracle[1]))
+        if completable_oracles:
+            oracle_task, frozen_oracle, review_ref = completable_oracles[0]
+            next_actions.append({
+                "code": "COMPLETE_ORACLE_TASK",
+                "summary": (
+                    f"Oracle 任务 {oracle_task['task_id']} 已冻结（{frozen_oracle['oracle_id']}），"
+                    "请执行 task.complete 完成任务收尾"
+                ),
+                "command": _cli_command(
+                    "task.complete",
+                    {
+                        "scope_id": scope,
+                        "run_id": run_id,
+                        "request_id": f"complete-{oracle_task['task_id']}-1",
+                        "task_id": oracle_task["task_id"],
+                        "expected_revision": oracle_task["revision"],
+                        "review_ref": review_ref,
+                    },
+                ),
+            })
+
         blocked_tasks = [task for task in tasks if task.get("state") == "BLOCKED"]
         if blocked_tasks:
             next_actions.append({
@@ -1031,10 +1163,18 @@ def project_brief(core, scope, payload):
                     },
                 ),
             })
-        if unknown:
+        unknown_remote = [operation for operation in unknown if operation["kind"] != "workspace.prepare"]
+        unknown_local = [operation for operation in unknown if operation["kind"] == "workspace.prepare"]
+        if unknown_remote:
             next_actions.append({
                 "code": "RECONCILE_UNKNOWN_REMOTE",
-                "summary": f"存在 {len(unknown)} 项未知状态的外部操作，请先只读对账再决定重试",
+                "summary": f"存在 {len(unknown_remote)} 项未知状态的外部操作，请先只读对账再决定重试",
+                "command": _cli_command("project.status", {"scope_id": scope}),
+            })
+        if unknown_local:
+            next_actions.append({
+                "code": "RECONCILE_UNKNOWN_LOCAL_WORKSPACE",
+                "summary": f"存在 {len(unknown_local)} 项未知状态的本地工作区准备操作，请先核对工作区状态再决定重试",
                 "command": _cli_command("project.status", {"scope_id": scope}),
             })
 
@@ -1048,9 +1188,32 @@ def project_brief(core, scope, payload):
                           for record in verifications]
     details = None
     if payload.get("include_details"):
-        details = {"tasks_full": tasks, "local_verifications": verification_views, "local_reviews": reviews,
-                   "candidates": [_fields(record, "candidate_id", "candidate_digest", "state", "revision",
-                                          "commit_sha", "target_sha") for record in candidates]}
+        oracle_details = []
+        for record in oracles:
+            doc_ref, preview = _resolve_oracle_preview(store, scope, record)
+            oracle_details.append({
+                **_fields(
+                    record,
+                    "oracle_id",
+                    "state",
+                    "revision",
+                    "task_ids",
+                    "author_attempt_id",
+                    "oracle_content_ref",
+                    "review",
+                    "blocking_reasons",
+                ),
+                "oracle_document_ref": doc_ref,
+                "oracle_preview": preview,
+            })
+        details = {
+            "tasks_full": tasks,
+            "oracles": oracle_details,
+            "local_verifications": verification_views,
+            "local_reviews": reviews,
+            "candidates": [_fields(record, "candidate_id", "candidate_digest", "state", "revision",
+                                   "commit_sha", "target_sha") for record in candidates],
+        }
     markdown_lines = [
         f"# {summary['name']}",
         f"项目状态 **{summary['state']}**，共 {len(tasks)} 项任务、{len(oracles)} 项 Oracle。",
@@ -1061,6 +1224,12 @@ def project_brief(core, scope, payload):
         markdown_lines.append("尚未提交任务计划与验收依据（0 个任务、0 项 Oracle），下一步请执行 `plan.commit`。")
     elif summary["state"] == "BASELINED" and tasks:
         markdown_lines.append("任务计划已提交但尚未启动执行，下一步请执行 `run.start`。")
+    elif local_delivery_complete:
+        markdown_lines.append(
+            "全部本地任务已完成（`completed_local`，`local_delivery_complete=true`）。"
+            "项目顶层运行态保持 `EXECUTING`，以便继续通过 `change.propose` 追加二轮迭代，"
+            "或进入候选验收与发布（`candidate.freeze` / 人工验收）。"
+        )
     markdown_lines.append(f"技术证据缺口 {len(gaps)} 项，待人工决策 {len(decisions)} 项。")
     markdown = "\n\n".join(markdown_lines)
     return _brief_view({"project_summary": summary, "oracles": [_fields(record, "oracle_id", "state", "oracle_content_ref")

@@ -140,9 +140,25 @@ def require_feedback_repair(core, scope, task):
 def propose_change(core, scope, p, caller):
     project = core.project(scope)
     require(project["state"] in {"BASELINED", "EXECUTING"}, "STATE_CONFLICT", "No committed project baseline to revise")
-    require(p.get("expected_plan_revision") == project["plan_revision"]
-            and p.get("expected_baseline_revision") == project["baseline_revision"],
-            "STATE_CONFLICT", "Plan or baseline changed")
+    for field in ("expected_plan_revision", "expected_baseline_revision"):
+        if field not in p:
+            raise DeliveryError("INPUT_INVALID", f"Supply the missing required field: /{field}", details={
+                "field_path": f"/{field}", "missing_fields": [field],
+                "recoverable_action": "Read project.status for current plan_revision and baseline_revision and supply "
+                                      "both expected_plan_revision and expected_baseline_revision.",
+            })
+        if type(p[field]) is not int:
+            raise DeliveryError("INPUT_INVALID", f"{field} must be an integer",
+                                details={"field_path": f"/{field}", "missing_fields": []})
+    if (p["expected_plan_revision"] != project["plan_revision"]
+            or p["expected_baseline_revision"] != project["baseline_revision"]):
+        raise DeliveryError("STATE_CONFLICT", "Plan or baseline changed", details={
+            "expected_plan_revision": p["expected_plan_revision"], "actual_plan_revision": project["plan_revision"],
+            "expected_baseline_revision": p["expected_baseline_revision"],
+            "actual_baseline_revision": project["baseline_revision"],
+            "recoverable_action": "Read project.status and retry change.propose with the current plan_revision "
+                                  "and baseline_revision.",
+        })
     key = _text(p, "change_id")
     raw_message_ref = core.store.object_put(scope, _text(p, "raw_message"))
     edits = {}

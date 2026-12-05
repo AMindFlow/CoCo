@@ -31,17 +31,28 @@ read_when:
 
 1. **环境与真实资源探活**：确保 `COCO_HOME` 已执行 `chmod 700` 且 `deliveryd` 运行中；通过 `command.list` 查阅公开命令，以 `"scope_id": "authority"` 执行 `resources.bootstrap_local` 探活本机 CLI 宿主，并运行 `doctor` 核实本地阶段检查通过（非数字 `repository_id` 的本地项目不阻断于 `remote_github` 检查）。
 2. **基线与计划**：按 `project.register` → `baseline.confirm` → `plan.commit`（确保 Test 与 Develop 的 `owned_paths` 互不相交并设置 `"deliver_to": "local"`）→ `run.start` 顺序推进，必要时用 `project.brief` 检查 `next_actions` 与阻断项。
-3. **Oracle 优先派发与本地验收**：通过 `task.dispatch` 先派发 Test 产出独立 Oracle 与可执行测试；`task.dispatch` 携带 `workspace_prepare` 会递增 `task_revision`，冻结前通过 `task.get` 或 `project.brief` 读取当前 `task_revision` 完成 `oracle.register`（或 `oracle.draft` + `oracle.review`）后再派发 Develop；两者产出就绪后调用 `verification.local`（可按需传入 `python_executable` 隔离目标项目 `pytest` 虚拟环境）组合验证并查看 `project.brief`（含失败用例与命令摘要）。
-4. **可视化复核与收尾**：启动 `coco-console --home "$COCO_HOME" --host 127.0.0.1 --port 0 --project <project_id>` 复核资源池与交付简报，结束后执行 `daemon.stop`（仅传 `{"scope_id":"authority"}`，不可附加 `request_id`）。
+3. **Oracle 优先派发、收尾与本地验收**：通过 `task.dispatch` 先派发 Test 产出独立 Oracle 与可执行测试；`task.dispatch` 携带 `workspace_prepare` 会递增 `task_revision`，冻结前通过 `task.get` 或 `project.brief` 读取当前 `task_revision` 完成 `oracle.register`（或 `oracle.draft` + `oracle.review`），随后调用 `task.complete`（`expected_revision` 取 `task.get` 的记录 `revision` 而非 `task_revision`，`review_ref` 复用审阅意见对象；也可直接执行 `project.brief` 生成的 `COMPLETE_ORACLE_TASK` 命令）将 Oracle 分析任务收尾为 `DONE`（`completed_local`），再派发 Develop。独立测试与实现产出就绪后调用 `verification.local`（可按需传入 `python_executable` 隔离目标项目 `pytest` 虚拟环境；临时目录与 `TMPDIR` 自动隔离在 `$COCO_HOME/tmp` 并在返回后清理）组合验证，并查看 `project.brief`（含失败用例、命令摘要及 `include_details=true` 下的脱敏 `oracle_preview`）。
+4. **本地完成态与同项目二轮迭代**：全部有效本地任务均达 `DONE`（`completed_local`）且无技术缺口与待决人工事项时，`project.brief` 的 `project_summary.local_delivery_complete` 为 `true`，顶层项目状态保持 `EXECUTING` 供后续迭代或候选验收。同项目追加二轮任务切勿重复调用 `plan.commit`，而应按 `change.propose` → `decision.submit`（`kind: "change_plan"`）→ `change.apply` 演进计划并保留首轮历史验证回执。
+5. **可视化复核与收尾**：启动 `coco-console --home "$COCO_HOME" --host 127.0.0.1 --port 0 --project <project_id>` 复核资源池与交付简报，结束后执行 `daemon.stop`（仅传 `{"scope_id":"authority"}`，不可附加 `request_id`）。
 
 ```bash
 # 关键编排检查点示例
 deliveryctl --home "$COCO_HOME" resources.bootstrap_local \
   --payload '{"scope_id":"authority","request_id":"boot-1"}'
-deliveryctl --home "$COCO_HOME" project.brief \
-  --payload '{"scope_id":"demo","include_details":true}'
+# 冻结 Oracle 后收尾 Oracle 分析任务（expected_revision 取记录 revision，review_ref 复用审阅对象）
+deliveryctl --home "$COCO_HOME" task.complete \
+  --payload '{"scope_id":"demo","request_id":"complete-oracle-1","task_id":"t-oracle","expected_revision":<task_record_revision>,"review_ref":"<review_ref>"}'
 deliveryctl --home "$COCO_HOME" verification.local \
   --payload '{"scope_id":"demo","request_id":"verify-1","test_task_id":"t-test","develop_task_id":"t-dev"}'
+deliveryctl --home "$COCO_HOME" project.brief \
+  --payload '{"scope_id":"demo","include_details":true}'
+# 同项目二轮迭代：change.propose -> decision.submit (kind="change_plan") -> change.apply
+deliveryctl --home "$COCO_HOME" change.propose \
+  --payload '{"scope_id":"demo","request_id":"chg-prop-2","change_id":"round-2","expected_plan_revision":<plan_revision>,"expected_baseline_revision":<baseline_revision>,"raw_message":"Add round-2 tasks","actor_id":"owner","new_tasks":[{"task_id":"t-test-2","role":"test","kind":"verification","goal":"Write round-2 tests","owned_paths":["tests_round2"],"dependencies":[],"deliver_to":"local"},{"task_id":"t-dev-2","role":"develop","kind":"change","goal":"Implement round-2 feature","owned_paths":["src_round2"],"dependencies":[],"deliver_to":"local"}]}'
+deliveryctl --home "$COCO_HOME" decision.submit \
+  --payload '{"scope_id":"demo","request_id":"dec-chg-2","decision_id":"dec-round-2","expected_revision":<baseline_revision>,"kind":"change_plan","change_id":"round-2","proposal_digest":"<proposal_digest>","task_ids":["t-dev-2","t-test-2"],"raw_message":"Approve round-2 plan change","actor_id":"owner"}'
+deliveryctl --home "$COCO_HOME" change.apply \
+  --payload '{"scope_id":"demo","request_id":"chg-apply-2","change_id":"round-2","expected_revision":<change_revision>,"decision_ref":"dec-round-2"}'
 deliveryctl --home "$COCO_HOME" daemon.stop \
   --payload '{"scope_id":"authority"}'
 ```

@@ -224,24 +224,28 @@ def prepare_workspace(store, project_id, task_id, *, expected_revision, branch, 
     """Record intent, reconcile Git, and atomically bind the independent checkout."""
     from .stages import require_current_run, run_id
 
-    require(not store.db.in_transaction, "STATE_CONFLICT", "Workspace preparation owns its short transactions")
-    require(type(expected_revision) is int and expected_revision > 0, "INPUT_INVALID",
-            "Expected a positive task input revision")
-    require(isinstance(base_commit, str) and _COMMIT.fullmatch(base_commit), "INPUT_INVALID",
-            "Expected a full immutable Git commit ID")
-    require(all(isinstance(value, str) and value for value in (project_id, task_id)),
-            "INPUT_INVALID", "Project and task identifiers are required")
-    branch = _branch_ref(branch)
-    project = store.get(project_id, "project", project_id)
-    require_current_run(project, expected_run_id)
-    selected_run = run_id(project)
-    parent = store.root.resolve() / "projects" / digest(project_id) / "worktrees"
-    if "previous_run_id" in project:
-        parent /= digest(selected_run)
-    intent_id = _intent_id(task_id, expected_revision)
-    generation = digest(task_id) if expected_revision == 1 else intent_id
-    target = parent / generation
-    require(parent.resolve() == parent, "WORKSPACE_CONFLICT", "Task worktree directory must not traverse a symlink")
+    try:
+        require(not store.db.in_transaction, "STATE_CONFLICT", "Workspace preparation owns its short transactions")
+        require(type(expected_revision) is int and expected_revision > 0, "INPUT_INVALID",
+                "Expected a positive task input revision")
+        require(isinstance(base_commit, str) and _COMMIT.fullmatch(base_commit), "INPUT_INVALID",
+                "Expected a full immutable Git commit ID")
+        require(all(isinstance(value, str) and value for value in (project_id, task_id)),
+                "INPUT_INVALID", "Project and task identifiers are required")
+        branch = _branch_ref(branch)
+        project = store.get(project_id, "project", project_id)
+        require_current_run(project, expected_run_id)
+        selected_run = run_id(project)
+        parent = store.root.resolve() / "projects" / digest(project_id) / "worktrees"
+        if "previous_run_id" in project:
+            parent /= digest(selected_run)
+        intent_id = _intent_id(task_id, expected_revision)
+        generation = digest(task_id) if expected_revision == 1 else intent_id
+        target = parent / generation
+        require(parent.resolve() == parent, "WORKSPACE_CONFLICT", "Task worktree directory must not traverse a symlink")
+    except DeliveryError as exc:
+        exc.details["operation_status"] = "REJECTED"
+        raise
     parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     lock_path = target.with_suffix(".lock")
     descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -253,54 +257,58 @@ def prepare_workspace(store, project_id, task_id, *, expected_revision, branch, 
 def _prepare_locked(store, project_id, task_id, expected_revision, branch, base_commit, target, intent_id, selected_run):
     from .stages import require_current_run
 
-    project = store.get(project_id, "project", project_id)
-    require_current_run(project, selected_run)
-    original = store.get(project_id, "task", task_id)
     intent = _intent(store, project_id, intent_id)
-    request = {
-        "project_workspace": project.get("workspace"), "epoch": project["epoch"],
-        "workspace": str(target), "worktree_branch": branch, "worktree_base_commit": base_commit,
-        "expected_task_revision": expected_revision,
-    }
-    if "previous_run_id" in project:
-        request["run_id"] = selected_run
-    _project_matches(project, request)
-    if intent:
-        require(all(intent.get(field) == value for field, value in request.items()), "WORKSPACE_CONFLICT",
-                "A different worktree request is already recorded for this task")
-        if intent["state"] == "BOUND":
-            return intent["result"]
-    _before_dispatch(store, project_id, original, expected_revision)
-    project_root, common = _repo(request["project_workspace"])
-    require(not target.is_relative_to(project_root), "WORKSPACE_CONFLICT",
-            "Task worktree must be outside the project checkout")
-    require(_git(project_root, "check-ref-format", branch, check=False).returncode == 0,
-            "INPUT_INVALID", "Invalid Git branch name")
-    _checked_commit(project_root, base_commit)
-    if "previous_run_id" in project:
-        floor = _checked_commit(project_root, project["base_commit"])
-        if _git(project_root, "merge-base", "--is-ancestor", floor, base_commit, check=False).returncode:
-            raise DeliveryError("EVIDENCE_STALE", "Worktree base must include the approved stage base commit",
-                                details={"operation_status": "REJECTED"} if intent is None else None)
-    binding = {"workspace": str(target), "worktree_branch": branch, "worktree_base_commit": base_commit,
-               "worktree_common_dir": str(common)}
-    if intent is None:
-        require(_registered(project_root, target) is None and not target.exists() and not target.is_symlink(),
-                "WORKSPACE_CONFLICT", "Task worktree path is already occupied")
-        require(_git(project_root, "show-ref", "--verify", "--quiet", branch, check=False).returncode != 0,
-                "WORKSPACE_BRANCH_CONFLICT", "Task branch already exists")
-        previous_ref = store.object_put(project_id, canonical(original))
-        with _transaction(store):
-            _project_matches(store.get(project_id, "project", project_id), request)
-            current = store.get(project_id, "task", task_id)
-            _before_dispatch(store, project_id, current, expected_revision)
-            require(current["revision"] == original["revision"], "STATE_CONFLICT",
-                    "Task record changed during worktree preparation")
-            intent = store.put(project_id, _INTENT, intent_id, {
-                **request, "worktree_common_dir": str(common), "state": "PREPARED",
-                "previous_task_ref": previous_ref, "task_id": task_id,
-            }, None)
-            store.event(project_id, "workspace.prepare_intent", {"task_id": task_id, "branch": branch, "base_commit": base_commit})
+    try:
+        project = store.get(project_id, "project", project_id)
+        require_current_run(project, selected_run)
+        original = store.get(project_id, "task", task_id)
+        request = {
+            "project_workspace": project.get("workspace"), "epoch": project["epoch"],
+            "workspace": str(target), "worktree_branch": branch, "worktree_base_commit": base_commit,
+            "expected_task_revision": expected_revision,
+        }
+        if "previous_run_id" in project:
+            request["run_id"] = selected_run
+        _project_matches(project, request)
+        if intent:
+            require(all(intent.get(field) == value for field, value in request.items()), "WORKSPACE_CONFLICT",
+                    "A different worktree request is already recorded for this task")
+            if intent["state"] == "BOUND":
+                return intent["result"]
+        _before_dispatch(store, project_id, original, expected_revision)
+        project_root, common = _repo(request["project_workspace"])
+        require(not target.is_relative_to(project_root), "WORKSPACE_CONFLICT",
+                "Task worktree must be outside the project checkout")
+        require(_git(project_root, "check-ref-format", branch, check=False).returncode == 0,
+                "INPUT_INVALID", "Invalid Git branch name")
+        _checked_commit(project_root, base_commit)
+        if "previous_run_id" in project:
+            floor = _checked_commit(project_root, project["base_commit"])
+            require(_git(project_root, "merge-base", "--is-ancestor", floor, base_commit, check=False).returncode == 0,
+                    "EVIDENCE_STALE", "Worktree base must include the approved stage base commit")
+        binding = {"workspace": str(target), "worktree_branch": branch, "worktree_base_commit": base_commit,
+                   "worktree_common_dir": str(common)}
+        if intent is None:
+            require(_registered(project_root, target) is None and not target.exists() and not target.is_symlink(),
+                    "WORKSPACE_CONFLICT", "Task worktree path is already occupied")
+            require(_git(project_root, "show-ref", "--verify", "--quiet", branch, check=False).returncode != 0,
+                    "WORKSPACE_BRANCH_CONFLICT", "Task branch already exists")
+            previous_ref = store.object_put(project_id, canonical(original))
+            with _transaction(store):
+                _project_matches(store.get(project_id, "project", project_id), request)
+                current = store.get(project_id, "task", task_id)
+                _before_dispatch(store, project_id, current, expected_revision)
+                require(current["revision"] == original["revision"], "STATE_CONFLICT",
+                        "Task record changed during worktree preparation")
+                intent = store.put(project_id, _INTENT, intent_id, {
+                    **request, "worktree_common_dir": str(common), "state": "PREPARED",
+                    "previous_task_ref": previous_ref, "task_id": task_id,
+                }, None)
+                store.event(project_id, "workspace.prepare_intent", {"task_id": task_id, "branch": branch, "base_commit": base_commit})
+    except DeliveryError as exc:
+        if intent is None:
+            exc.details["operation_status"] = "REJECTED"
+        raise
     require(intent["worktree_common_dir"] == str(common), "WORKSPACE_CONFLICT",
             "Git repository no longer matches the recorded worktree intent")
 

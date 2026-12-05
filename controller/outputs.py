@@ -1,5 +1,6 @@
 """Resolve Worker and Runner Git output using the task's bound worktree."""
 from hashlib import sha256
+import json
 import os
 from pathlib import Path
 import re
@@ -10,6 +11,9 @@ from .errors import DeliveryError, require
 from .path_scope import changed_paths
 from .storage import canonical
 from .workspaces import _git, _git_value, validate_workspace
+
+
+_RUNNER_MODE_TRAILER = "CoCo-Commit-Mode: runner_commit"
 
 
 def validate_git_changes(root, base, commit, owned_paths, *, git=_git, phase_sync=None):
@@ -122,6 +126,55 @@ def _worktree_file(root, name):
         return stream.read(), "100755" if mode & 0o111 else "100644"
 
 
+def _runner_scope_trailers(project_id, task):
+    return (f"CoCo-Project-Id: {project_id}", f"CoCo-Task-Id: {task['task_id']}",
+            f"CoCo-Task-Revision: {task['task_revision']}")
+
+
+def _commit_trailers(root, commit):
+    return set(_git_value(root, "show", "-s", "--format=%(trailers:only)", commit).splitlines())
+
+
+def _is_authorized_prior_chain(store, root, project_id, task, attempt_id, base, head):
+    prior_attempts = [a for a in store.find(project_id, "attempt")
+                      if a["task_id"] == task["task_id"] and a["task_revision"] == task["task_revision"]
+                      and a["attempt_id"] != attempt_id]
+    if not prior_attempts:
+        return False
+
+    verified_commits = set()
+    for prior in prior_attempts:
+        if ref := prior.get("result_ref"):
+            manifest = json.loads(store.object_get(project_id, ref))
+            verified_commits.update(output["commit"] for output in manifest["outputs"]
+                                    if output.get("source_kind") == "git_commit")
+
+    required_trailers = {*_runner_scope_trailers(project_id, task), _RUNNER_MODE_TRAILER}
+    prior_attempt_trailers = {f"CoCo-Attempt-Id: {prior['attempt_id']}" for prior in prior_attempts}
+    for commit in _git_value(root, "rev-list", f"{base}..{head}", "--").splitlines():
+        if commit in verified_commits:
+            continue
+        trailers = _commit_trailers(root, commit)
+        if not (required_trailers <= trailers and prior_attempt_trailers & trailers):
+            return False
+    return True
+
+
+def _require_clean_replay(root, head, parent):
+    if _worktree_status(root):
+        with TemporaryDirectory() as directory:
+            index_env = {"GIT_INDEX_FILE": str(Path(directory) / "index")}
+            _git(root, "read-tree", head, env_overrides=index_env)
+            clean_against_head = not _git(
+                root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=no",
+                "--ignore-submodules=none", env_overrides={**index_env, "GIT_OPTIONAL_LOCKS": "0"},
+            ).stdout
+        index_at_parent = _git_value(root, "write-tree") == _git_value(root, "rev-parse", parent + "^{tree}")
+        if clean_against_head and index_at_parent:
+            _git(root, "read-tree", "--reset", head)
+    require(not _worktree_status(root), "WORKSPACE_HEAD_CHANGED", "Worktree HEAD differs from its pinned base")
+
+
 def commit_worktree_output(store, project, task, attempt):
     binding = validate_workspace(project, task, allow_advanced=True)
     root, base, branch, head = Path(binding["workspace"]), binding["base_commit"], binding["branch"], binding["head"]
@@ -132,32 +185,22 @@ def commit_worktree_output(store, project, task, attempt):
               "harness": harness, "model": model}
     committer = {"name": "CoCo Runner", "email": "runner@coco.local", "identity": "controller-runner"}
     receipt = {"producer_attempt_id": attempt_id, "author": author, "committer": committer, "signature_status": "unsigned"}
-    project_trailer = f"CoCo-Project-Id: {project['project_id']}"
-    task_trailer = f"CoCo-Task-Id: {task['task_id']}"
-    revision_trailer = f"CoCo-Task-Revision: {task['task_revision']}"
-    attempt_trailer = f"CoCo-Attempt-Id: {attempt_id}"
-    mode_trailer = "CoCo-Commit-Mode: runner_commit"
-    required_trailers = {project_trailer, task_trailer, revision_trailer, attempt_trailer, mode_trailer}
+    project_id = project["project_id"]
+    required_trailers = (*_runner_scope_trailers(project_id, task), f"CoCo-Attempt-Id: {attempt_id}",
+                         _RUNNER_MODE_TRAILER)
+    parent = head
     if head != base:
         parents = _git_value(root, "show", "-s", "--format=%P", head).split()
-        body = _git_value(root, "show", "-s", "--format=%B", head).splitlines()
         identities = _git_value(root, "show", "-s", "--format=%an%x00%ae%x00%cn%x00%ce", head).split("\0")
         expected_identities = [author["name"], author["email"], committer["name"], committer["email"]]
-        require(parents == [base] and required_trailers.issubset(body) and identities == expected_identities,
+        if (len(parents) == 1 and identities == expected_identities
+                and _commit_trailers(root, head).issuperset(required_trailers)
+                and (parents[0] == base or _is_authorized_prior_chain(
+                    store, root, project_id, task, attempt_id, base, parents[0]))):
+            _require_clean_replay(root, head, parents[0])
+            return resolve_git_output(store, project, task, head, commit_mode="runner_commit", extra_receipt=receipt)
+        require(_is_authorized_prior_chain(store, root, project_id, task, attempt_id, base, head),
                 "WORKSPACE_HEAD_CHANGED", "Worktree HEAD differs from its pinned base")
-        if _worktree_status(root):
-            with TemporaryDirectory() as directory:
-                temp_index_env = {"GIT_INDEX_FILE": str(Path(directory) / "index")}
-                _git(root, "read-tree", head, env_overrides=temp_index_env)
-                clean_against_head = not _git(
-                    root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=no",
-                    "--ignore-submodules=none", env_overrides={**temp_index_env, "GIT_OPTIONAL_LOCKS": "0"},
-                ).stdout
-            index_at_base = _git_value(root, "write-tree") == _git_value(root, "rev-parse", base + "^{tree}")
-            if clean_against_head and index_at_base:
-                _git(root, "read-tree", "--reset", head)
-        require(not _worktree_status(root), "WORKSPACE_HEAD_CHANGED", "Worktree HEAD differs from its pinned base")
-        return resolve_git_output(store, project, task, head, commit_mode="runner_commit", extra_receipt=receipt)
 
     staged = _git(root, "diff", "--cached", "--name-only", "-z", "--ignore-submodules=none", "--").stdout
     require(not staged, "RESULT_GIT_INDEX_DIRTY", "Worktree Git index already has staged changes")
@@ -185,7 +228,7 @@ def commit_worktree_output(store, project, task, attempt):
     with TemporaryDirectory() as directory:
         index_env = {"GIT_INDEX_FILE": str(Path(directory) / "index")}
         attr_env = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
-        _git(root, "read-tree", base, env_overrides=index_env)
+        _git(root, "read-tree", parent, env_overrides=index_env)
         for name in sorted(deleted):
             _git(root, "update-index", "--force-remove", "--", name, env_overrides=index_env)
         if snapshots:
@@ -203,21 +246,17 @@ def commit_worktree_output(store, project, task, attempt):
             _git(root, "update-index", "--add", "--cacheinfo", f"{mode},{blob},{name}", env_overrides=index_env)
         tree = _git_value(root, "write-tree", env_overrides=index_env)
 
-    require(tree != _git_value(root, "rev-parse", base + "^{tree}"), "RESULT_GIT_EMPTY", "Worktree has no changes to commit")
+    require(tree != _git_value(root, "rev-parse", parent + "^{tree}"), "RESULT_GIT_EMPTY", "Worktree has no changes to commit")
     require(_worktree_status(root) == initial_status, "RESULT_GIT_CONCURRENT_MODIFICATION",
             "Worktree changed during proxy commit preparation")
     for name in snapshots:
         check_snapshot(name)
-    message = (
-        f"coco(runner-commit): {task['task_id']} attempt {attempt_id}\n\n"
-        f"{project_trailer}\n{task_trailer}\n"
-        f"{revision_trailer}\n{attempt_trailer}\n{mode_trailer}\n"
-    )
-    commit = _git_value(root, "commit-tree", tree, "-p", base, "--no-gpg-sign", "-m", message, env_overrides={
+    message = "\n".join((f"coco(runner-commit): {task['task_id']} attempt {attempt_id}", "", *required_trailers, ""))
+    commit = _git_value(root, "commit-tree", tree, "-p", parent, "--no-gpg-sign", "-m", message, env_overrides={
         "GIT_AUTHOR_NAME": author["name"], "GIT_AUTHOR_EMAIL": author["email"],
         "GIT_COMMITTER_NAME": committer["name"], "GIT_COMMITTER_EMAIL": committer["email"],
     })
     validate_git_changes(root, base, commit, task["owned_paths"], phase_sync=task.get("phase_sync"))
-    _git(root, "update-ref", branch, commit, base)
+    _git(root, "update-ref", branch, commit, parent)
     _git(root, "read-tree", "--reset", commit)
     return resolve_git_output(store, project, task, commit, commit_mode="runner_commit", extra_receipt=receipt)

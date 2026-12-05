@@ -228,8 +228,15 @@ def test_workspace_preintent_rejection_is_failed_not_unknown(delivery, monkeypat
     with monkeypatch.context() as patch:
         patch.setattr(asyncio, 'create_task', defer)
         accepted = jobs.submit('workspace.prepare', payload, p.h.leader(p.scope), lambda: None)
-    work = lambda: prepare_workspace(store, p.scope, 'oracle', expected_revision=revision,
+    from controller.storage import Store
+
+    def work():
+        thread_store = Store(store.root)
+        try:
+            return prepare_workspace(thread_store, p.scope, 'oracle', expected_revision=revision,
                                      branch=branch, base_commit=p.base)
+        finally:
+            thread_store.close()
     asyncio.run(jobs.perform(p.scope, accepted['job_id'], work))
     job = store.get(p.scope, 'job', accepted['job_id'])
     outbox = store.db.execute('SELECT status FROM outbox WHERE id=?', (accepted['job_id'],)).fetchone()

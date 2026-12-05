@@ -154,7 +154,7 @@ def prepare_and_execute(core, scope, payload, caller):
     if _find(store, scope, KIND, verification_id):
         return verification_id, checkout, tasks, attempts, oracle, None
     require(develop["state"] == "OUTPUT_READY", "DEPENDENCY_UNSATISFIED", "Develop output must be awaiting verification")
-    evidence = _run(workspace, inputs, settings, executable)
+    evidence = _run(workspace, inputs, settings, executable, home=store.root)
     return verification_id, checkout, tasks, attempts, oracle, {**inputs, **evidence, "verification_id": verification_id}
 
 
@@ -230,17 +230,25 @@ def _select_pytest(workspace, probe_cwd, executable, env):
             stderr = probe.stderr or probe.stdout
     raise DeliveryError("TEST_RUNNER_UNAVAILABLE", f"pytest is unavailable in {candidate}", details={
         "python_executable": candidate, "stderr": stderr,
-        "recoverable_action": "Install pytest into your project test venv and pass its interpreter path via "
-                              f"python_executable (for example: {candidate} -m pip install pytest, "
-                              "or pass python_executable to verification.local).",
+        "recoverable_action": "Create an isolated project test environment with "
+                              "`python3 -m venv <project-test-venv> && <project-test-venv>/bin/pip install pytest`. "
+                              "Pass `<project-test-venv>/bin/python` as python_executable to verification.local.",
     })
 
 
-def _run(workspace, inputs, settings, executable):
+def _run(workspace, inputs, settings, executable, *, home=None):
     root, common = _repo(str(workspace))
-    temp_parent = Path(gettempdir()).resolve()
-    require(not temp_parent.is_relative_to(root), "WORKSPACE_CONFLICT",
-            "The temporary directory for local verification must be outside the project checkout")
+    coco_tmp = Path(home).resolve() / "tmp" if home is not None else None
+    if coco_tmp is None or coco_tmp.is_relative_to(root):
+        temp_parent = Path(gettempdir()).resolve()
+        require(not temp_parent.is_relative_to(root), "WORKSPACE_CONFLICT",
+                "The temporary directory for local verification must be outside the project checkout")
+    else:
+        require(not coco_tmp.is_symlink(), "WORKSPACE_CONFLICT",
+                "The CoCo temporary directory must not be a symlink")
+        coco_tmp.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(coco_tmp, 0o700)
+        temp_parent = coco_tmp
     with TemporaryDirectory(prefix="coco-local-verify-", dir=temp_parent) as directory:
         repo = Path(directory) / "repo"
         scratch = Path(directory) / "scratch"

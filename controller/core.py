@@ -72,10 +72,21 @@ def suspect_diagnostics(attempt):
     }
 
 
-def _attempt_view(attempt):
+def _attempt_view(attempt, *, store_root=None):
+    activity = [attempt[field] for field in ("began_at", "reserved_at", "started_at", "updated_at", "ended_at")
+                if type(attempt.get(field)) in (int, float)]
+    spool_logs = {}
+    if store_root is not None and attempt.get("attempt_id"):
+        folder = Path(store_root) / "spool" / attempt["attempt_id"]
+        for name, filename in (("stdout", "stdout.log"), ("stderr", "stderr.log")):
+            path = folder / filename
+            if path.is_file():
+                spool_logs[name] = str(path)
+                activity.append(path.stat().st_mtime)
+    view = attempt | {"spool_logs": spool_logs, "last_activity_at": max(activity, default=None)}
     if attempt.get("state") == "SUSPECT" and "suspect_diagnostics" not in attempt:
-        return attempt | {"suspect_diagnostics": suspect_diagnostics(attempt)}
-    return attempt
+        view["suspect_diagnostics"] = suspect_diagnostics(attempt)
+    return view
 
 
 @dataclass(frozen=True)
@@ -711,8 +722,11 @@ class Controller:
         tasks = p.get("tasks")
         require(isinstance(tasks, list) and bool(tasks), "INPUT_INVALID", "Nonempty tasks required")
         if self.store.find(scope, "task"):
-            raise _revision_conflict("plan_revision", expected, actual,
-                                     "Existing plan requires an explicit change operation")
+            raise DeliveryError("STATE_CONFLICT", "Existing plan requires an explicit change operation", details={
+                "revision_field": "plan_revision", "expected_revision": expected, "actual_revision": actual,
+                "recoverable_action": "Use change.propose, approve it with decision.submit (kind='change_plan'), "
+                                      "and apply it with change.apply to update an existing plan.",
+            })
         self.validate_plan_tasks(project, [changes.task_inputs(task) for task in tasks])
         for task in tasks:
             self.store.put(scope, "task", task["task_id"], self.freeze_task(scope, project, task), None)
@@ -1710,7 +1724,7 @@ class Controller:
             with _transaction(self.store.db):
                 return {"project": self.project_view(self.project(scope)),
                         "tasks": self.store.find(scope, "task"),
-                        "attempts": [_attempt_view(attempt) for attempt in self.store.find(scope, "attempt")]}
+                        "attempts": [_attempt_view(attempt, store_root=self.store.root) for attempt in self.store.find(scope, "attempt")]}
         if command == "project.policy.get":
             require(p.keys() == {"scope_id", "policy_revision"}, "INPUT_INVALID", "Provide scope and policy revision")
             return project_policy.get_policy(self.store, scope, p["policy_revision"])
@@ -1720,7 +1734,7 @@ class Controller:
         if command == "subagent.status":
             attempt = self.attempt(scope, p["attempt_id"])
             require((not caller.delegated and caller.role in {"operator", "leader"}) or caller.task_id == attempt["task_id"], "PERMISSION_REQUIRED", "Attempt is outside connection scope")
-            return _attempt_view(attempt)
+            return _attempt_view(attempt, store_root=self.store.root)
         if command in {"resources.candidates", "resources.diagnose"}:
             diagnostic = command == "resources.diagnose"
             require(not diagnostic or caller.role == "operator", "PERMISSION_REQUIRED", "Diagnostics require operator")
