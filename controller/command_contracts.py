@@ -23,15 +23,22 @@ def json_type_name(value):
 
 def _contract(required=None, optional=None, *, category, summary, scope_kind="any",
               revision_field=None, example_payload=None, reject_unknown=False, legacy_fields=None,
-              domain_validated=False):
+              domain_validated=False, item_schemas=None, examples=None):
     required, optional = required or {}, optional or {}
-    return {"required_fields": list(required), "optional_fields": list(optional),
-            "fields": {name: {"type": kind, "sensitive": name in SENSITIVE_FIELD_NAMES}
-                       for name, kind in (required | optional).items()},
-            "reject_unknown": reject_unknown, "legacy_fields": legacy_fields or {},
-            "category": category, "summary": summary, "scope_kind": scope_kind,
-            "revision_field": revision_field, "example_payload": example_payload or {},
-            "domain_validated": domain_validated}
+    fields = {name: {"type": kind, "sensitive": name in SENSITIVE_FIELD_NAMES}
+              for name, kind in (required | optional).items()}
+    for name, schema in (item_schemas or {}).items():
+        if name in fields:
+            fields[name]["item_schema"] = deepcopy(schema)
+    contract = {"required_fields": list(required), "optional_fields": list(optional),
+                "fields": fields,
+                "reject_unknown": reject_unknown, "legacy_fields": legacy_fields or {},
+                "category": category, "summary": summary, "scope_kind": scope_kind,
+                "revision_field": revision_field, "example_payload": example_payload or {},
+                "domain_validated": domain_validated}
+    if examples is not None:
+        contract["examples"] = deepcopy(examples)
+    return contract
 
 
 # Commands outside the core workflow keep their existing domain contracts.
@@ -76,11 +83,83 @@ COMMAND_CONTRACTS.update({
         {"new_tasks": "array", "edits": "array"},
         category="change", summary="Propose a revision-pinned plan change for human approval.",
         scope_kind="project", revision_field="plan_revision", domain_validated=True,
+        item_schemas={
+            "edits": {
+                "type": "object",
+                "required_fields": ["task_id", "expected_task_revision"],
+                "optional_fields": ["patch", "retire"],
+                "fields": {
+                    "task_id": {"type": "string", "sensitive": False},
+                    "expected_task_revision": {"type": "integer", "sensitive": False},
+                    "patch": {
+                        "type": "object",
+                        "sensitive": False,
+                        "summary": "Partial task fields to update (e.g. goal, owned_paths, dependencies, deliver_to); mutually exclusive with retire=true",
+                    },
+                    "retire": {
+                        "type": "boolean",
+                        "sensitive": False,
+                        "summary": "Set true to retire/supersede the task; mutually exclusive with patch",
+                    },
+                },
+            },
+            "new_tasks": {
+                "type": "object",
+                "required_fields": ["task_id", "role", "kind", "goal", "owned_paths", "dependencies"],
+                "optional_fields": ["deliver_to", "acceptance_criteria", "max_attempts", "max_execution_wall_seconds"],
+                "fields": {
+                    "task_id": {"type": "string", "sensitive": False},
+                    "role": {"type": "string", "sensitive": False},
+                    "kind": {"type": "string", "sensitive": False},
+                    "goal": {"type": "string", "sensitive": False},
+                    "owned_paths": {"type": "array", "sensitive": False},
+                    "dependencies": {"type": "array", "sensitive": False},
+                    "deliver_to": {"type": "string", "sensitive": False},
+                    "acceptance_criteria": {"type": "array", "sensitive": False},
+                    "max_attempts": {"type": "integer", "sensitive": False},
+                    "max_execution_wall_seconds": {"type": "number", "sensitive": False},
+                },
+            },
+        },
         example_payload={"scope_id": "demo", "request_id": "propose-round-2", "change_id": "round-2",
                          "expected_plan_revision": 1, "expected_baseline_revision": 1,
                          "raw_message": "Add a second inspection task.", "actor_id": "human",
                          "new_tasks": [{"task_id": "inspect-2", "role": "develop", "kind": "analysis",
-                                        "goal": "Inspect the checkout.", "owned_paths": [], "dependencies": []}]}),
+                                        "goal": "Inspect the checkout.", "owned_paths": [], "dependencies": []}]},
+        examples=[
+            {
+                "name": "add_new_tasks",
+                "summary": "Add new tasks to an existing committed plan.",
+                "payload": {
+                    "scope_id": "demo", "request_id": "propose-round-2", "change_id": "round-2",
+                    "expected_plan_revision": 1, "expected_baseline_revision": 1,
+                    "raw_message": "Add a second inspection task.", "actor_id": "human",
+                    "new_tasks": [{"task_id": "inspect-2", "role": "develop", "kind": "analysis",
+                                   "goal": "Inspect the checkout.", "owned_paths": [], "dependencies": []}],
+                },
+            },
+            {
+                "name": "edit_task_patch",
+                "summary": "Edit an existing task via edits[].patch pinned to expected_task_revision.",
+                "payload": {
+                    "scope_id": "demo", "request_id": "propose-edit-inspect", "change_id": "edit-inspect",
+                    "expected_plan_revision": 1, "expected_baseline_revision": 1,
+                    "raw_message": "Refine the inspection task goal.", "actor_id": "human",
+                    "edits": [{"task_id": "inspect", "expected_task_revision": 1,
+                               "patch": {"goal": "Refine inspection scope."}}],
+                },
+            },
+            {
+                "name": "retire_task",
+                "summary": "Retire/supersede an existing task via edits[].retire=true.",
+                "payload": {
+                    "scope_id": "demo", "request_id": "propose-retire-inspect", "change_id": "retire-inspect",
+                    "expected_plan_revision": 1, "expected_baseline_revision": 1,
+                    "raw_message": "Retire the obsolete inspection task.", "actor_id": "human",
+                    "edits": [{"task_id": "inspect", "expected_task_revision": 1, "retire": True}],
+                },
+            },
+        ]),
     "change.apply": _contract(
         _CAS | {"change_id": "string", "decision_ref": "string"},
         category="change", summary="Apply the approved plan change.",
@@ -350,6 +429,12 @@ COMMAND_CONTRACTS["verification.local"] = _contract(
     category="verification", summary="Run independent Test and Develop evidence checks locally.",
     scope_kind="project", example_payload={"scope_id": "demo", "request_id": "verify-demo",
                                            "test_task_id": "tests", "develop_task_id": "implement"})
+COMMAND_CONTRACTS["verification.materialize_local"] = _contract(
+    {"scope_id": "string"},
+    {"verification_id": "string", "output_dir": "string"}, reject_unknown=True,
+    category="verification",
+    summary="Materialize a verified local combined tree into an isolated runnable directory without modifying the user checkout.",
+    scope_kind="project", example_payload={"scope_id": "demo", "verification_id": _DEMO_DIGEST})
 COMMAND_CONTRACTS["oracle.draft"] = _contract(
     {"scope_id": "string", "request_id": "string", "task_id": "string", "expected_revision": "integer",
      "author_attempt_id": "string", "content_ref": "string", "oracle_id": "string"},
@@ -490,10 +575,13 @@ def inspect_command_contract(command):
     if not isinstance(command, str) or command not in COMMAND_CONTRACTS:
         raise DeliveryError("COMMAND_UNSUPPORTED", f"Unknown command {command}")
     contract = COMMAND_CONTRACTS[command]
-    return {**_catalog_entry(command, contract), "contract_version": CONTRACT_VERSION,
-            "fields": {name: dict(meta) for name, meta in contract["fields"].items()},
-            "reject_unknown": contract["reject_unknown"],
-            "legacy_fields": dict(contract["legacy_fields"])}
+    result = {**_catalog_entry(command, contract), "contract_version": CONTRACT_VERSION,
+              "fields": deepcopy(contract["fields"]),
+              "reject_unknown": contract["reject_unknown"],
+              "legacy_fields": dict(contract["legacy_fields"])}
+    if "examples" in contract:
+        result["examples"] = deepcopy(contract["examples"])
+    return result
 
 
 def _catalog_entry(command, contract):

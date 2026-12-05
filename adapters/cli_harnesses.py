@@ -11,6 +11,7 @@ import shutil
 import signal
 import subprocess
 import sys
+from threading import Thread
 import time
 
 if not __package__:
@@ -83,6 +84,7 @@ def _safe_env() -> dict[str, str]:
     env = {key: os.environ[key] for key in _SAFE_ENV_KEYS if key in os.environ}
     for forbidden in _FORBIDDEN_CHILD_ENV:
         env.pop(forbidden, None)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
 
@@ -425,9 +427,12 @@ def _write_json_atomic(path: Path, payload: dict) -> None:
     os.replace(temporary, path)
 
 
-def _write_outcome(outcome_path: Path, failure_class: str, reason: str = "") -> None:
+def _write_outcome(outcome_path: Path, failure_class: str, reason: str = "", *, diagnostic_ref: str | None = None) -> None:
     normalized = failure_class if failure_class in ADAPTER_FAILURE_CLASSES else "EXECUTION_FAILED"
-    _write_json_atomic(outcome_path, {"failure_class": normalized, "reason": reason})
+    outcome = {"failure_class": normalized, "reason": reason}
+    if diagnostic_ref:
+        outcome["diagnostic_ref"] = diagnostic_ref
+    _write_json_atomic(outcome_path, outcome)
 
 
 def _write_result(result_path: Path, context: dict, outputs: list[dict], *, summary: str = "") -> None:
@@ -517,6 +522,12 @@ def _build_prompt(context: dict, oracle_text: str | None) -> str:
         parts.append("Owned paths: " + ", ".join(str(item) for item in owned))
     if oracle_text is not None:
         parts.append("Reviewed Oracle:\n" + oracle_text)
+    parts.append("Hygiene: do not create or leave __pycache__/.pyc bytecode caches or hardcode host temporary absolute paths in generated docs.")
+    retry = context.get("retry_context")
+    if isinstance(retry, dict):
+        parts.append("Retry Context\n" + json.dumps(retry, ensure_ascii=False, indent=2)
+                     + "\nInspect the bound worktree and fix the reported failure within the owned paths. "
+                     "Produce the required Git changes for code or test delivery. Do not repeat the prior failing change.")
     return "\n\n".join(parts)
 
 
@@ -528,6 +539,7 @@ def _git_run(workspace: str, *args: str) -> subprocess.CompletedProcess[str] | N
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            errors="surrogateescape",
             env=_git_env(),
             timeout=10,
             check=False,
@@ -549,20 +561,78 @@ def _git_head(workspace: str) -> str | None:
     return head or None
 
 
+def _is_cache_path(path: str) -> bool:
+    parts = path.split("/")
+    return (any(part in {"__pycache__", ".pytest_cache"} for part in parts[:-1])
+            or parts[-1] == ".DS_Store" or parts[-1].endswith((".pyc", ".pyo")))
+
+
+def _requires_git_output(context: dict) -> bool:
+    return (context.get("task_brief") or {}).get("kind") in {"change", "verification"}
+
+
 def _detect_outputs(context: dict, *, head_before: str | None, text_output: str | None) -> list[dict]:
     workspace = context["workspace"]
     if _is_git_worktree(workspace):
-        status = _git_run(workspace, "status", "--porcelain=v1", "--untracked-files=all")
-        if status is not None and status.returncode == 0 and status.stdout.strip():
+        status = _git_run(workspace, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+        if status is not None and status.returncode == 0 and any(
+            entry and not (entry.startswith("?? ") and _is_cache_path(entry[3:]))
+            for entry in status.stdout.split("\0")
+        ):
             return [{"kind": "worktree_changes", "ref": "worktree"}]
         head_after = _git_head(workspace)
         baseline = head_before or (context.get("inputs") or {}).get("instruction_source_commit")
         if head_after and baseline and head_after != baseline:
             return [{"kind": "git_commit", "ref": head_after}]
+        if _requires_git_output(context):
+            return []
     if isinstance(text_output, str) and text_output.strip():
         object_ref = _put_object(context, text_output)
         return [{"kind": "object", "ref": object_ref}]
     return []
+
+
+def _write_empty_output(outcome_path: Path, context: dict, adapter: str, text_output: str | None) -> None:
+    reason = f"{adapter} exited 0 without verifiable output"
+    diagnostic_ref = None
+    if _requires_git_output(context) and _is_git_worktree(context["workspace"]):
+        reason = f"{adapter} exited 0: no_git_output"
+        if isinstance(text_output, str) and text_output.strip():
+            try:
+                diagnostic_ref = _put_object(context, text_output)
+            except (OSError, KeyError, ValueError, RuntimeError):
+                pass  # The attempt still fails closed if the diagnostic cannot be stored.
+        if diagnostic_ref:
+            reason += f"; diagnostic_ref={diagnostic_ref}"
+    _write_outcome(outcome_path, "RESULT_INVALID", reason, diagnostic_ref=diagnostic_ref)
+
+
+def _run_streamed(cmd: list[str], workspace: str) -> subprocess.CompletedProcess[str]:
+    stdout, stderr = [], []
+    errors = []
+
+    def forward(source, destination, lines):
+        try:
+            with source:
+                for line in source:
+                    destination.write(line)
+                    destination.flush()
+                    lines.append(line)
+        except (OSError, ValueError) as error:
+            errors.append(error)
+
+    with subprocess.Popen(cmd, cwd=workspace, env=_safe_env(), stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1) as proc:
+        readers = (Thread(target=forward, args=(proc.stdout, sys.stdout, stdout), daemon=True),
+                   Thread(target=forward, args=(proc.stderr, sys.stderr, stderr), daemon=True))
+        for reader in readers:
+            reader.start()
+        returncode = proc.wait()
+        for reader in readers:
+            reader.join()
+    if errors:
+        raise errors[0]
+    return subprocess.CompletedProcess(cmd, returncode, "".join(stdout), "".join(stderr))
 
 
 def _extract_codex_error(event: dict) -> tuple[str | None, str]:
@@ -613,22 +683,7 @@ def _run_codex_exec(
         cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
     cmd.extend(["--sandbox", "workspace-write", "-C", workspace, prompt])
 
-    completed = subprocess.run(
-        cmd,
-        cwd=workspace,
-        env=_safe_env(),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
-    if completed.stdout:
-        sys.stdout.write(completed.stdout)
-        sys.stdout.flush()
-    if completed.stderr:
-        sys.stderr.write(completed.stderr)
-        sys.stderr.flush()
+    completed = _run_streamed(cmd, workspace)
 
     turn_completed = False
     turn_failed = False
@@ -679,7 +734,7 @@ def _run_codex_exec(
     text_output = "\n\n".join(agent_messages) if agent_messages else None
     outputs = _detect_outputs(context, head_before=head_before, text_output=text_output)
     if not outputs:
-        _write_outcome(outcome_path, "RESULT_INVALID", "codex_exec exited 0 without verifiable output")
+        _write_empty_output(outcome_path, context, "codex_exec", text_output)
         return 1
 
     _write_result(result_path, context, outputs)
@@ -701,22 +756,7 @@ def _run_dsh_headless(
     head_before = _git_head(workspace) if _is_git_worktree(workspace) else None
 
     cmd = [binary, "--profile", "headless", "--json", prompt]
-    completed = subprocess.run(
-        cmd,
-        cwd=workspace,
-        env=_safe_env(),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
-    if completed.stdout:
-        sys.stdout.write(completed.stdout)
-        sys.stdout.flush()
-    if completed.stderr:
-        sys.stderr.write(completed.stderr)
-        sys.stderr.flush()
+    completed = _run_streamed(cmd, workspace)
 
     terminal = dsh_headless.Terminal()
     final_completed = False
@@ -775,7 +815,7 @@ def _run_dsh_headless(
     text_output = "".join(text_chunks) if text_chunks else None
     outputs = _detect_outputs(context, head_before=head_before, text_output=text_output)
     if not outputs:
-        _write_outcome(outcome_path, "RESULT_INVALID", "dsh_headless exited 0 without verifiable output")
+        _write_empty_output(outcome_path, context, "dsh_headless", text_output)
         return 1
 
     _write_result(result_path, context, outputs)

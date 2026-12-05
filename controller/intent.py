@@ -1,8 +1,12 @@
 """Project-level dispatch, event waiting, and review evidence."""
 from collections import Counter
 import json
+import os
+from pathlib import Path
 import re
 import shlex
+import stat
+import subprocess
 import uuid
 
 from adapters.cli_harnesses import _ADAPTER_BY_HARNESS, resolve_cli_invocation
@@ -14,10 +18,38 @@ from .errors import DeliveryError, require
 from .home_security import require_private_home
 from .observability import request_secrets
 from .recovery import _SECRET_TEXT, _transaction
+from .resources import RESOURCE_FAILURES
 from .runner import redact_text
 from .schemas import task_attempt_limit
 from .storage import canonical
 from .workspaces import _branch_ref, prepare_workspace, registered_checkout_digest, validate_workspace, workspace_receipt
+
+
+_RETRYABLE_FAILURE_CLASSES = frozenset({
+    "RESULT_INVALID", "EXECUTION_FAILED", "EXECUTION_TIMEOUT", "PERMISSION_BLOCKED",
+})
+_RESOURCE_FALLBACK_CLASSES = frozenset(RESOURCE_FAILURES) | frozenset({
+    "RESOURCE_UNAVAILABLE", "RESOURCE_QUOTA", "RATE_LIMIT",
+})
+_DIFF_METADATA_PREFIXES = (
+    "diff --git ",
+    "new file mode ",
+    "deleted file mode ",
+    "old mode ",
+    "new mode ",
+    "index ",
+    "--- ",
+    "+++ ",
+    "@@ ",
+    "similarity index ",
+    "dissimilarity index ",
+    "rename from ",
+    "rename to ",
+    "copy from ",
+    "copy to ",
+    "Binary files ",
+    "\\ No newline at end of file",
+)
 
 
 def require_ready(task, payload):
@@ -547,19 +579,212 @@ def _default_base_commit(project, tasks):
         if isinstance(base, str) and base.strip():
             return base
     workspace = project.get("workspace")
-    if isinstance(workspace, str) and workspace.strip():
-        import subprocess
-        try:
-            proc = subprocess.run(
-                ["git", "-C", workspace, "rev-parse", "HEAD"],
-                capture_output=True, text=True, timeout=5, check=False,
-            )
-            sha = proc.stdout.strip()
-            if proc.returncode == 0 and re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", sha):
-                return sha
-        except (OSError, subprocess.SubprocessError):
-            pass
+    proc = _git_readonly(workspace, "rev-parse", "HEAD")
+    if proc and proc.returncode == 0:
+        sha = proc.stdout.strip()
+        if re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", sha):
+            return sha
     return "<base-commit>"
+
+
+def _git_readonly(workspace, *args):
+    if not isinstance(workspace, str) or not workspace.strip():
+        return None
+    env = {
+        **os.environ,
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+    }
+    try:
+        return subprocess.run(
+            ["git", "-C", workspace, *args],
+            capture_output=True, text=True, timeout=5, check=False, env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _target_branch_head(workspace, target_branch):
+    candidates = [f"refs/heads/{target_branch}^{{commit}}", f"{target_branch}^{{commit}}", "HEAD^{commit}"]
+    for rev in candidates:
+        proc = _git_readonly(workspace, "rev-parse", "--verify", "--quiet", rev)
+        if proc and proc.returncode == 0:
+            sha = proc.stdout.strip()
+            if re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", sha):
+                return sha.lower()
+    return None
+
+
+def _commit_integrated(workspace, target_head, sha):
+    if not target_head or not sha:
+        return False
+    anc = _git_readonly(workspace, "merge-base", "--is-ancestor", sha, target_head)
+    if anc and anc.returncode == 0:
+        return True
+    cherry = _git_readonly(workspace, "cherry", target_head, sha)
+    if cherry and cherry.returncode == 0:
+        lines = [line.strip() for line in cherry.stdout.splitlines() if line.strip()]
+        if lines and all(line.startswith("-") for line in lines):
+            return True
+    return False
+
+
+def _existing_materialized_dir(store_root, scope, verification_id):
+    if not isinstance(verification_id, str) or len(verification_id) < 12:
+        return None
+    base = Path(store_root)
+    for rel in (
+        Path("deliveries"),
+        Path("deliveries") / scope,
+        Path("deliveries") / scope / verification_id[:12],
+    ):
+        try:
+            st = os.lstat(base / rel)
+        except OSError:
+            return None
+        if not stat.S_ISDIR(st.st_mode):
+            return None
+    return str((base / "deliveries" / scope / verification_id[:12]).resolve())
+
+
+def _build_local_delivery_summary(store, scope, project, tasks, verifications):
+    task_by_id = {task["task_id"]: task for task in tasks if "task_id" in task}
+    verified_commits = []
+    seen_shas = set()
+
+    def _add_commit(task_record, sha, *, fallback_task_id=None, fallback_role=None):
+        if not isinstance(sha, str) or not sha.strip():
+            return
+        normalized = sha.strip().lower()
+        if normalized in seen_shas:
+            return
+        seen_shas.add(normalized)
+        entry = {
+            "task_id": task_record["task_id"] if isinstance(task_record, dict) else fallback_task_id,
+            "role": task_record.get("role") if isinstance(task_record, dict) else fallback_role,
+            "commit": normalized,
+        }
+        if isinstance(task_record, dict):
+            if task_record.get("worktree_branch"):
+                entry["worktree_branch"] = task_record["worktree_branch"]
+            if task_record.get("workspace"):
+                entry["workspace"] = task_record["workspace"]
+        verified_commits.append(entry)
+
+    def _commit_task_sort_key(task):
+        role = task.get("role")
+        kind = task.get("kind")
+        if role == "test" and kind == "verification":
+            rank = 0
+        elif role == "develop":
+            rank = 1
+        else:
+            rank = 2
+        return (rank, task.get("task_id", ""))
+
+    done_local_tasks = [
+        task for task in tasks
+        if task.get("state") == "DONE"
+        and (
+            task.get("completion_tier") == "local"
+            or task.get("delivery_outcome") == "completed_local"
+        )
+        and task.get("verified_git_commits")
+    ]
+    done_local_tasks.sort(key=_commit_task_sort_key)
+    for task in done_local_tasks:
+        for sha in task.get("verified_git_commits") or []:
+            _add_commit(task, sha)
+
+    passed_verifications = [row for row in verifications if row.get("status") == "PASSED"]
+    latest_passed = passed_verifications[-1] if passed_verifications else None
+    for row in passed_verifications:
+        for id_key, sha_key, role_name in (
+            ("test_task_id", "test_commit", "test"),
+            ("develop_task_id", "develop_commit", "develop"),
+        ):
+            tid = row.get(id_key)
+            sha = row.get(sha_key)
+            task_rec = task_by_id.get(tid)
+            if isinstance(task_rec, dict) and task_rec.get("state") in {"SUPERSEDED", "CANCELLED"}:
+                continue
+            if isinstance(task_rec, dict):
+                current_commits = {c.lower() for c in (task_rec.get("verified_git_commits") or []) if isinstance(c, str)}
+                if current_commits and isinstance(sha, str) and sha.lower() not in current_commits:
+                    continue
+            _add_commit(task_rec, sha, fallback_task_id=tid, fallback_role=role_name)
+
+    if not verified_commits and latest_passed is None:
+        return None
+
+    target_branch = project.get("target_branch") or "main"
+    workspace = project.get("workspace")
+    target_head = _target_branch_head(workspace, target_branch)
+
+    tree_matched = False
+    if target_head and latest_passed and latest_passed.get("combined_tree"):
+        tree_proc = _git_readonly(workspace, "rev-parse", "--verify", "--quiet", f"{target_head}^{{tree}}")
+        if tree_proc and tree_proc.returncode == 0:
+            if tree_proc.stdout.strip().lower() == str(latest_passed["combined_tree"]).lower():
+                tree_matched = True
+
+    integrated = bool(verified_commits) and bool(target_head) and (
+        tree_matched
+        or all(_commit_integrated(workspace, target_head, item["commit"]) for item in verified_commits)
+    )
+
+    latest_vid = latest_passed.get("verification_id") if isinstance(latest_passed, dict) else None
+    materialized_dir = _existing_materialized_dir(store.root, scope, latest_vid) if latest_vid else None
+    materialize_cmd = (
+        _cli_command("verification.materialize_local", {"scope_id": scope, "verification_id": latest_vid})
+        if latest_vid
+        else None
+    )
+    recommended_cmds = [] if integrated else [f"git cherry-pick {item['commit']}" for item in verified_commits]
+    if integrated:
+        integration_note = f"已验收本地提交已并入 {target_branch}，目标分支当前包含本次本地交付内容。"
+    else:
+        integration_note = (
+            f"已验收本地记录尚未并入 {target_branch}，用户源码目录未被改写；"
+            f"可先通过 verification.materialize_local 物化可运行交付目录，或按需手动执行 git cherry-pick 并入 {target_branch}。"
+        )
+    return {
+        "target_branch": target_branch,
+        "target_branch_head": target_head,
+        "integrated_into_target_branch": integrated,
+        "verified_commits": verified_commits,
+        "latest_passed_verification_id": latest_vid,
+        "materialized_delivery_dir": materialized_dir,
+        "materialize_command": materialize_cmd,
+        "integration_note": integration_note,
+        "recommended_integration_commands": recommended_cmds,
+    }
+
+
+def _task_retry_budget(store, scope, task, attempts, cur_attempt):
+    chain_id = (cur_attempt.get("chain_id") if isinstance(cur_attempt, dict) else None) or task.get("current_chain_id")
+    if not chain_id or not isinstance(cur_attempt, dict):
+        return None, False, False
+    try:
+        chain = store.get(scope, "chain", chain_id)
+    except DeliveryError:
+        return None, False, False
+    if not isinstance(chain, dict):
+        return None, False, False
+    prior = [
+        a for a in attempts
+        if a.get("task_id") == task["task_id"]
+        and a.get("task_revision") == task.get("task_revision")
+        and a.get("began_at")
+        and not a.get("not_started")
+    ]
+    same_opt = sum(1 for a in prior if a.get("option_id") == cur_attempt.get("option_id"))
+    chain_limit = chain.get("max_total_attempts", 1)
+    total_limit = min(task_attempt_limit(task) or chain_limit, chain_limit)
+    total_exhausted = len(prior) >= total_limit
+    candidate_exhausted = same_opt >= chain.get("max_attempts_per_candidate", 1)
+    return chain, total_exhausted, candidate_exhausted
 
 
 def _eligible_verify_test_task(store, scope, tasks, dev_task, attempt_by_id):
@@ -608,6 +833,75 @@ def _scrub_unterminated_secrets(text):
     )
 
 
+def _extract_patch_body(patch_text):
+    sections = []
+    current_path = ""
+    current_lines = []
+    current_has_added = False
+    in_hunk = False
+
+    def flush():
+        nonlocal current_lines, current_has_added
+        if current_has_added:
+            body = "\n".join(current_lines).strip()
+            if body:
+                sections.append((current_path, body))
+        current_lines = []
+        current_has_added = False
+
+    for line in patch_text.splitlines():
+        if line.startswith("diff --git "):
+            flush()
+            in_hunk = False
+            parts = line.split()
+            current_path = parts[-1].removeprefix("b/") if len(parts) >= 4 else ""
+            continue
+        if not in_hunk and line.startswith("+++ "):
+            target = line[4:].strip()
+            if target != "/dev/null":
+                current_path = target.removeprefix("b/")
+            continue
+        if line.startswith("@@ ") and " @@" in line[3:]:
+            in_hunk = True
+            continue
+        if not in_hunk:
+            continue
+        if line == "\\ No newline at end of file":
+            continue
+        if line.startswith("+"):
+            current_has_added = True
+            current_lines.append(line[1:])
+        elif line.startswith(" "):
+            current_lines.append(line[1:])
+        elif line.startswith("-"):
+            continue
+        elif line == "":
+            current_lines.append("")
+        elif line.startswith(_DIFF_METADATA_PREFIXES):
+            in_hunk = False
+    flush()
+    if not sections:
+        return patch_text
+    md_sections = [body for path, body in sections if path.lower().endswith((".md", ".markdown"))]
+    other_sections = [body for path, body in sections if not path.lower().endswith((".md", ".markdown"))]
+    return "\n\n".join(md_sections + other_sections)
+
+
+def _verification_stdout_excerpt(record, *, max_chars=1200):
+    stdout = record.get("stdout") if isinstance(record.get("stdout"), str) else ""
+    stderr = record.get("stderr") if isinstance(record.get("stderr"), str) else ""
+    parts = [part.strip() for part in (stdout, stderr) if part.strip()]
+    if not parts:
+        return ""
+    combined = "\n".join(parts)
+    scrubbed = _scrub_unterminated_secrets(_brief_view(combined)).strip()
+    if len(scrubbed) <= max_chars:
+        return scrubbed
+    head_len = max_chars // 3
+    tail_len = max_chars - head_len - 5
+    return scrubbed[:head_len].rstrip() + "\n...\n" + scrubbed[-tail_len:].lstrip()
+
+
 def _resolve_oracle_preview(store, scope, oracle, *, max_chars=600):
     content_ref = oracle.get("oracle_content_ref")
     if not isinstance(content_ref, str) or not content_ref.strip():
@@ -619,6 +913,7 @@ def _resolve_oracle_preview(store, scope, oracle, *, max_chars=600):
         return content_ref, None
     document_ref = content_ref
     doc_raw = raw
+    is_git_patch = False
     try:
         parsed = json.loads(raw.decode("utf-8"))
     except (UnicodeError, ValueError, TypeError):
@@ -633,8 +928,11 @@ def _resolve_oracle_preview(store, scope, oracle, *, max_chars=600):
                         doc_raw = store.object_get(scope, document_ref)
                     except (DeliveryError, OSError):
                         return document_ref, None
+                    is_git_patch = True
                     break
     text = doc_raw.decode("utf-8", errors="replace")
+    if is_git_patch:
+        text = _extract_patch_body(text)
     scrubbed = _scrub_unterminated_secrets(_brief_view(text)).strip()
     if len(scrubbed) > max_chars:
         preview = scrubbed[:max_chars].rstrip() + "..."
@@ -1006,30 +1304,9 @@ def project_brief(core, scope, payload):
         if retry_failed_devs:
             failed_dev, failed_ver = retry_failed_devs[0]
             detail = _failed_verification_detail(failed_ver)
-            budget_exhausted = False
-            chain_id = failed_dev.get("current_chain_id")
             cur_attempt = attempt_by_id.get(failed_dev.get("current_attempt_id"))
-            if chain_id and isinstance(cur_attempt, dict):
-                try:
-                    chain = store.get(scope, "chain", chain_id)
-                except DeliveryError:
-                    chain = None
-                if isinstance(chain, dict):
-                    prior = [
-                        a for a in attempts
-                        if a.get("task_id") == failed_dev["task_id"]
-                        and a.get("task_revision") == failed_dev.get("task_revision")
-                        and a.get("began_at")
-                        and not a.get("not_started")
-                    ]
-                    same_opt = sum(1 for a in prior if a.get("option_id") == cur_attempt.get("option_id"))
-                    chain_limit = chain.get("max_total_attempts", 1)
-                    total_limit = min(task_attempt_limit(failed_dev) or chain_limit, chain_limit)
-                    if (
-                        len(prior) >= total_limit
-                        or same_opt >= chain.get("max_attempts_per_candidate", 1)
-                    ):
-                        budget_exhausted = True
+            _, total_ex, cand_ex = _task_retry_budget(store, scope, failed_dev, attempts, cur_attempt)
+            budget_exhausted = total_ex or cand_ex
             retry_action = {
                 "code": "RETRY_FAILED_VERIFICATION",
                 "summary": (
@@ -1148,8 +1425,133 @@ def project_brief(core, scope, payload):
                 ),
             })
 
+        missing_git_tasks = []
+        for task in tasks:
+            if (
+                task.get("state") != "OUTPUT_READY"
+                or task.get("kind") not in {"change", "verification"}
+                or not task.get("worktree_base_commit")
+                or task.get("verified_git_commits")
+                or task.get("pending_change_id")
+                or task.get("policy_revalidation")
+                or task["task_id"] in open_attempt_tasks
+                or "revision" not in task
+                or not _attempt_confirmed_succeeded(attempt_by_id, task)
+            ):
+                continue
+            cur_attempt = attempt_by_id.get(task.get("current_attempt_id"))
+            _, total_ex, cand_ex = _task_retry_budget(store, scope, task, attempts, cur_attempt)
+            if not (total_ex or cand_ex):
+                missing_git_tasks.append(task)
+
         blocked_tasks = [task for task in tasks if task.get("state") == "BLOCKED"]
-        if blocked_tasks:
+        retry_blocked_tasks = []
+        fallback_blocked_tasks = []
+        for task in blocked_tasks:
+            if (
+                task.get("pending_change_id")
+                or task.get("policy_revalidation")
+                or task["task_id"] in open_attempt_tasks
+                or "revision" not in task
+            ):
+                continue
+            cur_attempt = attempt_by_id.get(task.get("current_attempt_id"))
+            if not isinstance(cur_attempt, dict) or cur_attempt.get("terminal_confirmed") is not True:
+                continue
+            att_state = cur_attempt.get("state")
+            failure_class = cur_attempt.get("failure_class")
+            chain, total_ex, cand_ex = _task_retry_budget(store, scope, task, attempts, cur_attempt)
+            is_retryable = (
+                att_state in {"FAILED", "CANCELLED", "LOST"}
+                and (
+                    failure_class in _RETRYABLE_FAILURE_CLASSES
+                    or att_state in {"CANCELLED", "LOST"}
+                    or (cur_attempt.get("suspect_resolution") or {}).get("resolution") == "confirmed_not_started"
+                )
+            )
+            if is_retryable and not (total_ex or cand_ex):
+                retry_blocked_tasks.append((task, cur_attempt))
+                continue
+            is_resource_failure = (
+                att_state == "FAILED"
+                and failure_class in _RESOURCE_FALLBACK_CLASSES
+                and "revision" in cur_attempt
+            )
+            if is_resource_failure and isinstance(chain, dict) and not total_ex:
+                options = chain.get("options") or []
+                cursor = chain.get("cursor", 0)
+                if (
+                    type(cursor) is int
+                    and 0 <= cursor < len(options) - 1
+                    and isinstance(options[cursor], dict)
+                    and options[cursor].get("option_id") == cur_attempt.get("option_id")
+                ):
+                    fallback_blocked_tasks.append((task, cur_attempt))
+
+        if retry_blocked_tasks:
+            blocked_task, blocked_attempt = retry_blocked_tasks[0]
+            failure_label = blocked_attempt.get("failure_class") or blocked_attempt.get("state") or "BLOCKED"
+            err_text = canonical(blocked_attempt.get("result_error")) if blocked_attempt.get("result_error") else ""
+            detail_suffix = ": no_git_output" if "no_git_output" in err_text else ""
+            next_actions.append({
+                "code": "RETRY_BLOCKED_TASK",
+                "summary": (
+                    f"任务 {blocked_task['task_id']} 受阻（{failure_label}{detail_suffix}），"
+                    "请执行 task.retry 退回恢复后重新派发"
+                ),
+                "command": _cli_command(
+                    "task.retry",
+                    {
+                        "scope_id": scope,
+                        "run_id": run_id,
+                        "request_id": f"retry-{blocked_task['task_id']}-1",
+                        "task_id": blocked_task["task_id"],
+                        "expected_revision": blocked_task["revision"],
+                        "reason": f"Retry blocked task {blocked_task['task_id']} after {failure_label}{detail_suffix}",
+                    },
+                ),
+            })
+        elif missing_git_tasks:
+            missing_task = missing_git_tasks[0]
+            next_actions.append({
+                "code": "RETRY_BLOCKED_TASK",
+                "summary": (
+                    f"任务 {missing_task['task_id']} 处于 OUTPUT_READY 但缺少已验证 Git 产出（no_git_output），"
+                    "请执行 task.retry 退回并在绑定工作区重新产出真实 Git 提交"
+                ),
+                "command": _cli_command(
+                    "task.retry",
+                    {
+                        "scope_id": scope,
+                        "run_id": run_id,
+                        "request_id": f"retry-{missing_task['task_id']}-1",
+                        "task_id": missing_task["task_id"],
+                        "expected_revision": missing_task["revision"],
+                        "reason": f"Retry {missing_task['task_id']} after missing verified Git output (no_git_output)",
+                    },
+                ),
+            })
+        if fallback_blocked_tasks:
+            fb_task, fb_attempt = fallback_blocked_tasks[0]
+            fb_failure = fb_attempt.get("failure_class") or "RESOURCE_FAILURE"
+            next_actions.append({
+                "code": "NEXT_FALLBACK",
+                "summary": (
+                    f"任务 {fb_task['task_id']} 因资源故障受阻（{fb_failure}），"
+                    "请执行 subagent.next_fallback 切换至回退链下一候选资源"
+                ),
+                "command": _cli_command(
+                    "subagent.next_fallback",
+                    {
+                        "scope_id": scope,
+                        "run_id": run_id,
+                        "request_id": f"fallback-{fb_task['task_id']}-1",
+                        "attempt_id": fb_attempt["attempt_id"],
+                        "expected_revision": fb_attempt["revision"],
+                    },
+                ),
+            })
+        if blocked_tasks and not retry_blocked_tasks and not fallback_blocked_tasks:
             next_actions.append({
                 "code": "RESOLVE_BLOCKED_TASK",
                 "summary": f"存在 {len(blocked_tasks)} 项阻塞任务，请查看状态并执行 task.retry 或 subagent.next_fallback",
@@ -1196,11 +1598,17 @@ def project_brief(core, scope, payload):
     task_views = [_fields(task, "task_id", "role", "kind", "state", "task_revision", "deliver_to",
                           "delivery_outcome", "completion_tier", "verified_output_ref", "completion_review_ref")
                   for task in tasks]
-    verification_views = [_fields(record, "verification_id", "status", "evidence_ref", "delivery_outcome",
-                                  "test_task_id", "develop_task_id", "combined_tree", "closed_task_ids",
-                                  "failure_class", "exit_code", "command",
-                                  "passed_cases", "failed_cases", "skipped_cases")
-                          for record in verifications]
+    verification_views = [
+        {
+            **_fields(record, "verification_id", "status", "evidence_ref", "delivery_outcome",
+                      "test_task_id", "develop_task_id", "test_commit", "develop_commit",
+                      "combined_tree", "closed_task_ids", "failure_class", "exit_code", "command",
+                      "passed_cases", "failed_cases", "skipped_cases"),
+            "stdout_excerpt": _verification_stdout_excerpt(record),
+        }
+        for record in verifications
+    ]
+    local_delivery_summary = _build_local_delivery_summary(store, scope, project, tasks, verifications)
     details = None
     if payload.get("include_details"):
         oracle_details = []
@@ -1240,11 +1648,24 @@ def project_brief(core, scope, payload):
     elif summary["state"] == "BASELINED" and tasks:
         markdown_lines.append("任务计划已提交但尚未启动执行，下一步请执行 `run.start`。")
     elif local_delivery_complete:
-        markdown_lines.append(
+        complete_line = (
             "全部本地任务已完成（`completed_local`，`local_delivery_complete=true`）。"
             "项目顶层运行态保持 `EXECUTING`，以便继续通过 `change.propose` 追加二轮迭代，"
             "或进入候选验收与发布（`candidate.freeze` / 人工验收）。"
         )
+        if local_delivery_summary:
+            tb = local_delivery_summary["target_branch"]
+            if local_delivery_summary["integrated_into_target_branch"]:
+                complete_line += (
+                    f" 目标分支 `{tb}` 集成状态：已并入 `{tb}`；"
+                    "如需在隔离目录复核可运行树，可执行 `verification.materialize_local`。"
+                )
+            else:
+                complete_line += (
+                    f" 目标分支 `{tb}` 集成状态：已验收本地记录尚未并入 `{tb}`（用户源码目录未被改写）；"
+                    "可执行 `verification.materialize_local` 物化可运行交付目录，或按 `local_delivery_summary` 推荐命令手动 cherry-pick。"
+                )
+        markdown_lines.append(complete_line)
     markdown_lines.append(f"技术证据缺口 {len(gaps)} 项，待人工决策 {len(decisions)} 项。")
     markdown = "\n\n".join(markdown_lines)
     return _brief_view({"project_summary": summary, "oracles": [_fields(record, "oracle_id", "state", "oracle_content_ref")
@@ -1255,4 +1676,6 @@ def project_brief(core, scope, payload):
             "evidence_gaps": gaps, "pending_decisions": decisions, "next_actions": next_actions,
             "resource_summary": resource_summary,
             "candidate_evaluations": candidate_evaluations,
-            "cross_review_summary": cross_review, "details": details, "markdown": markdown})
+            "cross_review_summary": cross_review,
+            "local_delivery_summary": local_delivery_summary,
+            "details": details, "markdown": markdown})

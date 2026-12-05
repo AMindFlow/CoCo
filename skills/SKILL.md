@@ -25,7 +25,8 @@ description: 在 CoCo 中协调指定项目的交付，或执行 Controller 派�
 - **模型配置建议**：本地首跑默认推荐 `gpt-6-astra`（`effort: "medium"`）兼顾吞吐与稳定性；遇到复杂核心逻辑或高难度调试时可按需切换为 `gpt-6.2-sol`（`effort: "high"`）。
 - **CLI `scope_id` 与 MCP `project_id` 字段映射**：`deliveryctl` CLI 命令及通用 MCP `delivery_command` 统一在 payload 中使用 `scope_id`（authority 级命令如 `resources.bootstrap_local`、`daemon.stop` 传 `"authority"`，项目级命令传项目 ID 如 `"demo"`）；专用 MCP 工具（如 `delivery_project_status`、`delivery_project_brief`、`delivery_project_wait`、`delivery_events_read`、`delivery_task_dispatch`）则使用顶层参数 `project_id`，由 MCP Facade 自动映射为底层 `scope_id`。
 - **测试环境与临时目录隔离**：建议将 CoCo 自身运行 `.venv` 与目标项目的 `pytest` 测试虚拟环境（例如 `demo-venv/bin/python` 或目标仓库 `.venv/bin/python`）保持独立隔离；调用 `verification.local` 时可通过可选字段 `python_executable` 显式指定项目测试解释器（未传入时优先检测当前解释器是否安装 `pytest`，否则自动探测目标仓库 `.venv/bin/python` 与 `venv/bin/python`）。验证执行期间，`verification.local` 优先将临时工作目录与 `TMPDIR` 隔离创建在 `$COCO_HOME/tmp`（`0700` 私有目录、位于项目工作区外；仅当 `$COCO_HOME/tmp` 位于目标项目工作区内时回退系统临时目录）下的 `coco-local-verify-*`，并在返回前自动清理。
-- **全部本地任务完成态（`EXECUTING`）**：当全部未取消/未替代的本地任务（包括已冻结的 Oracle 分析任务、独立测试与实现任务）均达到 `DONE`（`completed_local`）且无技术缺口与待人工决策项时，`project.brief` 会在 `project_summary.local_delivery_complete` 中返回 `true`，而顶层项目状态仍有意保持为 `EXECUTING`，以便在同一项目中继续通过 `change.propose` → `decision.submit` → `change.apply` 追加二轮迭代，或进入候选冻结、人工验收与发布。
+- **全部本地任务完成态（`EXECUTING`）与可运行物化**：当全部未取消/未替代的本地任务（包括已冻结的 Oracle 分析任务、独立测试与实现任务）均达到 `DONE`（`completed_local`）且无技术缺口与待人工决策项时，`project.brief` 会在 `project_summary.local_delivery_complete` 中返回 `true` 并附加 `local_delivery_summary`（只读检测目标分支如 `main` 是否已并入、列出已验收提交与推荐集成命令），而顶层项目状态仍有意保持为 `EXECUTING`，用户源码仓默认不被改写。需要独立运行或复核验收产物时，执行 `verification.materialize_local` 将已通过回执的 `combined_tree` 物化到 `$COCO_HOME/deliveries/<project_id>/<verification_id[:12]>`；同一项目二轮迭代则继续通过 `change.propose`（支持 `new_tasks`、`edits[].patch` 与 `edits[].retire`，完整嵌套 schema 与三态示例见 `command.contract`）→ `decision.submit` → `change.apply` 推进，或进入候选冻结、人工验收与发布。
+- **失败重试、配置来源与交付卫生**：本地验收失败或代码任务受阻后，无需改写计划，直接执行 `task.retry`（可用 `project.brief` 给出的 `RETRY_FAILED_VERIFICATION` / `RETRY_BLOCKED_TASK` 命令）即可将冻结的 `retry_context`（含 `retry_reason` 与失败回执摘要）自动透传给绑定 worktree 的下一轮 Worker；通过 `daemon.health` 可核查当前生效的 `resources_source` 与 `configured_groups`；交付产物严禁提交 `__pycache__/*.pyc` 等字节码/缓存文件，生成文档不得硬编码本机临时目录绝对路径。
 
 ```bash
 # 1. 初始化私有状态目录（必须 0700）与最小资源配置（推荐 gpt-6-astra / medium，按需可切至 gpt-6.2-sol / high）
@@ -52,9 +53,10 @@ deliveryd --home "$COCO_HOME" --resources "$COCO_HOME/resources.json"
 ```
 
 ```bash
-# 3. 发现公开命令与契约，并对本机已安装 CLI 宿主执行真实探活（authority 范围）
+# 3. 发现公开命令与契约（如 change.propose 的嵌套 schema 与三态示例），核对资源配置来源，并对本机已安装 CLI 宿主执行真实探活（authority 范围）
 deliveryctl --home "$COCO_HOME" command.list --payload '{}'
-deliveryctl --home "$COCO_HOME" command.contract --payload '{"command":"project.register"}'
+deliveryctl --home "$COCO_HOME" command.contract --payload '{"command":"change.propose"}'
+deliveryctl --home "$COCO_HOME" daemon.health --payload '{"scope_id":"authority"}'
 deliveryctl --home "$COCO_HOME" resources.bootstrap_local \
   --payload '{"scope_id":"authority","request_id":"boot-1"}'
 
@@ -102,14 +104,23 @@ deliveryctl --home "$COCO_HOME" task.dispatch \
 # 临时验证目录与 TMPDIR 会自动隔离在 $COCO_HOME/tmp 下并在返回后清理：
 deliveryctl --home "$COCO_HOME" verification.local \
   --payload '{"scope_id":"demo","request_id":"verify-1","test_task_id":"t-test","develop_task_id":"t-dev","python_executable":"/path/to/demo-venv/bin/python"}'
+# 若验证失败，无需改写计划：执行 task.retry（expected_revision 取记录 revision）后在同一绑定 worktree 重新 task.dispatch，
+# 控制器会自动把冻结 retry_context 透传给 Worker：
+deliveryctl --home "$COCO_HOME" task.retry \
+  --payload '{"scope_id":"demo","request_id":"retry-dev-1","task_id":"t-dev","expected_revision":<task_record_revision>,"reason":"Fix failed local verification case"}'
 # 当全部本地任务均 DONE（completed_local）时，project.brief 返回 project_summary.local_delivery_complete=true，
-# include_details=true 同时在 details.oracles 中提供脱敏可读的 oracle_preview 与 oracle_document_ref：
+# local_delivery_summary 区分“已验收本地记录”与目标分支（如 main）是否已集成；
+# include_details=true 同时提供 Markdown 优先脱敏 oracle_preview 与可追溯 local_verifications（含提交与 stdout_excerpt）：
 deliveryctl --home "$COCO_HOME" project.brief \
   --payload '{"scope_id":"demo","include_details":true}'
+# 将最新通过的组合树只读物化到隔离可运行目录（不改写用户源码仓库与 main 分支）：
+deliveryctl --home "$COCO_HOME" verification.materialize_local \
+  --payload '{"scope_id":"demo"}'
 coco-console --home "$COCO_HOME" --host 127.0.0.1 --port 0 --project demo
 
 # 7. 同项目二轮迭代（全部本地任务 completed_local 后项目保持 EXECUTING，无需新建项目；
-#    切勿对已有计划重复调用 plan.commit，须按 change.propose -> decision.submit -> change.apply 演进计划）：
+#    切勿对已有计划重复调用 plan.commit，须按 change.propose -> decision.submit -> change.apply 演进计划；
+#    change.propose 支持 new_tasks、edits[].patch 与 edits[].retire，详见 command.contract）：
 # 先从 project.status 读取当前 plan_revision 与 baseline_revision
 deliveryctl --home "$COCO_HOME" project.status \
   --payload '{"scope_id":"demo"}'

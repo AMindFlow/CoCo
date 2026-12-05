@@ -4,8 +4,11 @@ from dataclasses import dataclass
 from errno import ENOENT, ESRCH
 import fcntl
 import json
+import math
+import os
 import secrets
 from pathlib import Path
+import stat
 import sys
 import time
 import uuid
@@ -72,17 +75,34 @@ def suspect_diagnostics(attempt):
     }
 
 
-def _attempt_view(attempt, *, store_root=None):
-    import math
-    import os
-    import stat
+def _heartbeat_at(path):
+    limit = 16384
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        with os.fdopen(os.open(path, flags), "rb") as stream:
+            st = os.fstat(stream.fileno())
+            if not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= limit:
+                return None
+            raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            return None
+        heartbeat = json.loads(raw)
+        at = heartbeat.get("at") if isinstance(heartbeat, dict) else None
+        if type(at) in (int, float) and math.isfinite(at):
+            return at
+    except (OSError, ValueError, OverflowError, RecursionError):
+        return None
 
-    activity = [
+
+def _attempt_view(attempt, *, store_root=None):
+    lifecycle_ts = [
         attempt[field]
         for field in ("created_at", "began_at", "reserved_at", "started_at", "updated_at", "ended_at")
         if type(attempt.get(field)) in (int, float) and math.isfinite(attempt[field])
     ]
     spool_logs = {}
+    spool_bytes = {"stdout": 0, "stderr": 0}
+    last_spool_write_at = last_heartbeat_at = None
     attempt_id = attempt.get("attempt_id")
     if store_root is not None and isinstance(attempt_id, str) and attempt_id:
         spool_root = Path(store_root) / "spool"
@@ -96,9 +116,18 @@ def _attempt_view(attempt, *, store_root=None):
                     continue
                 if stat.S_ISREG(st.st_mode):
                     spool_logs[name] = str(path)
-                    if math.isfinite(st.st_mtime):
-                        activity.append(st.st_mtime)
-    view = attempt | {"spool_logs": spool_logs, "last_activity_at": max(activity, default=None)}
+                    spool_bytes[name] = st.st_size
+                    if st.st_size > 0 and (last_spool_write_at is None or st.st_mtime > last_spool_write_at):
+                        last_spool_write_at = st.st_mtime
+            last_heartbeat_at = _heartbeat_at(folder / "heartbeat.json")
+    # max preserves the first candidate when timestamps tie.
+    activity = (("spool_output", last_spool_write_at), ("heartbeat", last_heartbeat_at),
+                ("attempt_lifecycle", max(lifecycle_ts, default=None)))
+    source, last_activity_at = max(((source, at) for source, at in activity if at is not None),
+                                   key=lambda candidate: candidate[1], default=(None, None))
+    view = attempt | {"spool_logs": spool_logs, "spool_bytes": spool_bytes,
+                      "last_spool_write_at": last_spool_write_at, "last_heartbeat_at": last_heartbeat_at,
+                      "last_activity_at": last_activity_at, "activity_source": source, "spool_buffering": "line_streamed"}
     if attempt.get("state") == "SUSPECT" and "suspect_diagnostics" not in attempt:
         view["suspect_diagnostics"] = suspect_diagnostics(attempt)
     return view
@@ -263,7 +292,8 @@ class Controller:
                 },
             )
         self.authorize(caller, scope, command)
-        if command in {"task.dispatch", "review.record_local", "review.evaluate_local", "project.brief", "candidate.evaluate"}:
+        if command in {"task.dispatch", "review.record_local", "review.evaluate_local", "project.brief",
+                       "candidate.evaluate", "verification.materialize_local"}:
             require(scope != "authority", "PERMISSION_REQUIRED", "Command requires project scope")
         self.require_mutation_authority(scope, command)
         if command in {"subagent.reserve", "subagent.begin", "subagent.start"}:
@@ -278,7 +308,8 @@ class Controller:
             return execute_resources_update(self, payload, caller)
         if command == "credential.issue":
             require_supported_permission(self.project(scope))
-        refresh = self.resources is not None and (command.startswith(("resources.", "subagent.")) or command in {"session.yield", "task.dispatch", "project.brief"})
+        refresh = self.resources is not None and (command.startswith(("resources.", "subagent."))
+                  or command in {"session.yield", "task.dispatch", "project.brief", "daemon.health"})
         if command not in self.handlers:
             if refresh:
                 self.refresh_resources()
@@ -888,7 +919,9 @@ class Controller:
         require(type(per_candidate) is int and per_candidate > 0, "INPUT_INVALID", "Positive candidate attempt limit required")
         maximum = p.get("max_total_attempts", len(ids))
         require(type(maximum) is int and 0 < maximum <= len(ids) * per_candidate, "INPUT_INVALID", "Attempt budget must be positive and bounded by chain")
-        if task["state"] == "READY" and task.get("retry_local_verification_id") and p["selection_reason"] == "task.dispatch":
+        retry_from = task.get("retry_from_attempt_id")
+        retrying = (retry_from == task.get("current_attempt_id") if retry_from else task.get("retry_local_verification_id"))
+        if task["state"] == "READY" and retrying and p["selection_reason"] == "task.dispatch":
             chain = self.store.get(scope, "chain", task["current_chain_id"])
             require(ids[0] == chain["options"][chain["cursor"]]["option_id"], "STATE_CONFLICT",
                     "Retry must select the current option from the approved chain")
@@ -1009,7 +1042,6 @@ class Controller:
                 attempt["terminal_protocol"] = protocol_id
         attempt["plan_digest"] = digest(attempt)
         result = self.store.put(scope, "attempt", attempt_id, attempt, None)
-        task.pop("retry_local_verification_id", None)
         task.update(state="ACTIVE", current_attempt_id=attempt_id, current_chain_id=chain["chain_id"])
         self.save(scope, "task", task["task_id"], task)
         return result
@@ -1368,19 +1400,22 @@ class Controller:
         self.current(task, p)
         require(bool(task.get("current_attempt_id")), "STATE_CONFLICT", "No previous attempt to retry")
         attempt = self.attempt(scope, task["current_attempt_id"])
+        require(attempt.get("terminal_confirmed") is True, "OPERATION_UNKNOWN", "Previous execution remains unresolved")
+        successful_output = task["state"] == "OUTPUT_READY" and attempt["state"] == "SUCCEEDED"
         failed_verification = None
-        if task["state"] == "OUTPUT_READY" and attempt["state"] == "SUCCEEDED":
+        if successful_output:
             receipts = [row for row in self.store.find(scope, local_verification.KIND)
                         if row["develop_attempt_id"] == attempt["attempt_id"]]
             if receipts and all(row["status"] == "FAILED" for row in receipts):
                 failed_verification = receipts[-1]["verification_id"]
-        require(attempt.get("terminal_confirmed") is True
-                and (attempt["state"] in {"FAILED", "CANCELLED", "LOST"} or failed_verification),
-                "OPERATION_UNKNOWN", "Previous execution remains unresolved")
+        missing_git_output = (successful_output and task["kind"] in {"change", "verification"}
+                              and bool(task.get("worktree_base_commit")) and not task.get("verified_git_commits"))
+        require(attempt["state"] in {"FAILED", "CANCELLED", "LOST"} or failed_verification or missing_git_output,
+                "STATE_CONFLICT", "Previous attempt has no retryable outcome")
         require((task["state"] == "BLOCKED" or (task["state"] == "READY" and attempt["state"] == "CANCELLED")
-                 or failed_verification) and bool(p.get("reason")),
-                "STATE_CONFLICT", "Retry requires a blocked or pre-launch-cancelled task and disposition")
-        require(failed_verification
+                 or failed_verification or missing_git_output) and bool(p.get("reason")),
+                "STATE_CONFLICT", "Retry requires a retryable task and disposition")
+        require(failed_verification or missing_git_output
                 or attempt.get("failure_class") in {"RESULT_INVALID", "EXECUTION_FAILED", "EXECUTION_TIMEOUT", "PERMISSION_BLOCKED"}
                 or attempt["state"] in {"CANCELLED", "LOST"}
                 or attempt.get("suspect_resolution", {}).get("resolution") == "confirmed_not_started",
@@ -1388,11 +1423,14 @@ class Controller:
         chain = self.store.get(scope, "chain", task["current_chain_id"])
         prior = self._require_attempt_budget(scope, task, chain)
         require(sum(a["option_id"] == attempt["option_id"] for a in prior) < chain["max_attempts_per_candidate"], "RETRY_EXHAUSTED", "Candidate retry budget exhausted")
-        if failed_verification:
+        if failed_verification or missing_git_output:
             for field in ("output_manifest_ref", "required_object_refs", "verified_git_commits", "rules_snapshot_ref"):
                 task.pop(field, None)
+        if failed_verification:
             task["retry_local_verification_id"] = failed_verification
-        task.update(state="READY", retry_reason=p["reason"])
+        else:
+            task.pop("retry_local_verification_id", None)
+        task.update(state="READY", retry_from_attempt_id=attempt["attempt_id"], retry_reason=p["reason"])
         return self.save(scope, "task", task["task_id"], task)
 
     def task_complete(self, scope, p, caller):
@@ -1718,6 +1756,8 @@ class Controller:
             return intent.evaluate_local_review(self, scope, p)
         if command == "project.brief":
             return intent.project_brief(self, scope, p)
+        if command == "verification.materialize_local":
+            return local_verification.materialize_local(self, scope, p, caller)
         if command == "candidate.evaluate":
             return candidate_gate.evaluate_candidate(self, scope, p, caller)
         if command in {"stage.get", "stage.list"}:
@@ -1836,5 +1876,10 @@ class Controller:
             return execute_resources_overview(self, p, caller)
         if command == "daemon.health":
             from .doctor import runtime_info
-            return runtime_info(self.store)
+            snapshot = self.resource_status.get("snapshot") if self.resource_status is not None else None
+            return runtime_info(self.store) | {
+                "resources_source": str(self.resources.source) if self.resources is not None else None,
+                "resources_loaded": snapshot is not None,
+                "configured_groups": sorted(snapshot["groups"]) if snapshot is not None else [],
+            }
         raise DeliveryError("COMMAND_UNSUPPORTED", f"Unknown command {command}")

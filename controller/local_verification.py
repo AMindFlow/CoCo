@@ -236,8 +236,7 @@ def _select_pytest(workspace, probe_cwd, executable, env):
     })
 
 
-def _run(workspace, inputs, settings, executable, *, home=None):
-    root, common = _repo(str(workspace))
+def _verification_tmp_parent(home, root):
     coco_tmp = Path(home).resolve() / "tmp" if home is not None else None
     if coco_tmp is None or coco_tmp.is_relative_to(root):
         temp_parent = Path(gettempdir()).resolve()
@@ -257,6 +256,92 @@ def _run(workspace, inputs, settings, executable, *, home=None):
             raise DeliveryError("WORKSPACE_CONFLICT",
                                 "The CoCo temporary directory must be a private non-symlink directory") from exc
         temp_parent = coco_tmp
+    return temp_parent
+
+
+def _combine_tree(repo, common, inputs, git):
+    """Reconstruct the same ordered Test/Develop merge for verification and export."""
+    base = inputs["base_commit"]
+    git("init", "--template=", f"--object-format={'sha256' if len(base) == 64 else 'sha1'}")
+    (repo / ".git" / "objects" / "info" / "alternates").write_text(str(common / "objects") + "\n", encoding="utf-8")
+    git("checkout", "--detach", base)
+    for commit in (inputs["test_commit"], inputs["develop_commit"]):
+        merge = git("merge", "--no-edit", "--no-ff", commit, check=False)
+        if merge.returncode:
+            return merge
+    return None
+
+
+def materialize_local(core, scope, p, caller):
+    project = core.project(scope)
+    if p.get("verification_id") is not None:
+        record = core.store.get(scope, KIND, p["verification_id"])
+        require(record["status"] == "PASSED", "STATE_CONFLICT", "Local verification must have passed")
+    else:
+        passed = [row for row in core.store.find(scope, KIND) if row["status"] == "PASSED"]
+        require(passed, "NOT_FOUND", "No passed local verification is available")
+        # Store.find returns insertion order; break timestamp ties by that order.
+        record = max(enumerate(passed), key=lambda item: (item[1].get("created_at", 0), item[0]))[1]
+    checkout_root = Path(project["workspace"]).resolve()
+    if "output_dir" in p:
+        raw = p["output_dir"]
+        require(isinstance(raw, str) and raw.strip() and "\0" not in raw,
+                "INPUT_INVALID", "output_dir must be a nonempty path")
+        output_dir = Path(raw).expanduser().absolute()
+    else:
+        output_dir = (core.store.root / "deliveries" / scope / record["verification_id"][:12]).absolute()
+
+    def protect_checkout():
+        message = "Materialization output_dir must be outside the registered project checkout"
+        require(not any(path.is_symlink() for path in (output_dir, *output_dir.parents)),
+                "WORKSPACE_CONFLICT", message)
+        resolved = output_dir.resolve()
+        require(not resolved.is_relative_to(checkout_root) and not checkout_root.is_relative_to(resolved),
+                "WORKSPACE_CONFLICT", message)
+
+    protect_checkout()
+    _, common = _repo(str(checkout_root))
+    with TemporaryDirectory(prefix="coco-local-materialize-",
+                            dir=_verification_tmp_parent(core.store.root, checkout_root)) as directory:
+        repo = Path(directory) / "repo"
+        repo.mkdir()
+        env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ}
+        env.update(HOME=directory, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_OPTIONAL_LOCKS="0")
+
+        def git(*args, check=True):
+            return _git(repo, "-c", "user.name=CoCo Local Verification", "-c", "user.email=local-verification@example.invalid",
+                        "-c", "commit.gpgsign=false", *args, env=env, check=check)
+
+        merge = _combine_tree(repo, common, record, git)
+        require(merge is None, "EVIDENCE_STALE", "Verified commits no longer combine cleanly")
+        tree = git("rev-parse", "HEAD^{tree}").stdout.decode("ascii").strip()
+        require(tree == record["combined_tree"], "EVIDENCE_STALE", "Materialized tree differs from verified evidence")
+        protect_checkout()
+        output_dir.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix=".coco-materialize-", dir=output_dir.parent) as staging:
+            fresh = Path(staging) / "tree"
+            fresh.mkdir()
+            git("checkout-index", "-a", f"--prefix={fresh}/")
+            protect_checkout()
+            previous = Path(staging) / "previous"
+            if output_dir.exists():
+                output_dir.rename(previous)
+            try:
+                fresh.rename(output_dir)
+            except OSError:
+                if previous.exists():
+                    previous.rename(output_dir)
+                raise
+    resolved_output = str(output_dir.resolve())
+    return {"verification_id": record["verification_id"], "combined_tree": record["combined_tree"],
+            "output_dir": resolved_output, "materialized_delivery_dir": resolved_output,
+            "test_commit": record.get("test_commit"), "develop_commit": record.get("develop_commit"),
+            "target_branch": project.get("target_branch", "main")}
+
+
+def _run(workspace, inputs, settings, executable, *, home=None):
+    root, common = _repo(str(workspace))
+    temp_parent = _verification_tmp_parent(home, root)
     with TemporaryDirectory(prefix="coco-local-verify-", dir=temp_parent) as directory:
         repo = Path(directory) / "repo"
         scratch = Path(directory) / "scratch"
@@ -285,17 +370,13 @@ def _run(workspace, inputs, settings, executable, *, home=None):
                     "tool_versions": {"git": os.fsdecode(git("--version").stdout).strip(),
                                       "python": python_version, "pytest": pytest_version},
                     "passed_cases": [], "failed_cases": [], "skipped_cases": [], "tree_mutated": False}
-        git("init", "--template=", f"--object-format={'sha256' if len(base) == 64 else 'sha1'}")
-        (repo / ".git" / "objects" / "info" / "alternates").write_text(str(common / "objects") + "\n", encoding="utf-8")
-        git("checkout", "--detach", base)
         required = settings["required_cases"]
-        for commit in (test, develop):
-            merge = git("merge", "--no-edit", "--no-ff", commit, check=False)
-            if merge.returncode:
-                return {**evidence, "status": "FAILED", "failure_class": "COMBINATION_CONFLICT",
-                        "required_cases": required or [], "missing_required_cases": required or [],
-                        "stdout": merge.stdout.decode("utf-8", errors="replace"),
-                        "stderr": merge.stderr.decode("utf-8", errors="replace")}
+        merge = _combine_tree(repo, common, inputs, git)
+        if merge is not None:
+            return {**evidence, "status": "FAILED", "failure_class": "COMBINATION_CONFLICT",
+                    "required_cases": required or [], "missing_required_cases": required or [],
+                    "stdout": merge.stdout.decode("utf-8", errors="replace"),
+                    "stderr": merge.stderr.decode("utf-8", errors="replace")}
         tree = git("rev-parse", "HEAD^{tree}").stdout
         evidence["combined_tree"] = tree.decode("ascii").strip()
         if required is None:

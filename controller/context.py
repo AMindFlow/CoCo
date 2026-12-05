@@ -5,7 +5,7 @@ import json
 from os.path import lexists
 from pathlib import Path
 
-from .errors import require
+from .errors import DeliveryError, require
 from .git_inputs import MarkdownTree
 from .specs import resolve_instruction_refs
 from .stages import run_id
@@ -111,6 +111,64 @@ def oracle_context_inputs(store, scope, task):
     return {}
 
 
+def _retry_text(text):
+    from .intent import _brief_view, _scrub_unterminated_secrets
+
+    return _scrub_unterminated_secrets(_brief_view(text))
+
+
+def _retry_context(store, scope, task):
+    from .local_verification import KIND, _find
+
+    reason, prior_id = task.get("retry_reason"), task.get("retry_from_attempt_id")
+    retry = {"retry_reason": _retry_text(reason) if reason else reason, "prior_attempt_id": prior_id}
+    if prior_id and (prior := _find(store, scope, "attempt", prior_id)) is not None:
+        retry["prior_verified_commits"] = prior.get("verified_git_commits") or []
+        if failure := prior.get("failure_class"):
+            retry["prior_failure_class"] = failure
+        if error := prior.get("result_error") or prior.get("error"):
+            if isinstance(error, dict):
+                error = error.get("message") or error.get("code") or ""
+            retry["prior_error"] = _retry_text(str(error))[:1200].rstrip()
+    if task.get("workspace") and task.get("worktree_base_commit"):
+        try:
+            retry["worktree_head"] = _git_value(task["workspace"], "rev-parse", "--verify", "HEAD^{commit}")
+        except (DeliveryError, OSError):
+            retry["worktree_head"] = None
+
+    verification_id = task.get("retry_local_verification_id")
+    if verification_id and (rec := _find(store, scope, KIND, verification_id)) is not None and rec["status"] == "FAILED":
+        failure = {key: rec[key] for key in ("verification_id", "evidence_ref", "status", "failure_class",
+                                           "test_task_id", "develop_task_id", "develop_commit", "test_commit")}
+        for category in ("passed", "failed", "skipped"):
+            failure[category + "_count"] = len(rec.get(category + "_cases") or [])
+        cases = [_retry_text(case) for case in (rec.get("failed_cases") or [])[:25]]
+        lines = _retry_text("\n".join(rec.get(stream) or "" for stream in ("stdout", "stderr"))).splitlines()
+        summaries = [line for line in lines if line.startswith("FAILED ")]
+        assertions = [line for line in lines if "AssertionError" in line]
+        selected = cases[:1] + summaries[:4] + assertions[:3] + lines[-3:]
+        failure["failed_cases"] = cases
+        failure["failure_excerpt"] = "\n".join(line[:240] for line in dict.fromkeys(selected) if line.strip())
+        retry["failed_verification"] = failure
+    return retry
+
+
+def _fit_failure_excerpt(context, budget):
+    failure = context["retry_context"].get("failed_verification")
+    if failure is None:
+        return
+    excerpt = failure["failure_excerpt"]
+    fixed_bytes = len(canonical(context).encode("utf-8")) - len(canonical(excerpt).encode("utf-8"))
+    low, high = 0, len(excerpt)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if fixed_bytes + len(canonical(excerpt[:mid]).encode("utf-8")) <= budget:
+            low = mid
+        else:
+            high = mid - 1
+    failure["failure_excerpt"] = excerpt[:low].rstrip()
+
+
 def task_context(store, project, task, attempt):
     budget = context_budget(project)
     role = task["role"]
@@ -130,6 +188,7 @@ def task_context(store, project, task, attempt):
     inputs.update(oracle_context_inputs(store, project["project_id"], task))
     dependencies = context_dependencies(store, project["project_id"], task["dependencies"], task)
     brief = {key: task[key] for key in _BRIEF_FIELDS if key in task}
+    brief["kind"] = task["kind"]
     if sync := task.get("phase_sync"):
         brief["phase_sync"] = {key: sync[key] for key in ("head_sha", "phase_commit", "tree", "pr_number")}
     brief.setdefault("target_branch", project["target_branch"])
@@ -144,6 +203,10 @@ def task_context(store, project, task, attempt):
                             "fields": ["schema_version", "project_id", "task_id", "attempt_id", "task_revision",
                                        "task_brief_digest", "authority_epoch", "outcome", "outputs"],
                             "outcome": "OUTPUT_READY", "objects_command": "object.get"}}
+    if task.get("retry_reason") or task.get("retry_from_attempt_id"):
+        context["retry_context"] = _retry_context(store, project["project_id"], task)
+        if len(canonical(context).encode("utf-8")) > budget:
+            _fit_failure_excerpt(context, budget)
     require(len(canonical(context).encode("utf-8")) <= budget, "CONTEXT_BUDGET_EXCEEDED",
             "Required task inputs exceed the configured context budget; narrow the task or explicitly revise its budget")
     return context

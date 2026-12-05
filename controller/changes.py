@@ -171,17 +171,33 @@ def propose_change(core, scope, p, caller):
     additions = {}
     require(isinstance(p.get("edits", []), list) and isinstance(p.get("new_tasks", []), list),
             "INPUT_INVALID", "Task edits and additions must be lists")
-    for edit in p.get("edits", []):
-        require(isinstance(edit, dict), "INPUT_INVALID", "An edit must be an object")
-        task_id = _text(edit, "task_id")
+    for idx, edit in enumerate(p.get("edits", [])):
+        def invalid_edit(message, suffix, action):
+            raise DeliveryError("INPUT_INVALID", message, details={
+                "field_path": f"/edits/{idx}{suffix}", "recoverable_action": action,
+            })
+
+        if not isinstance(edit, dict):
+            invalid_edit("An edit must be an object", "",
+                         "Each entry in edits must be an object with task_id, expected_task_revision, and either patch or retire: true.")
+        task_id = edit.get("task_id")
+        if not isinstance(task_id, str) or not task_id.strip():
+            invalid_edit("task_id is required", "/task_id", "Supply a nonempty task_id from task.get or project.status.")
         revision = edit.get("expected_task_revision")
-        require(task_id not in edits and type(revision) is int and revision > 0,
-                "INPUT_INVALID", "Each edit must pin a distinct task input revision")
+        if task_id in edits or type(revision) is not int or revision <= 0:
+            invalid_edit("Each edit must pin a distinct task input revision", "/expected_task_revision",
+                         "Read task.get or project.status for the task's current task_revision and supply a positive integer expected_task_revision.")
         retire = edit.get("retire", False)
-        require(type(retire) is bool, "INPUT_INVALID", "Retire must be a boolean")
-        patch = task_inputs(edit.get("patch", {}))
-        require("task_id" not in patch and ((not patch) if retire else bool(patch)),
-                "INPUT_INVALID", "Specify a task patch or retirement")
+        if type(retire) is not bool:
+            invalid_edit("Retire must be a boolean", "/retire",
+                         "Set retire to true (without patch) or false/omitted (with a nonempty patch object).")
+        patch = edit.get("patch", {})
+        if not isinstance(patch, dict) or patch.keys() - _TASK_FIELDS or "task_id" in patch:
+            invalid_edit("Task patch contains unsupported or reserved fields", "/patch",
+                         "Supply a patch object containing only editable task fields, without task_id or Controller state fields.")
+        if (retire and "patch" in edit) or (not retire and not patch):
+            invalid_edit("Specify a task patch or retirement", "",
+                         "Specify either a nonempty patch object (without retire: true) or retire: true (without patch).")
         edits[task_id] = {"expected_task_revision": revision, "patch": patch, "retire": retire}
     for supplied in p.get("new_tasks", []):
         task = task_inputs(supplied)

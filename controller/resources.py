@@ -480,7 +480,12 @@ class ResourceManager:
             for group in config_groups:
                 if group not in snapshot["groups"]:
                     raise ResourceError("RESOURCE_GROUP_UNKNOWN", "Configuration group is not present",
-                                        config_group=group)
+                                        config_group=group,
+                                        configured_groups=sorted(snapshot["groups"].keys()),
+                                        resources_source=str(self.source) if self.source is not None else None,
+                                        recoverable_action=(
+                                            f"Use one of the configured groups ({', '.join(sorted(snapshot['groups'])) or 'none'}) "
+                                            "or restart deliveryd/deliveryctl daemon.start with --resources <path-to-resources.json>."))
             results, excluded = [], []
             now = _text_time(self._clock())
             for group in config_groups:

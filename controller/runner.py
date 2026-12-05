@@ -188,8 +188,10 @@ async def drain(stream, path, limit, sensitive=(), *, terminal=None):
             if terminal is not None and line:
                 terminal.observe(line)
             take = redact(line, sensitive)[:max(0, limit - written)]
-            log.write(take)
-            written += len(take)
+            if take:
+                log.write(take)
+                log.flush()
+                written += len(take)
             if eof:
                 return
 

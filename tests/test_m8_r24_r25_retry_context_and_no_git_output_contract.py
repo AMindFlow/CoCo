@@ -249,10 +249,6 @@ class DaemonDelivery(Delivery):
         super().__init__(None, repo)
 
     def call(self, command, payload):
-        if command == 'verification.local':
-            job = handoff_job(self.daemon, command, **payload)
-            assert job['status'] == 'SUCCEEDED', job
-            return {'result': job['result']}
         return self.daemon.cli(command, **payload)
 
     def receipts(self):
@@ -281,6 +277,8 @@ def native_scenario(local_delivery, tmp_path, failures):
     config['g']['pool']['develop'] = config['g']['pool']['test']
     local_delivery.resources.write_text(json.dumps(config))
     local_delivery.cli('resources.reload', scope_id='authority', request_id='m8-reload')
+    local_delivery.cli('resources.observe', scope_id='authority', request_id='m8-obs-fixture',
+                       observation={'signal': 'HOST_EXPOSED', 'source': 'm8-fixture', 'harness': 'fixture'})
     p = DaemonDelivery(local_delivery, tmp_path / 'native-repo')
     invocation, _ = worker(tmp_path, files={'oracle.md': '# Oracle\nSunday 7 normalizes to 0.\n'})
     p.launch('oracle', invocation)

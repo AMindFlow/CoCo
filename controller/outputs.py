@@ -2,7 +2,7 @@
 from hashlib import sha256
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import stat
 from tempfile import TemporaryDirectory
@@ -70,6 +70,12 @@ def resolve_git_output(store, project, task, commit, *, commit_mode="worker_comm
                "commit_mode": commit_mode, "objects": [{"kind": "patch", "ref": patch_ref}], **(extra_receipt or {})}
     return {"kind": "object", "ref": store.object_put(project["project_id"], canonical(receipt)),
             "source_kind": "git_commit", "commit": commit, "required_object_refs": [patch_ref]}
+
+
+def _is_cache_artifact(path: str) -> bool:
+    relative = PurePosixPath(path)
+    return (any(part in {"__pycache__", ".pytest_cache"} for part in relative.parts)
+            or relative.name.endswith((".pyc", ".pyo")) or relative.name == ".DS_Store")
 
 
 def _worktree_status(root):
@@ -265,6 +271,10 @@ def commit_worktree_output(store, project, task, attempt):
     initial_status = _worktree_status(root)
     require(initial_status, "RESULT_GIT_EMPTY", "Worktree has no changes to commit")
     files, deleted = _worktree_changes(initial_status)
+    # _worktree_changes marks only porcelain ?? entries as added.
+    files = [entry for entry in files
+             if not (entry["status"] == "added" and _is_cache_artifact(entry["filename"]))]
+    require(files, "RESULT_GIT_EMPTY", "Worktree has no changes to commit")
     _, live = changed_paths(task["owned_paths"], files, len(files))
     snapshots = {}
     try:
