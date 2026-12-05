@@ -550,13 +550,17 @@ def test_m8_hardening_redaction_stream_non_utf8_retry_reason_and_chain_reuse(del
     from adapters.cli_harnesses import _run_streamed
     from controller.context import _retry_text
 
-    # P1-3: unterminated Bearer quote, hyphenated x-api-key, secret & private_key redaction.
+    # P1-3: unterminated Bearer quote (single + multiline), hyphenated x-api-key, secret & private_key redaction.
+    from controller.runner import redact_text
+
     for sample, leaked in (
         ('Authorization: Bearer "unterminated_secret_12345', 'unterminated_secret_12345'),
+        ('Authorization: Bearer "synthetic_secret_98765\nnext line', 'synthetic_secret_98765'),
         ("AssertionError: assert {'x-api-key': 'supersecretvalue12345", 'supersecretvalue12345'),
         ("AssertionError: assert {'secret': 'supersecretvalue12345'}", 'supersecretvalue12345'),
         ("AssertionError: assert {'private_key': 'supersecretvalue12345'}", 'supersecretvalue12345'),
     ):
+        assert leaked not in redact_text(sample), (sample, redact_text(sample))
         redacted = _retry_text(sample)
         assert leaked not in redacted, (sample, redacted)
 

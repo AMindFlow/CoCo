@@ -35,7 +35,7 @@ DISPATCH_MARKERS = (macos_runner.INTENT, "runner-dispatch.json", "receipt.json",
                     "heartbeat.json", macos_runner.SCOPE, "result.json", "exit.json")
 _LINUX_WAIT_ALL = 0x40000000  # Linux __WALL includes clone children.
 _URL_CREDENTIALS = re.compile(rb"(?i)(\b(?:https?|ssh)://)[^/@\s]+(@)")
-_NAMED_CREDENTIAL = re.compile(rb"""(?ix)
+_NAMED_CREDENTIAL = re.compile(rb"""(?imx)
     ((?<![\w-])["']?(?:coco[_-]?token|github[_-]?token|gh[_-]?token|access[_-]?token|token
        |(?:x[_-])?api[_ -]?key|password|passwd|client[_-]?secret|secret|private[_-]?key
        |access[_-]?key|credential|authorization)["']?

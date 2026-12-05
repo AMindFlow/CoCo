@@ -612,17 +612,21 @@ def _write_empty_output(outcome_path: Path, context: dict, adapter: str, text_ou
 
 
 _STDERR_RETAIN_LIMIT = 131072
+_STDERR_CHUNK_LIMIT = 16384
 
 
 def _run_streamed(cmd: list[str], workspace: str) -> subprocess.CompletedProcess[str]:
     stdout, stderr = [], []
     errors = []
 
-    def forward(source, destination, lines, *, max_chars: int | None = None):
+    def forward(source, destination, lines, *, max_chars: int | None = None, chunk_limit: int | None = None):
         retained = 0
         try:
             with source:
-                for line in source:
+                while True:
+                    line = source.readline(chunk_limit) if chunk_limit is not None else source.readline()
+                    if not line:
+                        break
                     try:
                         destination.write(line)
                         destination.flush()
@@ -649,10 +653,14 @@ def _run_streamed(cmd: list[str], workspace: str) -> subprocess.CompletedProcess
         errors="replace",
         bufsize=1,
     )
-    readers = (
-        Thread(target=forward, args=(proc.stdout, sys.stdout, stdout), daemon=True),
-        Thread(target=forward, args=(proc.stderr, sys.stderr, stderr), kwargs={"max_chars": _STDERR_RETAIN_LIMIT}, daemon=True),
+    stdout_reader = Thread(target=forward, args=(proc.stdout, sys.stdout, stdout), daemon=True)
+    stderr_reader = Thread(
+        target=forward,
+        args=(proc.stderr, sys.stderr, stderr),
+        kwargs={"max_chars": _STDERR_RETAIN_LIMIT, "chunk_limit": _STDERR_CHUNK_LIMIT},
+        daemon=True,
     )
+    readers = (stdout_reader, stderr_reader)
     try:
         for reader in readers:
             reader.start()
@@ -671,6 +679,17 @@ def _run_streamed(cmd: list[str], workspace: str) -> subprocess.CompletedProcess
         raise
     for reader in readers:
         reader.join(timeout=2.0)
+    if stdout_reader.is_alive() or stderr_reader.is_alive():
+        for pipe in (proc.stdout, proc.stderr):
+            try:
+                if pipe is not None:
+                    pipe.close()
+            except OSError:
+                pass
+        for reader in readers:
+            if reader.is_alive():
+                reader.join(timeout=0.5)
+        raise TimeoutError("Subprocess output stream remained open after child exit")
     if errors:
         raise errors[0]
     return subprocess.CompletedProcess(cmd, returncode, "".join(stdout), "".join(stderr))

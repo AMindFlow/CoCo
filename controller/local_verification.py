@@ -365,12 +365,12 @@ def materialize_local(core, scope, p, caller):
                     )
         return resolved
 
-    resolved_target = protect_target()
-    _, common = _repo(str(checkout_root))
-    temp_parent = _verification_tmp_parent(coco_home, checkout_root)
-    lock_dir = temp_parent if temp_parent is not None else Path(gettempdir())
-    lock_path = Path(lock_dir) / f"coco-materialize-{sha256(str(resolved_target).encode('utf-8')).hexdigest()[:16]}.lock"
     try:
+        resolved_target = protect_target()
+        _, common = _repo(str(checkout_root))
+        temp_parent = _verification_tmp_parent(coco_home, checkout_root)
+        lock_dir = temp_parent if temp_parent is not None else Path(gettempdir())
+        lock_path = Path(lock_dir) / f"coco-materialize-{sha256(str(resolved_target).encode('utf-8')).hexdigest()[:16]}.lock"
         with lock_path.open("a+") as lock_file:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
             try:
