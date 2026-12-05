@@ -1211,7 +1211,7 @@ def _resolve_oracle_document(store, scope, oracle, *, max_chars=600, prior_md_ha
             )
         else:
             document_ref = next((ref for ref, _, body in sections if body), next(iter(patches)))
-            text = "\n\n".join(body for _, _, body in sections if body) or patches[document_ref]
+            text = "\n\n".join(body for ref, _, body in sections if ref == document_ref and body) or patches[document_ref]
         if prior_md_hashes is not None and selected_md_hash is not None:
             prior_md_hashes.add(selected_md_hash)
     else:
@@ -1219,6 +1219,8 @@ def _resolve_oracle_document(store, scope, oracle, *, max_chars=600, prior_md_ha
         if isinstance(bound_path, str) and bound_path.strip():
             selected_path = PurePosixPath(bound_path.strip()).as_posix()
         text = raw.decode("utf-8", errors="replace")
+        if prior_md_hashes is not None and text.strip():
+            prior_md_hashes.add(digest(text.strip()))
     scrubbed = _scrub_unterminated_secrets(_brief_view(text)).strip()
     if len(scrubbed) > max_chars:
         preview = scrubbed[:max_chars].rstrip() + "..."

@@ -1335,6 +1335,54 @@ def test_r33_hardening_pinned_earlier_oracle_does_not_poison_unselected_candidat
         assert by_id["oracle-first"]["oracle_document_path"] == "docs_a/a.md"
         assert by_id["oracle-second"]["oracle_document_path"] == "docs_b/b.md", by_id
         assert by_id["oracle-second"]["oracle_preview"].startswith("# Doc B"), by_id
+
+        # Non-git_commit raw Markdown prior oracle must also populate prior_md_hashes,
+        # and non-Markdown multi-patch preview must match its returned document_ref.
+        from controller.intent import _resolve_oracle_document
+
+        raw_doc = "# Legacy Z Spec\nRaw object body.\n"
+        raw_ref = p.object(raw_doc)
+        prior_hashes = set()
+        _resolve_oracle_document(
+            p.h.controller.store,
+            p.scope,
+            {"oracle_id": "raw-v1", "oracle_content_ref": raw_ref, "oracle_document_path": "docs/z-spec.md"},
+            prior_md_hashes=prior_hashes,
+        )
+        p_patch = (
+            "diff --git a/docs/a-spec.md b/docs/a-spec.md\nnew file mode 100644\n--- /dev/null\n+++ b/docs/a-spec.md\n"
+            "@@ -0,0 +1,2 @@\n+# New A Spec\n+Fresh body.\n"
+            "diff --git a/docs/z-spec.md b/docs/z-spec.md\nnew file mode 100644\n--- /dev/null\n+++ b/docs/z-spec.md\n"
+            "@@ -0,0 +1,2 @@\n+# Legacy Z Spec\n+Raw object body.\n"
+        )
+        p_ref = p.object(p_patch)
+        receipt = p.object(json.dumps({"schema_version": 1, "kind": "git_commit", "objects": [{"kind": "patch", "ref": p_ref}]}))
+        _, prev_new, sel_path, _ = _resolve_oracle_document(
+            p.h.controller.store,
+            p.scope,
+            {"oracle_id": "raw-v2", "oracle_content_ref": receipt},
+            prior_md_hashes=prior_hashes,
+        )
+        assert sel_path == "docs/a-spec.md" and prev_new.startswith("# New A Spec"), (sel_path, prev_new)
+
+        patch_1_ref = p.object(
+            "diff --git a/src/one.py b/src/one.py\nnew file mode 100644\n--- /dev/null\n+++ b/src/one.py\n@@ -0,0 +1 @@\n+ONE = 1\n"
+        )
+        patch_2_ref = p.object(
+            "diff --git a/src/two.py b/src/two.py\nnew file mode 100644\n--- /dev/null\n+++ b/src/two.py\n@@ -0,0 +1 @@\n+TWO = 2\n"
+        )
+        multi_receipt = p.object(json.dumps({
+            "schema_version": 1,
+            "kind": "git_commit",
+            "objects": [{"kind": "patch", "ref": patch_1_ref}, {"kind": "patch", "ref": patch_2_ref}],
+        }))
+        doc_ref_non_md, prev_non_md, _, _ = _resolve_oracle_document(
+            p.h.controller.store,
+            p.scope,
+            {"oracle_id": "code-only", "oracle_content_ref": multi_receipt},
+        )
+        assert doc_ref_non_md == patch_1_ref
+        assert "ONE = 1" in prev_non_md and "TWO = 2" not in prev_non_md, prev_non_md
     finally:
         harness.controller.close()
 
