@@ -11,14 +11,15 @@ from . import delivery
 from .ci_checkout import _check_id, checkout_binding, checkout_selection, evaluate_checkout
 from .context import dependency_satisfied, unlock_ready_tasks
 from .errors import DeliveryError, require
-from .permissions import bind_report_permissions, require_supported_permission
+from .permissions import (bind_report_permissions, require_distinct_role_apps, require_github_identity_mode,
+                          require_supported_permission)
 from . import pr_sync
-from .stages import run_id
+from .stages import require_current_run, run_id
 from .storage import canonical, digest
 from .path_scope import changed_paths
 
 
-_READ = {"report.validate"}
+_READ = {"report.validate", "github.capabilities"}
 CANDIDATE_REVIEW_OPEN = "candidate.review.open"
 CANDIDATE_REVIEW_REQUEST = "candidate.review.request"
 CANDIDATE_REVIEW_WRITES = {CANDIDATE_REVIEW_OPEN, CANDIDATE_REVIEW_REQUEST}
@@ -29,7 +30,7 @@ PR_RECONCILE = "pr.open.reconcile"
 REVIEW_RECONCILE = "review.request.reconcile"
 GITHUB_RECONCILIATIONS = {PR_RECONCILE: "pr.open", REVIEW_RECONCILE: "review.request",
                           pr_sync.READY_RECONCILE: pr_sync.READY} | CANDIDATE_REVIEW_RECONCILE
-LOCAL_COMMIT_COMMANDS = {"pr.refresh", "artifacts.fetch", "report.submit", "candidate.freeze", pr_sync.SYNC}
+LOCAL_COMMIT_COMMANDS = {"pr.refresh", "pr.complete_ready", "artifacts.fetch", "report.submit", "candidate.freeze", pr_sync.SYNC}
 _ROUTES = _READ | _REMOTE_WRITES | LOCAL_COMMIT_COMMANDS | GITHUB_RECONCILIATIONS.keys()
 _DEFINITE_NO_WRITE = {
     "CI_CHECKS_NOT_PASSED", "CI_SHA_RELATIONSHIP_UNVERIFIED", "CI_CHECKOUT_UNVERIFIED", "GITHUB_PR_HEAD_CHANGED",
@@ -44,6 +45,8 @@ _DEFINITE_NO_WRITE = {
 _PLAIN_FIELDS = {
     "pr.open": {"task_id", "title", "body", "draft", "expected_failure"},
     "pr.refresh": {"task_id", "checkout_evidence"},
+    "pr.complete_ready": {"task_id", "run_id"},
+    "github.capabilities": {"target_branch", "run_id"},
     pr_sync.SYNC: {"task_id", "expected_pr_revision", "phase_commit"},
     pr_sync.READY: {"task_id", "head_sha"},
     pr_sync.READY_RECONCILE: {"task_id", "original_request_id"},
@@ -118,6 +121,31 @@ def _required_text(data, key):
     value = data.get(key)
     require(_nonempty(value), "INPUT_INVALID", f"{key} is required")
     return value
+
+
+def authorize_capabilities(scope, caller):
+    require(scope != "authority" and not caller.delegated and caller.role in {"operator", "leader", "integrate"}
+            and (caller.role == "operator" or caller.project_id == scope), "PERMISSION_REQUIRED",
+            "This GitHub command requires an authenticated project coordinator")
+
+
+def classic_protection_enabled(protection):
+    return ((protection.get("enforce_admins") or {}).get("enabled") is True
+            and all((protection.get(flag) or {}).get("enabled") is False
+                    for flag in ("allow_force_pushes", "allow_deletions")))
+
+
+def _required_checks(status):
+    checks = {(entry["context"], app if _positive(app := entry.get("app_id")) else None)
+              for entry in status.get("checks") or []}
+    contexts = set(status.get("contexts") or []) - {name for name, _ in checks}
+    return checks | {(name, None) for name in contexts}
+
+
+def _missing_protection(error):
+    return (error.code == "GITHUB_PROTECTION_READER_REQUIRED"
+            or error.code in {"GITHUB_HTTP_ERROR", "GITHUB_PROTECTION_UNAVAILABLE"}
+            and error.details.get("status") == 404)
 
 
 def _sha(value):
@@ -230,6 +258,9 @@ class GitHubFlow:
         return {**json.loads(row["data"]), "revision": row["revision"]} if row else None
 
     def _authorize(self, scope, caller, command, payload):
+        if command in {"github.capabilities", "pr.complete_ready"}:
+            authorize_capabilities(scope, caller)
+            return
         require(caller.role == "operator" or caller.project_id == scope,
                 "PERMISSION_REQUIRED", "Authenticated caller belongs to another project")
         coordinator = caller.role in {"operator", "leader"} and not getattr(caller, "delegated", False)
@@ -242,6 +273,10 @@ class GitHubFlow:
     def _context(self, scope, caller, command, payload):
         project = self.store.get(scope, "project", scope)
         if command not in _READ:
+            if command == "candidate.freeze" or command in CANDIDATE_REVIEW_COMMANDS:
+                require_distinct_role_apps(project, getattr(self.adapter, "identity_mode", "distinct_role_apps"))
+            elif self.adapter is not None:
+                require_github_identity_mode(project, getattr(self.adapter, "identity_mode", "distinct_role_apps"))
             require(project["control_status"] != "RECOVERY_READ_ONLY", "AUTHORITY_LOST",
                     "Recovery remains read-only until authority is re-established")
             require_supported_permission(project)
@@ -282,15 +317,25 @@ class GitHubFlow:
             common = {"scope_id", "request_id"}
         require(not payload.keys() - common - _PLAIN_FIELDS[command], "INPUT_INVALID",
                 "Request contains fields outside this GitHub command contract")
+        if command in {"github.capabilities", "pr.complete_ready"} and "run_id" in payload:
+            _required_text(payload, "run_id")
         if command in {pr_sync.SYNC, pr_sync.READY, pr_sync.READY_RECONCILE}:
             validate_pr_action(command, payload)
         if command in CANDIDATE_REVIEW_COMMANDS:
             validate_candidate_review_action(command, payload)
         self._authorize(scope, caller, command, payload)
+        if command == "candidate.freeze" or command in CANDIDATE_REVIEW_COMMANDS:
+            require_distinct_role_apps(self.store.get(scope, "project", scope),
+                                       getattr(self.adapter, "identity_mode", "distinct_role_apps"))
         if command in GITHUB_RECONCILIATIONS:
             return self._reconcile_write(scope, command, payload, caller)
         if command in _READ:
-            self._context(scope, caller, command, payload)
+            project = self._context(scope, caller, command, payload)
+            if command == "github.capabilities":
+                try:
+                    return self._capabilities(project, payload)
+                except delivery.DeliveryError as exc:
+                    raise _gate_error(exc) from None
             return self._validate_saved_report(scope, _required_text(payload, "report_id"))
         request_id = _required_text(payload, "request_id")
         expected = payload.get("expected_revision")
@@ -359,6 +404,122 @@ class GitHubFlow:
         policy = project.get("policy", {}).get("github")
         require(isinstance(policy, dict), "GITHUB_POLICY_MISSING", "Configure a versioned GitHub project policy")
         return policy
+
+    def _capabilities(self, project, payload):
+        from .merge_queue import matches_native_queue_rules, queue_gate_name
+
+        if "run_id" in payload:
+            require_current_run(project, payload["run_id"])
+        target = _require_branch(payload.get("target_branch") or project["target_branch"])
+        policy = project.get("policy", {}).get("github", {})
+        tier = policy.get("delivery_tier", "tier3")
+        merge_policy = policy.get("merge_policy", "L1_merge_queue")
+        shared = (policy.get("identity_mode") == "shared_app"
+                  or getattr(self.adapter, "identity_mode", "distinct_role_apps") == "shared_app")
+        actual = self._capability_protection(target)
+        rules = actual.get("active_rules", [])
+        protection = actual.get("protection") or {}
+        status = actual.get("required_status_checks") or {}
+        registered = _required_checks(status)
+        configured = {}
+        for key in ("integration_checks", "promotion_checks"):
+            for check in policy.get(key) or []:
+                name, app = (check, None) if isinstance(check, str) else (check["name"], check.get("app_id"))
+                configured[name, app] = {"context": name, "app_id": app}
+        pinned = {name for name, app in registered if app is not None}
+        missing = [item for (name, app), item in configured.items()
+                   if name not in pinned or app is not None and (name, app) not in registered]
+
+        queue_policy = policy.get("merge_queue") or {}
+        purpose = "phase" if target.startswith("phase/") else "promotion"
+        prefix = (queue_policy.get(purpose) or {}).get("gate")
+        integrate_app = actual.get("app_id")
+        gates = []
+        if prefix:
+            gates = [queue_gate_name(prefix, target)]
+        elif not queue_policy:
+            business_names = {name for name, _ in configured}
+            gates = [name for name in pinned
+                     if name.endswith(f" [refs/heads/{target}]") and name not in business_names]
+        gate_registered = _positive(integrate_app) and any((gate, integrate_app) in registered for gate in gates)
+        native_queue = matches_native_queue_rules(rules) and gate_registered
+        classic = classic_protection_enabled(protection)
+        strict = status.get("strict") is True
+        permits_merge_commit = (protection.get("required_linear_history") or {}).get("enabled") is False
+        restrictions = protection.get("restrictions") or {}
+        single_writer = (_positive(integrate_app) and [app.get("id") for app in restrictions.get("apps", [])] == [integrate_app]
+                         and restrictions.get("users") == [] and restrictions.get("teams") == [])
+
+        supported = []
+        if classic and permits_merge_commit and not missing:
+            if strict and registered:
+                supported.append("tier2_standard_pr")
+            if native_queue and not shared:
+                supported.append("tier3_native_queue")
+        reasons = []
+        if tier == "tier3" and not native_queue:
+            reasons.append("NATIVE_MERGE_QUEUE_UNAVAILABLE")
+        if missing:
+            reasons.append("MISSING_REQUIRED_CHECKS")
+        if tier == "tier3" and shared:
+            reasons.append("SHARED_APP_FORBIDDEN_FOR_TIER3")
+        selected = "tier3_native_queue" if tier == "tier3" else tier
+        effective = "PROTECTION_INCOMPLETE"
+        if selected in supported:
+            effective = "READY"
+        elif tier == "tier3" and "tier2_standard_pr" in supported:
+            effective = "DEGRADATION_DECISION_REQUIRED"
+        return {
+            "target_branch": target, "native_merge_queue_available": native_queue,
+            "classic_protection_enabled": classic, "strict_status_checks": strict,
+            "single_writer_app_restricted": single_writer,
+            "required_checks": [{"context": name, "app_id": app}
+                                for name, app in sorted(registered, key=lambda check: (check[0], check[1] or 0))],
+            "missing_policy_checks": missing, "identity_mode": "shared_app" if shared else "distinct_role_apps",
+            "configured_delivery_tier": tier, "configured_merge_policy": merge_policy,
+            "supported_tiers": supported, "effective_status": effective, "blocking_reasons": reasons,
+        }
+
+    def _capability_protection(self, target):
+        actual = None
+        read_native = getattr(self.adapter, "native_queue_protection", None)
+        if read_native:
+            try:
+                actual = read_native(target)
+            except (DeliveryError, delivery.DeliveryError) as error:
+                if not _missing_protection(error) and error.code not in {
+                    "GITHUB_QUEUE_PROTECTION_UNVERIFIED", "GITHUB_QUEUE_APP_ACTOR_REQUIRED", "GITHUB_QUEUE_READ_UNAVAILABLE",
+                }:
+                    raise
+        read_classic = getattr(self.adapter, "serial_protection", None)
+        if read_classic and (not actual or "strict" not in (actual.get("required_status_checks") or {})):
+            try:
+                classic = read_classic(target)
+            except (DeliveryError, delivery.DeliveryError) as error:
+                if not _missing_protection(error):
+                    raise
+            else:
+                actual = {**(actual or {}), **(classic or {})}
+        if actual is None:
+            actual = {}
+        if "active_rules" not in actual and (read_rules := getattr(self.adapter, "active_branch_rules", None)):
+            try:
+                actual["active_rules"] = read_rules(target)
+            except (DeliveryError, delivery.DeliveryError) as error:
+                if not _missing_protection(error):
+                    raise
+        return actual
+
+    def _pr_review_source(self, scope, policy, facts):
+        if facts["review"]["status"] == "PASS":
+            return "github_review"
+        if policy.get("allow_local_review_fallback") is True:
+            from .intent import _evaluate_reviews
+
+            local = _evaluate_reviews(facts["head_sha"], self.store.find(scope, "local_review"), None)
+            if local["status"] == "review_covered":
+                return "local_cross_family_fallback"
+        raise _error("INTEGRATION_PR_GATE_BLOCKED", "The current PR needs verified review for its exact head")
 
     def _check_policy(self, project, task_role):
         policy = self._policy(project)
@@ -1072,20 +1233,27 @@ class GitHubFlow:
     def _prepare_read(self, scope, command, payload, project, expected):
         if command == pr_sync.SYNC:
             return pr_sync.prepare(self, scope, project, payload, expected)
-        if command == "pr.refresh":
+        if command in {"pr.refresh", "pr.complete_ready"}:
             task, pr = self._task_pr(scope, _required_text(payload, "task_id"))
-            require(pr["revision"] == expected, "STATE_CONFLICT", "PR revision changed")
-            expected_failure = pr.get("expected_failure")
-            waiting = (self.store.get(scope, "task", expected_failure["waiting_on_task_id"])
-                       if expected_failure else None)
-            attempt = self.store.get(scope, "attempt", pr["attempt_id"])
+            if command == "pr.complete_ready":
+                if "run_id" in payload:
+                    require_current_run(project, payload["run_id"])
+                policy = project.get("policy", {}).get("github", {})
+                require(task.get("deliver_to", "pr") == "pr" and policy.get("delivery_tier") == "tier2_standard_pr"
+                        and policy.get("merge_policy") == "L2_ready_pr", "MERGE_POLICY_MISMATCH",
+                        "Ready PR completion requires Tier 2 L2_ready_pr policy and PR delivery")
+                require(task["state"] in {"OUTPUT_READY", "VERIFYING"} and task.get("output_manifest_ref"),
+                        "INTEGRATION_PR_GATE_BLOCKED", "The task needs output ready for PR completion")
+                require(task["task_revision"] == expected, "STATE_CONFLICT", "Task input revision changed")
+            else:
+                require(pr["revision"] == expected, "STATE_CONFLICT", "PR revision changed")
             selection = None
             if "checkout_evidence" in payload:
                 try:
                     selection = checkout_selection(payload["checkout_evidence"])
                 except delivery.DeliveryError as error:
                     raise _gate_error(error) from None
-            return {"task": task, "pr": pr, "waiting": waiting, "attempt": attempt, "checkout_selection": selection}
+            return self._pr_observation_inputs(scope, task, pr, selection)
         require(project["revision"] == expected, "STATE_CONFLICT", "Project revision changed")
         if command == "artifacts.fetch":
             identity = {key: payload.get(key) for key in ("artifact_id", "workflow_run_id", "run_attempt")}
@@ -1114,8 +1282,14 @@ class GitHubFlow:
                     "checkout_selection": selection}
         return {}
 
+    def _pr_observation_inputs(self, scope, task, pr, selection=None):
+        expected_failure = pr.get("expected_failure")
+        waiting = (self.store.get(scope, "task", expected_failure["waiting_on_task_id"]) if expected_failure else None)
+        attempt = self.store.get(scope, "attempt", pr["attempt_id"])
+        return {"task": task, "pr": pr, "waiting": waiting, "attempt": attempt, "checkout_selection": selection}
+
     def _task_current(self, scope, task):
-        if task.get("completion_tier") == "local":
+        if task.get("completion_tier") in {"local", "pr_ready"}:
             return False
         if task["state"] != "DONE" or not _sha(task.get("completion_review_ref")) or not _sha(task.get("verified_output_ref")):
             return False
@@ -1132,7 +1306,7 @@ class GitHubFlow:
     def _observe(self, scope, command, payload, project, lookup):
         if command == pr_sync.SYNC:
             return pr_sync.observe(self, scope, project, lookup)
-        if command == "pr.refresh":
+        if command in {"pr.refresh", "pr.complete_ready"}:
             return self._observe_pr(project, lookup)
         if command == "artifacts.fetch":
             return self._fetch_artifact(scope, project, lookup)
@@ -1691,8 +1865,23 @@ class GitHubFlow:
 
         task, pr, attempt = (lookup[key] for key in ("task", "pr", "attempt"))
         project = self.store.get(scope, "project", scope)
+        policy = self._policy(project)
+        ready = command == "pr.complete_ready"
+        if ready:
+            remote = facts["raw"]["pull_request"]
+            require(facts["remote_state"] == "open" and remote["draft"] is False and facts["actual_merged"] is False
+                    and facts["head_sha"] in task.get("verified_git_commits", []) and facts["paths_valid"] is True
+                    and facts["ci"]["status"] == "PASS", "INTEGRATION_PR_GATE_BLOCKED",
+                    "Ready PR completion needs an open non-draft PR with valid paths, verified output, and passing CI")
+            require(attempt.get("terminal_confirmed") is True and attempt["state"] == "SUCCEEDED"
+                    and all(dependency_satisfied(self.store.get(scope, "task", dep), task) for dep in task["dependencies"]),
+                    "INTEGRATION_PR_GATE_BLOCKED", "The current attempt and all PR completion prerequisites must be complete")
+            facts["review_source"] = self._pr_review_source(scope, policy, facts)
         from .verification import verifies_integration
-        integration = _verified_integration(pr, facts, project["repository_id"], self._policy(project))
+        integration = _verified_integration(pr, facts, project["repository_id"], policy)
+        tier2_pr = (integration and integration.get("delivery_tier") == "tier2_standard_pr"
+                    and policy.get("delivery_tier") == "tier2_standard_pr"
+                    and policy.get("merge_policy") == "L2_pr_merge" and task.get("deliver_to", "pr") == "pr")
         if integration and not verifies_integration(self.store, scope, project, task, pr, integration):
             integration = None
         if integration:
@@ -1716,21 +1905,32 @@ class GitHubFlow:
             **{key: val for key, val in facts.items() if key != "raw"}, "evidence_ref": evidence,
         }, pr["revision"])
         prerequisites = all(dependency_satisfied(self.store.get(scope, "task", key), task) for key in task["dependencies"])
-        if (
+        if ready:
+            self._complete_pr_task(scope, task, evidence, ready=True)
+        elif (
             task["state"] in {"OUTPUT_READY", "VERIFYING"} and task.get("output_manifest_ref")
             and attempt.get("terminal_confirmed") is True and attempt["state"] == "SUCCEEDED"
             and integration and facts["paths_valid"] and facts["ci"]["status"] == "PASS"
-            and facts["review"]["status"] == "PASS" and facts["output_matches_head"] and prerequisites
+            and (facts["review"]["status"] == "PASS" or
+                 tier2_pr and integration.get("review_source") == "local_cross_family_fallback")
+            and facts["output_matches_head"] and prerequisites
         ):
-            self.store.object_get(scope, task["output_manifest_ref"])
-            updated_task = {k: v for k, v in task.items() if k not in {"completion_tier", "delivery_outcome"}}
-            self.store.put(scope, "task", task["task_id"], {
-                **updated_task, "state": "DONE", "completion_review_ref": evidence,
-                "verified_output_ref": task["output_manifest_ref"],
-            }, task["revision"])
-            unlock_ready_tasks(self.store, scope)
+            self._complete_pr_task(scope, task, evidence, tier2=tier2_pr)
         elif task["state"] == "OUTPUT_READY" and facts["ci"].get("expectation") == "EXPECTED_PENDING_IMPLEMENTATION":
             waiting = facts["ci"]["declaration"]["waiting_on_task_id"]
             self.store.put(scope, "task", task["task_id"], {**task, "state": "VERIFYING", "waiting_on": waiting},
                            task["revision"])
         return saved
+
+    def _complete_pr_task(self, scope, task, evidence, *, ready=False, tier2=False):
+        self.store.object_get(scope, task["output_manifest_ref"])
+        updated = {key: value for key, value in task.items() if key not in {"completion_tier", "delivery_outcome"}}
+        if ready:
+            updated.update(completion_tier="pr_ready", delivery_outcome="ready_for_human_pr_merge")
+        elif tier2:
+            updated.update(completion_tier="pr", delivery_outcome="completed_pr")
+        self.store.put(scope, "task", task["task_id"], {
+            **updated, "state": "DONE", "completion_review_ref": evidence,
+            "verified_output_ref": task["output_manifest_ref"],
+        }, task["revision"])
+        unlock_ready_tasks(self.store, scope)

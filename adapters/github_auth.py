@@ -17,7 +17,7 @@ from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 from controller.delivery import DeliveryError
-from .github import GITHUB_API_VERSION, ROLE_PERMISSIONS, _http, app_manifests, role_app_permissions
+from .github import GITHUB_API_VERSION, ROLE_PERMISSIONS, GitHubRoleIdentityError, _http, app_manifests, role_app_permissions
 
 
 _SCOPE_LEVEL = {"read": 1, "write": 2}
@@ -92,12 +92,15 @@ def _configuration(config_path):
     except (UnicodeError, ValueError, RecursionError):
         raise DeliveryError("GITHUB_APP_CONFIG_INVALID", "GitHub App configuration must contain valid JSON") from None
     if (
-        not isinstance(config, dict) or config.keys() - {"schema_version", "apps", "git_https_proxy"}
+        not isinstance(config, dict) or config.keys() - {"schema_version", "apps", "git_https_proxy", "identity_mode"}
         or type(config.get("schema_version")) is not int or config["schema_version"] != 1
         or not isinstance(config.get("apps"), dict) or not config["apps"]
         or config["apps"].keys() - ROLE_PERMISSIONS.keys()
     ):
         raise DeliveryError("GITHUB_APP_CONFIG_INVALID", "Provide a version 1 GitHub App role configuration")
+    identity_mode = config.get("identity_mode", "distinct_role_apps")
+    if identity_mode not in ("distinct_role_apps", "shared_app"):
+        raise DeliveryError("GITHUB_APP_CONFIG_INVALID", "Use distinct_role_apps or shared_app as identity_mode")
     proxy = _git_https_proxy(config["git_https_proxy"]) if "git_https_proxy" in config else None
     apps = {}
     used_app_ids = set()
@@ -114,11 +117,11 @@ def _configuration(config_path):
         ):
             raise DeliveryError("GITHUB_APP_CONFIG_INVALID", "GitHub App role configuration is incomplete",
                                 role=role)
-        if entry["app_id"] in used_app_ids:
-            raise DeliveryError("GITHUB_ROLE_IDENTITY_SHARED", "Configure a distinct GitHub App per role")
+        if identity_mode != "shared_app" and entry["app_id"] in used_app_ids:
+            raise GitHubRoleIdentityError()
         used_app_ids.add(entry["app_id"])
         apps[role] = {**entry, "private_key_path": config_path.parent / Path(entry["private_key_path"]).expanduser()}
-    return apps, proxy
+    return apps, proxy, identity_mode
 
 
 def _jwt(app, role, clock):
@@ -179,7 +182,7 @@ class InstallationTokenProvider:
     """Bind role identities to one repository; refresh each scoped token in memory."""
 
     def __init__(self, config_path, *, transport=None, clock=None):
-        self._apps, self.git_https_proxy = _configuration(Path(config_path).expanduser())
+        self._apps, self.git_https_proxy, self.identity_mode = _configuration(Path(config_path).expanduser())
         self._transport = transport or _http
         self._clock = clock or time
         self._lock = RLock()

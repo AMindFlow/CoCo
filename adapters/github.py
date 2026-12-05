@@ -12,6 +12,7 @@ from zipfile import BadZipFile, ZipFile
 
 from controller.delivery import DeliveryError, check_ci, operation_marker
 from controller.ci_checkout import evaluate_checkout, observe_checkout
+from controller.errors import DeliveryError as ControllerDeliveryError
 
 
 ROLE_PERMISSIONS = {
@@ -126,15 +127,28 @@ def _safe_download_host(host):
                            or host.endswith(".blob.core.windows.net"))
 
 
+class GitHubRoleIdentityError(DeliveryError, ControllerDeliveryError):
+    """Keep role configuration failures compatible with adapter and controller callers."""
+
+    def __init__(self):
+        ValueError.__init__(self, "Configure a distinct GitHub App per role")
+        self.code = "GITHUB_ROLE_IDENTITY_SHARED"
+        self.details = {}
+
+
 class GitHubAdapter:
     """Resolve installation tokens by reference through an external credential provider."""
 
-    def __init__(self, owner, repo, *, identities, token_provider, transport=None, protection_reader=None):
+    def __init__(self, owner, repo, *, identities, token_provider, transport=None, protection_reader=None,
+                 identity_mode="distinct_role_apps"):
+        if identity_mode not in ("distinct_role_apps", "shared_app"):
+            raise DeliveryError("GITHUB_APP_CONFIG_INVALID", "Use distinct_role_apps or shared_app as identity_mode")
         configured_ids = [item.get("app_id") for item in identities.values() if item.get("app_id")]
-        if len(set(configured_ids)) != len(configured_ids):
-            raise DeliveryError("GITHUB_ROLE_IDENTITY_SHARED", "Configure a distinct GitHub App per role")
+        if identity_mode != "shared_app" and len(set(configured_ids)) != len(configured_ids):
+            raise GitHubRoleIdentityError()
         self.owner = owner
         self.repo = repo
+        self.identity_mode = identity_mode
         self._identities = identities
         self._token_provider = token_provider
         self._http = transport or _http
@@ -144,11 +158,12 @@ class GitHubAdapter:
 
     @classmethod
     def for_repository_id(cls, repository_id, *, role, identities, token_provider, transport=None,
-                          protection_reader=None):
+                          protection_reader=None, identity_mode="distinct_role_apps"):
         """Resolve the current canonical repository name with the scoped role App."""
         if type(repository_id) is not int or repository_id <= 0:
             raise DeliveryError("GITHUB_REPOSITORY_UNBOUND", "Expected a numeric GitHub repository ID")
-        adapter = cls("", "", identities=identities, token_provider=token_provider, transport=transport)
+        adapter = cls("", "", identities=identities, token_provider=token_provider, transport=transport,
+                      identity_mode=identity_mode)
         facts = adapter._request(role, "GET", f"/repositories/{repository_id}")
         account = facts.get("owner") if isinstance(facts, dict) else None
         owner = account.get("login") if isinstance(account, dict) else None
@@ -159,7 +174,7 @@ class GitHubAdapter:
         ):
             raise DeliveryError("GITHUB_REPOSITORY_UNBOUND", "GitHub repository identity could not be verified")
         return cls(owner, name, identities=identities, token_provider=token_provider, transport=transport,
-                   protection_reader=protection_reader)
+                   protection_reader=protection_reader, identity_mode=identity_mode)
 
     def _identity(self, role):
         identity = self._identities.get(role)
@@ -298,8 +313,11 @@ class GitHubAdapter:
         return {"app_id": identity["app_id"], "installation_id": identity["installation_id"],
                 "protection": protection, "required_status_checks": checks}
 
+    def active_branch_rules(self, target):
+        return list(self._pages("integrate", f"/rules/branches/{quote(target, safe='')}"))
+
     def native_queue_protection(self, target):
-        rules = list(self._pages("integrate", f"/rules/branches/{quote(target, safe='')}"))
+        rules = self.active_branch_rules(target)
         identity = self._identity("integrate")
         if not identity.get("actor_login"):
             raise DeliveryError("GITHUB_QUEUE_APP_ACTOR_REQUIRED", "Configure the reader-visible Integrate App actor login")
