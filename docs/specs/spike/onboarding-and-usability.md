@@ -1,6 +1,6 @@
 # CoCo 外部用户首跑闭环、完整公开契约与控制台可用性（onboarding-and-usability 维度）
 
-本维度基于 2026-12-05 首轮外部用户盲测试用报告（F01–F10）收敛 CoCo Beta 2（M5 里程碑）开箱首跑闭环、公开命令可发现性、契约完整性、本地资源零阻断探活与本机控制台真实集成修复，当前状态为 **`approved / complete`**（技术完成候选 `39d5c31`，已打包 Beta 2 交付二轮盲测，待人工 `verified`）。
+本维度基于 2026-12-05 首轮外部用户盲测反馈（F01–F10，M5 / Beta 2）与二轮外部用户盲测反馈（C01–C10，M6 / Beta 3）收敛 CoCo 开箱首跑闭环、真实 Worker Oracle 冻结与本地验收、控制台真实集成与安全语义、以及公开契约自洽性。当前 M5（`COCO-BETA-R12`～`R15`）状态为 `approved / complete`，M6（`COCO-BETA-R16`～`R19`）状态为 **`approved / in_progress`**。
 
 相关基线见 [controller.md](controller.md)（`COCO-BETA-R1`～`R9`）、[resource-workbench.md](resource-workbench.md)（`COCO-BETA-R10`）与 [remote-delivery.md](remote-delivery.md)（`COCO-BETA-R11`）。
 
@@ -42,3 +42,45 @@
   - **独立契约 Oracle（39 项用例，1,310 行）**：`tests/test_m5_r12_r13_onboarding_contracts_bootstrap_contract.py`（30 项）与 `tests/test_m5_r14_console_integration_contract.py`（9 项，真实 `LocalDelivery` + 真实 `ConsoleServer` HTTP Cookie 认证与 Dry-Run/Apply + 真实 `LocalProject(variant="buggy")` 失败回执 + `skills/` 首跑检查）全部通过。
   - **三模型并行实现与双向异家只读交叉审查全部 `PASS`（绑定确切候选 `39d5c31`）**：Codex `gpt-6.2-sol high`（Track A）由 Gemini 4 只读 `research` 复核 **`PASS`**（0 P0–P3）；Gemini 4（Track B）与 Claude Opus 5.5（Track C 控制台 UI）由 Codex `gpt-6-astra (medium, read-only)` 复核 **`PASS`**（0 P0–P3）。
   - **全量回归与 Beta 2 洁净室自检**：主工作区不设 `PYTHONPATH` 运行 `.venv/bin/python -m pytest -q` 实测 **`799 passed, 13 skipped, 52 subtests passed in 685.08s`**（0 失败、0 错误、0 警告）；隔离非可编辑 wheel 试用包 `/tmp/coco-trial-bundle-v2`（`coco_delivery-0.1.0-py3-none-any.whl`，`423,059` 字节）通过洁净室端到端自检（`BETA2_CLEANROOM_SELFTEST_PASSED`），涵盖 0755 修复提示、`command.list`、`resources.bootstrap_local`、项目/基线/计划/启动、`coco-console` HTTP 200 Dry-Run 与 `daemon.stop`。
+
+## COCO-BETA-R16 真实 Worker Oracle 冻结、可读 Oracle 透传与环境隔离的 `verification.local`（关闭 C01/C06/C08）
+
+- **要求**：
+  1. **真实 Runner Git 产出可直接冻结为 Oracle（C01）**：`controller/core.py` 的 `_new_oracle`（服务于 `oracle.register` 与 `oracle.draft`）校验 `content_ref` 归属独立 Test 作者时，不再使用精确双键字典相等 `output == {"kind": "object", "ref": p["content_ref"]}`，改为接受作者 `result_manifest["outputs"]` 中任意 `kind == "object"` 且 `ref == content_ref` 的产出条目（包括携带 `source_kind: "git_commit"`、`commit`、`required_object_refs` 的真实 Runner 产出）以及该 Git 产出条目中经验证的 `required_object_refs`（如 patch ref）；对非独立 Test 作者产出的任意对象 ref（如 Leader 写入的 `object.put` 或其他 attempt 产出）仍严格拒绝 `ORACLE_NOT_READY`，并在错误 `details` 中返回 `author_attempt_id`、`provided_content_ref`、`available_output_refs` 与可操作恢复提示。
+  2. **`oracle.register` / `oracle.draft` 冲突自解释（C06）**：当 `expected_revision` 与当前 `task_revision` 不一致（含 `bool` 误用防护）时，`STATE_CONFLICT` 错误 `details` 须返回 `revision_field: "task_revision"`、`expected_revision`、`actual_revision` 与恢复说明。
+  3. **Develop Worker 可读 Oracle 内容透传**：`adapters/cli_harnesses.py` 的 `_fetch_oracle` 读取 `oracle_object_ref` 时，若对象为 `kind == "git_commit"` JSON 回执且含 `objects[].ref`（patch），自动读取对应 patch 对象并将其可读文档内容附入 `Reviewed Oracle:` 提示，避免受管 Develop Worker 只看到纯 JSON 回执元数据；普通纯文本 Oracle 保持原样透传。
+  4. **`verification.local` 测试解释器隔离与缺失 `pytest` 结构化恢复（C08）**：
+     - `verification.local`（契约与 `local_verification._settings`）新增可选字段 `python_executable`（非空字符串，支持绝对路径或相对项目工作区路径；拒绝空白、NUL、目录或不可执行路径并返回 `INPUT_INVALID`）。
+     - 测试解释器选择规则：显式提供 `python_executable` 时严格使用该解释器（不静默降级）；未提供时优先检测 `sys.executable` 是否可运行 `-m pytest --version`，否则依次探测项目工作区本地虚拟环境（`.venv/bin/python`、`venv/bin/python`）；若所选解释器仍缺失 `pytest`，严禁因 `importlib.metadata.version("pytest")` 抛出 `PackageNotFoundError` / 500 `INTERNAL_ERROR`，而须返回结构化可恢复错误 `TEST_RUNNER_UNAVAILABLE`（`details` 含 `python_executable` 与明确安装/传参恢复命令），且不得持久化污染 `local_verification` 缓存。
+     - `tool_versions["pytest"]` 从实际执行测试的解释器实测获取；`verification_id` 仅在显式提供 `python_executable` 时将其计入 `settings`（未传参时保持既有摘要兼容）；同一项目“通过 → 注入业务 Bug 失败 → 修复新 commit 重新通过”须生成独立可追溯回执，绝不复用旧通过回执。
+- **来源**：2026-12-05 二轮外部用户盲测反馈 C01/C06/C08 与用户推进授权；状态 `approved / in_progress`。
+
+## COCO-BETA-R17 控制台真实响应解包与严格一次性 `/auth?ticket=...` 兑换（关闭 C02/C04）
+
+- **要求**：
+  1. **控制台 Dry-Run 与 Apply 真实响应解包（C02）**：`controller/console_static/app.js` 的 `runDryRun()` 与 `runApply()` 须对 `/api/resources/update` 返回的 `{"accepted": true, "result": {...}}`（兼容直出平坦对象）解包内层对象，使真实服务器下修改配置（如 `maxConcurrent` `2 → 3 → 2`）时，Dry-Run 准确展示 `previous_configuration_revision → target_configuration_revision` 及真实 JSON Pointer 差异表且零落盘；Apply 后准确展示实际新 `configuration_revision` 与 `backup_ref`（不得显示 `—` 或“没有字段差异”），并与刷新后的 snapshot 与事件流一致。
+  2. **严格一次性 `/auth?ticket=...` 链接兑换（C04）**：`controller/console_server.py` 对 `GET /auth?ticket=...` 实施严格一次性消费（首次有效 `GET` 兑换成功并签发 `HttpOnly; SameSite=Strict` Cookie 后立即标记 ticket 已消费；`HEAD` 不消费）：
+     - 首次兑换得到的已认证 Cookie 会话持续有效，可正常访问 `/api/snapshot`、`/api/resources/update` 等受保护端点；
+     - 任何未携带有效 Cookie 的全新会话再次请求同一 `/auth?ticket=...` 必须返回 `403`（`code: "AUTH_REQUIRED"`，明确说明一次性认证链接已失效）；
+     - 错误 ticket 仍返回 `403 AUTH_REQUIRED`；既有程序化 `X-CoCo-Console-Token` 头认证保持向后兼容。
+- **来源**：2026-12-05 二轮外部用户盲测反馈 C02/C04；状态 `approved / in_progress`。
+
+## COCO-BETA-R18 前置条件感知的 `project.brief` 导航与全量运维契约对齐（关闭 C03/C05）
+
+- **要求**：
+  1. **前置条件感知的 `next_actions`（C03）**：`controller/intent.py` 生成 `project.brief.next_actions` 时，首项须满足当前实际前置条件：
+     - 当存在 `role == "test"` 且 `kind == "analysis"` 的任务处于 `OUTPUT_READY`、且当前有效规格尚无已冻结或草稿 Oracle 时，首项推荐 `REGISTER_ORACLE`，自动带入真实 `task_id`、当前 `task_revision`、`author_attempt_id`、从 `output_manifest_ref` 解析出的真实 `content_ref` 与待绑定 `develop` 任务 ID 列表；
+     - 当存在 `draft` Oracle 待审时优先推荐 `REVIEW_ORACLE`；
+     - `DISPATCH_TASK` 不得向缺少已冻结 Oracle（且策略要求 Oracle 前置）的 `develop/change` 任务作为首项推荐；存在就绪 `test` 任务时优先推荐 `test` 任务；
+     - `VERIFY_LOCAL` 仅在同时具备 `OUTPUT_READY`/`DONE` 的测试任务（优先 `kind == "verification"`，严禁将 `kind == "analysis"` Oracle 任务误推荐为 `test_task_id`）与 `OUTPUT_READY` 的 `develop/change` 任务时才生成，且填入两者的真实 `task_id`（不得输出 `<develop-task-id>` 占位符）；
+     - 若 `OUTPUT_READY` 的 `develop/change` 任务当前 attempt 已有最新 `FAILED` 的 `local_verification` 回执且尚无同 attempt 的 `PASSED` 回执，优先推荐 `RETRY_FAILED_VERIFICATION`（指向 `task.retry` 与失败用例摘要）而非重复执行必然复现失败的 `verification.local`。
+  2. **高频运维命令契约对齐（C05）**：补齐 `controller/command_contracts.py` 中 `subagent.status`（必填 `scope_id`、`attempt_id`）、`subagent.cancel`、`subagent.confirm_exit`、`subagent.reconcile_suspect`、`subagent.next_fallback`、`subagent.waiting`、`subagent.resume`、`events.read`、`events.ack`、`resources.candidates`、`resources.reload`、`resources.inspect_schema`、`resources.validate`、`resources.migrate_plan`、`session.status` 的真实 `required_fields`、`optional_fields`、`scope_kind`、`revision_field` 与可执行 `example_payload`，确保按 `command.contract` 填参不再触发缺少未声明必填字段的诊断死循环。
+- **来源**：2026-12-05 二轮外部用户盲测反馈 C03/C05；状态 `approved / in_progress`。
+
+## COCO-BETA-R19 首跑文档、技能示例与隔离测试环境说明一致性（关闭 C06/C07/C09/C10）
+
+- **要求**：
+  1. 修正 `skills/roles/leader.md` 中 `daemon.stop` 示例（移除非法 `request_id`，仅保留 `{"scope_id":"authority"}`），并与 `skills/SKILL.md` 及发行包 `README.md` 保持一致（C07）。
+  2. 修正 `skills/SKILL.md` 与发行包 `README.md` 中 `oracle.register` 的 `expected_revision` 说明，明确从 `task.get` / `project.brief` 动态读取（`task.dispatch` 含 `workspace_prepare` 会递增 `task_revision`），消除写死过期值（C06）。
+  3. 统一 `README.md` 与 `skills/SKILL.md` 的推荐本地首跑模型示例（默认 `gpt-6-astra` / `medium`，说明按需升级路径，C09）；补齐 CoCo 环境与项目 `pytest` 测试环境隔离说明及 `verification.local` 的 `python_executable` 用法（C08）；补充 CLI `scope_id` 与 MCP `project_id` 字段映射说明（C10）。
+- **来源**：2026-12-05 二轮外部用户盲测反馈 C06/C07/C08/C09/C10；状态 `approved / in_progress`。
