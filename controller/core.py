@@ -10,7 +10,9 @@ import sys
 import time
 import uuid
 
-from .command_contracts import enrich_input_invalid, inspect_command_contract, json_type_name, validate_command_payload
+from .command_contracts import (
+    enrich_input_invalid, inspect_command_contract, json_type_name, list_command_contracts, validate_command_payload,
+)
 from .cli_protocol import match_terminal_protocol
 from .context import (
     RULES_SNAPSHOT_KIND, capture_rules_ref, dependency_satisfied, legacy_adopted_rules_ref,
@@ -35,6 +37,30 @@ from .verification import (
 
 ROLES = {"leader", "test", "develop", "integrate"}
 _INPUT_WAIT_REASONS = {"auth", "approval", "clarification"}
+_AUTHORITY_OPERATOR_COMMANDS = {
+    "harness.observe", "resources.observe", "resources.probe", "harness.probe",
+    "resources.update", "resources.overview", "resources.bootstrap_local",
+}
+
+
+def _revision_conflict(field, expected, actual, message):
+    return DeliveryError(
+        "STATE_CONFLICT", f"{message} ({field}: expected {expected}, actual {actual})",
+        details={"revision_field": field, "expected_revision": expected, "actual_revision": actual},
+    )
+
+
+def _require_revision(field, expected, actual):
+    if expected != actual:
+        raise _revision_conflict(field, expected, actual, "Revision changed")
+
+
+def _require_authority_scope(caller, scope, command):
+    if caller.role == "operator" and not caller.delegated and scope != "authority":
+        raise DeliveryError(
+            "PERMISSION_REQUIRED", f"{command} requires scope_id='authority' (received scope_id='{scope}')",
+            details={"expected_scope_id": "authority"},
+        )
 
 
 def suspect_diagnostics(attempt):
@@ -89,7 +115,7 @@ class Controller:
             "subagent_cancel", "subagent_confirm_exit", "subagent_reconcile_suspect", "subagent_waiting", "subagent_resume", "subagent_next_fallback",
             "task_submit_result", "task_complete", "task_retry", "events_ack", "checkpoint_create",
             "oracle_register", "oracle_draft", "oracle_review", "object_put",
-            "resources_observe", "resources_recheck_failure", "harness_observe", "session_bind", "session_yield",
+            "resources_observe", "resources_recheck_failure", "resources_bootstrap_local", "harness_observe", "session_bind", "session_yield",
             "change_propose", "change_apply", "feedback_record")}
         self.handlers["project.policy.apply"] = self.project_policy_apply
         self.handlers["verification.local"] = self.verification_local
@@ -149,7 +175,8 @@ class Controller:
         if command == "resources.recheck_failure":
             require(caller.role == "operator" and scope == "authority" and not caller.delegated,
                     "PERMISSION_REQUIRED", "Resource failure rechecks require operator authority")
-        if command in {"harness.probe", "resources.update", "resources.overview"}:
+        if command in _AUTHORITY_OPERATOR_COMMANDS:
+            _require_authority_scope(caller, scope, command)
             require(caller.role == "operator" and scope == "authority" and not caller.delegated,
                     "PERMISSION_REQUIRED", f"{command} requires operator authority")
         if command in {"github.capabilities", "pr.complete_ready"}:
@@ -191,7 +218,7 @@ class Controller:
     def _execute(self, command, payload, caller, *, daemon_managed=False):
         require(isinstance(payload, dict), "INPUT_INVALID", "Payload must be an object")
         scope = payload.get("scope_id")
-        if command in {"daemon.health", "command.contract"} and "scope_id" not in payload:
+        if command in {"daemon.health", "command.contract", "command.list"} and "scope_id" not in payload:
             scope = default_health_scope(caller)
             if scope is not None:
                 payload = {**payload, "scope_id": scope}
@@ -215,6 +242,8 @@ class Controller:
         self.require_mutation_authority(scope, command)
         if command in {"subagent.reserve", "subagent.begin", "subagent.start"}:
             require_private_home(self.store.root)
+        if command == "command.list":
+            return self.query(command, payload, caller)
         validate_command_payload(command, payload)
         if command == "command.contract":
             return inspect_command_contract(payload["command"])
@@ -513,8 +542,11 @@ class Controller:
 
     def baseline_confirm(self, scope, p, caller):
         project = self.project(scope)
-        require(p.get("expected_revision") == project["baseline_revision"], "STATE_CONFLICT", "Baseline changed")
-        require(project["state"] == "DRAFT", "STATE_CONFLICT", "Existing baseline requires a versioned change operation")
+        expected, actual = p.get("expected_revision"), project["baseline_revision"]
+        _require_revision("baseline_revision", expected, actual)
+        if project["state"] != "DRAFT":
+            raise _revision_conflict("baseline_revision", expected, actual,
+                                     "Existing baseline requires a versioned change operation")
         baseline = p.get("baseline")
         require(isinstance(baseline, dict) and bool(baseline), "INPUT_INVALID", "baseline must be a non-empty object")
         for key in ("raw_message", "actor_id"):
@@ -667,11 +699,14 @@ class Controller:
     def plan_commit(self, scope, p, caller):
         project = self.project(scope)
         require(project["state"] in {"BASELINED", "EXECUTING"}, "DEPENDENCY_UNSATISFIED", "Confirm baseline first")
-        require(p.get("expected_revision") == project["plan_revision"], "STATE_CONFLICT", "Plan changed")
+        expected, actual = p.get("expected_revision"), project["plan_revision"]
+        _require_revision("plan_revision", expected, actual)
         require(p.get("baseline_ref") == project["baseline_ref"], "EVIDENCE_STALE", "Plan baseline mismatch")
         tasks = p.get("tasks")
         require(isinstance(tasks, list) and bool(tasks), "INPUT_INVALID", "Nonempty tasks required")
-        require(not self.store.find(scope, "task"), "STATE_CONFLICT", "Existing plan requires an explicit change operation")
+        if self.store.find(scope, "task"):
+            raise _revision_conflict("plan_revision", expected, actual,
+                                     "Existing plan requires an explicit change operation")
         self.validate_plan_tasks(project, [changes.task_inputs(task) for task in tasks])
         for task in tasks:
             self.store.put(scope, "task", task["task_id"], self.freeze_task(scope, project, task), None)
@@ -680,7 +715,7 @@ class Controller:
 
     def run_start(self, scope, p, caller):
         project = self.project(scope)
-        require(p.get("expected_revision") == project["control_revision"], "STATE_CONFLICT", "Control revision changed")
+        _require_revision("control_revision", p.get("expected_revision"), project["control_revision"])
         require(project["state"] == "BASELINED" and project["plan_revision"] > 0, "DEPENDENCY_UNSATISFIED", "Committed plan required")
         project.update(state="EXECUTING", control_status="RUNNING", control_revision=project["control_revision"] + 1)
         return self.save(scope, "project", scope, project)
@@ -693,8 +728,10 @@ class Controller:
 
     def run_cancel(self, scope, p, caller):
         project = self.project(scope)
-        require(p.get("expected_revision") == project["control_revision"], "STATE_CONFLICT", "Control revision changed")
-        require(project["state"] not in {"RELEASED", "CANCELLED"}, "STATE_CONFLICT", "Run is terminal")
+        expected, actual = p.get("expected_revision"), project["control_revision"]
+        _require_revision("control_revision", expected, actual)
+        if project["state"] in {"RELEASED", "CANCELLED"}:
+            raise _revision_conflict("control_revision", expected, actual, "Run is terminal")
         project.update(cancellation_requested=True, control_status="PAUSED", control_revision=project["control_revision"] + 1)
         self.save(scope, "project", scope, project)
         for attempt in self.store.find(scope, "attempt"):
@@ -719,17 +756,18 @@ class Controller:
 
     def _control(self, scope, p, status):
         project = self.project(scope)
-        require(p.get("expected_revision") == project["control_revision"], "STATE_CONFLICT", "Control revision changed")
+        _require_revision("control_revision", p.get("expected_revision"), project["control_revision"])
         require(project["control_status"] != "RECOVERY_READ_ONLY", "AUTHORITY_LOST", "Recovery remains read-only")
         project.update(control_status=status, control_revision=project["control_revision"] + 1)
         return self.save(scope, "project", scope, project)
 
     def harness_observe(self, scope, p, caller):
+        _require_authority_scope(caller, scope, "harness.observe")
         require(caller.role == "operator" and scope == "authority", "PERMISSION_REQUIRED", "Host observations require operator authority")
         for field in ("harness", "family", "source", "version"):
             require(isinstance(p.get(field), str) and bool(p[field]), "INPUT_INVALID", f"Observed {field} required")
         existing = [record for record in self.store.find(scope, "harness") if record["harness"] == p["harness"]]
-        require(p.get("expected_revision", 0) == (existing[0]["revision"] if existing else 0), "STATE_CONFLICT", "Harness observation changed")
+        _require_revision("revision", p.get("expected_revision", 0), existing[0]["revision"] if existing else 0)
         return self.store.put(scope, "harness", p["harness"], {"harness": p["harness"], "family": p["family"],
             "source": p["source"], "version": p["version"], "observed_at": time.time(), "recorded_by": caller.identity},
             existing[0]["revision"] if existing else None)
@@ -743,6 +781,7 @@ class Controller:
         return observed["family"] if observed else None
 
     def resources_observe(self, scope, p, caller):
+        _require_authority_scope(caller, scope, "resources.observe")
         require(caller.role == "operator" and scope == "authority", "PERMISSION_REQUIRED", "Resource observations require operator authority")
         require(self.resources is not None, "RESOURCE_CONFIG_UNAVAILABLE", "No resource source configured")
         arguments = p["observation"]
@@ -751,6 +790,10 @@ class Controller:
         arguments = {**arguments, "checked_at": observation["checked_at"]}
         self.store.put(scope, "observation", p["request_id"], {"arguments": arguments}, None)
         return observation
+
+    def resources_bootstrap_local(self, scope, p, caller):
+        from .resource_ops import bootstrap_local_resources
+        return bootstrap_local_resources(self, scope, p, caller)
 
     def resources_recheck_failure(self, scope, p, caller):
         fields = ("configuration_revision", "option_id", "observation_id")
@@ -1573,6 +1616,9 @@ class Controller:
         return intent.record_local_review(self, scope, p)
 
     def query(self, command, p, caller):
+        if command == "command.list":
+            validate_command_payload("command.list", p)
+            return list_command_contracts(p.get("category"))
         scope = p["scope_id"]
         if command == "project.wait":
             return intent.project_wait(self, scope, p, caller)
@@ -1629,7 +1675,14 @@ class Controller:
             if "task_id" in p:
                 require(project is not None, "RESOURCE_SCOPE_INVALID", "Task selection requires project scope")
                 task = self.task(scope, p["task_id"])
-            result = self.candidates(p["role"], p["config_groups"], project=project, task=task,
+            if diagnostic and "config_groups" not in p:
+                status = self.resource_status
+                snapshot = status["snapshot"] if status is not None else None
+                require(snapshot is not None, "RESOURCE_CONFIG_UNAVAILABLE", "Load a valid resource configuration")
+                groups = list(snapshot["groups"])
+            else:
+                groups = p["config_groups"]
+            result = self.candidates(p["role"], groups, project=project, task=task,
                                      constraints=p.get("constraints"), diagnose=diagnostic)
             return result | self._capacity_scope()
         if command in {"resources.inspect_schema", "resources.validate", "resources.migrate_plan", "resources.reload"}:
@@ -1673,6 +1726,7 @@ class Controller:
             from .storage import inspect_database
             return inspect_database(self.store.root)
         if command == "harness.probe":
+            _require_authority_scope(caller, scope, command)
             require(caller.role == "operator" and scope == "authority" and not caller.delegated,
                     "PERMISSION_REQUIRED", "Harness probes require operator authority")
             from adapters.cli_harnesses import probe_harness

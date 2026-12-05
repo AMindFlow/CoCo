@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+from shlex import quote
 import signal
 import subprocess
 import sys
@@ -14,7 +15,9 @@ import time
 import uuid
 
 from adapters.cli_harnesses import ADAPTERS
-from .command_contracts import enrich_input_invalid, inspect_command_contract, json_type_name, validate_command_payload
+from .command_contracts import (
+    enrich_input_invalid, inspect_command_contract, json_type_name, list_command_contracts, validate_command_payload,
+)
 from .cli_protocol import TERMINAL_RESOURCE_FAILURES, terminal_protocol
 from .core import Caller, Controller, default_health_scope, suspect_diagnostics
 from .errors import DeliveryError, require
@@ -204,7 +207,7 @@ class Daemon:
                 observed_scope = scope
                 if caller.delegated:
                     task_override = caller.task_id
-            if command == "command.contract":
+            if command in {"command.contract", "command.list"}:
                 if "scope_id" not in payload:
                     scope = default_health_scope(caller)
                 if not isinstance(scope, str) or not scope.strip():
@@ -223,7 +226,8 @@ class Daemon:
                     )
                 self.core.authorize(caller, scope, command)
                 validate_command_payload(command, payload)
-                result = inspect_command_contract(payload["command"])
+                result = (list_command_contracts(payload.get("category")) if command == "command.list"
+                          else inspect_command_contract(payload["command"]))
             elif command == "daemon.stop":
                 require(caller.role == "operator" and not caller.delegated,
                         "PERMISSION_REQUIRED", "Stopping the daemon requires operator authority")
@@ -422,6 +426,9 @@ class Daemon:
                 result = setup_github_apps(names=payload["names"], homepage=payload["homepage"], redirect_url=payload["redirect_url"],
                     organization=payload.get("organization"), app_slugs=payload.get("app_slugs"))
             elif command == PROBE:
+                if caller.role == "operator" and not caller.delegated and scope != "authority":
+                    raise DeliveryError("PERMISSION_REQUIRED", "resources.probe requires scope_id='authority'",
+                                        details={"expected_scope_id": "authority"})
                 require(caller.role == "operator" and not caller.delegated and scope == "authority",
                         "PERMISSION_REQUIRED", "Resource probes require operator authority")
                 validate_probe(payload)
@@ -904,13 +911,21 @@ class Daemon:
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--home", type=Path, default=default_home())
+    parser = argparse.ArgumentParser(description="Run the local delivery daemon with a private 0700 state directory.")
+    parser.add_argument("--home", type=Path, default=default_home(),
+                        help="Private, owner-only 0700 state directory. Set permissions with chmod 700 <HOME>.")
     parser.add_argument("--resources", type=Path, default=Path.home() / ".agent" / "resources" / "orchestrator.json")
     args = parser.parse_args()
     if os.name != "posix":
         parser.error("POSIX daemon supported; Windows transport is not yet verified")
-    asyncio.run(Daemon(args.home, args.resources).serve())
+    try:
+        asyncio.run(Daemon(args.home, args.resources).serve())
+    except DeliveryError as error:
+        message = str(error)
+        if error.code == "HOME_NOT_PRIVATE":
+            message += f". Use a private directory you own and run chmod 700 {quote(str(args.home))}"
+        print(f"{error.code}: {' '.join(message.splitlines())}", file=sys.stderr)
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":

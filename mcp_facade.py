@@ -2,6 +2,9 @@
 import argparse
 import json
 import os
+import warnings
+
+warnings.filterwarnings("ignore", message=r"Field 'lifespan' has an incomplete definition.*", category=UserWarning)
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
@@ -16,6 +19,9 @@ async def delivery_command(command: str, payload: dict) -> dict:
     """Call a scoped delivery command. Mutations require request_id and expected revision.
 
     Scope and authority are bound to COCO_TOKEN, never to a role supplied in payload.
+    First local run: discover commands with command.list, then use resources.bootstrap_local,
+    project.register, baseline.confirm, plan.commit, run.start, task.dispatch,
+    verification.local, and project.brief.
     Read project.status/task.get/events.read before planning a mutation.
     Poll branch.push jobs with job.status. Use branch.push.reconcile with the
     original_request_id to observe an unknown push without repeating it.
@@ -34,6 +40,18 @@ async def delivery_command(command: str, payload: dict) -> dict:
         return await request(command, payload, token=os.environ["COCO_TOKEN"])
     except DeliveryError as error:
         raise ToolError(json.dumps({"code": error.code, "message": str(error), **error.details}, ensure_ascii=False)) from None
+
+
+@server.tool()
+async def delivery_command_list(category: str | None = None) -> dict:
+    """List public commands, optionally filtered by category."""
+    return await delivery_command("command.list", {} if category is None else {"category": category})
+
+
+@server.tool()
+async def delivery_command_contract(command: str) -> dict:
+    """Read the input contract and example for a public command."""
+    return await delivery_command("command.contract", {"command": command})
 
 
 @server.tool()

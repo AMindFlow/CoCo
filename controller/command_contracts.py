@@ -1,4 +1,6 @@
 """Public command input metadata and value-free validation errors."""
+from copy import deepcopy
+
 from .errors import DeliveryError
 
 CONTRACT_VERSION = "1.0"
@@ -19,30 +21,36 @@ def json_type_name(value):
     return type(value).__name__
 
 
-def _contract(required=None, optional=None, *, reject_unknown=False, legacy_fields=None):
+def _contract(required=None, optional=None, *, category, summary, scope_kind="any",
+              revision_field=None, example_payload=None, reject_unknown=False, legacy_fields=None,
+              domain_validated=False):
     required, optional = required or {}, optional or {}
     return {"required_fields": list(required), "optional_fields": list(optional),
             "fields": {name: {"type": kind, "sensitive": name in SENSITIVE_FIELD_NAMES}
                        for name, kind in (required | optional).items()},
-            "reject_unknown": reject_unknown, "legacy_fields": legacy_fields or {}}
+            "reject_unknown": reject_unknown, "legacy_fields": legacy_fields or {},
+            "category": category, "summary": summary, "scope_kind": scope_kind,
+            "revision_field": revision_field, "example_payload": example_payload or {},
+            "domain_validated": domain_validated}
 
 
-# Complex commands retain their authoritative domain validators.
-COMMAND_CONTRACTS = {name: _contract(optional={"scope_id": "string"}) for name in """
-project.register project.attach project.status project.policy.apply project.policy.get
- task.get task.context task.submit_result task.complete task.retry plan.commit
- run.start run.pause run.resume run.cancel object.put object.get
+# Commands outside the core workflow keep their existing domain contracts.
+COMMAND_CONTRACTS = {
+    name: _contract(optional={"scope_id": "string"}, category=name.split(".")[0],
+                    summary=name.replace(".", " ").replace("_", " ").capitalize())
+    for name in """
+ project.attach project.policy.apply project.policy.get
  subagent.plan_chain subagent.reserve subagent.begin subagent.start subagent.bind
  subagent.cancel subagent.confirm_exit subagent.status subagent.reconcile_suspect
  subagent.report_start_failure subagent.waiting subagent.resume subagent.next_fallback
- events.read events.ack doctor metrics.read daemon.health daemon.stop
+ events.read events.ack metrics.read
  decision.submit credential.issue checkpoint.create checkpoint.list
- resources.observe resources.recheck_failure resources.candidates resources.diagnose
+ resources.recheck_failure resources.candidates
  resources.inspect_schema resources.validate resources.migrate_plan resources.reload
- resources.migrate resources.probe harness.observe session.bind session.yield session.status
+ resources.migrate session.bind session.yield session.status
  change.propose change.apply change.get feedback.record feedback.get
- stage.get stage.list stage.create resume.brief job.status recover.plan recover.github
- database.inspect_schema database.backup workspace.prepare specs.validate specs.snapshot
+ stage.get stage.list stage.create resume.brief recover.plan recover.github
+ database.inspect_schema database.backup specs.validate specs.snapshot
  setup.github_apps branch.push branch.push.reconcile pr.open pr.open.reconcile pr.refresh
  pr.sync.prepare pr.ready pr.ready.reconcile pr.integrate pr.integrate.reconcile
  review.request review.request.reconcile artifacts.fetch report.submit report.validate
@@ -55,38 +63,196 @@ project.register project.attach project.status project.policy.apply project.poli
  promotion.apply promotion.apply.reconcile
  release.approve release.request release.advance release.smoke.observe release.finalize release.status
  handoff.export handoff.import handoff.keygen handoff.prepare handoff.authority recover.apply
-""".split()}
+""".split()
+}
+
+_SCOPE = {"scope_id": "string"}
+_WRITE = _SCOPE | {"request_id": "string"}
+_CAS = _WRITE | {"expected_revision": "integer"}
+_RUN = {"run_id": "string"}
+_DEMO_COMMIT = "a" * 40
+_DEMO_DIGEST = "b" * 64
+
+COMMAND_CONTRACTS.update({
+    "command.list": _contract(
+        {}, _SCOPE | {"category": "string"}, reject_unknown=True,
+        category="command", summary="List public commands, optionally filtered by category.",
+        example_payload={"category": "project"}),
+    "command.contract": _contract(
+        {"command": "string"}, _SCOPE, reject_unknown=True,
+        category="command", summary="Inspect the input fields and example for one public command.",
+        example_payload={"command": "project.register"}),
+    "project.register": _contract(
+        _WRITE | {"expected_absent": "boolean", "repository_id": "string", "name": "string",
+                  "target_branch": "string", "workspace": "string"},
+        {"policy": "object", "spec_profile": "object"},
+        category="project", summary="Register a project and its local checkout.", scope_kind="project",
+        example_payload={"scope_id": "demo", "request_id": "register-demo", "expected_absent": True,
+                         "repository_id": "local-demo", "name": "Demo", "target_branch": "main", "workspace": "."},
+        domain_validated=True),
+    "project.status": _contract(
+        _SCOPE, category="project", summary="Read project state, revisions, tasks, and attempts.",
+        scope_kind="project", example_payload={"scope_id": "demo"}),
+    "baseline.confirm": _contract(
+        _CAS | {"baseline": "object", "raw_message": "string", "actor_id": "string"},
+        _RUN | {"snapshots": "array", "spec_snapshots": "array", "snapshot_job_ids": "array",
+                "baseline_ref": "string", "approval_ref": "string"},
+        category="baseline", summary="Record the human-approved requirements baseline.",
+        scope_kind="project", revision_field="baseline_revision",
+        example_payload={"scope_id": "demo", "request_id": "confirm-demo", "expected_revision": 0,
+                         "baseline": {"requirements": ["Inspect the checkout."]},
+                         "raw_message": "I approve this baseline.", "actor_id": "human"}),
+    "plan.commit": _contract(
+        _CAS | {"baseline_ref": "string", "tasks": "array"}, _RUN,
+        category="plan", summary="Commit the task graph against the confirmed baseline.",
+        scope_kind="project", revision_field="plan_revision",
+        example_payload={"scope_id": "demo", "request_id": "plan-demo", "expected_revision": 0,
+                         "baseline_ref": _DEMO_DIGEST,
+                         "tasks": [{"task_id": "inspect", "role": "develop", "kind": "analysis",
+                                    "goal": "Inspect the checkout.", "owned_paths": [], "dependencies": []}]},
+        domain_validated=True),
+    "workspace.prepare": _contract(
+        _CAS | {"task_id": "string", "branch": "string", "base_commit": "string"}, _RUN,
+        category="workspace", summary="Prepare an isolated task checkout from a Git commit.",
+        scope_kind="project", revision_field="task_revision",
+        example_payload={"scope_id": "demo", "request_id": "prepare-inspect", "task_id": "inspect",
+                         "expected_revision": 1, "branch": "coco/inspect", "base_commit": _DEMO_COMMIT},
+        domain_validated=True),
+    "task.get": _contract(
+        _SCOPE | {"task_id": "string"},
+        category="task", summary="Read the task brief, state, and revisions.", scope_kind="project",
+        example_payload={"scope_id": "demo", "task_id": "inspect"}, domain_validated=True),
+    "task.context": _contract(
+        _SCOPE | {"task_id": "string"}, {"attempt_id": "string"},
+        category="task", summary="Read the frozen context for the current task attempt.",
+        scope_kind="project", example_payload={"scope_id": "demo", "task_id": "inspect"}, domain_validated=True),
+    "task.submit_result": _contract(
+        _CAS | {"attempt_id": "string", "manifest": "object"},
+        _RUN | {"execution_ended": "boolean", "exit_code": "integer"},
+        category="task", summary="Submit an attempt result and its output references.",
+        scope_kind="project", revision_field="task_revision",
+        example_payload={"scope_id": "demo", "request_id": "submit-inspect", "attempt_id": "attempt-1",
+                         "expected_revision": 1,
+                         "manifest": {"schema_version": 1, "project_id": "demo", "task_id": "inspect",
+                                      "attempt_id": "attempt-1", "task_revision": 1,
+                                      "task_brief_digest": _DEMO_DIGEST, "authority_epoch": 1,
+                                      "outcome": "OUTPUT_READY",
+                                      "outputs": [{"kind": "object", "ref": _DEMO_DIGEST}]}},
+        domain_validated=True),
+    "task.complete": _contract(
+        _CAS | {"task_id": "string", "review_ref": "string"}, _RUN,
+        category="task", summary="Complete an analysis or document task with reviewed output.",
+        scope_kind="project", revision_field="revision",
+        example_payload={"scope_id": "demo", "request_id": "complete-inspect", "task_id": "inspect",
+                         "expected_revision": 3, "review_ref": _DEMO_DIGEST}, domain_validated=True),
+    "task.retry": _contract(
+        _CAS | {"task_id": "string", "reason": "string"}, _RUN,
+        category="task", summary="Return an eligible task to ready after confirmed execution failure.",
+        scope_kind="project", revision_field="revision",
+        example_payload={"scope_id": "demo", "request_id": "retry-inspect", "task_id": "inspect",
+                         "expected_revision": 3, "reason": "Retry after correcting the input."}, domain_validated=True),
+    "resources.diagnose": _contract(
+        _SCOPE | {"role": "string"}, {"config_groups": "array", "constraints": "object", "task_id": "string"},
+        category="resources", summary="Explain resource eligibility and capacity for a role.",
+        example_payload={"scope_id": "authority", "role": "develop"}, domain_validated=True),
+    "resources.observe": _contract(
+        _WRITE | {"observation": "object"}, category="resources",
+        summary="Record a positive resource observation from an identified source.", scope_kind="authority",
+        example_payload={"scope_id": "authority", "request_id": "observe-codex-path",
+                         "observation": {"signal": "HOST_EXPOSED", "source": "local_cli_probe",
+                                         "harness": "codex"}},
+        domain_validated=True),
+    "resources.probe": _contract(
+        _WRITE | {"configuration_revision": "string", "option_id": "string"}, category="resources",
+        summary="Submit a runtime readiness probe for a configured resource option.",
+        scope_kind="authority", revision_field="configuration_revision",
+        example_payload={"scope_id": "authority", "request_id": "probe-option",
+                         "configuration_revision": _DEMO_DIGEST, "option_id": "c" * 64}),
+    "resources.bootstrap_local": _contract(
+        _WRITE, {"harnesses": "array"}, reject_unknown=True,
+        category="resources", summary="Probe configured local harnesses and record verified availability.",
+        scope_kind="authority", example_payload={"scope_id": "authority", "request_id": "bootstrap-local"}),
+    "harness.observe": _contract(
+        _WRITE | dict.fromkeys(("harness", "family", "source", "version"), "string"),
+        {"expected_revision": "integer"}, category="harness", summary="Record a harness identity and version.",
+        scope_kind="authority", revision_field="revision",
+        example_payload={"scope_id": "authority", "request_id": "observe-codex", "harness": "codex",
+                         "family": "codex", "source": "local_cli_probe", "version": "0.174.0",
+                         "expected_revision": 0}, domain_validated=True),
+    "harness.probe": _contract(
+        _SCOPE | {"harness": "string"}, {"binary": "string", "family": "string"}, reject_unknown=True,
+        category="harness", summary="Read the installed local harness version and capabilities.",
+        scope_kind="authority", example_payload={"scope_id": "authority", "harness": "codex"}),
+    "doctor": _contract(
+        _SCOPE, _RUN | {"request_id": "string", "verify_github": "boolean"},
+        category="doctor", summary="Run the local readiness checklist and optionally verify GitHub.",
+        example_payload={"scope_id": "authority"}),
+    "job.status": _contract(
+        _SCOPE | {"job_id": "string"}, category="job", summary="Read an asynchronous operation and its result.",
+        example_payload={"scope_id": "authority", "job_id": "job-id"}, domain_validated=True),
+    "daemon.health": _contract(
+        {}, _SCOPE, category="daemon", summary="Read local daemon runtime status.",
+        example_payload={"scope_id": "authority"}),
+    "daemon.stop": _contract(
+        {}, _SCOPE | {"cancel_running": "boolean"}, reject_unknown=True,
+        category="daemon", summary="Stop the daemon, optionally requesting cancellation of active attempts.",
+        scope_kind="authority", example_payload={"scope_id": "authority"}),
+    "object.put": _contract(
+        _WRITE | {"content": "string"}, _RUN, category="object", summary="Store text and return its content digest.",
+        scope_kind="project", example_payload={"scope_id": "demo", "request_id": "store-note", "content": "Review notes"},
+        domain_validated=True),
+    "object.get": _contract(
+        _SCOPE | {"object_ref": "string"}, category="object", summary="Read a project object by content digest.",
+        scope_kind="project", example_payload={"scope_id": "demo", "object_ref": _DEMO_DIGEST},
+        domain_validated=True),
+})
+
+for _action, _summary, _revision in (
+    ("start", "Start execution of the committed plan.", 0),
+    ("pause", "Pause admission of new attempts.", 1),
+    ("resume", "Resume admission of new attempts.", 2),
+    ("cancel", "Request cancellation of the run and its unfinished work.", 1),
+):
+    COMMAND_CONTRACTS[f"run.{_action}"] = _contract(
+        _CAS, _RUN, category="run", summary=_summary, scope_kind="project", revision_field="control_revision",
+        example_payload={"scope_id": "demo", "request_id": f"{_action}-demo", "expected_revision": _revision},
+        domain_validated=True)
 COMMAND_CONTRACTS["oracle.register"] = _contract(
     {name: "integer" if name == "expected_revision" else "string" for name in (
         "scope_id", "request_id", "task_id", "expected_revision", "author_attempt_id",
         "content_ref", "review_ref", "oracle_id")},
     {"run_id": "string", "target_task_ids": "array"}, reject_unknown=True,
+    category="oracle", summary="Register an independently authored and reviewed Test Oracle.",
+    scope_kind="project", revision_field="task_revision",
+    example_payload={"scope_id": "demo", "request_id": "register-oracle", "task_id": "tests",
+                     "expected_revision": 1, "author_attempt_id": "attempt-1", "content_ref": _DEMO_DIGEST,
+                     "review_ref": "c" * 64, "oracle_id": "oracle-1"},
     legacy_fields={"oracle_content_ref": "content_ref", "expected_task_revision": "expected_revision",
                    "attempt_id": "author_attempt_id"})
 COMMAND_CONTRACTS["verification.local"] = _contract(
     {"scope_id": "string", "request_id": "string", "test_task_id": "string", "develop_task_id": "string"},
     {"run_id": "string", "expected_test_commit": "string", "expected_develop_commit": "string",
-     "required_cases": "array", "test_targets": "array", "wall_seconds": "number"}, reject_unknown=True)
+     "required_cases": "array", "test_targets": "array", "wall_seconds": "number"}, reject_unknown=True,
+    category="verification", summary="Run independent Test and Develop evidence checks locally.",
+    scope_kind="project", example_payload={"scope_id": "demo", "request_id": "verify-demo",
+                                           "test_task_id": "tests", "develop_task_id": "implement"})
 COMMAND_CONTRACTS["oracle.draft"] = _contract(
     {"scope_id": "string", "request_id": "string", "task_id": "string", "expected_revision": "integer",
      "author_attempt_id": "string", "content_ref": "string", "oracle_id": "string"},
-    {"run_id": "string", "target_task_ids": "array"}, reject_unknown=True)
+    {"run_id": "string", "target_task_ids": "array"}, reject_unknown=True,
+    category="oracle", summary="Record a Test Oracle draft for independent review.",
+    scope_kind="project", revision_field="task_revision",
+    example_payload={"scope_id": "demo", "request_id": "draft-oracle", "task_id": "tests",
+                     "expected_revision": 1, "author_attempt_id": "attempt-1", "content_ref": _DEMO_DIGEST,
+                     "oracle_id": "oracle-1"})
 COMMAND_CONTRACTS["oracle.review"] = _contract(
     {"scope_id": "string", "request_id": "string", "oracle_id": "string", "expected_revision": "integer",
      "review_ref": "string", "outcome": "string"},
-    {"run_id": "string", "target_task_ids": "array"}, reject_unknown=True)
-COMMAND_CONTRACTS["baseline.confirm"] = _contract(
-    {"scope_id": "string", "request_id": "string", "expected_revision": "integer",
-     "baseline": "object", "raw_message": "string", "actor_id": "string"},
-    {"snapshots": "array", "spec_snapshots": "array", "snapshot_job_ids": "array",
-     "baseline_ref": "string", "run_id": "string", "approval_ref": "string"})
-COMMAND_CONTRACTS["command.contract"] = _contract(
-    {"command": "string"}, {"scope_id": "string"}, reject_unknown=True)
-COMMAND_CONTRACTS["harness.probe"] = _contract(
-    {"scope_id": "string", "harness": "string"},
-    {"binary": "string", "family": "string"},
-    reject_unknown=True,
-)
+    {"run_id": "string", "target_task_ids": "array"}, reject_unknown=True,
+    category="oracle", summary="Record the independent review outcome for a draft Test Oracle.",
+    scope_kind="project", revision_field="revision",
+    example_payload={"scope_id": "demo", "request_id": "review-oracle", "oracle_id": "oracle-1",
+                     "expected_revision": 1, "review_ref": _DEMO_DIGEST, "outcome": "accepted"})
 
 COMMAND_CONTRACTS.update({
     "task.dispatch": _contract(
@@ -95,40 +261,69 @@ COMMAND_CONTRACTS.update({
         {"run_id": "string", "workspace_prepare": "object", "ordered_option_ids": "array",
          "constraints": "object", "allow_cross_group": "boolean", "selection_reason": "string",
          "max_attempts_per_candidate": "integer", "max_total_attempts": "integer", "invocation": "object"},
-        reject_unknown=True),
+        reject_unknown=True, category="task", summary="Select a resource and dispatch a ready task.",
+        scope_kind="project", revision_field="task_revision",
+        example_payload={"scope_id": "demo", "request_id": "dispatch-inspect", "task_id": "inspect",
+                         "expected_revision": 1, "config_groups": ["local"]}),
     "project.wait": _contract(
         {"scope_id": "string"},
         {"after_cursor": "integer", "session_id": "string", "timeout_seconds": "number",
          "limit": "integer", "event_types": "array", "task_ids": "array", "attempt_ids": "array",
-         "include_authority": "boolean", "ack_consumed": "boolean"}, reject_unknown=True),
+         "include_authority": "boolean", "ack_consumed": "boolean"}, reject_unknown=True,
+        category="project", summary="Wait for matching durable project events after a cursor.",
+        scope_kind="project", example_payload={"scope_id": "demo", "after_cursor": 0}),
     "review.record_local": _contract(
         {**dict.fromkeys(("scope_id", "request_id", "review_id", "target_sha", "scope_label",
                           "reviewer_family", "reviewer_model", "reviewer_effort", "reviewer_session",
                           "outcome", "evidence_ref"), "string"),
          "author_families": "array", "author_sessions": "array", "independent_readonly": "boolean"},
-        {"run_id": "string", "task_ids": "array", "invocation_source": "string"}, reject_unknown=True),
+        {"run_id": "string", "task_ids": "array", "invocation_source": "string"}, reject_unknown=True,
+        category="review", summary="Record independent local review evidence for a commit.",
+        scope_kind="project", example_payload={"scope_id": "demo", "request_id": "record-review",
+            "review_id": "review-1", "target_sha": _DEMO_COMMIT, "scope_label": "local delivery",
+            "reviewer_family": "Gemini", "reviewer_model": "gemini", "reviewer_effort": "high",
+            "reviewer_session": "review-session", "outcome": "PASS", "evidence_ref": _DEMO_DIGEST,
+            "author_families": ["GPT"], "author_sessions": ["author-session"], "independent_readonly": True}),
     "review.evaluate_local": _contract(
-        {"scope_id": "string", "target_sha": "string"}, {"contributions": "object"}, reject_unknown=True),
+        {"scope_id": "string", "target_sha": "string"}, {"contributions": "object"}, reject_unknown=True,
+        category="review", summary="Evaluate independent review coverage for a commit.",
+        scope_kind="project", example_payload={"scope_id": "demo", "target_sha": _DEMO_COMMIT}),
     "project.brief": _contract(
         {"scope_id": "string"},
-        {"include_details": "boolean", "target_sha": "string", "contributions": "object"}, reject_unknown=True),
+        {"include_details": "boolean", "target_sha": "string", "contributions": "object"}, reject_unknown=True,
+        category="project", summary="Summarize verified evidence, gaps, and pending decisions.",
+        scope_kind="project", example_payload={"scope_id": "demo"}),
     "resources.update": _contract(
         {"scope_id": "string", "expected_configuration_revision": "string", "changes": "object"},
-        {"request_id": "string", "dry_run": "boolean", "source": "string"}, reject_unknown=True),
+        {"request_id": "string", "dry_run": "boolean", "source": "string"}, reject_unknown=True,
+        category="resources", summary="Preview or apply a revision-checked resource configuration change.",
+        scope_kind="authority", revision_field="configuration_revision",
+        example_payload={"scope_id": "authority", "expected_configuration_revision": _DEMO_DIGEST,
+                         "changes": {"groups": {"local": {"maxConcurrent": 2}}}, "dry_run": True}),
     "resources.overview": _contract(
         {"scope_id": "string"},
-        {"project_id": "string", "route_preview": "object"}, reject_unknown=True),
+        {"project_id": "string", "route_preview": "object"}, reject_unknown=True,
+        category="resources", summary="Read the resource inventory, capacity, and optional route preview.",
+        scope_kind="authority", example_payload={"scope_id": "authority"}),
     "github.capabilities": _contract(
         {"scope_id": "string"},
-        {"target_branch": "string", "run_id": "string"}, reject_unknown=True),
+        {"target_branch": "string", "run_id": "string"}, reject_unknown=True,
+        category="github", summary="Inspect repository protections and supported GitHub delivery tiers.",
+        scope_kind="project", example_payload={"scope_id": "demo", "target_branch": "main"}),
     "pr.complete_ready": _contract(
         {"scope_id": "string", "request_id": "string", "task_id": "string", "expected_revision": "integer"},
-        {"run_id": "string"}, reject_unknown=True),
+        {"run_id": "string"}, reject_unknown=True,
+        category="pr", summary="Complete a task using evidence from an eligible ready pull request.",
+        scope_kind="project", revision_field="revision",
+        example_payload={"scope_id": "demo", "request_id": "complete-ready", "task_id": "implement",
+                         "expected_revision": 1}),
     "candidate.evaluate": _contract(
         {"scope_id": "string", "candidate_id": "string"},
         {"target": "string", "release_target": "string", "current_main_sha": "string",
          "expected_binding": "object", "decision_refs": "array", "required_human_ac": "array",
-         "observation_ref": "string"}, reject_unknown=True),
+         "observation_ref": "string"}, reject_unknown=True,
+        category="candidate", summary="Evaluate frozen candidate evidence and release eligibility.",
+        scope_kind="project", example_payload={"scope_id": "demo", "candidate_id": "candidate-1"}),
 })
 
 
@@ -138,7 +333,9 @@ def _pointer(name):
 
 def validate_command_payload(command, payload):
     contract = COMMAND_CONTRACTS.get(command)
-    if contract is None:
+    # These legacy handlers own validation order and result semantics (including
+    # failed result adoption and registration's expected_absent permission check).
+    if contract is None or contract["domain_validated"]:
         return
     aliases = contract["legacy_fields"]
     legacy = [{"field_path": _pointer(old), "replacement": _pointer(new)}
@@ -177,11 +374,22 @@ def inspect_command_contract(command):
     if not isinstance(command, str) or command not in COMMAND_CONTRACTS:
         raise DeliveryError("COMMAND_UNSUPPORTED", f"Unknown command {command}")
     contract = COMMAND_CONTRACTS[command]
-    return {"command": command, "contract_version": CONTRACT_VERSION,
-            "required_fields": list(contract["required_fields"]),
-            "optional_fields": list(contract["optional_fields"]),
+    return {**_catalog_entry(command, contract), "contract_version": CONTRACT_VERSION,
             "fields": {name: dict(meta) for name, meta in contract["fields"].items()},
+            "reject_unknown": contract["reject_unknown"],
             "legacy_fields": dict(contract["legacy_fields"])}
+
+
+def _catalog_entry(command, contract):
+    return {"command": command,
+            **deepcopy({key: contract[key] for key in ("category", "summary", "scope_kind", "required_fields",
+                                                      "optional_fields", "revision_field", "example_payload")})}
+
+
+def list_command_contracts(category=None):
+    return {"contract_version": CONTRACT_VERSION,
+            "commands": [_catalog_entry(command, contract) for command, contract in sorted(COMMAND_CONTRACTS.items())
+                         if category is None or contract["category"] == category]}
 
 
 def enrich_input_invalid(error, command, payload):
