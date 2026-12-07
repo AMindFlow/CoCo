@@ -94,9 +94,10 @@ deliveryctl --home "$COCO_HOME" --compact verification.materialize_local --paylo
 deliveryctl --home "$COCO_HOME" --compact candidate.freeze_local \
   --payload '{"scope_id":"demo","request_id":"freeze-cand-1","candidate_id":"cand-local-v1","notes":"All tests and audits passed"}'
 
-# 5. 单模块手工 Oracle 注册/结单（须从 task.get 或 project.brief 读取当前 task_revision，勿硬编码 1）与同项目二轮演进
+# 5. 手工 Oracle 注册/结单（须从 task.get 或 project.brief 读取当前 task_revision，勿硬编码 1）与同项目二轮演进
+# 若采用独立分析类 t-oracle + 手工 oracle.register（未使用 oracle.apply_decomposition），需对仍处 OUTPUT_READY 的 t-oracle 显式执行 task.complete；verification 类 t-test 由 verification.local 自动结单
 deliveryctl --home "$COCO_HOME" --compact oracle.register \
-  --payload '{"scope_id":"demo","request_id":"reg-oracle-1","task_id":"t-test","expected_revision":<task_revision>,"author_attempt_id":"<attempt_id>","oracle_id":"oracle-v1","content_ref":"<content_ref>","review_ref":"<review_ref>","target_task_ids":["t-dev"]}'
+  --payload '{"scope_id":"demo","request_id":"reg-oracle-1","task_id":"t-oracle","expected_revision":<task_revision>,"author_attempt_id":"<attempt_id>","oracle_id":"oracle-v1","content_ref":"<content_ref>","review_ref":"<review_ref>","target_task_ids":["t-dev"]}'
 deliveryctl --home "$COCO_HOME" --compact task.complete \
   --payload '{"scope_id":"demo","request_id":"comp-oracle-1","task_id":"t-oracle","expected_revision":<revision>,"review_ref":"<review_ref>"}'
 # 同项目追加演进 / 同规格热修（change.propose -> decision.submit -> change.apply -> oracle.bind）与优雅停服
