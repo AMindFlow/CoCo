@@ -120,7 +120,8 @@ def _extract_node_cases(source):
     # Track whether each `{` opens an expression/object literal (True -> `/` after `}` is division)
     # vs a statement/class/function block (False -> `/` after `}` can start a regex literal).
     brace_is_expr_stack = []
-    ternary_depth = 0
+    ternary_stack = []
+    bracket_depth = 0
     prev_colon_is_expr = False
     # Stack of brace depths for active `${ ... }` template interpolations.
     template_brace_stack = []
@@ -199,7 +200,7 @@ def _extract_node_cases(source):
             while j < n and _is_js_ident_part(source[j]):
                 j += 1
             word = source[i:j]
-            is_member = prev_token == ("punct", ".")
+            is_member = prev_token in {("punct", "."), ("punct", "?.")}
             prev_token = ("ident", word)
             tokens.append(prev_token)
             expr_allowed = (not is_member) and (word in _JS_EXPR_KEYWORDS)
@@ -268,7 +269,16 @@ def _extract_node_cases(source):
             prev_ident = None
             i += 1
             continue
+        if ch == "[":
+            bracket_depth += 1
+            prev_token = ("punct", "[")
+            tokens.append(prev_token)
+            expr_allowed = True
+            prev_ident = None
+            i += 1
+            continue
         if ch == "]":
+            bracket_depth = max(0, bracket_depth - 1)
             prev_token = ("punct", "]")
             tokens.append(prev_token)
             expr_allowed = False
@@ -286,11 +296,12 @@ def _extract_node_cases(source):
             continue
         # Operators & other punctuation
         if ch == "?":
-            ternary_depth += 1
+            ternary_stack.append((len(brace_is_expr_stack), len(paren_stack), bracket_depth))
             prev_colon_is_expr = False
         elif ch == ":":
-            if ternary_depth > 0:
-                ternary_depth -= 1
+            depth = (len(brace_is_expr_stack), len(paren_stack), bracket_depth)
+            if ternary_stack and ternary_stack[-1] == depth:
+                ternary_stack.pop()
                 prev_colon_is_expr = True
             else:
                 prev_colon_is_expr = bool(brace_is_expr_stack and brace_is_expr_stack[-1])
@@ -308,8 +319,8 @@ def _extract_node_cases(source):
     while k < tlen:
         kind, val = tokens[k]
         if kind == "ident" and val in {"test", "it"}:
-            # Exclude member accesses like `t.test(...)` or `foo.it(...)`.
-            if k > 0 and tokens[k - 1] == ("punct", "."):
+            # Exclude member accesses like `t.test(...)`, `obj?.test(...)`, or `foo.it(...)`.
+            if k > 0 and tokens[k - 1] in {("punct", "."), ("punct", "?.")}:
                 k += 1
                 continue
             pos = k + 1

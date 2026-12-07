@@ -337,3 +337,7 @@ def test_track_a_malformed_junit_and_node_prerelease_version(tmp_path):
     assert _extract_node_cases(labeled) == ["control3"]
     ternary_obj = "const y = ok ? 1 : { valueOf() { return 6; } } / 2; test.skip('req3', () => {}); const r3 = /x/; test('ctrl3', () => {});"
     assert _extract_node_cases(ternary_obj) == ["req3", "ctrl3"]
+    nested_ternary = "const y = cond ? {a: {b: 1}} : {} / 2; test('required4', () => {}); const r4 = /x/; test('control4', () => {});"
+    assert _extract_node_cases(nested_ternary) == ["required4", "control4"]
+    opt_chain = "obj?.test('phantom', () => {}); const q = obj?.if(true) / 2; test('control5', () => {}); const r5 = /x/; test('control6', () => {});"
+    assert _extract_node_cases(opt_chain) == ["control5", "control6"]
