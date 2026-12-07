@@ -333,7 +333,7 @@ def test_command_contract_exposes_exact_dispatch_and_wait_fields(native):
         "project.wait": (
             {"scope_id"},
             {"after_cursor", "session_id", "timeout_seconds", "limit", "event_types", "task_ids",
-             "attempt_ids", "include_authority", "ack_consumed"},
+             "attempt_ids", "include_authority", "ack_consumed", "wait_for", "include_brief"},
         ),
     }
     for command, (required, optional) in contracts.items():

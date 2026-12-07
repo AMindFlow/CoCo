@@ -471,7 +471,8 @@ COMMAND_CONTRACTS["oracle.register"] = _contract(
     {name: "integer" if name == "expected_revision" else "string" for name in (
         "scope_id", "request_id", "task_id", "expected_revision", "author_attempt_id",
         "content_ref", "review_ref", "oracle_id")},
-    {"run_id": "string", "target_task_ids": "array", "document_path": "string"}, reject_unknown=True,
+    {"run_id": "string", "target_task_ids": "array", "document_path": "string",
+     "intent_decisions": "array", "acceptance_checks": "array"}, reject_unknown=True,
     category="oracle", summary="Register an independently authored and reviewed Test Oracle.",
     scope_kind="project", revision_field="task_revision",
     field_summaries={"document_path": _ORACLE_DOCUMENT_PATH_SUMMARY},
@@ -484,18 +485,18 @@ COMMAND_CONTRACTS["verification.local"] = _contract(
     {"scope_id": "string", "request_id": "string", "test_task_id": "string", "develop_task_id": "string"},
     {"run_id": "string", "expected_test_commit": "string", "expected_develop_commit": "string",
      "required_cases": "array", "test_targets": "array", "wall_seconds": "number",
-     "python_executable": "string"}, reject_unknown=True,
+     "test_runner": "string", "python_executable": "string", "node_executable": "string"}, reject_unknown=True,
     category="verification",
     summary=(
         "Run independent Test and Develop evidence checks locally in an isolated temporary directory; "
-        "omitting required_cases AST-discovers test_* functions in changed Test-side Python files as required "
+        "omitting required_cases discovers cases in changed Test-side Python or JavaScript files as required "
         "(skipped required tests fail as missing)."
     ),
     scope_kind="project",
     field_summaries={
         "required_cases": (
-            "Optional list of required test case names or node IDs. When omitted, test_* functions in changed "
-            "Test-side Python files under test_targets are AST-discovered as required "
+            "Optional list of required test case names or node IDs. When omitted, Python test_* functions and "
+            "Node test()/it() literal names are discovered for the selected runner under test_targets "
             "(required_cases_mode='auto_discovered_all_tests') and any skipped required test fails with "
             "VERIFICATION_REQUIRED_CASES_MISSING; passing explicit required_cases scopes mandatory checks "
             "without skipping execution of other collected tests."
@@ -512,7 +513,8 @@ COMMAND_CONTRACTS["verification.materialize_local"] = _contract(
 COMMAND_CONTRACTS["oracle.draft"] = _contract(
     {"scope_id": "string", "request_id": "string", "task_id": "string", "expected_revision": "integer",
      "author_attempt_id": "string", "content_ref": "string", "oracle_id": "string"},
-    {"run_id": "string", "target_task_ids": "array", "document_path": "string"}, reject_unknown=True,
+    {"run_id": "string", "target_task_ids": "array", "document_path": "string",
+     "intent_decisions": "array", "acceptance_checks": "array"}, reject_unknown=True,
     category="oracle", summary="Record a Test Oracle draft for independent review.",
     scope_kind="project", revision_field="task_revision",
     field_summaries={"document_path": _ORACLE_DOCUMENT_PATH_SUMMARY},
@@ -527,6 +529,14 @@ COMMAND_CONTRACTS["oracle.review"] = _contract(
     scope_kind="project", revision_field="revision",
     example_payload={"scope_id": "demo", "request_id": "review-oracle", "oracle_id": "oracle-1",
                      "expected_revision": 1, "review_ref": _DEMO_DIGEST, "outcome": "accepted"})
+COMMAND_CONTRACTS["oracle.bind"] = _contract(
+    {"scope_id": "string", "request_id": "string", "oracle_id": "string", "expected_revision": "integer",
+     "target_task_ids": "array"},
+    {"run_id": "string"}, reject_unknown=True, category="oracle",
+    summary="Bind a frozen Oracle to active Develop tasks using the same effective specs.",
+    scope_kind="project", revision_field="revision",
+    example_payload={"scope_id": "demo", "request_id": "bind-oracle", "oracle_id": "oracle-1",
+                     "expected_revision": 1, "target_task_ids": ["hotfix"]})
 
 COMMAND_CONTRACTS.update({
     "task.dispatch": _contract(
@@ -543,7 +553,8 @@ COMMAND_CONTRACTS.update({
         {"scope_id": "string"},
         {"after_cursor": "integer", "session_id": "string", "timeout_seconds": "number",
          "limit": "integer", "event_types": "array", "task_ids": "array", "attempt_ids": "array",
-         "include_authority": "boolean", "ack_consumed": "boolean"}, reject_unknown=True,
+         "include_authority": "boolean", "ack_consumed": "boolean", "wait_for": "string",
+         "include_brief": "boolean"}, reject_unknown=True,
         category="project", summary="Wait for matching durable project events after a cursor.",
         scope_kind="project", example_payload={"scope_id": "demo", "after_cursor": 0}),
     "review.record_local": _contract(
@@ -623,7 +634,8 @@ def validate_command_payload(command, payload):
     types = []
     for name, meta in contract["fields"].items():
         if name in payload:
-            if command == "verification.local" and name == "python_executable" and payload[name] is None:
+            if (command == "verification.local" and name in {"python_executable", "node_executable"}
+                    and payload[name] is None):
                 continue
             actual = json_type_name(payload[name])
             expected = meta["type"]

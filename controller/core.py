@@ -198,7 +198,7 @@ class Controller:
             "subagent_plan_chain", "subagent_reserve", "subagent_begin", "subagent_start", "subagent_bind", "subagent_report_start_failure",
             "subagent_cancel", "subagent_confirm_exit", "subagent_reconcile_suspect", "subagent_waiting", "subagent_resume", "subagent_next_fallback",
             "task_submit_result", "task_complete", "task_retry", "events_ack", "checkpoint_create",
-            "oracle_register", "oracle_draft", "oracle_review", "object_put",
+            "oracle_register", "oracle_draft", "oracle_review", "oracle_bind", "object_put",
             "resources_observe", "resources_recheck_failure", "resources_bootstrap_local", "harness_observe", "session_bind", "session_yield",
             "change_propose", "change_apply", "feedback_record")}
         self.handlers["project.policy.apply"] = self.project_policy_apply
@@ -355,7 +355,7 @@ class Controller:
             )
         self.authorize(caller, scope, command)
         if command in {"task.dispatch", "review.record_local", "review.evaluate_local", "project.brief",
-                       "candidate.evaluate", "verification.materialize_local"}:
+                       "candidate.evaluate", "verification.materialize_local", "oracle.bind"}:
             require(scope != "authority", "PERMISSION_REQUIRED", "Command requires project scope")
         self.require_mutation_authority(scope, command)
         if command in {"subagent.reserve", "subagent.begin", "subagent.start"}:
@@ -553,6 +553,9 @@ class Controller:
                 fields.update(attempt_id=result["attempt_id"], request_ref=result["wait_request_ref"], reason=result["wait_reason"])
                 if command == "subagent.resume":
                     fields["host_event_ref"] = result["input_resume"]["host_event_ref"]
+            elif command == "oracle.bind":
+                fields.update(oracle_id=identifier(result["oracle_id"]),
+                              target_task_ids=[identifier(task_id) for task_id in payload["target_task_ids"]])
             seq = self.store.event(scope, command, {"request_id": identifier(request), "caller": identifier(caller.identity), **fields})
             if command in {
                 "subagent.begin", "subagent.start", "subagent.bind",
@@ -1578,6 +1581,21 @@ class Controller:
                 self.save(scope, "task", task["task_id"], task)
 
     def _new_oracle(self, scope, p):
+        locked = {}
+        if "intent_decisions" in p:
+            for idx, entry in enumerate(p["intent_decisions"]):
+                if (not isinstance(entry, dict)
+                        or not all(isinstance(entry.get(key), str) and entry[key].strip() for key in ("topic", "decision"))
+                        or entry.get("source") not in ("user_explicit", "agent_default")):
+                    raise DeliveryError("INPUT_INVALID", "Each intent decision requires a topic, decision and valid source",
+                                        details={"field_path": f"/intent_decisions/{idx}"})
+            locked["intent_decisions"] = p["intent_decisions"]
+        if "acceptance_checks" in p:
+            for idx, check in enumerate(p["acceptance_checks"]):
+                if not isinstance(check, str) or not check.strip():
+                    raise DeliveryError("INPUT_INVALID", "Acceptance checks must be non-blank strings",
+                                        details={"field_path": f"/acceptance_checks/{idx}"})
+            locked["acceptance_checks"] = p["acceptance_checks"]
         task = self.task(scope, p["task_id"])
         if type(p["expected_revision"]) is not int:
             raise DeliveryError("INPUT_INVALID", "expected_revision must be an integer",
@@ -1652,7 +1670,7 @@ class Controller:
             "task_revision": task["task_revision"], "task_input_digest": input_digests[task["task_id"]],
             "effective_specs_digest": task["effective_specs_digest"], "profile_revision": task["spec_workflow_profile"]["revision"],
             "author_attempt_id": author["attempt_id"], "executor": executor,
-            "oracle_content_ref": p["content_ref"], "oracle_content_sha256": p["content_ref"], **document,
+            "oracle_content_ref": p["content_ref"], "oracle_content_sha256": p["content_ref"], **document, **locked,
             "state": "draft", "blocking_reasons": ["LEADER_REVIEW_REQUIRED"], "review": None, "ready_event_id": None}, tasks
 
     def _record_oracle_review(self, scope, oracle, review_ref, outcome, caller):
@@ -1716,10 +1734,7 @@ class Controller:
             )
         author = self.attempt(scope, oracle["author_attempt_id"])
         author_task = self.task(scope, author["task_id"])
-        require(author_task["role"] == "test" and author["state"] == "SUCCEEDED"
-                and author_task["task_revision"] == author["task_revision"]
-                and not author_task.get("policy_revalidation")
-                and author_task["effective_specs_digest"] == oracle["effective_specs_digest"],
+        require(intent.oracle_author_current(oracle, author, author_task),
                 "EVIDENCE_STALE", "Oracle author attempt is no longer current for the effective specs")
         existing_tasks = self._oracle_target_tasks(scope, oracle.get("task_ids", []), oracle["effective_specs_digest"])
         input_digests = oracle.setdefault("task_input_digests", {oracle["task_ids"][0]: oracle.get("task_input_digest")})
@@ -1740,6 +1755,38 @@ class Controller:
         self._record_oracle_review(scope, oracle, p["review_ref"], outcome, caller)
         if outcome == "accepted":
             self._bind_oracle_tasks(scope, key, tasks)
+        return self.save(scope, "oracle", key, oracle)
+
+    def oracle_bind(self, scope, p, caller):
+        require(caller.role in {"operator", "leader"} and not caller.delegated,
+                "PERMISSION_REQUIRED", "Oracle binding requires Leader or operator authority")
+        key = p["oracle_id"]
+        oracle = self.store.get(scope, "oracle", key)
+        self.current(oracle, p)
+        require(intent.oracle_bindable(oracle), "STATE_CONFLICT", "Only an accepted frozen Oracle can be bound")
+        target_ids = p["target_task_ids"]
+        if (not isinstance(target_ids, list) or not target_ids
+                or not all(isinstance(task_id, str) and task_id.strip() for task_id in target_ids)
+                or len(set(target_ids)) != len(target_ids)):
+            raise DeliveryError("INPUT_INVALID", "Oracle binding requires distinct non-blank target task IDs",
+                                details={"field_path": "/target_task_ids"})
+        try:
+            author = self.attempt(scope, oracle["author_attempt_id"])
+            author_task = self.task(scope, author["task_id"])
+        except DeliveryError as error:
+            if error.code != "NOT_FOUND":
+                raise
+            raise DeliveryError("EVIDENCE_STALE", "Oracle author attempt is no longer available") from error
+        require(intent.oracle_author_current(oracle, author, author_task),
+                "EVIDENCE_STALE", "Oracle author attempt is no longer current for the effective specs")
+        tasks = [self.task(scope, task_id) for task_id in target_ids]
+        for task in tasks:
+            require(intent.oracle_bind_target_current(oracle, task), "EVIDENCE_STALE",
+                    f"Oracle does not match active Develop task inputs for {task['task_id']}")
+        input_digests = oracle.setdefault("task_input_digests", {oracle["task_ids"][0]: oracle.get("task_input_digest")})
+        input_digests.update({task["task_id"]: changes.oracle_input_digest(task) for task in tasks})
+        oracle["task_ids"] = list(dict.fromkeys([*oracle["task_ids"], *target_ids]))
+        self._bind_oracle_tasks(scope, key, tasks)
         return self.save(scope, "oracle", key, oracle)
 
     def object_put(self, scope, p, caller):
@@ -1890,7 +1937,10 @@ class Controller:
             return list_command_contracts(p.get("category"))
         scope = p["scope_id"]
         if command == "project.wait":
-            return intent.project_wait(self, scope, p, caller)
+            result = intent.project_wait(self, scope, p, caller)
+            if p.get("include_brief"):
+                result["brief"] = intent.project_brief(self, scope, {"scope_id": scope})
+            return result
         if command == "review.evaluate_local":
             return intent.evaluate_local_review(self, scope, p)
         if command == "project.brief":

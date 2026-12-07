@@ -200,10 +200,21 @@ def _normalize_resources(data, source_file_digest):
                 enabled = raw_entry.get("enabled", True)
                 if type(enabled) is not bool:
                     raise _invalid(_pointer(pointer, "enabled"), "enabled must be a boolean")
-                _unknown_fields(raw_entry, {*ENTRY_KEYS, "enabled"}, pointer, diagnostics)
+                if "allow_nested_subagents" in raw_entry:
+                    allow_nested = raw_entry["allow_nested_subagents"]
+                    if type(allow_nested) is not bool:
+                        raise _invalid(
+                            _pointer(pointer, "allow_nested_subagents"),
+                            "allow_nested_subagents must be a boolean",
+                        )
+                    entry["allow_nested_subagents"] = allow_nested
+                _unknown_fields(raw_entry, {*ENTRY_KEYS, "enabled", "allow_nested_subagents"}, pointer, diagnostics)
                 option_id = _revision([group, role, *(entry[key] for key in ENTRY_KEYS)])
                 entries.append(option_id)
-                semantic_entries.append({"option_id": option_id, "enabled": enabled})
+                semantic_entry = {"option_id": option_id, "enabled": enabled}
+                if entry.get("allow_nested_subagents") is True:
+                    semantic_entry["allow_nested_subagents"] = True
+                semantic_entries.append(semantic_entry)
                 option = options.setdefault(option_id, {
                     "option_id": option_id, "config_group": group, "role": role,
                     "entry": entry, "enabled": False, "source_pointer": pointer, "sources": [],
@@ -212,6 +223,7 @@ def _normalize_resources(data, source_file_digest):
                 if enabled and not option["enabled"]:
                     option["source_pointer"] = pointer
                     option["enabled"] = True
+                    option["entry"] = entry
             groups[group]["pool"][role] = entries
             semantic_groups[group]["pool"][role] = semantic_entries
 

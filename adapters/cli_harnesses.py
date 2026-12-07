@@ -395,11 +395,20 @@ def resolve_cli_invocation(
     effort = requested_effort.strip() if isinstance(requested_effort, str) and requested_effort.strip() else "medium"
 
     if adapter == "codex_exec":
+        allow_nested = invocation.get("allow_nested_subagents")
+        if "allow_nested_subagents" in invocation and allow_nested is not None:
+            require(
+                type(allow_nested) is bool,
+                "LAUNCH_PLAN_INVALID",
+                "allow_nested_subagents must be a boolean",
+            )
         binary = invocation.get("binary") or "codex"
         argv = [sys.executable, driver, "run", "--adapter", "codex_exec", "--binary", binary]
         if model:
             argv.extend(["--model", model])
         argv.extend(["--effort", effort])
+        if allow_nested is True:
+            argv.append("--allow-nested-subagents")
     elif adapter == "dsh_headless":
         binary = invocation.get("binary") or "dsh"
         argv = [sys.executable, driver, "run", "--adapter", "dsh_headless", "--binary", binary]
@@ -517,20 +526,54 @@ def _classify_failure(*, code: str | None = None, text: str = "") -> str | None:
     return None
 
 
-def _build_prompt(context: dict, oracle_text: str | None) -> str:
+def _build_prompt(
+    context: dict,
+    oracle_text: str | None,
+    *,
+    allow_nested_subagents: bool = False,
+) -> str:
     parts = [str(context["goal"])]
     owned = context.get("owned_paths") or []
     if owned:
         parts.append("Owned paths: " + ", ".join(str(item) for item in owned))
+    inputs = context.get("inputs")
+    if isinstance(inputs, dict):
+        intent_decisions = inputs.get("oracle_intent_decisions")
+        if isinstance(intent_decisions, list) and intent_decisions:
+            decision_lines: list[str] = []
+            for item in intent_decisions:
+                if isinstance(item, dict):
+                    topic = str(item.get("topic", "")).strip()
+                    decision = str(item.get("decision", "")).strip()
+                    source = str(item.get("source", "")).strip()
+                    if topic or decision or source:
+                        decision_lines.append(f"- [{source}] {topic}: {decision}")
+            if decision_lines:
+                parts.append("Locked Intent Decisions:\n" + "\n".join(decision_lines))
+        acceptance_checks = inputs.get("oracle_acceptance_checks")
+        if isinstance(acceptance_checks, list) and acceptance_checks:
+            check_lines = [
+                f"- {check.strip()}"
+                for check in acceptance_checks
+                if isinstance(check, str) and check.strip()
+            ]
+            if check_lines:
+                parts.append("Mandatory Acceptance Checks:\n" + "\n".join(check_lines))
     if oracle_text is not None:
         parts.append("Reviewed Oracle:\n" + oracle_text)
-    parts.append(
+    hygiene = (
         "Execution & Hygiene: do not attempt direct `git commit` against an external `.git` index when sandboxed; "
         "leave clean tracked or untracked edits within your owned paths and CoCo's Runner will automatically commit "
         "them after exit. Place temporary or scratch files in `$TMPDIR`, and never create or leave symlinks, "
         "temporary snapshots, `__pycache__`/`.pyc` bytecode caches, or hardcoded host temporary absolute paths "
         "inside the Git worktree or generated docs."
     )
+    if not allow_nested_subagents:
+        hygiene += (
+            " Work directly in this worktree without spawning nested subagents or recursive sub-orchestrators; "
+            "verify concrete behavior before finishing."
+        )
+    parts.append(hygiene)
     retry = context.get("retry_context")
     if isinstance(retry, dict):
         parts.append("Retry Context\n" + json.dumps(retry, ensure_ascii=False, indent=2)
@@ -763,13 +806,16 @@ def _run_codex_exec(
     binary: str,
     model: str,
     effort: str,
+    allow_nested_subagents: bool = False,
 ) -> int:
     oracle_text = _fetch_oracle(context)
-    prompt = _build_prompt(context, oracle_text)
+    prompt = _build_prompt(context, oracle_text, allow_nested_subagents=allow_nested_subagents)
     workspace = context["workspace"]
     head_before = _git_head(workspace) if _is_git_worktree(workspace) else None
 
     cmd = [binary, "exec", "--json"]
+    if not allow_nested_subagents:
+        cmd.extend(["--disable", "multi_agent"])
     if model:
         cmd.extend(["-m", model])
     if effort:
@@ -968,6 +1014,7 @@ def main(argv: list[str] | None = None) -> int:
     run_parser.add_argument("--binary", default="")
     run_parser.add_argument("--model", default="")
     run_parser.add_argument("--effort", default="medium")
+    run_parser.add_argument("--allow-nested-subagents", action="store_true", default=False)
     args = parser.parse_args(head)
 
     context_path = Path(os.environ["COCO_CONTEXT_PATH"])
@@ -984,6 +1031,7 @@ def main(argv: list[str] | None = None) -> int:
                 binary=args.binary or "codex",
                 model=args.model,
                 effort=args.effort,
+                allow_nested_subagents=args.allow_nested_subagents,
             )
         if args.adapter == "dsh_headless":
             return _run_dsh_headless(

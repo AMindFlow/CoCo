@@ -106,8 +106,12 @@ def oracle_context_inputs(store, scope, task):
         if (bound and not task.get("policy_revalidation")
                 and oracle.get("state") not in {"draft", "rejected"} and not oracle.get("blocking_reasons")
                 and oracle.get("effective_specs_digest") == task["effective_specs_digest"]):
-            return {"oracle_object_ref": oracle["oracle_content_ref"], "oracle_id": oracle["oracle_id"],
-                    "oracle_revision": oracle["revision"]}
+            inputs = {"oracle_object_ref": oracle["oracle_content_ref"], "oracle_id": oracle["oracle_id"],
+                      "oracle_revision": oracle["revision"]}
+            for field in ("intent_decisions", "acceptance_checks"):
+                if oracle.get(field):
+                    inputs[f"oracle_{field}"] = oracle[field]
+            return inputs
     return {}
 
 
@@ -147,8 +151,8 @@ def _retry_context(store, scope, task):
             failure[category + "_count"] = len(rec.get(category + "_cases") or [])
         cases = [_retry_text(str(case))[:240] for case in (rec.get("failed_cases") or [])[:25]]
         lines = _retry_text("\n".join(rec.get(stream) or "" for stream in ("stdout", "stderr"))).splitlines()
-        summaries = [line for line in lines if line.startswith("FAILED ")]
-        assertions = [line for line in lines if "AssertionError" in line]
+        summaries = [line for line in lines if line.lstrip().startswith(("FAILED ", "not ok ", "✖"))]
+        assertions = [line for line in lines if "AssertionError" in line or "ERR_ASSERTION" in line]
         error_lines = [line for line in lines if line.startswith(("ERROR ", "E   "))
                        or any(token in line for token in (
                            "ImportPathMismatchError", "ModuleNotFoundError", "ImportError",

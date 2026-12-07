@@ -1,4 +1,4 @@
-"""Combine independently adopted Git outputs and record actual local pytest evidence."""
+"""Combine independently adopted Git outputs and record local test evidence."""
 
 import ast
 import fcntl
@@ -6,6 +6,8 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -21,6 +23,14 @@ from .workspaces import _COMMIT, _git, _repo, registered_checkout_digest
 
 
 KIND = "local_verification"
+_NODE_SUFFIXES = {".mjs", ".js", ".cjs"}
+_JS_STRING = r'"(?:\\[^\n]|[^"\\\r\n])*"' + "|" + r"'(?:\\[^\n]|[^'\\\r\n])*'"
+_NODE_CASE = re.compile(
+    r"""(?<![\w$.])(?:test|it)(?:\.(?:skip|todo|only))?\s*\(\s*"""
+    rf"(?P<name>{_JS_STRING})(?=\s*[,)])"
+    rf"|//[^\r\n]*|/\*[\s\S]*?\*/|`(?:\\[\s\S]|[^`\\])*`|{_JS_STRING}",
+    re.VERBOSE,
+)
 
 
 def _find(store, scope, kind, key):
@@ -95,16 +105,30 @@ def _settings(payload):
     for target in targets:
         path = PurePosixPath(target.split("::", 1)[0])
         require(not target.startswith("-") and not path.is_absolute() and ".." not in path.parts,
-                "INPUT_INVALID", "Test targets must be repository-relative pytest paths")
+                "INPUT_INVALID", "Test targets must be repository-relative paths")
     wall = payload.get("wall_seconds", DEFAULT_CLI_WALL_SECONDS)
     require(0 < wall <= 86400, "INPUT_INVALID", "wall_seconds must be finite, positive and at most 86400")
-    settings = {"required_cases": payload.get("required_cases"), "test_targets": targets, "wall_seconds": wall}
-    python_executable = payload.get("python_executable")
-    if python_executable is not None:
-        if not isinstance(python_executable, str) or not python_executable.strip() or "\0" in python_executable:
-            raise DeliveryError("INPUT_INVALID", "python_executable must be a non-empty path without NUL characters",
-                                details={"field_path": "/python_executable"})
-        settings["python_executable"] = python_executable
+    runner = payload.get("test_runner", "auto")
+    if runner not in ("auto", "pytest", "node_test"):
+        raise DeliveryError("INPUT_INVALID", "test_runner must be auto, pytest or node_test",
+                            details={"field_path": "/test_runner"})
+    settings = {"required_cases": payload.get("required_cases"), "test_targets": targets,
+                "wall_seconds": wall, "test_runner": runner}
+    for field in ("python_executable", "node_executable"):
+        value = payload.get(field)
+        if value is None:
+            continue
+        if not isinstance(value, str) or not value.strip() or "\0" in value:
+            raise DeliveryError("INPUT_INVALID", f"{field} must be a non-empty path without NUL characters",
+                                details={"field_path": f"/{field}"})
+        settings[field] = value
+    if "python_executable" in settings and "node_executable" in settings:
+        raise DeliveryError("INPUT_INVALID", "Specify only one test runner executable",
+                            details={"field_path": "/node_executable"})
+    incompatible = {"node_test": "python_executable", "pytest": "node_executable"}.get(runner)
+    if incompatible in settings:
+        raise DeliveryError("INPUT_INVALID", f"{incompatible} is incompatible with {runner}",
+                            details={"field_path": f"/{incompatible}"})
     return settings
 
 
@@ -113,13 +137,16 @@ def prepare_and_execute(core, scope, payload, caller):
     store = core.store
     project = core.project(scope)
     workspace = Path(project["workspace"]).resolve()
-    executable = settings.get("python_executable")
+    runner = settings["test_runner"]
+    executable_field = "node_executable" if "node_executable" in settings else "python_executable"
+    executable = settings.get(executable_field)
     if executable is not None:
-        if not Path(executable).is_absolute():
-            executable = str(workspace / executable)
+        executable = str(workspace / executable)
         if not os.access(executable, os.X_OK) or not Path(executable).is_file():
-            raise DeliveryError("INPUT_INVALID", "python_executable must be an existing executable file",
-                                details={"field_path": "/python_executable"})
+            raise DeliveryError("INPUT_INVALID", f"{executable_field} must be an existing executable file",
+                                details={"field_path": f"/{executable_field}"})
+        if runner == "auto":
+            runner = "node_test" if executable_field == "node_executable" else "pytest"
     test = core.task(scope, payload["test_task_id"])
     develop = core.task(scope, payload["develop_task_id"])
     require(test["role"] == "test" and test["state"] in {"OUTPUT_READY", "DONE"}
@@ -161,18 +188,34 @@ def prepare_and_execute(core, scope, payload, caller):
     verification_id = digest([checkout, inputs, settings])
     if _find(store, scope, KIND, verification_id):
         return verification_id, checkout, tasks, attempts, oracle, None
+    changed = []
+    if runner != "pytest" or settings["required_cases"] is None:
+        changed = _changed_test_paths(workspace, base, test_commit, settings["test_targets"])
+    if runner == "auto":
+        suffixes = {path.suffix for path in changed}
+        runner = "node_test" if ".py" not in suffixes and suffixes & _NODE_SUFFIXES else "pytest"
+    if "test_runner" not in payload and runner == "pytest":
+        # A default Python request can still retrieve a receipt from before runner selection was added.
+        legacy_settings = {key: value for key, value in settings.items() if key != "test_runner"}
+        legacy_id = digest([checkout, inputs, legacy_settings])
+        if _find(store, scope, KIND, legacy_id):
+            return legacy_id, checkout, tasks, attempts, oracle, None
     require(develop["state"] == "OUTPUT_READY", "DEPENDENCY_UNSATISFIED", "Develop output must be awaiting verification")
-    evidence = _run(workspace, inputs, settings, executable, home=store.root)
+    evidence = _run(workspace, inputs, settings, runner, executable, changed, home=store.root)
     return verification_id, checkout, tasks, attempts, oracle, {**inputs, **evidence, "verification_id": verification_id}
 
 
-def _discover(git, base, test, targets):
+def _changed_test_paths(workspace, base, test, targets):
     paths = [PurePosixPath(target.split("::", 1)[0]) for target in targets]
-    changed = git("diff", "--name-only", "--no-renames", "--diff-filter=AMT", "-z", base, test, "--").stdout
+    changed = _git(workspace, "diff", "--name-only", "--no-renames", "--diff-filter=AMT", "-z", base, test, "--").stdout
+    candidates = [PurePosixPath(os.fsdecode(raw_path)) for raw_path in changed.split(b"\0") if raw_path]
+    return [path for path in candidates if not paths or any(path.is_relative_to(target) for target in paths)]
+
+
+def _discover(git, test, changed):
     required = set()
-    for raw_path in filter(None, changed.split(b"\0")):
-        path = PurePosixPath(os.fsdecode(raw_path))
-        if path.suffix == ".py" and (not paths or any(path.is_relative_to(target) for target in paths)):
+    for path in changed:
+        if path.suffix == ".py":
             source = git("show", f"{test}:{path}").stdout
             try:
                 tree = ast.parse(source, filename=str(path))
@@ -181,6 +224,22 @@ def _discover(git, base, test, targets):
             required.update(node.name for node in ast.walk(tree)
                             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"))
     return sorted(required)
+
+
+def _discover_node(git, test, changed):
+    targets, required = [], set()
+    for path in changed:
+        if path.suffix not in _NODE_SUFFIXES:
+            continue
+        source = git("show", f"{test}:{path}").stdout.decode("utf-8", errors="replace")
+        names = [re.sub(r'''\\([\\'"])''', r"\1", match["name"][1:-1])
+                 for match in _NODE_CASE.finditer(source) if match["name"] is not None]
+        required.update(names)
+        if (names or path.stem == "test" or path.stem.startswith("test-")
+                or path.stem.endswith((".test", "-test", "_test"))):
+            target = path.as_posix()
+            targets.append(f"./{target}" if target.startswith("-") else target)
+    return targets, sorted(required)
 
 
 def _cases(path):
@@ -241,6 +300,24 @@ def _select_pytest(workspace, probe_cwd, executable, env):
         "recoverable_action": "Create an isolated project test environment with "
                               "`python3 -m venv <project-test-venv> && <project-test-venv>/bin/pip install pytest`. "
                               "Pass `<project-test-venv>/bin/python` as python_executable to verification.local.",
+    })
+
+
+def _select_node(probe_cwd, executable, env):
+    executable = executable or shutil.which("node") or "node"
+    try:
+        probe = subprocess.run([executable, "--version"], cwd=probe_cwd, env=env,
+                               capture_output=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    else:
+        version = probe.stdout.decode("utf-8", errors="replace").strip()
+        match = re.fullmatch(r"v(\d+)\.\d+\.\d+", version)
+        if probe.returncode == 0 and match and int(match[1]) >= 22:
+            return executable, version
+    raise DeliveryError("TEST_RUNNER_UNAVAILABLE", f"Node.js 22+ is unavailable in {executable}", details={
+        "node_executable": executable,
+        "recoverable_action": "Install Node.js 22+ supporting `--test-reporter=junit` or pass a Node 22+ binary via `node_executable`.",
     })
 
 
@@ -454,17 +531,18 @@ def materialize_local(core, scope, p, caller):
     return execute_materialize_local(prepare_materialize_local(core, scope, p, caller))
 
 
-def _run(workspace, inputs, settings, executable, *, home=None):
+def _run(workspace, inputs, settings, runner, executable, changed, *, home=None):
     root, common = _repo(str(workspace))
     temp_parent = _verification_tmp_parent(home, root)
     isolation = {}
     with TemporaryDirectory(prefix="coco-local-verify-", dir=temp_parent) as directory:
-        evidence = _run_in_directory(workspace, common, inputs, settings, executable, home, directory, isolation)
+        evidence = _run_in_directory(workspace, common, inputs, settings, runner, executable, changed,
+                                     home, directory, isolation)
     isolation["cleaned_up"] = True
     return evidence
 
 
-def _run_in_directory(workspace, common, inputs, settings, executable, home, directory, isolation):
+def _run_in_directory(workspace, common, inputs, settings, runner, executable, changed, home, directory, isolation):
     repo = Path(directory) / "repo"
     scratch = Path(directory) / "scratch"
     evidence_dir = Path(directory) / "evidence"
@@ -474,11 +552,18 @@ def _run_in_directory(workspace, common, inputs, settings, executable, home, dir
     env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ}
     env.update(HOME=str(scratch), TMPDIR=str(scratch), PYTHONDONTWRITEBYTECODE="1",
                PYTHONPYCACHEPREFIX=str(scratch / "pycache"))
-    executable, pytest_version, python_version = _select_pytest(workspace, scratch, executable, env)
+    if runner == "node_test":
+        executable, node_version = _select_node(scratch, executable, env)
+        versions = {"node": node_version}
+        isolation["node_executable"] = executable
+    else:
+        executable, pytest_version, python_version = _select_pytest(workspace, scratch, executable, env)
+        versions = {"python": python_version, "pytest": pytest_version}
+        isolation["python_executable"] = executable
     isolation.update(
         work_dir_parent=str(Path(directory).parent.resolve()),
         work_dir_mode=f"{stat.S_IMODE(Path(directory).stat().st_mode):04o}",
-        tmpdir=str(scratch), python_executable=executable,
+        tmpdir=str(scratch),
         coco_home_tmp_isolated=(home is not None and
                                 Path(directory).parent.resolve() == Path(home).resolve() / "tmp"),
         cleaned_up=False,
@@ -491,20 +576,30 @@ def _run_in_directory(workspace, common, inputs, settings, executable, home, dir
 
     junit = evidence_dir / "junit.xml"
     targets = settings["test_targets"]
-    command = [executable, "-m", "pytest", "-q", "--junitxml=../evidence/junit.xml",
-               "-p", "no:cacheprovider", "--", *targets]
-    base, test, develop = (inputs[f"{role}_commit"] for role in ("base", "test", "develop"))
+    required = settings["required_cases"]
+    merge = _combine_tree(repo, common, inputs, git)
+    if runner == "node_test":
+        if merge is None and (not targets or required is None):
+            discovered_targets, discovered_cases = _discover_node(git, inputs["test_commit"], changed)
+            targets = targets or discovered_targets
+            if required is None:
+                required = discovered_cases
+        command = [executable, "--test", "--test-reporter=junit", "--test-reporter-destination=../evidence/junit.xml",
+                   "--test-reporter=spec", "--test-reporter-destination=stdout", *targets]
+    else:
+        command = [executable, "-m", "pytest", "-q", "--junitxml=../evidence/junit.xml",
+                   "-p", "no:cacheprovider", "--", *targets]
+        if merge is None and required is None:
+            required = _discover(git, inputs["test_commit"], changed)
     evidence = {"input_order": ["test", "develop"], "combined_tree": None, "command": command,
+                "test_runner": runner,
                 "isolation_mode": "temporary_git_repository", "isolation": isolation,
                 "required_cases_mode": ("explicit" if settings["required_cases"] is not None
                                         else "auto_discovered_all_tests"),
                 "test_targets": targets,
                 "wall_seconds": settings["wall_seconds"], "exit_code": None, "stdout": "", "stderr": "",
-                "tool_versions": {"git": os.fsdecode(git("--version").stdout).strip(),
-                                  "python": python_version, "pytest": pytest_version},
+                "tool_versions": {"git": os.fsdecode(git("--version").stdout).strip(), **versions},
                 "passed_cases": [], "failed_cases": [], "skipped_cases": [], "tree_mutated": False}
-    required = settings["required_cases"]
-    merge = _combine_tree(repo, common, inputs, git)
     if merge is not None:
         return {**evidence, "status": "FAILED", "failure_class": "COMBINATION_CONFLICT",
                 "required_cases": required or [], "missing_required_cases": required or [],
@@ -512,8 +607,6 @@ def _run_in_directory(workspace, common, inputs, settings, executable, home, dir
                 "stderr": merge.stderr.decode("utf-8", errors="replace")}
     tree = git("rev-parse", "HEAD^{tree}").stdout
     evidence["combined_tree"] = tree.decode("ascii").strip()
-    if required is None:
-        required = _discover(git, base, test, targets)
     evidence["required_cases"] = required
     timed_out = False
     try:
@@ -532,19 +625,19 @@ def _run_in_directory(workspace, common, inputs, settings, executable, home, dir
     except ElementTree.ParseError:
         passed, failed, skipped = [], [], []
         if not timed_out and evidence["exit_code"] == 0:
-            failed.append("Invalid pytest JUnit evidence")
+            failed.append(f"Invalid {runner} JUnit evidence")
     missing = [case for case in required if not any(_matches(p, case) for p in passed)
                or any(_matches(s, case) for s in skipped)]
     exit_code = evidence["exit_code"]
     if timed_out:
         failure = "EXECUTION_TIMEOUT"
     # Pytest uses exit code 5 specifically for an empty collection.
-    elif failed or (exit_code != 0 and (exit_code != 5 or passed or skipped)):
+    elif failed or (exit_code != 0 and (runner != "pytest" or exit_code != 5 or passed or skipped)):
         failure = "VERIFICATION_TESTS_FAILED"
+    elif missing and (passed or runner == "node_test"):
+        failure = "VERIFICATION_REQUIRED_CASES_MISSING"
     elif not passed:
         failure = "VERIFICATION_ZERO_TESTS"
-    elif missing:
-        failure = "VERIFICATION_REQUIRED_CASES_MISSING"
     elif mutated:
         failure = "VERIFICATION_TREE_MUTATED"
     else:
@@ -619,8 +712,13 @@ def local_verification_evidence_metadata(value):
             or "combined_tree" not in value):
         return None
     command = value.get("command")
-    if (not isinstance(command, list) or len(command) < 4
-            or command[1:4] != ["-m", "pytest", "-q"]
+    if (not isinstance(command, list) or len(command) < 2
             or not isinstance(command[0], str) or not command[0].strip()):
         return None
-    return {**value, "command": ["python", *command[1:]]}
+    if command[1:4] == ["-m", "pytest", "-q"]:
+        executable = "python"
+    elif command[1] == "--test":
+        executable = "node"
+    else:
+        return None
+    return {**value, "command": [executable, *command[1:]]}

@@ -89,8 +89,9 @@ async def delivery_task_dispatch(project_id: str, request_id: str, task_id: str,
 async def delivery_project_wait(project_id: str, after_cursor: int | None = None, session_id: str | None = None,
                                 timeout_seconds: float = 30.0, limit: int = 100, event_types: list[str] | None = None,
                                 task_ids: list[str] | None = None, attempt_ids: list[str] | None = None,
-                                include_authority: bool = False, ack_consumed: bool = False) -> dict:
-    """Wait for matching durable events or a cursor gap."""
+                                include_authority: bool = False, ack_consumed: bool = False,
+                                wait_for: str | None = None, include_brief: bool = False) -> dict:
+    """Wait for matching durable events, optionally only task terminal or blocking events."""
     payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
     return await delivery_command("project.wait", {"scope_id": project_id, **payload})
 

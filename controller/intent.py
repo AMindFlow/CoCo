@@ -12,7 +12,7 @@ from urllib.parse import quote
 import uuid
 
 from adapters.cli_harnesses import _ADAPTER_BY_HARNESS, resolve_cli_invocation
-from . import stages
+from . import changes, stages
 from .candidate_gate import evaluate_candidate_in_store
 from .command_contracts import SENSITIVE_FIELD_NAMES
 from .context import PLACEHOLDER, dependency_satisfied, task_context, task_profile
@@ -38,6 +38,11 @@ _DANGLING_CREDENTIAL = re.compile(rb"""(?ix)
        [ \t]*[:=][ \t]*(?:(?:Bearer|Basic)[ \t]*)?(?=["'},;\]&#]|$)
 """)
 _RESOURCE_FALLBACK_CLASSES = frozenset(RESOURCE_FAILURES)
+TASK_TERMINAL_EVENTS = frozenset({
+    "task.submit_result", "subagent.confirm_exit", "subagent.report_start_failure",
+    "subagent.suspect_resolved", "attempt.suspect", "subagent.waiting",
+})
+_IN_FLIGHT_ATTEMPTS = frozenset({"RESERVED", "STARTING", "RUNNING", "WAITING_INPUT", "CANCEL_REQUESTED", "QUEUED"})
 _SAME_GIT_DIFF_PATH = re.compile(r'(?:a/(.+) b/\1|"a/(.+)" "b/\2")')
 _GIT_PATH_ESCAPE = re.compile(rb'\\(?:[0-3][0-7]{2}|[abfnrtv"\\])')
 _MARKDOWN_SUFFIXES = (".md", ".markdown")
@@ -165,6 +170,8 @@ def prepare_dispatch(core, scope, payload, daemon_managed):
         invocation = ({"mode": "cli", "adapter": adapter, "harness_family": harness} if adapter else
                       {"mode": "native", "tool": "invoke_subagent", "arguments": {"task_id": task["task_id"]},
                        "harness_family": harness})
+        if adapter == "codex_exec" and "allow_nested_subagents" in entry:
+            invocation["allow_nested_subagents"] = entry["allow_nested_subagents"]
     reserve = {"task_id": task["task_id"], "expected_revision": task["task_revision"], "invocation": invocation,
                "requested_model": entry["model"], "requested_effort": entry.get("effort")}
     # Pre-validate invocation shape and task eligibility before any disk worktree creation.
@@ -270,7 +277,7 @@ def task_dispatch(core, scope, payload, caller, prepared):
 
 def wait_timeout(payload):
     timeout = payload.get("timeout_seconds", 30.0)
-    require(0 <= timeout <= 300, "INPUT_INVALID", "timeout_seconds must be 0..300")
+    require(0 <= timeout <= 1800, "INPUT_INVALID", "timeout_seconds must be 0..1800")
     return timeout
 
 
@@ -286,10 +293,21 @@ def project_wait(core, scope, payload, caller):
     kinds, tasks, attempts = map(set, filters)
     session_id = payload.get("session_id")
     ack_consumed = bool(payload.get("ack_consumed", False))
+    wait_for = payload.get("wait_for", "any")
+    terminal = wait_for == "task_terminal"
+    if wait_for not in {"any", "task_terminal"}:
+        raise DeliveryError("INPUT_INVALID", "wait_for must be any or task_terminal",
+                            details={"field_path": "/wait_for"})
+    if terminal and ack_consumed:
+        raise DeliveryError("INPUT_INVALID", "task_terminal cannot be combined with ack_consumed",
+                            details={"field_path": "/wait_for"})
     if ack_consumed:
         require(bool(session_id), "INPUT_INVALID", "ack_consumed requires session_id")
         require(not (kinds or tasks or attempts), "INPUT_INVALID",
                 "ack_consumed cannot be combined with event filters")
+    event_filter = kinds or None
+    if terminal:
+        event_filter = TASK_TERMINAL_EVENTS & kinds if "event_types" in payload else TASK_TERMINAL_EVENTS
     db = core.store.db
     with _transaction(db, write=False):
         session = core._owned_session(scope, session_id, caller) if session_id else None
@@ -307,21 +325,27 @@ def project_wait(core, scope, payload, caller):
         if not gap:
             for row in db.execute("SELECT seq,kind,data FROM events WHERE scope IN (?,?) AND seq>? ORDER BY seq",
                                   (*scopes, cursor)):
+                if event_filter is not None and row["kind"] not in event_filter:
+                    continue
                 data = json.loads(row["data"])
-                if ((not kinds or row["kind"] in kinds) and (not tasks or data.get("task_id") in tasks)
+                if ((not tasks or data.get("task_id") in tasks)
                         and (not attempts or (data.get("attempt_id") or data.get("operation_id")) in attempts)):
                     events.append({"seq": row["seq"], "kind": row["kind"], "data": data})
                     if len(events) == limit:
                         break
         latest = max(last or 0, global_last or 0) if gap else (last or 0)
         next_cursor = events[-1]["seq"] if events else (latest if gap else cursor)
+        idle = terminal and not events and not gap and not any(
+            attempt["state"] in _IN_FLIGHT_ATTEMPTS for attempt in core.store.find(scope, "attempt")
+        )
     if events and session_id and ack_consumed:
         with _transaction(db, write=True):
             latest_session = core._owned_session(scope, session_id, caller)
             if next_cursor > latest_session["consumed_cursor"]:
                 core.save(scope, "session", session_id, {**latest_session, "consumed_cursor": next_cursor})
     return {"scope_id": scope, "events": events, "after_cursor": cursor, "next_cursor": next_cursor,
-            "latest_cursor": max(latest, next_cursor), "matched": bool(events), "timed_out": not events and not gap,
+            "latest_cursor": max(latest, next_cursor), "matched": bool(events),
+            "timed_out": not events and not gap and not idle, "idle": idle,
             "gap_detected": gap, "snapshot_required": gap, "stopped": False}
 
 
@@ -510,6 +534,28 @@ def _is_frozen_oracle(oracle):
         and oracle.get("state") not in {"draft", "rejected"}
         and not oracle.get("blocking_reasons")
     )
+
+
+def oracle_bindable(oracle):
+    return (oracle.get("state") == "frozen" and not oracle.get("blocking_reasons")
+            and (oracle.get("review") or {}).get("outcome") == "accepted")
+
+
+def oracle_author_current(oracle, attempt, task):
+    return (attempt.get("state") == "SUCCEEDED" and task.get("role") == "test"
+            and task.get("task_revision") == attempt.get("task_revision") and not task.get("policy_revalidation")
+            and task.get("effective_specs_digest") == oracle["effective_specs_digest"])
+
+
+def oracle_bind_target_current(oracle, task):
+    if (task.get("role") != "develop" or task.get("kind") != "change"
+            or task.get("state") in {"DONE", "SUPERSEDED", "CANCELLED"}
+            or task.get("pending_change_id") or task.get("policy_revalidation")
+            or task.get("effective_specs_digest") != oracle["effective_specs_digest"]):
+        return False
+    input_digests = oracle.get("task_input_digests") or {}
+    task_id = task["task_id"]
+    return task_id not in input_digests or input_digests[task_id] == changes.oracle_input_digest(task)
 
 
 def _task_has_frozen_oracle(task, oracles_by_id):
@@ -1251,10 +1297,11 @@ def project_brief(core, scope, payload):
         controls = {record["candidate_id"]: record for record in store.find(scope, "candidate_control")}
         approvals = {record.get("authority_ref"): record for record in store.find(scope, "approval")}
         unknown = list(store.db.execute("SELECT id, kind FROM outbox WHERE scope=? AND status='UNKNOWN'", (scope,)))
+        latest_cursor = store.db.execute("SELECT max(seq) FROM events WHERE scope=?", (scope,)).fetchone()[0] or 0
     summary = _fields(project, "project_id", "name", "state", "control_status", "target_branch", "baseline_ref")
     summary.setdefault("name", scope)
     summary.setdefault("state", project.get("control_status", "UNKNOWN"))
-    summary.update(run_id=stages.run_id(project))
+    summary.update(run_id=stages.run_id(project), latest_cursor=latest_cursor)
     gaps, decisions = [], []
     if summary["state"] == "DRAFT":
         decisions.append({"code": "BASELINE_CONFIRMATION_REQUIRED"})
@@ -1455,7 +1502,7 @@ def project_brief(core, scope, payload):
             for oracle_task in tasks:
                 if (
                     oracle_task.get("role") != "test"
-                    or oracle_task.get("kind") != "analysis"
+                    or oracle_task.get("kind") not in {"analysis", "verification"}
                     or oracle_task.get("state") != "OUTPUT_READY"
                     or oracle_task.get("pending_change_id")
                     or oracle_task.get("policy_revalidation")
@@ -1495,7 +1542,7 @@ def project_brief(core, scope, payload):
                     if _oracle_required(store, project, task)
                     and not _task_has_frozen_oracle(task, oracles_by_id)
                 ]
-                if not unpinned_devs and has_oracle_for_specs:
+                if not unpinned_devs and (has_oracle_for_specs or oracle_task["kind"] == "verification"):
                     continue
                 content_ref = _first_output_ref(store, scope, oracle_task)
                 if not content_ref:
@@ -1536,7 +1583,7 @@ def project_brief(core, scope, payload):
                 })
                 break
 
-        eligible_ready = []
+        eligible_ready, unpinned_ready = [], []
         if summary["state"] == "EXECUTING" and summary.get("control_status", "RUNNING") == "RUNNING":
             for task in tasks:
                 if (
@@ -1553,9 +1600,31 @@ def project_brief(core, scope, payload):
                 ):
                     continue
                 if _oracle_required(store, project, task) and not _task_has_frozen_oracle(task, oracles_by_id):
+                    unpinned_ready.append(task)
                     continue
                 eligible_ready.append(task)
             eligible_ready.sort(key=_ready_task_sort_key)
+        if unpinned_ready and not next_actions:
+            for oracle in oracles:
+                author = attempt_by_id.get(oracle.get("author_attempt_id"), {})
+                author_task = task_by_id.get(author.get("task_id"), {})
+                if not oracle_bindable(oracle) or not oracle_author_current(oracle, author, author_task):
+                    continue
+                target_ids = [task["task_id"] for task in unpinned_ready if oracle_bind_target_current(oracle, task)]
+                if not target_ids:
+                    continue
+                oracle_id, revision = oracle["oracle_id"], oracle["revision"]
+                next_actions.append({
+                    "code": "BIND_EXISTING_ORACLE",
+                    "summary": f"将已冻结 Oracle {oracle_id} 绑定到 {len(target_ids)} 项同规格 Develop 任务",
+                    "command": _cli_command("oracle.bind", {
+                        "scope_id": scope, "run_id": run_id, "oracle_id": oracle_id,
+                        "expected_revision": revision, "target_task_ids": target_ids,
+                        "request_id": _brief_request_id("oracle-bind", scope, run_id, oracle_id, f"r{revision}",
+                                                        digest(target_ids)[:8]),
+                    }),
+                })
+                break
         if eligible_ready:
             first_ready = eligible_ready[0]
             dispatch_payload = {
@@ -1953,6 +2022,15 @@ def project_brief(core, scope, payload):
                 "summary": f"存在 {len(unknown_local)} 项未知状态的本地工作区准备操作，请先核对工作区状态再决定重试",
                 "command": _cli_command("project.status", {"scope_id": scope}),
             })
+        if not next_actions and any(attempt.get("state") in _IN_FLIGHT_ATTEMPTS for attempt in attempts):
+            next_actions.append({
+                "code": "WAIT_FOR_TASKS",
+                "summary": "等待在飞任务产生终态或阻断事件，并返回最新项目简报",
+                "command": _cli_command("project.wait", {
+                    "scope_id": scope, "after_cursor": latest_cursor, "wait_for": "task_terminal",
+                    "timeout_seconds": 600, "include_brief": True,
+                }),
+            })
 
     task_views = [_fields(task, "task_id", "role", "kind", "state", "task_revision", "deliver_to",
                           "delivery_outcome", "completion_tier", "verified_output_ref", "completion_review_ref")
@@ -2001,6 +2079,8 @@ def project_brief(core, scope, payload):
                     "oracle_content_ref",
                     "review",
                     "blocking_reasons",
+                    "intent_decisions",
+                    "acceptance_checks",
                 ),
                 "oracle_document_ref": doc_ref,
                 "oracle_preview": preview,

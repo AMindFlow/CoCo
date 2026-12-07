@@ -132,20 +132,27 @@ class Daemon:
         validate_command_payload("project.wait", payload)
         timeout = intent.wait_timeout(payload)
         deadline = time.monotonic() + timeout
+        query = {**payload, "timeout_seconds": 0}
+        include_brief = query.pop("include_brief", False)
+        terminal = payload.get("wait_for") == "task_terminal"
         async with self._event_cond:
             while True:
-                result = self.core.execute("project.wait", {**payload, "timeout_seconds": 0}, caller)
-                if result["matched"] or result["gap_detected"]:
-                    return result
+                result = self.core.execute("project.wait", query, caller)
+                if result["matched"] or result["gap_detected"] or result["idle"]:
+                    break
                 if self.stopping:
-                    return {**result, "timed_out": False, "stopped": True}
+                    result.update(timed_out=False, stopped=True)
+                    break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    return result
+                    break
                 try:
-                    await asyncio.wait_for(self._event_cond.wait(), min(remaining, 0.25))
+                    await asyncio.wait_for(self._event_cond.wait(), remaining if terminal else min(remaining, 0.25))
                 except TimeoutError:
                     pass
+        if include_brief:
+            result["brief"] = intent.project_brief(self.core, scope, {"scope_id": scope})
+        return result
 
     async def dispatch(self, payload, caller):
         response = self.core.execute("task.dispatch", payload, caller, daemon_managed=True)

@@ -18,6 +18,7 @@ coco-github-setup = "cli.github_setup:main"
 deliveryd = "controller.daemon:main"
 delivery-mcp = "mcp_facade:main"
 coco-console = "controller.console_server:main"
+coco-ui-probe = "controller.ui_probe:main"
 
 [tool.setuptools]
 py-modules = ["mcp_facade"]
