@@ -10,7 +10,7 @@ import pytest
 from adapters.cli_harnesses import resolve_cli_invocation
 from controller.context import _retry_context
 from controller.errors import DeliveryError
-from controller.local_verification import _NODE_CASE, _cases, _select_node, _unescape_js_literal
+from controller.local_verification import _cases, _extract_node_cases, _select_node, _unescape_js_literal
 from controller.ui_probe import _inline_local_assets, run_probe
 from test_controller_contract import ControllerFixture, task
 from test_m11_r34_r38_low_friction_qa_loop_contract import _NodeDelivery
@@ -48,18 +48,24 @@ def test_track_b_cli_harnesses_rejects_null_nested_flag_and_strips_binary():
 def test_track_b_ui_probe_inline_assets_preserves_media_and_defer(tmp_path):
     (tmp_path / "print.css").write_text("body { color: rgb(1, 2, 3); }\n", encoding="utf-8")
     (tmp_path / "app.js").write_text(
-        "document.getElementById('slot').textContent = 'DEFERRED_DOM_READY';\n",
+        "window.__log = window.__log || [];\n"
+        "window.__log.push('defer:' + document.readyState + ':' + document.getElementById('slot').textContent);\n",
         encoding="utf-8",
     )
     raw_html = (
         "<!doctype html><html><head>"
         '<link rel="stylesheet" media="screen and (min-width: 100px)" href="print.css">'
         '<script defer src="app.js"></script>'
-        "</head><body><div id=\"slot\">initial</div></body></html>"
+        "</head><body>"
+        '<div id="slot">initial</div>'
+        "<script>window.__log = window.__log || []; window.__log.push('body:' + document.readyState); document.getElementById('slot').textContent = 'updated';</script>"
+        "</body>"
+        "<script>window.__log.push('post-body:' + document.readyState);</script>"
+        "</html>"
     )
     inlined = _inline_local_assets(raw_html, tmp_path)
     assert '<style media="screen and (min-width: 100px)">' in inlined
-    assert inlined.index('id="slot"') < inlined.index("DEFERRED_DOM_READY") < inlined.index("</body>")
+    assert ' defer src="data:text/javascript;charset=utf-8;base64,' in inlined
 
     if sys.platform == "darwin":
         html_file = tmp_path / "index.html"
@@ -68,10 +74,14 @@ def test_track_b_ui_probe_inline_assets_preserves_media_and_defer(tmp_path):
             "--html", str(html_file),
             "--inline-assets",
             "--viewport", "800x600",
-            "--eval-js", "document.getElementById('slot').textContent",
+            "--eval-js", "window.__log",
         ])
         assert code == 0 and payload["ok"] is True
-        assert payload["eval_result"] == "DEFERRED_DOM_READY"
+        assert payload["eval_result"] == [
+            "body:loading",
+            "post-body:loading",
+            "defer:interactive:updated",
+        ]
         assert payload["page_errors"] == []
 
 
@@ -307,5 +317,13 @@ def test_track_a_malformed_junit_and_node_prerelease_version(tmp_path):
     assert exe == str(fake_node) and ver == "v22.12.0-rc.1"
 
     assert _unescape_js_literal(r"'a\'b\n\u0041\x42\u{1F600}'") == "a'b\nAB😀"
-    matches = [_unescape_js_literal(m["name"]) for m in _NODE_CASE.finditer("const r = /'/; test(`ok $1`, () => {});") if m["name"]]
-    assert matches == ["ok $1"]
+    assert _extract_node_cases("const r = /'/; test(`ok $1`, () => {});") == ["ok $1"]
+    # Control-flow paren followed by regex literal containing a quote must not swallow subsequent skipped test.
+    ctrl_src = "if (true) /'/.test('x'); test.skip('required', () => {}); test('control', () => {});"
+    assert _extract_node_cases(ctrl_src) == ["required", "control"]
+    # Division after expression paren must not be mistaken for regex literal.
+    div_src = "const v = (10 + 2) / 3 / 2; test('after division', () => {});"
+    assert _extract_node_cases(div_src) == ["after division"]
+    # Template interpolation with nested braces must not leak or corrupt subsequent tests.
+    tmpl_src = "const s = `prefix ${(() => { return 'a'; })()} suffix`; test('after tmpl', () => {});"
+    assert _extract_node_cases(tmpl_src) == ["after tmpl"]

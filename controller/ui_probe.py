@@ -10,6 +10,7 @@ metrics, horizontal overflow detection, captured `console_errors` and
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import html as html_lib
 import json
@@ -38,7 +39,6 @@ _ATTR_RE = re.compile(
 )
 _CLOSE_STYLE_RE = re.compile(r"</style", re.IGNORECASE)
 _CLOSE_SCRIPT_RE = re.compile(r"</script", re.IGNORECASE)
-_BODY_CLOSE_RE = re.compile(r"</body\s*>", re.IGNORECASE)
 
 _PROBE_SHIM_JS = """(function() {
   if (window.__cocoProbeInstalled) { return; }
@@ -544,8 +544,6 @@ def _resolve_local_asset(base_dir: Path, raw_ref: str) -> Path | None:
 
 
 def _inline_local_assets(html_text: str, base_dir: Path) -> str:
-    deferred_scripts: list[str] = []
-
     def replace_link(match: re.Match[str]) -> str:
         attrs = _parse_tag_attrs(match.group(1))
         rel_tokens = {tok.lower() for tok in attrs.get("rel", "").split()}
@@ -578,28 +576,19 @@ def _inline_local_assets(html_text: str, base_dir: Path) -> str:
             js = asset.read_text(encoding="utf-8")
         except (OSError, UnicodeError):
             return match.group(0)
-        safe_js = _CLOSE_SCRIPT_RE.sub(r"<\\/script", js)
         script_type = attrs.get("type", "").strip()
-        if script_type:
-            escaped_type = html_lib.escape(script_type, quote=True)
-            tag = f'<script type="{escaped_type}">\n{safe_js}\n</script>'
-        else:
-            tag = f"<script>\n{safe_js}\n</script>"
-        if ("defer" in attrs or "async" in attrs) and script_type.lower() != "module":
-            deferred_scripts.append(tag)
-            return ""
-        return tag
+        type_part = f' type="{html_lib.escape(script_type, quote=True)}"' if script_type else ""
+        has_defer = "defer" in attrs
+        has_async = "async" in attrs
+        if has_defer or has_async:
+            b64 = base64.b64encode(js.encode("utf-8")).decode("ascii")
+            sched = (" defer" if has_defer else "") + (" async" if has_async else "")
+            return f'<script{type_part}{sched} src="data:text/javascript;charset=utf-8;base64,{b64}"></script>'
+        safe_js = _CLOSE_SCRIPT_RE.sub(r"<\\/script", js)
+        return f"<script{type_part}>\n{safe_js}\n</script>"
 
     out = _LINK_TAG_RE.sub(replace_link, html_text)
     out = _SCRIPT_SRC_TAG_RE.sub(replace_script, out)
-    if deferred_scripts:
-        block = "\n" + "\n".join(deferred_scripts) + "\n"
-        body_matches = list(_BODY_CLOSE_RE.finditer(out))
-        if body_matches:
-            pos = body_matches[-1].start()
-            out = out[:pos] + block + out[pos:]
-        else:
-            out = out + block
     return out
 
 

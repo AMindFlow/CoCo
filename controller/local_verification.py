@@ -24,16 +24,6 @@ from .workspaces import _COMMIT, _git, _repo, registered_checkout_digest
 
 KIND = "local_verification"
 _NODE_SUFFIXES = {".mjs", ".js", ".cjs"}
-_JS_STRING = r'"(?:\\[^\n]|[^"\\\r\n])*"' + "|" + r"'(?:\\[^\n]|[^'\\\r\n])*'"
-_JS_STATIC_TEMPLATE = r"`(?:\\[\s\S]|[^`\\$]|\$(?!\{))*`"
-_JS_NAME_LITERAL = rf"(?:{_JS_STRING}|{_JS_STATIC_TEMPLATE})"
-_JS_REGEX_LITERAL = r"(?:(?<=^)|(?<=[=({\[,;:!?&|^~+\-*])|(?<=\breturn)|(?<=\bcase))[ \t]*/(?:\\.|\[(?:\\.|[^\]\r\n])*\]|[^/\\\r\n])+/[a-z]*"
-_NODE_CASE = re.compile(
-    r"""(?<![\w$.])(?:test|it)(?:\.(?:skip|todo|only))?\s*\(\s*"""
-    rf"(?P<name>{_JS_NAME_LITERAL})(?=\s*[,)])"
-    rf"|//[^\r\n]*|/\*[\s\S]*?\*/|{_JS_REGEX_LITERAL}|`(?:\\[\s\S]|[^`\\])*`|{_JS_STRING}",
-    re.VERBOSE | re.MULTILINE,
-)
 _JS_ESCAPE_RE = re.compile(
     r"""\\(?:\r\n|\n|\r|u\{([0-9a-fA-F]+)\}|u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|(.))""",
     re.DOTALL,
@@ -42,6 +32,11 @@ _JS_SIMPLE_ESCAPES = {
     "n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f", "v": "\v", "0": "\0",
     "\\": "\\", "'": "'", '"': '"', "`": "`",
 }
+_JS_CONTROL_KEYWORDS = frozenset({"if", "while", "for", "with"})
+_JS_EXPR_KEYWORDS = frozenset({
+    "return", "case", "throw", "yield", "await", "typeof", "void", "delete",
+    "in", "instanceof", "of", "else", "do", "new",
+})
 
 
 def _unescape_js_literal(literal):
@@ -61,6 +56,213 @@ def _unescape_js_literal(literal):
         return _JS_SIMPLE_ESCAPES.get(ch, ch)
 
     return _JS_ESCAPE_RE.sub(_replace, body)
+
+
+def _is_js_ident_start(ch):
+    return ch.isalpha() or ch in {"_", "$"}
+
+
+def _is_js_ident_part(ch):
+    return ch.isalnum() or ch in {"_", "$"}
+
+
+def _scan_js_string(source, start):
+    quote = source[start]
+    i = start + 1
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == quote:
+            return i + 1
+        if ch in "\r\n":
+            return i
+        i += 1
+    return n
+
+
+def _scan_js_regex(source, start):
+    i = start + 1
+    n = len(source)
+    in_class = False
+    while i < n:
+        ch = source[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "[":
+            in_class = True
+        elif ch == "]":
+            in_class = False
+        elif ch == "/" and not in_class:
+            i += 1
+            while i < n and source[i].isalpha():
+                i += 1
+            return i
+        elif ch in "\r\n":
+            return start + 1
+        i += 1
+    return n
+
+
+def _extract_node_cases(source):
+    """Tokenize JS/ESM enough to skip comments, strings, templates, and regex literals
+    (including after control-flow parens) and extract top-level/nested `test(...)`/`it(...)` names."""
+    tokens = []
+    n = len(source)
+    i = 0
+    expr_allowed = True
+    prev_ident = None
+    paren_stack = []
+    # Stack of brace depths for active `${ ... }` template interpolations.
+    template_brace_stack = []
+    brace_depth = 0
+
+    def _scan_template(start_idx, *, resumed=False):
+        nonlocal i, expr_allowed, prev_ident
+        j = start_idx + 1
+        static = not resumed
+        while j < n:
+            ch = source[j]
+            if ch == "\\":
+                j += 2
+                continue
+            if ch == "$" and j + 1 < n and source[j + 1] == "{":
+                static = False
+                template_brace_stack.append(brace_depth)
+                i = j + 2
+                expr_allowed = True
+                prev_ident = None
+                tokens.append(("tmpl_part", source[start_idx:i]))
+                return
+            if ch == "`":
+                literal = source[start_idx:j + 1]
+                tokens.append(("static_tmpl" if static else "tmpl_part", literal))
+                i = j + 1
+                expr_allowed = False
+                prev_ident = None
+                return
+            j += 1
+        i = n
+
+    while i < n:
+        ch = source[i]
+        if ch in " \t\r\n\f\v":
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            nl = source.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            end = source.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+        if ch in {"'", '"'}:
+            end = _scan_js_string(source, i)
+            tokens.append(("string", source[i:end]))
+            i = end
+            expr_allowed = False
+            prev_ident = None
+            continue
+        if ch == "`":
+            _scan_template(i)
+            continue
+        if ch == "/" and expr_allowed:
+            i = _scan_js_regex(source, i)
+            tokens.append(("regex", ""))
+            expr_allowed = False
+            prev_ident = None
+            continue
+        if _is_js_ident_start(ch):
+            j = i + 1
+            while j < n and _is_js_ident_part(source[j]):
+                j += 1
+            word = source[i:j]
+            tokens.append(("ident", word))
+            expr_allowed = word in _JS_EXPR_KEYWORDS
+            prev_ident = word
+            i = j
+            continue
+        if ch.isdigit():
+            j = i + 1
+            while j < n and (source[j].isalnum() or source[j] in "._"):
+                j += 1
+            tokens.append(("number", source[i:j]))
+            expr_allowed = False
+            prev_ident = None
+            i = j
+            continue
+        if ch == "(":
+            paren_stack.append(prev_ident in _JS_CONTROL_KEYWORDS)
+            tokens.append(("punct", "("))
+            expr_allowed = True
+            prev_ident = None
+            i += 1
+            continue
+        if ch == ")":
+            is_ctrl = paren_stack.pop() if paren_stack else False
+            tokens.append(("punct", ")"))
+            expr_allowed = is_ctrl
+            prev_ident = None
+            i += 1
+            continue
+        if ch == "{":
+            brace_depth += 1
+            tokens.append(("punct", "{"))
+            expr_allowed = True
+            prev_ident = None
+            i += 1
+            continue
+        if ch == "}":
+            if template_brace_stack and brace_depth == template_brace_stack[-1]:
+                template_brace_stack.pop()
+                # Continue scanning the enclosing template literal from after `}`.
+                _scan_template(i, resumed=True)
+                continue
+            brace_depth = max(0, brace_depth - 1)
+            tokens.append(("punct", "}"))
+            expr_allowed = True
+            prev_ident = None
+            i += 1
+            continue
+        if ch == "]":
+            tokens.append(("punct", "]"))
+            expr_allowed = False
+            prev_ident = None
+            i += 1
+            continue
+        # Operators & other punctuation
+        tokens.append(("punct", ch))
+        expr_allowed = ch != "."
+        prev_ident = None
+        i += 1
+
+    names = []
+    tlen = len(tokens)
+    k = 0
+    while k < tlen:
+        kind, val = tokens[k]
+        if kind == "ident" and val in {"test", "it"}:
+            # Exclude member accesses like `t.test(...)` or `foo.it(...)`.
+            if k > 0 and tokens[k - 1] == ("punct", "."):
+                k += 1
+                continue
+            pos = k + 1
+            if (pos + 1 < tlen and tokens[pos] == ("punct", ".")
+                    and tokens[pos + 1][0] == "ident"
+                    and tokens[pos + 1][1] in {"skip", "todo", "only"}):
+                pos += 2
+            if (pos + 2 < tlen and tokens[pos] == ("punct", "(")
+                    and tokens[pos + 1][0] in {"string", "static_tmpl"}
+                    and tokens[pos + 2] in {("punct", ","), ("punct", ")")}):
+                names.append(_unescape_js_literal(tokens[pos + 1][1]))
+                k = pos + 3
+                continue
+        k += 1
+    return names
 
 
 def _find(store, scope, kind, key):
@@ -269,8 +471,7 @@ def _discover_node(git, test, changed):
         if path.suffix not in _NODE_SUFFIXES:
             continue
         source = git("show", f"{test}:{path}").stdout.decode("utf-8", errors="replace")
-        names = [_unescape_js_literal(match["name"])
-                 for match in _NODE_CASE.finditer(source) if match["name"] is not None]
+        names = _extract_node_cases(source)
         required.update(names)
         if (names or path.stem == "test" or path.stem.startswith("test-")
                 or path.stem.endswith((".test", "-test", "_test"))):
