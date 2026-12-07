@@ -1257,7 +1257,7 @@ def _attempt_budget(task, chain, attempts):
     ]
     task_limit = task_attempt_limit(task)
     # A new chain starts at the new effort tier or reopened completion. The task cap spans both chains.
-    chain_prior = [a for a in prior if a["chain_id"] == chain["chain_id"]] if chain.get("retry_from_chain_id") else prior
+    chain_prior = [a for a in prior if a.get("chain_id") == chain.get("chain_id")] if chain.get("retry_from_chain_id") else prior
     return chain_prior, (len(chain_prior) >= chain.get("max_total_attempts", 1)
                          or task_limit is not None and len(prior) >= task_limit)
 
@@ -1338,6 +1338,7 @@ def _local_verification_actions(store, scope, project, tasks, oracles, attempts,
         multi = len(develops) > 1
         group_ids = {item["task_id"] for item in develops}
         blocked = False
+        reopen_queued = set()
         for dev in pending:
             matches = [
                 row for row in _matching_verifications(verifications, dev)
@@ -1359,10 +1360,20 @@ def _local_verification_actions(store, scope, project, tasks, oracles, attempts,
             if failed and not passed:
                 blocked = True
                 receipt = failed[-1]
-                suspects = (pending_ids.intersection(receipt.get("suspect_develop_task_ids", []))
-                            if len(_develop_task_ids(receipt)) > 1 else set())
-                if not suspects or dev["task_id"] in suspects:
+                attributed = (group_ids.intersection(receipt.get("suspect_develop_task_ids", []))
+                              if len(_develop_task_ids(receipt)) > 1 else set())
+                if not attributed:
                     retries.append((dev, receipt))
+                else:
+                    if dev["task_id"] in attributed:
+                        retries.append((dev, receipt))
+                    for peer in develops:
+                        pid = peer["task_id"]
+                        if (pid in attributed and pid not in pending_ids and pid not in reopen_queued
+                                and peer["state"] == "DONE" and peer.get("completion_tier") == "local"
+                                and not peer.get("pending_change_id") and not peer.get("policy_revalidation")):
+                            reopen_queued.add(pid)
+                            retries.append((peer, receipt))
         if blocked or len(develops) > 16 or any(
             dev["state"] not in {"DONE", "OUTPUT_READY"}
             or dev["state"] == "DONE" and dev.get("completion_tier") != "local"
@@ -2005,9 +2016,34 @@ def _project_brief(core, scope, payload):
 
         for failed_dev, failed_ver in retry_failed_devs:
             detail = _failed_verification_detail(failed_ver)
+            reopen_local = failed_dev["state"] == "DONE" and failed_dev.get("completion_tier") == "local"
             cur_attempt = attempt_by_id.get(failed_dev.get("current_attempt_id"))
-            _, total_ex, cand_ex = _task_retry_budget(store, scope, failed_dev, attempts, cur_attempt)
-            budget_exhausted = total_ex or cand_ex
+            if reopen_local:
+                task_limit = task_attempt_limit(failed_dev)
+                prior_started = sum(
+                    1 for a in attempts
+                    if a.get("task_id") == failed_dev["task_id"]
+                    and a.get("task_revision") == failed_dev.get("task_revision")
+                    and a.get("began_at")
+                    and not a.get("not_started")
+                )
+                budget_exhausted = task_limit is not None and prior_started >= task_limit
+            else:
+                _, total_ex, cand_ex = _task_retry_budget(store, scope, failed_dev, attempts, cur_attempt)
+                budget_exhausted = total_ex or cand_ex
+            retry_payload = {
+                "scope_id": scope,
+                "run_id": run_id,
+                "request_id": _brief_request_id(
+                    "retry-verification", scope, run_id, failed_dev["task_id"],
+                    failed_dev.get("current_attempt_id") or "none", f"r{failed_dev['revision']}",
+                ),
+                "task_id": failed_dev["task_id"],
+                "expected_revision": failed_dev["revision"],
+                "reason": f"Fix local verification failure ({detail})",
+            }
+            if reopen_local:
+                retry_payload["reopen_completed_local"] = True
             retry_action = {
                 "code": "RETRY_FAILED_VERIFICATION",
                 "summary": (
@@ -2018,20 +2054,7 @@ def _project_brief(core, scope, payload):
                         else "请先通过 task.retry 退回修复后再重新验收"
                     )
                 ),
-                "command": _cli_command(
-                    "task.retry",
-                    {
-                        "scope_id": scope,
-                        "run_id": run_id,
-                        "request_id": _brief_request_id(
-                            "retry-verification", scope, run_id, failed_dev["task_id"],
-                            failed_dev.get("current_attempt_id") or "none", f"r{failed_dev['revision']}",
-                        ),
-                        "task_id": failed_dev["task_id"],
-                        "expected_revision": failed_dev["revision"],
-                        "reason": f"Fix local verification failure ({detail})",
-                    },
-                ),
+                "command": _cli_command("task.retry", retry_payload),
             }
             if budget_exhausted:
                 retry_action["retry_budget_exhausted"] = True

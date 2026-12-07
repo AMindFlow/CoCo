@@ -1017,7 +1017,7 @@ def _suspect_develops(evidence, develops, repo, probe_settings):
     return [
         task["task_id"] for task in develops
         if any(re.search(r"(?<![\w./\\%+-])(?:\./)?" + re.escape(str(PurePosixPath(path)))
-                         + r"(?=/|$|[\s:'\"\x60),>\]])", diagnostic)
+                         + r"(?=/|$|[\s:'\"\x60),>\]?#])", diagnostic)
                for path in task["owned_paths"])
     ]
 
@@ -1038,6 +1038,7 @@ def _probe_receipt(value, repo):
 def _run_ui_probe(repo, settings):
     from .ui_probe import _ProbeError, run_probe
 
+    repo = Path(repo).resolve()
     html = settings["html"]
     try:
         try:
@@ -1068,7 +1069,7 @@ def _run(workspace, inputs, settings, runner, executable, changed, develops, *, 
     temp_parent = _verification_tmp_parent(home, root)
     isolation = {}
     with TemporaryDirectory(prefix="coco-local-verify-", dir=temp_parent) as directory:
-        directory = Path(directory)
+        directory = Path(directory).resolve()
         evidence = _run_in_directory(workspace, common, inputs, settings, runner, executable, changed,
                                      home, directory, isolation)
         evidence["suspect_develop_task_ids"] = _suspect_develops(

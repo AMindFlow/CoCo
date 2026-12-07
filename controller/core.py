@@ -258,6 +258,10 @@ class Controller:
         if command == "wave.advance":
             require(scope != "authority" and not caller.delegated and caller.role in {"operator", "leader"},
                     "PERMISSION_REQUIRED", "Wave advancement requires a project leader or operator")
+            stages.require_caller_run(self.project(scope), caller)
+            if caller.role == "leader" and caller.run_id is not None:
+                require(caller.run_id == stages.run_id(self.project(scope)),
+                        "PERMISSION_REQUIRED", "Credential belongs to an old stage run")
             return
         if command == "verification.local":
             require(scope != "authority" and not caller.delegated and caller.role in {"operator", "leader", "integrate"},
@@ -1582,7 +1586,7 @@ class Controller:
             task["retry_local_verification_id"] = failed_verification
             task["retry_from_attempt_id"] = attempt["attempt_id"]
         elif not reopen and attempt.get("not_started") is True and task.get("retry_local_verification_id"):
-            pass  # Cancelling an unstarted retry preserves the failed verification context.
+            task["retry_from_attempt_id"] = attempt["attempt_id"]  # Preserve failed verification while aligning attempt id.
         else:
             task.pop("retry_local_verification_id", None)
             task["retry_from_attempt_id"] = attempt["attempt_id"]

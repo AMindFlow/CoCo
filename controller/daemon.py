@@ -192,17 +192,27 @@ class Daemon:
         return await asyncio.shield(task)
 
     async def wave_advance(self, payload, caller):
+        return await self._coalesce_request("wave.advance", self._wave_advances, self._run_wave_advance,
+                                            payload, caller)
+
+    async def _run_wave_advance(self, payload, caller):
         entry = self.core.prepare_wave_advance(payload, caller)
         if "wave_plan" not in entry:
             return entry
-        return await self._coalesce_request("wave.advance", self._wave_advances, self._run_wave_advance,
-                                            payload, caller, entry["wave_plan"])
-
-    async def _run_wave_advance(self, payload, caller, plan):
+        plan = entry["wave_plan"]
         dispatch = (await self.batch_dispatch(plan["batch"], caller))["result"] if plan["batch"] else plan["dispatch"]
         wait = plan.get("wait")
         if wait is None:
             wait = await self.project_wait(plan["wait_payload"], caller)
+        if self.stopping or wait.get("stopped"):
+            scope = payload["scope_id"]
+            brief = self.core.execute("project.brief", {"scope_id": scope, "compact": payload.get("compact", True)}, caller)
+            cursor = self.core.store.db.execute("SELECT max(seq) FROM events WHERE scope=?", (scope,)).fetchone()[0] or 0
+            return {
+                "accepted": True,
+                "result": {"scope_id": scope, "dispatch": dispatch, "wait": wait, "verification": None, "brief": brief},
+                "events_cursor": cursor,
+            }
         verify = self.core.prepare_wave_verification(payload, caller, plan, wait)
         verification = None
         if verify is not None:

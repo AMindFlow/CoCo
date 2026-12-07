@@ -18,11 +18,13 @@ PLACEHOLDER = "@COCO_CONTEXT@"
 RULES_SNAPSHOT_KIND = "rules_snapshot"
 _BASELINE_CONTENT_MAX_BYTES = 16384
 _BASELINE_TRUNCATION_SUFFIX = "\n...[truncated]"
+_BASELINE_PEM_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"
+)
 _BASELINE_SECRET_RE = re.compile(
     r"(?i)\b(Bearer|Basic)([ \t]+)([A-Za-z0-9._~+/=-]{8,})"
     r"|\b(?:sk-(?:live-|proj-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}"
     r"|github_pat_[A-Za-z0-9_]{12,}|AKIA[A-Z0-9]{16})\b"
-    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
 )
 _RULES_BINDING_FIELDS = {"task_id", "task_revision", "task_brief_digest", "effective_specs_digest",
                          "spec_profile_revision", "role"}
@@ -131,6 +133,7 @@ def _retry_text(text):
 
 
 def _scrub_baseline_tokens(text):
+    text = _BASELINE_PEM_RE.sub("[REDACTED]", text)
     return _BASELINE_SECRET_RE.sub(
         lambda m: (m.group(1) + m.group(2) + "[REDACTED]") if m.group(1) else "[REDACTED]",
         text,
@@ -140,6 +143,7 @@ def _scrub_baseline_tokens(text):
 def _scrub_baseline_text(text):
     from .runner import redact_text
 
+    text = _BASELINE_PEM_RE.sub("[REDACTED]", text)
     return _scrub_baseline_tokens(redact_text(_retry_text(text)))
 
 
@@ -166,12 +170,9 @@ def _truncate_utf8(text, max_bytes):
 
 
 def _baseline_content_for_context(store, scope, baseline_ref):
-    if not isinstance(baseline_ref, str) or not baseline_ref.strip():
+    if baseline_ref is None or (isinstance(baseline_ref, str) and not baseline_ref.strip()):
         return None
-    try:
-        raw = store.object_get(scope, baseline_ref)
-    except DeliveryError:
-        return None
+    raw = store.object_get(scope, baseline_ref)
     text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
     if not text.strip():
         return None
@@ -182,7 +183,7 @@ def _baseline_content_for_context(store, scope, baseline_ref):
     except (ValueError, TypeError):
         cleaned = _scrub_baseline_text(text)
     else:
-        scrubbed_obj = _scrub_baseline_value(_brief_view(parsed))
+        scrubbed_obj = _scrub_baseline_value(_brief_view(_scrub_baseline_value(parsed)))
         if isinstance(scrubbed_obj, (dict, list)):
             formatted = json.dumps(scrubbed_obj, ensure_ascii=False, indent=2)
         else:
@@ -328,15 +329,18 @@ def task_context(store, project, task, attempt):
                             "fields": ["schema_version", "project_id", "task_id", "attempt_id", "task_revision",
                                        "task_brief_digest", "authority_epoch", "outcome", "outputs"],
                             "outcome": "OUTPUT_READY", "objects_command": "object.get"}}
-    if (task.get("retry_reason") or task.get("retry_from_attempt_id")
-            or task.get("reopen_completed_local") or task.get("retry_escalated_to")):
+    has_retry = bool(
+        task.get("retry_reason") or task.get("retry_from_attempt_id")
+        or task.get("reopen_completed_local") or task.get("retry_escalated_to")
+    )
+    if has_retry:
         context["retry_context"] = _retry_context(store, project["project_id"], task)
-        if len(canonical(context).encode("utf-8")) > budget:
-            _fit_retry_context(context, budget)
     if len(canonical(context).encode("utf-8")) > budget and "baseline_content" in inputs:
         _trim_string_to_budget(context, inputs, "baseline_content", budget)
         if not inputs.get("baseline_content"):
             inputs.pop("baseline_content", None)
+    if has_retry and len(canonical(context).encode("utf-8")) > budget:
+        _fit_retry_context(context, budget)
     require(len(canonical(context).encode("utf-8")) <= budget, "CONTEXT_BUDGET_EXCEEDED",
             "Required task inputs exceed the configured context budget; narrow the task or explicitly revise its budget")
     return context
