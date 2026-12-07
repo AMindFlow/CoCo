@@ -332,3 +332,8 @@ def test_track_a_malformed_junit_and_node_prerelease_version(tmp_path):
     assert _extract_node_cases(obj_div) == ["required", "control"]
     method_if = "const w = obj.if(true) / 3; test.skip('required2', () => {}); const r2 = /x/; test('control2', () => {});"
     assert _extract_node_cases(method_if) == ["required2", "control2"]
+    # Labeled statement block vs ternary/object-value expression colons.
+    labeled = "label: {} /test('phantom')/.test('x'); test('control3', () => {});"
+    assert _extract_node_cases(labeled) == ["control3"]
+    ternary_obj = "const y = ok ? 1 : { valueOf() { return 6; } } / 2; test.skip('req3', () => {}); const r3 = /x/; test('ctrl3', () => {});"
+    assert _extract_node_cases(ternary_obj) == ["req3", "ctrl3"]

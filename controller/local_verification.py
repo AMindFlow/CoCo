@@ -120,15 +120,17 @@ def _extract_node_cases(source):
     # Track whether each `{` opens an expression/object literal (True -> `/` after `}` is division)
     # vs a statement/class/function block (False -> `/` after `}` can start a regex literal).
     brace_is_expr_stack = []
+    ternary_depth = 0
+    prev_colon_is_expr = False
     # Stack of brace depths for active `${ ... }` template interpolations.
     template_brace_stack = []
     brace_depth = 0
     _OBJ_OPEN_TOKENS = frozenset({
         ("punct", "="), ("punct", "("), ("punct", "["), ("punct", ","),
-        ("punct", ":"), ("punct", "?"), ("punct", "!"), ("punct", "&"),
+        ("punct", "?"), ("punct", "!"), ("punct", "&"),
         ("punct", "|"), ("punct", "^"), ("punct", "~"), ("punct", "+"),
         ("punct", "-"), ("punct", "*"), ("punct", "%"), ("punct", "<"),
-        ("punct", ">"), ("punct", "=>"),
+        ("punct", ">"), ("punct", "=>"), ("punct", "??"),
     })
     _OBJ_OPEN_KEYWORDS = frozenset({"return", "throw", "yield", "await", "case", "of", "in"})
 
@@ -240,6 +242,7 @@ def _extract_node_cases(source):
         if ch == "{":
             is_obj = (
                 prev_token in _OBJ_OPEN_TOKENS
+                or (prev_token == ("punct", ":") and prev_colon_is_expr)
                 or (prev_token is not None and prev_token[0] == "ident" and prev_token[1] in _OBJ_OPEN_KEYWORDS)
             )
             brace_is_expr_stack.append(is_obj)
@@ -248,6 +251,7 @@ def _extract_node_cases(source):
             tokens.append(prev_token)
             expr_allowed = True
             prev_ident = None
+            prev_colon_is_expr = False
             i += 1
             continue
         if ch == "}":
@@ -271,7 +275,27 @@ def _extract_node_cases(source):
             prev_ident = None
             i += 1
             continue
+        if ch == "?" and i + 1 < n and source[i + 1] in {"?", "."}:
+            op = source[i:i + 2]
+            prev_token = ("punct", op)
+            tokens.append(prev_token)
+            expr_allowed = op == "??"
+            prev_ident = None
+            prev_colon_is_expr = False
+            i += 2
+            continue
         # Operators & other punctuation
+        if ch == "?":
+            ternary_depth += 1
+            prev_colon_is_expr = False
+        elif ch == ":":
+            if ternary_depth > 0:
+                ternary_depth -= 1
+                prev_colon_is_expr = True
+            else:
+                prev_colon_is_expr = bool(brace_is_expr_stack and brace_is_expr_stack[-1])
+        else:
+            prev_colon_is_expr = False
         prev_token = ("punct", ch)
         tokens.append(prev_token)
         expr_allowed = ch != "."
