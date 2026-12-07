@@ -1,8 +1,8 @@
 ---
-summary: 保存 feature/controller-v1 分支在 M10（Beta 7 六轮外部盲测 3 项 P2 与首跑示例统一全量收敛）技术完成、双向异家审查收敛并同步远端的跨会话交接状态。
+summary: 保存 feature/controller-v1 分支在 M11（Beta 8 低摩擦协调与概率质量保证循环）技术完成、双向异家审查收敛、全量回归通过及 A/B #2 实测对照的跨会话交接状态。
 read_when:
-  - 在 feature/controller-v1 分支检视 Beta 7 七轮盲测反馈、进行人工 verified 签收或拍板 main 晋升
-  - 核对 M10 候选 6a747b2 的 18 项 M10 契约、全量 1,027 项测试（1,014 passed, 13 skipped）与双向异家只读复核回执
+  - 在 feature/controller-v1 分支检视 Beta 8 交付成果、A/B #2 对照结果、规划下一轮效率优化或进行人工 verified 签收
+  - 核对 M11 候选 7d6909e 的 14 项独立契约、8 项加固回归、全量 1,036 passed 实测与双向异家只读复核回执
 ---
 
 # 跨会话交接文档
@@ -12,28 +12,31 @@ read_when:
 ## 基线信息
 
 - **当前分支**：`feature/controller-v1`
-- **关联工作提交**：`cf18761`（M10 代码候选 `6a747b2` + M10 治理文档与路线图同步 `cf18761`）
-- **关联 Issue / PR / 规格**：[PR #1](https://github.com/AMindFlow/CoCo/pull/1)、[brief-idempotency-and-oracle-preview.md](../../specs/spike/brief-idempotency-and-oracle-preview.md)、[integration-runner-mcp-hardening.md](../../specs/spike/integration-runner-mcp-hardening.md)、[retry-observability-and-delivery.md](../../specs/spike/retry-observability-and-delivery.md)、[onboarding-and-usability.md](../../specs/spike/onboarding-and-usability.md)、[controller.md](../../specs/spike/controller.md)
-- **Checkpoint 来源**：手工提炼（M10 / Beta 7 七轮盲测 `YES` 收口，等待人类实际核验）
-- **更新时间**：`2026-12-06 06:15`
+- **关联工作提交**：代码候选 `7d6909e`（规格 `373e563` → 独立 Oracle `756ff3a` → 双轨并行集成 `a641733` → 双向异家审查加固 `5c73bdd` / `ddabd46` / `e3f3370` / `85e188a` / `7d6909e`）
+- **关联 Issue / PR / 规格**：[PR #1](https://github.com/AMindFlow/CoCo/pull/1)、[low-friction-qa-loop.md](../../specs/spike/low-friction-qa-loop.md)、[brief-idempotency-and-oracle-preview.md](../../specs/spike/brief-idempotency-and-oracle-preview.md)、[controller.md](../../specs/spike/controller.md)
+- **Checkpoint 来源**：手工提炼（M11 / Beta 8 技术完成与 A/B #2 对照试验收口）
+- **更新时间**：`2026-12-07 19:30`
 
 ## 即时接手
 
-- **已完成进展（全部达到 `approved / complete`，七轮盲测判定 `YES` 可交由人类核验）**：
-  - **G0～M9（`COCO-BETA-R1`～`R31`）**：已全部技术完成并同步至 `origin/feature/controller-v1`（六轮 `envlint` 盲测 0 P0、0 P1、200 passed、3 份不可变回执、跨轮零冲突集成、MCP 3 只读+3 负例全绿，并暴露 3 项 P2 与 1 项示例不一致转入 M10）。
-  - **M10 / Beta 7（`COCO-BETA-R32`～`R33`，闭环六轮外部用户盲测全部剩余 P2）**：代码候选 **`6a747b2`**（规格 `3332de0` + 独立 Oracle `df737ad` + 两轨并行实现 `6918c2e` + 双向异家审查加固 `986fd42` / `6a747b2`）：
-    - **独立契约 Oracle 与加固用例（18 项用例）**：`tests/test_m10_r32_r33_brief_idempotency_and_oracle_preview_contract.py`（Gemini 独立编写 EXPECTED_RED 并补全加固回归）。
-    - **双向独立异家只读交叉审查收敛（绑定确切候选 `6a747b2`）**：Gemini 审 Codex Track A（2 P1 / 4 P2 / 4 P3 全收口）；Codex `gpt-6-astra (medium)` 审 Track B 及加固链 `986fd42` → **`6a747b2`** 最终 **`PASS`**（0 findings）。
-    - **全量回归与洁净室实测**：主工作区不设 `PYTHONPATH` 全量回归 **`1014 passed, 13 skipped, 52 subtests passed in 975.05s`**（0 failed，0 warnings）；Beta 7 非可编辑试用包 `/tmp/coco-trial-bundle-v7` 洁净室自检 **`BETA7_CLEANROOM_SELFTEST_PASSED`**。
-  - **第 7 轮外部独立盲测（Beta 7 — `urlscope`，`thread_id: 01a24830-c14c-7960-af75-1293e4e9c074`，耗时 21m42s）**：
-    - **结论：`YES`（可交由人类进行实际核验，第 2/3 轮提前达标收尾）**——0 P0、0 阻断性 P1；V1 `430 passed` → V2 脱敏故障门禁 `489 passed / 53 failed` → 原生 `task.retry` 修复 → `542 passed`（3 份不可变回执 SHA-256 一致）；9 条推荐命令原样执行 0 次 `STATE_CONFLICT` 且重复派发幂等重放；错基线前置拦截（`DEPENDENCY_UNSATISFIED`）；未传 `document_path` 自动区分 `oracle-v1` / `oracle-v2`（含真实 `/assets/app.js` jsdom 渲染 0 错误）；跨轮 2 条推荐集成命令原样执行 0 冲突、`main^{tree} == combined_tree`、`integrated_into_target_branch` 自动翻 `true`；`coco-console` 一次性 ticket（302→403）与资源 `2→3→2` 往返通过；`delivery-mcp --home` 3 只读成功 + 7 负例拒绝；停机后本轮进程 0 残留。
-    - **非阻断记录**：1 项非阻断 P2（`verification` 类 Test 达 `OUTPUT_READY` 但尚未 `oracle.register` 时 `project.brief.next_actions` 为空，按文档可继续）；解锁桌面后建议人类补做控制台真实浏览器视觉交互核验。
+- **已完成进展（G0～M11 `COCO-BETA-R1`～`R38` 全部达成 `approved / complete`）**：
+  - **M11 / Beta 8（`COCO-BETA-R34`～`R38`）**：最终代码候选 **`7d6909e`**。
+    - **独立契约 Oracle（14 项）+ 审查加固回归（8 项）**：`tests/test_m11_r34_r38_low_friction_qa_loop_contract.py`（未改冻结基线）与 `tests/test_m11_hardening_regression.py` 全部通过。
+    - **双向独立异家只读交叉审查收敛**：`gemini-4-neon-high` 审 Codex Track A（检出含 Node `t.test` 子测试 `<testsuite>` 识别、非 daemon `include_brief` 与唤醒上限、`oracle.bind` 覆盖/运行态保护等全部收口）；`gpt-6-astra (medium)` 审 Track B（私有缓存目录与防符号链接、原生 base64 data-URI `defer` 调度、metrics fail-closed、JS 词法扫描与自动发现 skipped 闭环）至 **`7d6909e`** 终审 **`PASS`**（0 findings）。
+    - **全量回归与洁净室包**：`.venv/bin/python -m pytest -q -p no:cacheprovider` 实测 **`1036 passed, 13 skipped, 52 subtests passed in 1014.77s`**（0 失败）；非可编辑试用包 `/tmp/coco-trial-bundle-v8` 洁净室自检全绿（6 个入口、防嵌套默认开启、`coco-ui-probe` 桌面/移动端与原生 `defer`、`project.wait` 及零残留停机）。
+  - **A/B #2 对照试验（升级版 Demo「AI 角色工坊与多会话工作台」，`gpt-6.2-sol` `ultra`，双向一致 7 项需求）**：
+    - **CoCo Beta 8 组**（`ab2-studio-coco`，`f10ecef`，https://ab2-studio-coco.amusingglobe2.chatgpt.site ）：耗时 `30m00s`、5 会话（3 个 `codex_exec` Worker 零嵌套派生）、236 API 调用、总计 `19.55M` Token（未缓存输入 `444.5K`、输出 `111.5K`）；较 Beta 7 总 Token 下降 **44.8%**（`35.43M → 19.55M`）、会话数下降 **64%**（`14 → 5`）；原生 `node_test` 跑完 18 项独立测试；`coco-ui-probe` 实测桌面/移动端空态与使用态均 0 溢出/0 报错；首版线上代理 `502` 后经 `oracle.bind` 热修仅耗时 **`64.6s` / `0.30M` Token**（较 Beta 7 快 ~6 倍）；0 进程残留。
+    - **`managit` 组**（`ab2-studio-managit`，`94e9a26`，https://ab2-studio-managit.amusingglobe2.chatgpt.site ）：耗时 `9m55s`、5 会话（外层并行拉起 `state`/`frontend`/`server`/`verification` 4 个原生子代理）、168 API 调用、总计 `10.62M` Token（未缓存输入 `345.1K`、输出 `69.3K`）；10 项测试 + Chromium 验收通过，`managit check` 0 错误。
+  - **A/B #2 暴露的下阶段关键效率根因（供 Beta 9 决策）**：
+    1. **串行单一大 `t-dev` 瓶颈**：`t-test`（7m10s）后仅派 1 个巨型 `t-dev`（14m20s、40.2K 输出）串行写全栈，而 `managit` 将 `state`/`frontend`/`server` 三路并行压缩至 7m06s；CoCo 自身支持多 Develop 并行 disjoint `owned_paths` 共享同一冻结 Oracle，但技能未引导拆分。
+    2. **Codex `exec_command` 60s PTY 截断放大外层 Token**：即使 `project.wait` 阻塞 600s，Codex `exec_command` 每 60s 返回 PTY 超时，迫使外层 `ultra` 模型做 14+ 次 `write_stdin` 续等（外层 `wait` 共 45 次，约占外层 `14.02M` 输入的 ~60%）；需推进通过 MCP 长阻塞或异步回调避免 60s PTY 重入。
+    3. **本地 `candidate.freeze` 摩擦**：本地 `local_only` 模式下 `candidate.freeze` 仍校验数字 GitHub `repository_id`，导致外层 5 次重试并手工写本地标签替代。
+    4. **外层重复建独立 QA 子代理**：外层又另起 1 个 `verification_design` 子代理（38 API、2.56M Token）重复运行 `coco-ui-probe`。
 - **下一步直接动作**：
-  1. 交由人类项目负责人进行实际核验（审查 `urlscope` 交付物、V1/V2 Oracle、3 份不可变回执及解锁桌面后的控制台浏览器交互），并拍板 `verified` 签收、`AMindFlow/CoCo` `main` 晋升档位（L1/L2/L3）、`CoCo-demo-codex` PR #2 历史 `UNKNOWN` 推送处置及正式 Release。
-  2. 如需后续小修，可为 `verification` 类 Test `OUTPUT_READY` 补发 `REGISTER_ORACLE` 引导动作（七轮唯一非阻断 P2）。
+  1. 由人类项目负责人实际体验两套私有托管站点，确认效果差异与下一步方向（直接推进 Beta 9 解决上述 4 项瓶颈以实现时间/Token 反超 `managit`，或对 M0–M11 执行 `verified` 与 `main` 合并拍板）。
 - **验证入口**：
   - 文档治理检查：`managit check --root .`（0 错误，5 历史长基线软告警）
-  - 全量测试套件：`.venv/bin/python -m pytest -q`（1,027 项收集：`1014 passed, 13 skipped, 52 subtests passed`，0 失败、0 警告）
+  - 全量测试套件：`.venv/bin/python -m pytest -q -p no:cacheprovider`（`1036 passed, 13 skipped, 52 subtests passed`，0 失败）
 
 ## 未决风险与阻塞
 

@@ -26,7 +26,7 @@ read_when:
 - **验收标准**：
   - `project.wait` 接受 `timeout_seconds=600`/`1800` 并拒绝 `1801`；在 `wait_for="task_terminal"` 下忽略 `subagent.start`/`subagent.bind` 等中间事件，直至真实终态事件写入立即唤醒，且 `include_brief=true` 时一次返回最新 `brief` 与 `next_actions`；无在飞任务时立即返回 `idle=true`（耗时 `< 1s`）。
   - `kind="verification"` 的 Test 任务达 `OUTPUT_READY` 后，`project.brief` 准确发出 `REGISTER_ORACLE`；任务运行中且无其它就绪动作时发出 `WAIT_FOR_TASKS` 且含正确 `latest_cursor`。
-- **来源**：2026-12-06 七轮盲测非阻断 P2 与 2026-12-07 A/B 对照实验归因（外层 74 次 wait/sleep 轮询）；状态 `approved / in_progress`。
+- **来源**：2026-12-06 七轮盲测非阻断 P2 与 2026-12-07 A/B 对照实验归因（外层 74 次 wait/sleep 轮询）；状态 `approved / complete`（候选 `7d6909e`，待人工 `verified`）。
 
 ## COCO-BETA-R35 单职责防套娃 `codex_exec` Worker 与精简任务执行纪律
 
@@ -37,7 +37,7 @@ read_when:
 - **验收标准**：
   - 默认 `codex_exec` 启动参数包含 `["--disable", "multi_agent"]`；设置 `allow_nested_subagents: true` 时不包含该参数；传入非法类型（如 `"yes"`）被拒绝。
   - Develop Prompt 包含冻结 Oracle 附带的 `intent_decisions` 与 `acceptance_checks` 条目以及直接执行纪律提示。
-- **来源**：2026-12-07 A/B 对照实验归因（4 个 CoCo Worker 内部又派生 7 个嵌套子会话消耗 6.73M Token）；状态 `approved / in_progress`。
+- **来源**：2026-12-07 A/B 对照实验归因（4 个 CoCo Worker 内部又派生 7 个嵌套子会话消耗 6.73M Token）；状态 `approved / complete`（候选 `7d6909e`，待人工 `verified`）。
 
 ## COCO-BETA-R36 多生态原生 `verification.local`（`pytest` + `node --test`）
 
@@ -55,7 +55,7 @@ read_when:
 - **验收标准**：
   - 纯 Node ESM 项目（无 Python、无 `pytest`）在不传 `test_runner` 与 `python_executable` 时，`verification.local` 自动选择 `node_test` 通过并产出 `combined_tree`；注入失败用例拦截并生成包含 Node 失败摘要的 `retry_context`；跳过任一自动发现的 `test(...)` 用例触发 `VERIFICATION_REQUIRED_CASES_MISSING`。
   - 既有 Python `pytest` 项目行为与元数据校验 100% 向后兼容。
-- **来源**：2026-12-07 A/B 对照实验归因（Web 项目被迫编写 Python 包装器与建 `test-venv` 耗时 5+ 分钟）；状态 `approved / in_progress`。
+- **来源**：2026-12-07 A/B 对照实验归因（Web 项目被迫编写 Python 包装器与建 `test-venv` 耗时 5+ 分钟）；状态 `approved / complete`（候选 `7d6909e`，待人工 `verified`）。
 
 ## COCO-BETA-R37 概率质量保证循环：意图决策锁定、同规格快速热修 `oracle.bind` 与内置本地 UI 探针 `coco-ui-probe`
 
@@ -75,7 +75,7 @@ read_when:
 - **验收标准**：
   - `oracle.register` 持久化并透传 `intent_decisions`/`acceptance_checks`，非法 `source` 报 `INPUT_INVALID`；同规格二轮热修通过 `change.propose` → 批准应用 → `oracle.bind` → 单 Develop Worker → `verification.local` 复用已 `DONE` Test 任务全绿通过；跨规格（不同 `effective_specs_digest`）`oracle.bind` 被拒绝（`EVIDENCE_STALE`）。
   - `coco-ui-probe` 拒绝外网 URL（如 `https://example.com`）；对本地 HTML 在 1440×900 与 390×844 下成功生成有效 PNG 截图（非空魔数 `\x89PNG`）、准确采集 `dom_metrics`（含横向溢出检测）与 `console_errors`、`eval_result`。
-- **来源**：2026-12-07 A/B 对照实验归因与用户概率质量保证循环目标；状态 `approved / in_progress`。
+- **来源**：2026-12-07 A/B 对照实验归因与用户概率质量保证循环目标；状态 `approved / complete`（候选 `7d6909e`，待人工 `verified`）。
 
 ## COCO-BETA-R38 精简本地交付技能与文档对齐
 
@@ -84,4 +84,4 @@ read_when:
   2. 更新 `skills/roles/test.md` 与 `skills/roles/develop.md`：引导 Test 在 Oracle 中显式区分用户显性要求与默认决策并列出核心交互验收项；引导 Develop 在 UI 项目中先跑 `coco-ui-probe` 检视桌面/移动端渲染与控制台零报错后再提交 `OUTPUT_READY`。
   3. 严格保留既有 M10 契约要求（`skills/SKILL.md` 继续使用 `local` 组与 `codex_exec` harness，`skills/common.md` 保留 MCP `initialize` 与 `AUTH_REQUIRED` 精确说明）。
 - **验收标准**：`managit check --root .` 0 错误；M10 既有文档断言测试全部通过；新技能内容准确覆盖 `project.wait(wait_for="task_terminal", include_brief=true)`、`node_test`、`oracle.bind`、`coco-ui-probe` 与防套娃默认行为。
-- **来源**：2026-12-07 A/B 对照实验与用户优化循环授权；状态 `approved / in_progress`。
+- **来源**：2026-12-07 A/B 对照实验与用户优化循环授权；状态 `approved / complete`（候选 `7d6909e`，待人工 `verified`）。
