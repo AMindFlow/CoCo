@@ -13,12 +13,12 @@ read_when:
 ## 基线状态
 
 - **默认分支**：`main`（远端仍停留在初始化基线 `6e0c55912ced9e658480e749fce981a1451d932e`，尚无已批准的 CI workflow 基线，禁止直推或未经授权合入）。
-- **活跃开发主分支**：`feature/controller-v1`，已合并 G0（`8202242`）、M0–M1（`28c4fc0`）、M2（`41cc259`）、M3（`fa105b5`）、M4（`c1bf8f6`）、M5（`39d5c31`）、M6（`a65ef2f`）、M7（`a9d1352`）、M8（`ba1a386`）、M9（`da3eec4`）、M10（`6a747b2`）、M11（`7d6909e`）与 **M12（Beta 9）技术完成候选 `05d5eb5`**（14 项 M12 独立契约 + 19 项加固回归；最终候选全量回归 **`1069 passed, 13 skipped, 52 subtests passed in 1137.97s`**，0 失败；双向异家只读复核 `gemini-4-neon-high` 审 Track A、`gpt-6-astra (medium)` 审 Track B 与加固提交均收敛至 **`PASS`** 0 P0–P2），关联 draft [PR #1](https://github.com/AMindFlow/CoCo/pull/1)（状态 `approved / complete`，进入 Beta 9 试用包 `/tmp/coco-trial-bundle-v9` 与 A/B #3 `Reconcile Lite` 实测）。
+- **活跃开发主分支**：`feature/controller-v1`，已合并 G0（`8202242`）、M0–M1（`28c4fc0`）、M2（`41cc259`）、M3（`fa105b5`）、M4（`c1bf8f6`）、M5（`39d5c31`）、M6（`a65ef2f`）、M7（`a9d1352`）、M8（`ba1a386`）、M9（`da3eec4`）、M10（`6a747b2`）、M11（`7d6909e`）、M12（`05d5eb5`）与 **M13（Beta 10）技术完成候选 `05e7e4a`**（11 项 M13 独立契约 + 9 项加固回归；最终候选全量回归 **`1089 passed, 13 skipped, 52 subtests passed in 1087.27s`**，0 失败；双向异家只读复核 `gemini-4-neon-high` 与 `gpt-6-astra (medium)` 收敛至 **`PASS`** 0 P0–P2，且全量防过拟合审计 `PASS`），关联 draft [PR #1](https://github.com/AMindFlow/CoCo/pull/1)（状态 `approved / complete`，进入 Beta 10 试用包 `/tmp/coco-trial-bundle-v10` 与 A/B #4 `PromptLab Arena` 实测）。
 - **治理迁移基线（G0）**：已完成 `AMindFlow/managit@9f44dbed89dcd2e51c9badc4871d02ef26b5f4f6`（CLI `0.1.0`）迁移、`managit check --root .` 零错误核验及独立 `GPT-6 Astra (medium)` 静态复核（`PASS_WITH_MINOR_NOTES`，0 P0/P1/P2），已合入 `feature/controller-v1`（技术完成，待最终人审）。
 
 ## 阶段焦点
 
-- **当前聚焦（M12 Beta 9 技术完成 → A/B #3 `Reconcile Lite` 对照与 M13 Beta 10 规划）**：G0 与 **M0–M12（`COCO-BETA-R1`～`R43`）** 已全部达成技术完成（`approved / complete`，M12 最终代码候选 **`05d5eb5`**）。M12 全面实现领域无关的 Architect-First 自适应并行拆解（`oracle.apply_decomposition` + `coco-architect`）、N 路多 Develop 组合验证（`verification.local` `develop_task_ids`）、批量派发（`task.batch_dispatch`）、波次终态等待（`wave_terminal`）、本地候选冻结（`candidate.freeze_local`）、`--compact` 精简输出与单次双视口美学探针（`coco-ui-probe --viewports --audit`）；现进入 `/tmp/coco-trial-bundle-v9` 洁净室自检与 A/B #3（`Reconcile Lite`）跨领域对照，随后推进 M13（Beta 10）与 A/B #4。
+- **当前聚焦（M13 Beta 10 技术完成 → A/B #4 `PromptLab Arena` 跨领域对照验证）**：G0 与 **M0–M13（`COCO-BETA-R1`～`R47`）** 已全部达成技术完成（`approved / complete`，M13 最终代码候选 **`05e7e4a`**）。M13 基于 A/B #3 `Reconcile Lite` 实测归因，落地 100% 领域无关的单调用复合波次推进（`wave.advance` + `delivery_wave_advance`）、确定性多模块故障归因（`suspect_develop_task_ids`）与阶梯升档/本地完成态微调重开（`task.retry` `escalate_effort` / `reopen_completed_local`）、`verification.local` 可选 `ui_probe` 门禁、脱敏有界基线正文注入（`inputs.baseline_content`）及只读 `analysis` 沙箱与 `coco-workpacks` v1 契约自动注入；现进入 `/tmp/coco-trial-bundle-v10` 洁净室自检与 A/B #4（`PromptLab Arena`）跨领域对照。
 - **M2 / M3 / M4 人工试用入口**：
   - M2 `textproc` 本地交付：`.venv/bin/python examples/textproc/run_local_demo.py`（离线 2 秒）或 `.venv/bin/python examples/textproc/run_local_demo.py --codex`（真机 Codex `76.11s`）。
   - M3 本机资源工作台控制台：`.venv/bin/coco-console --home <COCO_HOME> --project <PROJECT_ID>`（仅限 `127.0.0.1` 回环，终端输出一次性 `/auth?ticket=...` 链接，浏览器 `?demo=1` 支持离线预览）。
@@ -45,5 +45,5 @@ read_when:
 
 - 跨会话即时续作：[主线交接](../.agent/handoff.md) 与特性分支 `docs/.agent/handoffs/<branch-or-workpack>.md`
 - 路线图与需求入口：[项目路线图](roadmap.md)、[需求总览](../requirements/overview.md)
-- 活跃维度规格：`docs/specs/spike/controller.md`、`docs/specs/spike/resource-workbench.md`、`docs/specs/spike/remote-delivery.md`、`docs/specs/spike/onboarding-and-usability.md`、`docs/specs/spike/retry-observability-and-delivery.md`、`docs/specs/spike/integration-runner-mcp-hardening.md`、`docs/specs/spike/brief-idempotency-and-oracle-preview.md`、`docs/specs/spike/low-friction-qa-loop.md`、`docs/specs/spike/parallel-decomposition-and-composition.md`、`docs/specs/spike/github-baseline.md`
+- 活跃维度规格：`docs/specs/spike/controller.md`、`docs/specs/spike/resource-workbench.md`、`docs/specs/spike/remote-delivery.md`、`docs/specs/spike/onboarding-and-usability.md`、`docs/specs/spike/retry-observability-and-delivery.md`、`docs/specs/spike/integration-runner-mcp-hardening.md`、`docs/specs/spike/brief-idempotency-and-oracle-preview.md`、`docs/specs/spike/low-friction-qa-loop.md`、`docs/specs/spike/parallel-decomposition-and-composition.md`、`docs/specs/spike/autonomous-wave-and-aesthetic-gate.md`、`docs/specs/spike/github-baseline.md`
 - 历史换宿主现场与证据：[接续交接](Continuation_Handoff.md)、[本地运行](Local_Runtime.md)

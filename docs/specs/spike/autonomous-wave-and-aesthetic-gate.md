@@ -20,7 +20,7 @@ read_when:
      - **阶段 D（紧凑终态回报）**：返回 `{"scope_id", "dispatch", "wait", "verification", "brief"}`（`brief` 默认按 `compact=true` 生成），并在 `(caller.identity, request_id)` 上保持严格幂等与 daemon 并发去重 / `asyncio.shield` 保护（不同 payload 同 `request_id` 报 `STATE_CONFLICT`）。
   3. **向后兼容**：严格保持 M11/M12 的 `project.wait`（含 `optional_fields` 精确集合与 `WAIT_FOR_TASKS` 默认 `timeout_seconds=600`）与 `task.batch_dispatch` 行为不变。
 - **验收标准**：单次 `wave.advance` 在真实 `LocalDelivery` daemon 上可一次完成多路任务批量派发、错峰波次终态等待、自动多 Develop `verification.local` 通过结单并返回紧凑 `brief`；重复调用同 `request_id` 幂等返回一致结果；既有 `project.wait` / `task.batch_dispatch` 契约零回归。
-- **来源**：2026-12-08 A/B #3 外层 44 次 `wait` 与多轮命令往返归因；状态 `approved / in_progress`。
+- **来源**：2026-12-08 A/B #3 外层 44 次 `wait` 与多轮命令往返归因；状态 `approved / complete`（候选 `05e7e4a`，11 项 M13 契约 + 9 项加固回归 + 全量 `1089 passed, 13 skipped, 52 subtests passed` 0 失败，双向异家只读复核 `PASS`）。
 
 ## COCO-BETA-R45 多模块故障归因、阶梯推理升档与本地完成态微调重开
 
@@ -29,7 +29,7 @@ read_when:
   2. **阶梯推理升档（`task.retry` `escalate_effort: true`）**：`task.retry` 新增可选布尔字段 `escalate_effort`（默认 `false`）与 `reopen_completed_local`（默认 `false`）。当 `escalate_effort=true` 时，自动按 `("low", "medium", "high", "xhigh", "ultra")` 阶梯将该任务的 `resource_policy.constraints.effort` 上调一档（基线取当前任务约束或上次尝试 `requested_effort`，无则升至 `"high"`，封顶 `"ultra"`），并在任务 `retry_context` 与事件中记录 `escalated_from` / `escalated_to`。
   3. **本地完成态微调重开（`task.retry` `reopen_completed_local: true`）**：当 `reopen_completed_local=true` 且目标任务满足 `role=="develop"`、`kind=="change"`、`deliver_to=="local"`、`state=="DONE"`、`completion_tier=="local"` 且无在飞尝试、无 `pending_change_id`/`policy_revalidation` 时，允许原地将该任务重开回 `READY`（保留原 `oracle_ref`、`workspace` 与 `worktree_base_commit`，清空 `verified_output_ref`/`delivery_outcome`/`completion_tier`/`completion_review_ref`，记录 `retry_reason` 与 `reopen_completed_local=true` 至 `retry_context` 供同工作区直接修复并复验），无需经历 `change.propose` + 退场旧任务 + `oracle.bind` 的多步流程；对非 `DONE(local)` 或非 `develop/change` 任务传入 `reopen_completed_local=true` 须安全拒绝（`STATE_CONFLICT`）。
 - **验收标准**：多 Develop 组合验证仅 `dev-server` 抛错时，`suspect_develop_task_ids == ["dev-server"]` 且简报仅推荐重试 `dev-server`；`task.retry(..., escalate_effort=True)` 将 `medium` 升档为 `high` 并由 `resources.candidates` 生效；`DONE (local)` 的 Develop 任务经 `task.retry(..., reopen_completed_local=True, reason=...)` 原地重开保留 `oracle_ref` 与工作区，提交微调后复验 `PASSED` 且 `candidate.freeze_local` 正常冻结新树。
-- **来源**：2026-12-08 A/B #3 截图微调需退场旧任务重绑 Oracle 的实测摩擦归因；状态 `approved / in_progress`。
+- **来源**：2026-12-08 A/B #3 截图微调需退场旧任务重绑 Oracle 的实测摩擦归因；状态 `approved / complete`（候选 `05e7e4a`）。
 
 ## COCO-BETA-R46 `verification.local` 可选 `ui_probe` 门禁、基线正文注入与只读 `analysis` 契约保护
 
@@ -40,7 +40,7 @@ read_when:
      - `adapters/cli_harnesses.py` 对 `kind=="analysis"` 且 `owned_paths==[]` 的 `codex_exec` 任务自动强制使用 `--sandbox read-only`（而非 `workspace-write`），严防分析类任务污染主工作区文件。
      - `_build_prompt` 针对 `kind=="analysis"` 且无 `owned_paths` 的任务替换写工作区提示为只读分析规范（禁止写盘、直接以 Markdown/文本输出完整结论）；当 `(role, kind)==("test", "analysis")` 时，自动追加简洁的 `coco-workpacks` v1 JSON 块契约（字段、路径不相交、1 Test + 1..4 自适应 Develop 与分层 `resource_policy.constraints.effort`）及通用 UI 视觉层级提示（若基线含 Web UI，明确首屏/空态结构、配色令牌与双视口响应式契约），让 `t-oracle` 首轮一次产出合规蓝图。
 - **验收标准**：`verification.local` 携带 `ui_probe` 在干净页面 `PASSED` 并持久化 `ui_probe_result`，在 `0x0` 按钮或溢出页面 `FAILED`（`VERIFICATION_UI_PROBE_FAILED`）且归因到 UI Develop 任务；未传 `ui_probe` 的 Python/Node 非 UI 项目行为零变化；`task.context` 与 `_build_prompt` 均包含已确认基线正文（且敏感字段脱敏）；`kind=="analysis", owned_paths==[]` 的 `codex_exec` 调用参数严格含 `--sandbox read-only`，且 `(test, analysis)` 提示词自动含 `coco-workpacks` v1 契约。
-- **来源**：2026-12-08 A/B #3 首轮 `t-oracle` 无需求正文、二轮写脏主仓且缺 schema 重跑 3 次的根因归因；状态 `approved / in_progress`。
+- **来源**：2026-12-08 A/B #3 首轮 `t-oracle` 无需求正文、二轮写脏主仓且缺 schema 重跑 3 次的根因归因；状态 `approved / complete`（候选 `05e7e4a`）。
 
 ## COCO-BETA-R47 通用精简技能手册、MCP 门面与 Beta 10 试用包对齐
 
@@ -48,4 +48,4 @@ read_when:
   1. 在 `mcp_facade.py` 暴露 `delivery_wave_advance`，并在 `skills/SKILL.md`、`skills/roles/leader.md`、`README.md` 中更新通用极简 **2 波次交付主路径**：`t-oracle`（自动注入基线正文 + 只读沙箱 + `coco-workpacks` 契约，首轮即成）→ `oracle.apply_decomposition` → 单调用 `wave.advance(..., auto_verify=true, ui_probe=...)` → `candidate.freeze_local` → `daemon.stop`；小修使用 `task.retry(reopen_completed_local=true)` 或故障归因后的 `task.retry(escalate_effort=true)`。明确指导外层 Leader 勿在波次等待期间反复读取 `spool/*/stdout.log`、编写重复外部 QA 脚本或逐个 `git show` 审查已由门禁验证的模块，保持外层上下文紧凑。
   2. 严格保留 M6/M7/M10/M11/M12 全部既有技能与契约锚点，且全程 100% 领域与技术栈无关。
 - **验收标准**：`managit check --root .` 0 错误；全量回归（含 M6/M7/M10/M11/M12 全部既有契约测试）0 失败；M13 技能覆盖新增 `wave.advance`、`suspect_develop_task_ids`、`escalate_effort`、`reopen_completed_local` 与 `ui_probe` 门禁。
-- **来源**：2026-12-08 用户第 2/2 轮优化循环授权；状态 `approved / in_progress`。
+- **来源**：2026-12-08 用户第 2/2 轮优化循环授权；状态 `approved / complete`（候选 `05e7e4a`，`managit check` 0 错误，`ANTI-OVERFITTING AUDIT: PASS`）。
