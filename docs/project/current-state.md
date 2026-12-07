@@ -18,7 +18,9 @@ read_when:
 
 ## 阶段焦点
 
-- **当前聚焦（M13 Beta 10 技术完成 → A/B #4 `PromptLab Arena` 跨领域对照验证）**：G0 与 **M0–M13（`COCO-BETA-R1`～`R47`）** 已全部达成技术完成（`approved / complete`，M13 最终代码候选 **`05e7e4a`**）。M13 基于 A/B #3 `Reconcile Lite` 实测归因，落地 100% 领域无关的单调用复合波次推进（`wave.advance` + `delivery_wave_advance`）、确定性多模块故障归因（`suspect_develop_task_ids`）与阶梯升档/本地完成态微调重开（`task.retry` `escalate_effort` / `reopen_completed_local`）、`verification.local` 可选 `ui_probe` 门禁、脱敏有界基线正文注入（`inputs.baseline_content`）及只读 `analysis` 沙箱与 `coco-workpacks` v1 契约自动注入；现进入 `/tmp/coco-trial-bundle-v10` 洁净室自检与 A/B #4（`PromptLab Arena`）跨领域对照。
+- **当前聚焦（M12 Beta 9 + M13 Beta 10 双轮优化闭环与跨领域 A/B #3/#4 验证完成）**：G0 与 **M0–M13（`COCO-BETA-R1`～`R47`）** 已全部达成技术完成（`approved / complete`，M13 最终代码候选 **`05e7e4a`**，全量 **`1089 passed, 13 skipped, 52 subtests passed`**，双向异家审查与防过拟合审计 `PASS`）。两轮跨领域远端 Codex（`gpt-6.2-sol ultra`）盲测对照均已完成并私有部署至 OpenAI Sites（均验证匿名 `401`、零密钥泄露与零残留进程）：
+  - **A/B #3（`Reconcile Lite` 纯前端数据对账，Beta 9 `05d5eb5`）**：CoCo 交付 58/58 自动化测试且并行 Worker 算力较 `managit` 子代理低 62%（`2.08M` vs `5.36M`），但外层开销使总 Token 达 `23.25M`（vs `11.26M`），据此提炼 3 项 100% 领域无关优化进入 M13。
+  - **A/B #4（`PromptLab Arena` 全栈 oMLX 代理+盲测工作台，Beta 10 `05e7e4a`）**：实现首次性价比反超——CoCo 总 Token **`11.41M`**（167 次 API、加权算力 **`2,719.2K`**、37/37 零依赖自动化测试、双视口 `ui_probe` PASS、69s `reopen_completed_local` 原地热修 `502`）全面低于 `managit` 组 **`20.48M`**（270 次 API、加权算力 **`3,896.6K`**、19+4 测试），总 Token 降 **44.3%**、加权算力降 **30.2%**、单算力测试密度达 **2.3×～2.9×**（壁钟时间 `33m48s` vs `16m52s`，主要受串行 `t-oracle` 5m 与单重 Worker 12.7m 影响）。待人类远程体验 4 个私有站点并拍板后续优化或 `verified`/晋升决策。
 - **M2 / M3 / M4 人工试用入口**：
   - M2 `textproc` 本地交付：`.venv/bin/python examples/textproc/run_local_demo.py`（离线 2 秒）或 `.venv/bin/python examples/textproc/run_local_demo.py --codex`（真机 Codex `76.11s`）。
   - M3 本机资源工作台控制台：`.venv/bin/coco-console --home <COCO_HOME> --project <PROJECT_ID>`（仅限 `127.0.0.1` 回环，终端输出一次性 `/auth?ticket=...` 链接，浏览器 `?demo=1` 支持离线预览）。
