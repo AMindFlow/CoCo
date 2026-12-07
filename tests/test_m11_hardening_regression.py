@@ -327,3 +327,8 @@ def test_track_a_malformed_junit_and_node_prerelease_version(tmp_path):
     # Template interpolation with nested braces must not leak or corrupt subsequent tests.
     tmpl_src = "const s = `prefix ${(() => { return 'a'; })()} suffix`; test('after tmpl', () => {});"
     assert _extract_node_cases(tmpl_src) == ["after tmpl"]
+    # Object literal division and method-call `.if(...)` division must not swallow skipped tests.
+    obj_div = "const v = { valueOf() { return 12; } } / 3; test.skip('required', () => {}); const r = /x/; test('control', () => {});"
+    assert _extract_node_cases(obj_div) == ["required", "control"]
+    method_if = "const w = obj.if(true) / 3; test.skip('required2', () => {}); const r2 = /x/; test('control2', () => {});"
+    assert _extract_node_cases(method_if) == ["required2", "control2"]

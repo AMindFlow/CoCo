@@ -115,13 +115,25 @@ def _extract_node_cases(source):
     i = 0
     expr_allowed = True
     prev_ident = None
+    prev_token = None
     paren_stack = []
+    # Track whether each `{` opens an expression/object literal (True -> `/` after `}` is division)
+    # vs a statement/class/function block (False -> `/` after `}` can start a regex literal).
+    brace_is_expr_stack = []
     # Stack of brace depths for active `${ ... }` template interpolations.
     template_brace_stack = []
     brace_depth = 0
+    _OBJ_OPEN_TOKENS = frozenset({
+        ("punct", "="), ("punct", "("), ("punct", "["), ("punct", ","),
+        ("punct", ":"), ("punct", "?"), ("punct", "!"), ("punct", "&"),
+        ("punct", "|"), ("punct", "^"), ("punct", "~"), ("punct", "+"),
+        ("punct", "-"), ("punct", "*"), ("punct", "%"), ("punct", "<"),
+        ("punct", ">"), ("punct", "=>"),
+    })
+    _OBJ_OPEN_KEYWORDS = frozenset({"return", "throw", "yield", "await", "case", "of", "in"})
 
     def _scan_template(start_idx, *, resumed=False):
-        nonlocal i, expr_allowed, prev_ident
+        nonlocal i, expr_allowed, prev_ident, prev_token
         j = start_idx + 1
         static = not resumed
         while j < n:
@@ -135,11 +147,13 @@ def _extract_node_cases(source):
                 i = j + 2
                 expr_allowed = True
                 prev_ident = None
-                tokens.append(("tmpl_part", source[start_idx:i]))
+                prev_token = ("tmpl_part", source[start_idx:i])
+                tokens.append(prev_token)
                 return
             if ch == "`":
                 literal = source[start_idx:j + 1]
-                tokens.append(("static_tmpl" if static else "tmpl_part", literal))
+                prev_token = ("static_tmpl" if static else "tmpl_part", literal)
+                tokens.append(prev_token)
                 i = j + 1
                 expr_allowed = False
                 prev_ident = None
@@ -162,7 +176,8 @@ def _extract_node_cases(source):
             continue
         if ch in {"'", '"'}:
             end = _scan_js_string(source, i)
-            tokens.append(("string", source[i:end]))
+            prev_token = ("string", source[i:end])
+            tokens.append(prev_token)
             i = end
             expr_allowed = False
             prev_ident = None
@@ -172,7 +187,8 @@ def _extract_node_cases(source):
             continue
         if ch == "/" and expr_allowed:
             i = _scan_js_regex(source, i)
-            tokens.append(("regex", ""))
+            prev_token = ("regex", "")
+            tokens.append(prev_token)
             expr_allowed = False
             prev_ident = None
             continue
@@ -181,37 +197,55 @@ def _extract_node_cases(source):
             while j < n and _is_js_ident_part(source[j]):
                 j += 1
             word = source[i:j]
-            tokens.append(("ident", word))
-            expr_allowed = word in _JS_EXPR_KEYWORDS
-            prev_ident = word
+            is_member = prev_token == ("punct", ".")
+            prev_token = ("ident", word)
+            tokens.append(prev_token)
+            expr_allowed = (not is_member) and (word in _JS_EXPR_KEYWORDS)
+            prev_ident = None if is_member else word
             i = j
             continue
         if ch.isdigit():
             j = i + 1
             while j < n and (source[j].isalnum() or source[j] in "._"):
                 j += 1
-            tokens.append(("number", source[i:j]))
+            prev_token = ("number", source[i:j])
+            tokens.append(prev_token)
             expr_allowed = False
             prev_ident = None
             i = j
             continue
+        if ch == "=" and i + 1 < n and source[i + 1] == ">":
+            prev_token = ("punct", "=>")
+            tokens.append(prev_token)
+            expr_allowed = True
+            prev_ident = None
+            i += 2
+            continue
         if ch == "(":
             paren_stack.append(prev_ident in _JS_CONTROL_KEYWORDS)
-            tokens.append(("punct", "("))
+            prev_token = ("punct", "(")
+            tokens.append(prev_token)
             expr_allowed = True
             prev_ident = None
             i += 1
             continue
         if ch == ")":
             is_ctrl = paren_stack.pop() if paren_stack else False
-            tokens.append(("punct", ")"))
+            prev_token = ("punct", ")")
+            tokens.append(prev_token)
             expr_allowed = is_ctrl
             prev_ident = None
             i += 1
             continue
         if ch == "{":
+            is_obj = (
+                prev_token in _OBJ_OPEN_TOKENS
+                or (prev_token is not None and prev_token[0] == "ident" and prev_token[1] in _OBJ_OPEN_KEYWORDS)
+            )
+            brace_is_expr_stack.append(is_obj)
             brace_depth += 1
-            tokens.append(("punct", "{"))
+            prev_token = ("punct", "{")
+            tokens.append(prev_token)
             expr_allowed = True
             prev_ident = None
             i += 1
@@ -223,19 +257,23 @@ def _extract_node_cases(source):
                 _scan_template(i, resumed=True)
                 continue
             brace_depth = max(0, brace_depth - 1)
-            tokens.append(("punct", "}"))
-            expr_allowed = True
+            is_obj = brace_is_expr_stack.pop() if brace_is_expr_stack else False
+            prev_token = ("punct", "}")
+            tokens.append(prev_token)
+            expr_allowed = not is_obj
             prev_ident = None
             i += 1
             continue
         if ch == "]":
-            tokens.append(("punct", "]"))
+            prev_token = ("punct", "]")
+            tokens.append(prev_token)
             expr_allowed = False
             prev_ident = None
             i += 1
             continue
         # Operators & other punctuation
-        tokens.append(("punct", ch))
+        prev_token = ("punct", ch)
+        tokens.append(prev_token)
         expr_allowed = ch != "."
         prev_ident = None
         i += 1
@@ -905,6 +943,12 @@ def _run_in_directory(workspace, common, inputs, settings, runner, executable, c
     skipped_match = skipped + skipped_suites
     missing = [case for case in required if not any(_matches(p, case) for p in passed_match)
                or any(_matches(s, case) for s in skipped_match)]
+    # Under auto-discovered Node test mode, any JUnit-reported skipped case fails closed
+    # even if a test was registered dynamically or through unusual JS syntax.
+    if runner == "node_test" and settings["required_cases"] is None and skipped:
+        for skipped_case in skipped:
+            if not any(_matches(skipped_case, existing) for existing in missing):
+                missing.append(skipped_case)
     exit_code = evidence["exit_code"]
     if timed_out:
         failure = "EXECUTION_TIMEOUT"
