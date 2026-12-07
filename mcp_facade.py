@@ -21,8 +21,8 @@ async def delivery_command(command: str, payload: dict) -> dict:
 
     Scope and authority are bound to COCO_TOKEN, never to a role supplied in payload.
     First local run: discover commands with command.list, then use resources.bootstrap_local,
-    project.register, baseline.confirm, plan.commit, run.start, task.dispatch,
-    verification.local, and project.brief.
+    project.register, baseline.confirm, plan.commit, run.start, oracle.apply_decomposition,
+    task.batch_dispatch, project.wait, verification.local, candidate.freeze_local, and project.brief.
     Read project.status/task.get/events.read before planning a mutation.
     Poll branch.push jobs with job.status. Use branch.push.reconcile with the
     original_request_id to observe an unknown push without repeating it.
@@ -44,9 +44,10 @@ async def delivery_command(command: str, payload: dict) -> dict:
 
 
 @server.tool()
-async def delivery_command_list(category: str | None = None) -> dict:
+async def delivery_command_list(category: str | None = None, names_only: bool | None = None) -> dict:
     """List public commands, optionally filtered by category."""
-    return await delivery_command("command.list", {} if category is None else {"category": category})
+    payload = {key: value for key, value in locals().items() if value is not None}
+    return await delivery_command("command.list", payload)
 
 
 @server.tool()
@@ -86,22 +87,52 @@ async def delivery_task_dispatch(project_id: str, request_id: str, task_id: str,
 
 
 @server.tool()
+async def delivery_task_batch_dispatch(project_id: str, request_id: str, config_groups: list[str],
+                                       run_id: str | None = None, task_ids: list[str] | None = None,
+                                       base_commit: str | None = None, max_tasks: int | None = None,
+                                       constraints: dict | None = None, max_attempts_per_candidate: int | None = None,
+                                       max_total_attempts: int | None = None) -> dict:
+    """Dispatch a wave of ready tasks within available resource group capacity."""
+    payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
+    return await delivery_command("task.batch_dispatch", {"scope_id": project_id, **payload})
+
+
+@server.tool()
 async def delivery_project_wait(project_id: str, after_cursor: int | None = None, session_id: str | None = None,
                                 timeout_seconds: float = 30.0, limit: int = 100, event_types: list[str] | None = None,
                                 task_ids: list[str] | None = None, attempt_ids: list[str] | None = None,
                                 include_authority: bool = False, ack_consumed: bool = False,
                                 wait_for: str | None = None, include_brief: bool = False) -> dict:
-    """Wait for matching durable events, optionally only task terminal or blocking events."""
+    """Wait for matching events, a task terminal event, or an entire wave via wave_terminal."""
     payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
     return await delivery_command("project.wait", {"scope_id": project_id, **payload})
 
 
 @server.tool()
 async def delivery_project_brief(project_id: str, include_details: bool = False, target_sha: str | None = None,
-                                 contributions: dict | None = None) -> dict:
+                                 contributions: dict | None = None, compact: bool | None = None) -> dict:
     """Read the project's evidence, open gaps, and pending decisions."""
     payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
     return await delivery_command("project.brief", {"scope_id": project_id, **payload})
+
+
+@server.tool()
+async def delivery_oracle_apply_decomposition(project_id: str, request_id: str, task_id: str, expected_revision: int,
+                                              author_attempt_id: str, oracle_id: str, content_ref: str,
+                                              review_ref: str, actor_id: str, raw_message: str,
+                                              run_id: str | None = None, workpacks: dict | None = None) -> dict:
+    """Freeze a reviewed analysis Oracle and append its bound workpacks atomically."""
+    payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
+    return await delivery_command("oracle.apply_decomposition", {"scope_id": project_id, **payload})
+
+
+@server.tool()
+async def delivery_candidate_freeze_local(project_id: str, request_id: str, candidate_id: str,
+                                          run_id: str | None = None, verification_id: str | None = None,
+                                          bundle_sha256: str | None = None, notes: str | None = None) -> dict:
+    """Freeze an immutable candidate from passed local delivery evidence."""
+    payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
+    return await delivery_command("candidate.freeze_local", {"scope_id": project_id, **payload})
 
 
 @server.tool()

@@ -3,6 +3,7 @@
 import ast
 import fcntl
 from hashlib import sha256
+from itertools import combinations
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -369,19 +370,23 @@ def _output(core, scope, task, expected):
     raise DeliveryError("DEPENDENCY_UNSATISFIED", "Verified output is missing its Git receipt")
 
 
-def _oracle(store, scope, project, test, develop):
+def _oracle(store, scope, project, test, develops):
+    develop = develops[0]
     oracle_id = develop.get("oracle_ref")
-    required = task_profile(store, project, develop)["oracle_required_before_delegated_implementation"]
-    require(not test.get("oracle_ref") or test["oracle_ref"] == oracle_id,
-            "ORACLE_NOT_READY", "Test and Develop refer to different Oracles")
+    multi = len(develops) > 1
+    required = multi or task_profile(store, project, develop)["oracle_required_before_delegated_implementation"]
+    require(all(task.get("oracle_ref") == oracle_id for task in develops)
+            and test.get("oracle_ref") in {None, oracle_id},
+            "ORACLE_NOT_READY", "Test and Develop must share an Oracle")
     if not oracle_id:
         require(not required, "ORACLE_NOT_READY", "Local verification requires a reviewed Oracle")
         return None
     oracle = _find(store, scope, "oracle", oracle_id)
     require(oracle and oracle.get("oracle_content_ref"), "ORACLE_NOT_READY", "Oracle record is missing")
     require(oracle.get("state") not in {"draft", "rejected"}
-            and develop["task_id"] in oracle.get("task_ids", []),
-            "ORACLE_NOT_READY", "Local verification requires an accepted Oracle bound to the Develop task")
+            and (not multi or oracle.get("state") == "frozen")
+            and {task["task_id"] for task in develops} <= set(oracle.get("task_ids", [])),
+            "ORACLE_NOT_READY", "Local verification requires an accepted Oracle bound to every Develop task")
     if required:
         review = oracle.get("review") or {}
         decision = _find(store, scope, "decision", review.get("decision_ref"))
@@ -395,6 +400,27 @@ def _oracle(store, scope, project, test, develop):
         store.object_get(scope, review["evidence_ref"])
     store.object_get(scope, oracle["oracle_content_ref"])
     return oracle
+
+
+def require_disjoint_owned_paths(workspace, tasks, *, added_ids=None):
+    owned = [(task["task_id"], [(workspace / path).resolve() for path in task["owned_paths"]])
+             for task in tasks]
+    for (left_id, left), (right_id, right) in combinations(owned, 2):
+        if added_ids is not None and left_id not in added_ids and right_id not in added_ids:
+            continue
+        require(not any(a.is_relative_to(b) or b.is_relative_to(a) for a in left for b in right),
+                "WRITE_SCOPE_CONFLICT", f"Overlapping write scopes for {left_id} and {right_id}")
+
+
+def develop_commits(record):
+    return record.get("develop_commits") or [record["develop_commit"]]
+
+
+def latest_passed_verification(verifications):
+    # Store.find returns insertion order. Explicit timestamps take precedence when present.
+    passed = ((row.get("created_at", 0), i, row)
+              for i, row in enumerate(verifications) if row.get("status") == "PASSED")
+    return max(passed, default=(0, 0, None))[2]
 
 
 def _settings(payload):
@@ -453,43 +479,57 @@ def prepare_and_execute(core, scope, payload, caller):
         if runner == "auto":
             runner = "node_test" if executable_field == "node_executable" else "pytest"
     test = core.task(scope, payload["test_task_id"])
-    develop = core.task(scope, payload["develop_task_id"])
+    dev_ids = payload["develop_task_ids"] if "develop_task_ids" in payload else [payload["develop_task_id"]]
+    develops = [core.task(scope, tid) for tid in dev_ids]
+    tasks = (test, *develops)
     require(test["role"] == "test" and test["state"] in {"OUTPUT_READY", "DONE"}
-            and develop["role"] == "develop" and develop["kind"] == "change"
-            and (develop["state"] == "OUTPUT_READY"
-                 or develop["state"] == "DONE" and develop.get("completion_tier") == "local")
-            and not any(task.get("pending_change_id") or task.get("policy_revalidation") for task in (test, develop)),
+            and all(dev["role"] == "develop" and dev["kind"] == "change"
+                    and (dev["state"] == "OUTPUT_READY"
+                         or dev["state"] == "DONE" and dev.get("completion_tier") == "local")
+                    for dev in develops)
+            and not any(task.get("pending_change_id") or task.get("policy_revalidation") for task in tasks),
             "DEPENDENCY_UNSATISFIED", "Current independent Test and Develop outputs are required")
-    require(test["baseline_ref"] == develop["baseline_ref"]
-            and test["effective_specs_digest"] == develop["effective_specs_digest"],
+    require(all(test["baseline_ref"] == dev["baseline_ref"]
+                and test["effective_specs_digest"] == dev["effective_specs_digest"] for dev in develops),
             "DEPENDENCY_UNSATISFIED", "Test and Develop must use the same baseline and effective specs")
-    test_paths = [(workspace / path).resolve() for path in test["owned_paths"]]
-    develop_paths = [(workspace / path).resolve() for path in develop["owned_paths"]]
-    require(not any(a.is_relative_to(b) or b.is_relative_to(a) for a in test_paths for b in develop_paths),
-            "WRITE_SCOPE_CONFLICT", "Test and Develop ownership must be disjoint")
+    require_disjoint_owned_paths(workspace, tasks)
     test_attempt, test_commit, base = _output(core, scope, test, payload.get("expected_test_commit"))
-    dev_attempt, dev_commit, dev_base = _output(core, scope, develop, payload.get("expected_develop_commit"))
-    if base != dev_base:
-        raise DeliveryError(
-            "DEPENDENCY_UNSATISFIED", "Test and Develop outputs must share a Git base",
-            details={"test_base_commit": base, "develop_base_commit": dev_base,
-                     "recoverable_action": f"Re-dispatch Test or Develop on a shared base commit "
-                                           f"(e.g. {base} or {dev_base}) so both share one Git base."},
-        )
-    oracle = _oracle(store, scope, project, test, develop)
+    expected_commits = {tid: sha.lower() for tid, sha in payload.get("expected_develop_commits", {}).items()}
+    if "expected_develop_commit" in payload:
+        expected_commits = {dev_ids[-1]: payload["expected_develop_commit"]}
+    dev_attempts, dev_commits = [], []
+    for develop in develops:
+        expected = expected_commits.get(develop["task_id"])
+        dev_attempt, dev_commit, dev_base = _output(core, scope, develop, expected)
+        if base != dev_base:
+            raise DeliveryError(
+                "DEPENDENCY_UNSATISFIED", "Test and Develop outputs must share a Git base",
+                details={"test_base_commit": base, "develop_base_commit": dev_base,
+                         "develop_task_id": develop["task_id"],
+                         "recoverable_action": f"Re-dispatch Test or Develop on a shared base commit "
+                                               f"(e.g. {base} or {dev_base}) so both share one Git base."},
+            )
+        dev_attempts.append(dev_attempt)
+        dev_commits.append(dev_commit)
+    oracle = _oracle(store, scope, project, test, develops)
     checkout = registered_checkout_digest(project)
-    attempts = (test_attempt, dev_attempt)
-    tasks = (test, develop)
+    attempts = (test_attempt, *dev_attempts)
+    dev_attempt_ids = [attempt["attempt_id"] for attempt in dev_attempts]
+    dev_output_refs = [task["output_manifest_ref"] for task in develops]
     inputs = {
-        "run_id": run_id(project), "authority_epoch": project["epoch"], "baseline_ref": develop["baseline_ref"],
-        "test_task_id": test["task_id"], "develop_task_id": develop["task_id"],
-        "test_attempt_id": test_attempt["attempt_id"], "develop_attempt_id": dev_attempt["attempt_id"],
-        "test_output_ref": test["output_manifest_ref"], "develop_output_ref": develop["output_manifest_ref"],
-        "base_commit": base, "test_commit": test_commit, "develop_commit": dev_commit,
-        "effective_specs_digest": develop["effective_specs_digest"],
+        "run_id": run_id(project), "authority_epoch": project["epoch"], "baseline_ref": test["baseline_ref"],
+        "test_task_id": test["task_id"], "develop_task_id": dev_ids[0],
+        "test_attempt_id": test_attempt["attempt_id"], "develop_attempt_id": dev_attempt_ids[0],
+        "test_output_ref": test["output_manifest_ref"], "develop_output_ref": dev_output_refs[0],
+        "base_commit": base, "test_commit": test_commit, "develop_commit": dev_commits[-1],
+        "effective_specs_digest": test["effective_specs_digest"],
         "oracle_id": oracle["oracle_id"] if oracle else None,
         "oracle_object_ref": oracle["oracle_content_ref"] if oracle else None,
     }
+    ordered_inputs = {"develop_task_ids": dev_ids, "develop_attempt_ids": dev_attempt_ids,
+                      "develop_output_refs": dev_output_refs, "develop_commits": dev_commits}
+    if len(dev_ids) > 1:
+        inputs.update(ordered_inputs)
     changed = []
     if runner != "pytest" or settings["required_cases"] is None:
         changed = _changed_test_paths(workspace, base, test_commit, settings["test_targets"])
@@ -512,7 +552,9 @@ def prepare_and_execute(core, scope, payload, caller):
         legacy_id = digest([checkout, inputs, legacy_settings])
         if _find(store, scope, KIND, legacy_id):
             return legacy_id, checkout, tasks, attempts, oracle, None
-    require(develop["state"] == "OUTPUT_READY", "DEPENDENCY_UNSATISFIED", "Develop output must be awaiting verification")
+    require(any(dev["state"] == "OUTPUT_READY" for dev in develops),
+            "DEPENDENCY_UNSATISFIED", "At least one Develop output must be awaiting verification")
+    inputs.update(ordered_inputs)
     evidence = _run(workspace, inputs, resolved_settings, runner, executable, changed, home=store.root)
     return verification_id, checkout, tasks, attempts, oracle, {**inputs, **evidence, "verification_id": verification_id}
 
@@ -694,7 +736,7 @@ def _combine_tree(repo, common, inputs, git):
     git("init", "--template=", f"--object-format={'sha256' if len(base) == 64 else 'sha1'}")
     (repo / ".git" / "objects" / "info" / "alternates").write_text(str(common / "objects") + "\n", encoding="utf-8")
     git("checkout", "--detach", base)
-    for commit in (inputs["test_commit"], inputs["develop_commit"]):
+    for commit in (inputs["test_commit"], *develop_commits(inputs)):
         merge = git("merge", "--no-edit", "--no-ff", commit, check=False)
         if merge.returncode:
             return merge
@@ -744,10 +786,8 @@ def prepare_materialize_local(core, scope, p, caller):
         record = core.store.get(scope, KIND, p["verification_id"])
         require(record["status"] == "PASSED", "STATE_CONFLICT", "Local verification must have passed")
     else:
-        passed = [row for row in core.store.find(scope, KIND) if row["status"] == "PASSED"]
-        require(passed, "NOT_FOUND", "No passed local verification is available")
-        # Store.find returns insertion order; break timestamp ties by that order.
-        record = max(enumerate(passed), key=lambda item: (item[1].get("created_at", 0), item[0]))[1]
+        record = latest_passed_verification(core.store.find(scope, KIND))
+        require(record, "NOT_FOUND", "No passed local verification is available")
     checkout_root = Path(project["workspace"]).resolve()
     coco_home = core.store.root.resolve()
     deliveries_root = coco_home / "deliveries"
@@ -868,6 +908,7 @@ def execute_materialize_local(plan):
     return {"verification_id": record["verification_id"], "combined_tree": record["combined_tree"],
             "output_dir": resolved_output, "materialized_delivery_dir": resolved_output,
             "test_commit": record.get("test_commit"), "develop_commit": record.get("develop_commit"),
+            "develop_commits": develop_commits(record),
             "target_branch": plan["target_branch"]}
 
 
@@ -935,7 +976,8 @@ def _run_in_directory(workspace, common, inputs, settings, runner, executable, c
                    "-p", "no:cacheprovider", "--", *targets]
         if merge is None and required is None:
             required = _discover(git, inputs["test_commit"], changed)
-    evidence = {"input_order": ["test", "develop"], "combined_tree": None, "command": command,
+    evidence = {"input_order": ["test", *(["develop"] * len(develop_commits(inputs)))],
+                "combined_tree": None, "command": command,
                 "test_runner": runner,
                 "isolation_mode": "temporary_git_repository", "isolation": isolation,
                 "required_cases_mode": ("explicit" if settings["required_cases"] is not None
@@ -1015,15 +1057,15 @@ def persist(core, scope, prepared):
             and all(_find(store, scope, "attempt", attempt["attempt_id"]) == attempt for attempt in attempts)
             and (oracle is None or _find(store, scope, "oracle", oracle["oracle_id"]) == oracle),
             "EVIDENCE_STALE", "Task, attempt or Oracle changed during local verification")
-    test, develop = tasks
+    test, *develops = tasks
     closed = []
     if evidence["status"] != "PASSED":
         outcome = "evidence_incomplete"
-    elif develop.get("deliver_to", "pr") != "local":
+    elif any(dev.get("deliver_to", "pr") != "local" for dev in develops):
         outcome = "local_verified_remote_target_pending"
     else:
         outcome = "completed_local"
-        closed.append(develop["task_id"])
+        closed.extend(dev["task_id"] for dev in develops if dev["state"] == "OUTPUT_READY")
         if test.get("deliver_to") == "local" and test["state"] == "OUTPUT_READY":
             closed.append(test["task_id"])
     evidence.update(
@@ -1048,12 +1090,12 @@ def persist(core, scope, prepared):
     evidence_ref = store.object_put(scope, canonical(portable_evidence))
     verification = {"local_verification_id": verification_id, "local_verification_ref": evidence_ref,
                     "verified_combined_tree": evidence["combined_tree"], "delivery_outcome": outcome}
-    for task in (develop, test):
+    for task in (*develops, test):
         task_id = task["task_id"]
         if task_id in closed:
             store.put(scope, "task", task_id, {**task, **verification, "state": "DONE", "completion_tier": "local",
                       "completion_review_ref": evidence_ref, "verified_output_ref": task["output_manifest_ref"]}, task["revision"])
-        elif task_id == develop["task_id"] and outcome == "local_verified_remote_target_pending":
+        elif task["role"] == "develop" and task["state"] == "OUTPUT_READY" and outcome == "local_verified_remote_target_pending":
             store.put(scope, "task", task_id, {**task, **verification}, task["revision"])
     if closed:
         unlock_ready_tasks(store, scope)

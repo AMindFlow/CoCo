@@ -89,6 +89,229 @@ _PROBE_SHIM_JS = """(function() {
   });
 })();"""
 
+_COLLECT_METRICS_JS = """(function() {
+  var doc = document;
+  var de = doc.documentElement;
+  var body = doc.body;
+  var sw = Math.max(de ? de.scrollWidth : 0, body ? body.scrollWidth : 0);
+  var cw = de ? de.clientWidth : 0;
+  var text = (body && typeof body.innerText === 'string') ? body.innerText.trim() : '';
+  var interactive = doc.querySelectorAll("a[href],button,input,select,textarea,[role='button'],[tabindex]").length;
+  var errs = window.__cocoProbeErrors || { console: [], page: [] };
+
+  function isWsCode(c) {
+    return c === 32 || c === 9 || c === 10 || c === 13;
+  }
+
+  function isElementVisible(el) {
+    if (!el) { return false; }
+    var cs = window.getComputedStyle(el);
+    if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') {
+      return false;
+    }
+    var cur = el;
+    while (cur && cur.nodeType === 1) {
+      if (cur.hasAttribute && cur.hasAttribute('hidden')) { return false; }
+      var curCs = (cur === el) ? cs : window.getComputedStyle(cur);
+      if (curCs && curCs.display === 'none') { return false; }
+      cur = cur.parentElement;
+    }
+    return true;
+  }
+
+  var auditInteractive = doc.querySelectorAll("a[href],button,input:not([type='hidden']),select,textarea,[role='button']");
+  var zeroSizeCount = 0;
+  var smallTapCount = 0;
+  var viewportWidth = window.innerWidth || cw || 0;
+  for (var ii = 0; ii < auditInteractive.length; ii++) {
+    var el = auditInteractive[ii];
+    if (el.tagName === 'INPUT' && String(el.type || '').toLowerCase() === 'hidden') { continue; }
+    if (!isElementVisible(el)) { continue; }
+    var rect = el.getBoundingClientRect();
+    var rw = rect ? rect.width : 0;
+    var rh = rect ? rect.height : 0;
+    if (rw === 0 || rh === 0) {
+      zeroSizeCount += 1;
+    } else if (viewportWidth <= 480 && (rw < 28 || rh < 28)) {
+      smallTapCount += 1;
+    }
+  }
+
+  var customProps = {};
+  function scanCssTextForCustomProps(cssText) {
+    if (!cssText) { return; }
+    var raw = String(cssText);
+    var clean = '';
+    var idx = 0;
+    while (idx < raw.length) {
+      var cStart = raw.indexOf('/*', idx);
+      if (cStart === -1) {
+        clean += raw.slice(idx);
+        break;
+      }
+      clean += raw.slice(idx, cStart);
+      var cEnd = raw.indexOf('*/', cStart + 2);
+      if (cEnd === -1) { break; }
+      idx = cEnd + 2;
+    }
+    var pos = 0;
+    while (pos < clean.length) {
+      var hit = clean.indexOf('--', pos);
+      if (hit === -1) { break; }
+      var prevCode = hit > 0 ? clean.charCodeAt(hit - 1) : 59;
+      var okPrev = (prevCode === 59 || prevCode === 123 || isWsCode(prevCode));
+      var end = hit + 2;
+      while (end < clean.length) {
+        var cc = clean.charCodeAt(end);
+        var okChar = (cc >= 97 && cc <= 122) || (cc >= 65 && cc <= 90) || (cc >= 48 && cc <= 57) || cc === 45 || cc === 95;
+        if (!okChar) { break; }
+        end += 1;
+      }
+      if (okPrev && end > hit + 2) {
+        var k = end;
+        while (k < clean.length && isWsCode(clean.charCodeAt(k))) { k += 1; }
+        if (k < clean.length && clean.charAt(k) === ':') {
+          customProps[clean.slice(hit, end)] = true;
+        }
+      }
+      pos = end;
+    }
+  }
+
+  function walkCssRules(rules) {
+    if (!rules) { return; }
+    for (var r = 0; r < rules.length; r++) {
+      var rule = rules[r];
+      if (!rule) { continue; }
+      if (rule.style) {
+        for (var p = 0; p < rule.style.length; p++) {
+          var prop = rule.style[p];
+          if (prop && prop.indexOf('--') === 0) { customProps[prop] = true; }
+        }
+        if (rule.style.cssText) { scanCssTextForCustomProps(rule.style.cssText); }
+      }
+      if (rule.cssText) { scanCssTextForCustomProps(rule.cssText); }
+      if (rule.cssRules) {
+        try { walkCssRules(rule.cssRules); } catch (e) {}
+      }
+    }
+  }
+
+  try {
+    var sheets = doc.styleSheets || [];
+    for (var si = 0; si < sheets.length; si++) {
+      try { walkCssRules(sheets[si].cssRules); } catch (e) {}
+    }
+  } catch (e) {}
+
+  try {
+    var styleTags = doc.querySelectorAll('style');
+    for (var ti = 0; ti < styleTags.length; ti++) {
+      scanCssTextForCustomProps(styleTags[ti].textContent || '');
+    }
+  } catch (e) {}
+
+  if (de) {
+    try {
+      var rootCs = window.getComputedStyle(de);
+      if (rootCs) {
+        for (var ri = 0; ri < rootCs.length; ri++) {
+          var rProp = rootCs[ri];
+          if (rProp && rProp.indexOf('--') === 0) { customProps[rProp] = true; }
+        }
+      }
+    } catch (e) {}
+    if (de.getAttribute && de.getAttribute('style')) {
+      scanCssTextForCustomProps(de.getAttribute('style'));
+    }
+  }
+  if (body && body.getAttribute && body.getAttribute('style')) {
+    scanCssTextForCustomProps(body.getAttribute('style'));
+  }
+
+  function parseColor(raw) {
+    if (!raw) { return null; }
+    var s = String(raw).trim().toLowerCase();
+    if (s === 'transparent') { return { r: 0, g: 0, b: 0, a: 0 }; }
+    var open = s.indexOf('(');
+    var close = s.lastIndexOf(')');
+    if (open === -1 || close <= open) { return null; }
+    var inner = s.slice(open + 1, close).split('/').join(' ').split(',').join(' ').trim();
+    var rawParts = inner.split(' ');
+    var parts = [];
+    for (var pi = 0; pi < rawParts.length; pi++) {
+      if (rawParts[pi]) { parts.push(rawParts[pi]); }
+    }
+    if (parts.length < 3) { return null; }
+    var r = parseFloat(parts[0]);
+    var g = parseFloat(parts[1]);
+    var b = parseFloat(parts[2]);
+    var a = parts.length >= 4 ? parseFloat(parts[3]) : 1;
+    if (isNaN(r) || isNaN(g) || isNaN(b) || isNaN(a)) { return null; }
+    return { r: Math.round(r), g: Math.round(g), b: Math.round(b), a: a };
+  }
+
+  function compositeOver(fg, bg) {
+    var a = Math.max(0, Math.min(1, fg.a));
+    return {
+      r: Math.round(fg.r * a + bg.r * (1 - a)),
+      g: Math.round(fg.g * a + bg.g * (1 - a)),
+      b: Math.round(fg.b * a + bg.b * (1 - a)),
+      a: 1
+    };
+  }
+
+  var white = { r: 255, g: 255, b: 255, a: 1 };
+  var effBg = white;
+  if (de) {
+    var htmlBg = parseColor(window.getComputedStyle(de).backgroundColor);
+    if (htmlBg && htmlBg.a > 0) { effBg = compositeOver(htmlBg, effBg); }
+  }
+  if (body) {
+    var bodyBg = parseColor(window.getComputedStyle(body).backgroundColor);
+    if (bodyBg && bodyBg.a > 0) { effBg = compositeOver(bodyBg, effBg); }
+  }
+  var bodyContrastOk = true;
+  if (body) {
+    var fg = parseColor(window.getComputedStyle(body).color);
+    if (fg) {
+      if (fg.a <= 0) {
+        bodyContrastOk = false;
+      } else {
+        var effFg = compositeOver(fg, effBg);
+        bodyContrastOk = !(effFg.r === effBg.r && effFg.g === effBg.g && effFg.b === effBg.b);
+      }
+    }
+  }
+
+  return JSON.stringify({
+    dom_metrics: {
+      title: doc.title || "",
+      root_text_len: text.length,
+      scroll_width: sw,
+      client_width: cw,
+      horizontal_overflow: sw > cw,
+      interactive_count: interactive
+    },
+    audit: {
+      zero_size_interactive_count: zeroSizeCount,
+      small_tap_target_count: smallTapCount,
+      css_custom_property_count: Object.keys(customProps).length,
+      landmark_counts: {
+        header: doc.querySelectorAll('header').length,
+        main: doc.querySelectorAll('main').length,
+        nav: doc.querySelectorAll('nav').length,
+        aside: doc.querySelectorAll('aside').length,
+        button: doc.querySelectorAll('button').length,
+        input: doc.querySelectorAll('input').length
+      },
+      body_contrast_ok: bodyContrastOk
+    },
+    console_errors: Array.isArray(errs.console) ? errs.console : [],
+    page_errors: Array.isArray(errs.page) ? errs.page : []
+  });
+})();"""
+
 _SWIFT_SOURCE = f"""import AppKit
 import Foundation
 import WebKit
@@ -109,6 +332,10 @@ struct ProbeConfig: Decodable {{
 
 let probeShimJS = \"\"\"
 {_PROBE_SHIM_JS}
+\"\"\"
+
+let collectMetricsJS = \"\"\"
+{_COLLECT_METRICS_JS}
 \"\"\"
 
 final class ProbeRunner: NSObject, WebFrameLoadDelegate, WebResourceLoadDelegate {{
@@ -247,35 +474,11 @@ final class ProbeRunner: NSObject, WebFrameLoadDelegate, WebResourceLoadDelegate
         webView.layoutSubtreeIfNeeded()
         webView.displayIfNeeded()
 
-        let collectJS = \"\"\"
-        (function() {{
-          var doc = document;
-          var de = doc.documentElement;
-          var body = doc.body;
-          var sw = Math.max(de ? de.scrollWidth : 0, body ? body.scrollWidth : 0);
-          var cw = de ? de.clientWidth : 0;
-          var text = (body && typeof body.innerText === 'string') ? body.innerText.trim() : '';
-          var interactive = doc.querySelectorAll("a[href],button,input,select,textarea,[role='button'],[tabindex]").length;
-          var errs = window.__cocoProbeErrors || {{ console: [], page: [] }};
-          return JSON.stringify({{
-            dom_metrics: {{
-              title: doc.title || "",
-              root_text_len: text.length,
-              scroll_width: sw,
-              client_width: cw,
-              horizontal_overflow: sw > cw,
-              interactive_count: interactive
-            }},
-            console_errors: Array.isArray(errs.console) ? errs.console : [],
-            page_errors: Array.isArray(errs.page) ? errs.page : []
-          }});
-        }})();
-        \"\"\"
-
-        guard let rawMetrics = webView.stringByEvaluatingJavaScript(from: collectJS),
+        guard let rawMetrics = webView.stringByEvaluatingJavaScript(from: collectMetricsJS),
               let data = rawMetrics.data(using: .utf8),
               let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let domMetrics = parsed["dom_metrics"] as? [String: Any],
+              let auditMetrics = parsed["audit"] as? [String: Any],
               let consoleErrors = parsed["console_errors"] as? [String],
               var pageErrors = parsed["page_errors"] as? [String] else {{
             writeResult([
@@ -340,6 +543,7 @@ final class ProbeRunner: NSObject, WebFrameLoadDelegate, WebResourceLoadDelegate
             "console_errors": consoleErrors,
             "page_errors": pageErrors,
             "dom_metrics": domMetrics,
+            "audit": auditMetrics,
             "eval_result": evalResult,
         ]
         writeResult(payload)
@@ -456,25 +660,71 @@ def _validate_html_path(raw_path: str) -> Path:
     return candidate.resolve()
 
 
-def _validate_out_path(raw_path: str) -> Path:
+def _validate_out_path(raw_path: str, *, allow_dir: bool = False) -> Path:
     if not isinstance(raw_path, str) or not raw_path.strip():
         raise _ProbeError("INPUT_INVALID", "--out must be a non-empty file path")
     if _has_traversal(raw_path):
         raise _ProbeError("INPUT_INVALID", "--out must not contain parent traversal ('..') or NUL bytes")
     candidate = Path(raw_path)
-    if candidate.exists() and candidate.is_dir():
+    if not allow_dir and candidate.exists() and candidate.is_dir():
         raise _ProbeError("INPUT_INVALID", f"--out points to an existing directory: {raw_path}")
     return candidate
 
 
-def _parse_viewport(raw: str) -> tuple[int, int]:
+def _parse_viewport(raw: str, *, flag: str = "--viewport") -> tuple[int, int]:
     match = _VIEWPORT_RE.match(raw or "")
     if not match:
-        raise _ProbeError("INPUT_INVALID", "--viewport must have the format <width>x<height> (e.g. 1440x900)")
+        raise _ProbeError("INPUT_INVALID", f"{flag} must have the format <width>x<height> (e.g. 1440x900)")
     width, height = int(match.group(1)), int(match.group(2))
     if not (1 <= width <= 8192 and 1 <= height <= 8192):
-        raise _ProbeError("INPUT_INVALID", "--viewport width and height must be within 1..8192")
+        raise _ProbeError("INPUT_INVALID", f"{flag} width and height must be within 1..8192")
     return width, height
+
+
+def _parse_viewports(raw: str) -> list[tuple[int, int]]:
+    if not isinstance(raw, str) or not raw.strip():
+        raise _ProbeError("INPUT_INVALID", "--viewports must be a non-empty comma-separated list of <W>x<H>")
+    parts = [part.strip() for part in raw.split(",")]
+    if not parts or any(not part for part in parts):
+        raise _ProbeError("INPUT_INVALID", "--viewports contains an empty entry")
+    if len(parts) > 16:
+        raise _ProbeError("INPUT_INVALID", "--viewports supports at most 16 viewports per invocation")
+    return [_parse_viewport(part, flag="--viewports") for part in parts]
+
+
+def _resolve_viewport_out_path(out_path: Path | None, width: int, height: int, *, multi: bool) -> Path | None:
+    if out_path is None:
+        return None
+    if not multi:
+        return out_path
+    if out_path.exists() and out_path.is_dir():
+        return out_path / f"probe-{width}x{height}.png"
+    suffix = out_path.suffix or ".png"
+    stem = out_path.stem if out_path.suffix else out_path.name
+    return out_path.parent / f"{stem}-{width}x{height}{suffix}"
+
+
+def _compute_audit_issues(entry: dict, *, prefix: str = "") -> list[str]:
+    issues: list[str] = []
+    tag = f"[{prefix}] " if prefix else ""
+    if entry.get("ok") is not True:
+        issues.append(f"{tag}probe failed")
+    for err in entry.get("console_errors") or []:
+        issues.append(f"{tag}console_error: {err}")
+    for err in entry.get("page_errors") or []:
+        issues.append(f"{tag}page_error: {err}")
+    dm = entry.get("dom_metrics") or {}
+    if dm.get("horizontal_overflow") is True:
+        issues.append(
+            f"{tag}horizontal_overflow: scroll_width={dm.get('scroll_width')} > client_width={dm.get('client_width')}"
+        )
+    audit = entry.get("audit") or {}
+    zero_count = audit.get("zero_size_interactive_count") or 0
+    if isinstance(zero_count, int) and zero_count > 0:
+        issues.append(f"{tag}zero_size_interactive_count={zero_count}")
+    if audit.get("body_contrast_ok") is False:
+        issues.append(f"{tag}body_contrast_ok=false (body text color matches effective background)")
+    return issues
 
 
 def _parse_wait_ms(raw: str) -> int:
@@ -732,7 +982,18 @@ def _build_parser() -> _ProbeArgumentParser:
     parser.add_argument("--url", default=None, help="Loopback http:// URL (127.0.0.1, localhost, [::1])")
     parser.add_argument("--html", default=None, help="Path to local HTML file (no '..' traversal)")
     parser.add_argument("--viewport", default="1440x900", help="Viewport size <W>x<H> (default: 1440x900)")
-    parser.add_argument("--out", default=None, help="Optional output PNG screenshot path")
+    parser.add_argument(
+        "--viewports",
+        default=None,
+        help="Comma-separated list of <W>x<H> viewports rendered sequentially (overrides --viewport)",
+    )
+    parser.add_argument(
+        "--audit",
+        action="store_true",
+        default=False,
+        help="Collect extended DOM/aesthetic audit metrics and compute audit_passed / audit_issues",
+    )
+    parser.add_argument("--out", default=None, help="Optional output PNG screenshot path (or directory with --viewports)")
     parser.add_argument("--wait-ms", default="300", help="Post-load settle delay in ms (default: 300)")
     parser.add_argument("--eval-js", default=None, help="Optional JS expression/script or @path/to/file.js")
     parser.add_argument(
@@ -746,6 +1007,100 @@ def _build_parser() -> _ProbeArgumentParser:
     return parser
 
 
+def _execute_single_viewport(
+    binary_path: Path,
+    *,
+    mode: str,
+    url_value: str | None,
+    html_content: str | None,
+    base_url_dir: str | None,
+    width: int,
+    height: int,
+    wait_ms: int,
+    out_path: Path | None,
+    eval_js: str | None,
+    timeout: float,
+) -> dict:
+    with tempfile.TemporaryDirectory(prefix="coco-ui-probe-run-") as run_dir:
+        run_root = Path(run_dir)
+        config_path = run_root / "config.json"
+        result_path = run_root / "result.json"
+        out_abs = str(out_path.resolve()) if out_path is not None else None
+        config = {
+            "mode": mode,
+            "url": url_value,
+            "html": html_content,
+            "baseURL": base_url_dir,
+            "width": width,
+            "height": height,
+            "waitMs": wait_ms,
+            "outPath": out_abs,
+            "evalJs": eval_js,
+            "resultPath": str(result_path),
+            "timeoutSec": timeout,
+        }
+        config_path.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+
+        try:
+            proc = subprocess.run(
+                [str(binary_path), str(config_path)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout + 5.0,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise _ProbeError("PROBE_TIMEOUT", f"UI probe process timed out after {timeout}s") from exc
+        except OSError as exc:
+            raise _ProbeError("ENGINE_UNAVAILABLE", f"Failed to launch UI probe helper: {exc}") from exc
+
+        if not result_path.is_file():
+            detail = (proc.stderr or proc.stdout or "").strip()[:400]
+            raise _ProbeError(
+                "PROBE_FAILED",
+                f"UI probe helper exited {proc.returncode} without writing result: {detail}",
+            )
+
+        try:
+            raw_result = json.loads(result_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise _ProbeError("PROBE_FAILED", f"Failed to parse UI probe result JSON: {exc}") from exc
+
+    if not isinstance(raw_result, dict):
+        raise _ProbeError("PROBE_FAILED", "UI probe helper returned non-object JSON")
+
+    if raw_result.get("ok") is not True:
+        code = raw_result.get("code")
+        if not isinstance(code, str) or not code.strip():
+            err = raw_result.get("error")
+            code = err.get("code") if isinstance(err, dict) and isinstance(err.get("code"), str) else "PROBE_FAILED"
+        msg = ""
+        err = raw_result.get("error")
+        if isinstance(err, dict) and isinstance(err.get("message"), str):
+            msg = err["message"]
+        raise _ProbeError(code, msg or "UI probe failed")
+
+    screenshot_resolved: str | None = None
+    if out_path is not None:
+        resolved_png = out_path.resolve()
+        if not resolved_png.is_file():
+            raise _ProbeError("CAPTURE_FAILED", f"Screenshot file was not written: {resolved_png}")
+        screenshot_resolved = str(resolved_png)
+
+    return {
+        "ok": True,
+        "engine": str(raw_result.get("engine") or "macos-webkit"),
+        "viewport": {"width": width, "height": height},
+        "screenshot_path": screenshot_resolved,
+        "console_errors": list(raw_result.get("console_errors") or []),
+        "page_errors": list(raw_result.get("page_errors") or []),
+        "dom_metrics": dict(raw_result.get("dom_metrics") or {}),
+        "audit": dict(raw_result.get("audit") or {}),
+        "eval_result": raw_result.get("eval_result"),
+    }
+
+
 def run_probe(argv: list[str]) -> tuple[int, dict]:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -755,10 +1110,15 @@ def run_probe(argv: list[str]) -> tuple[int, dict]:
     if has_url == has_html:
         raise _ProbeError("INPUT_INVALID", "Provide exactly one of --url or --html")
 
-    width, height = _parse_viewport(args.viewport)
+    multi_viewport = args.viewports is not None
+    if multi_viewport:
+        viewports = _parse_viewports(args.viewports)
+    else:
+        viewports = [_parse_viewport(args.viewport)]
+
     wait_ms = _parse_wait_ms(args.wait_ms)
     timeout = _parse_timeout(args.timeout)
-    out_path = _validate_out_path(args.out) if args.out is not None else None
+    out_path = _validate_out_path(args.out, allow_dir=multi_viewport) if args.out is not None else None
     eval_js = _load_eval_js(args.eval_js)
 
     mode: str
@@ -786,88 +1146,89 @@ def run_probe(argv: list[str]) -> tuple[int, dict]:
 
     binary_path, fallback_cache = _ensure_macos_webkit_binary()
     try:
-        with tempfile.TemporaryDirectory(prefix="coco-ui-probe-run-") as run_dir:
-            run_root = Path(run_dir)
-            config_path = run_root / "config.json"
-            result_path = run_root / "result.json"
-            out_abs = str(out_path.resolve()) if out_path is not None else None
-            config = {
-                "mode": mode,
-                "url": url_value,
-                "html": html_content,
-                "baseURL": base_url_dir,
-                "width": width,
-                "height": height,
-                "waitMs": wait_ms,
-                "outPath": out_abs,
-                "evalJs": eval_js,
-                "resultPath": str(result_path),
-                "timeoutSec": timeout,
+        if not multi_viewport:
+            width, height = viewports[0]
+            vp_out = _resolve_viewport_out_path(out_path, width, height, multi=False)
+            single = _execute_single_viewport(
+                binary_path,
+                mode=mode,
+                url_value=url_value,
+                html_content=html_content,
+                base_url_dir=base_url_dir,
+                width=width,
+                height=height,
+                wait_ms=wait_ms,
+                out_path=vp_out,
+                eval_js=eval_js,
+                timeout=timeout,
+            )
+            payload: dict = {
+                "ok": True,
+                "engine": single["engine"],
+                "target": target,
+                "viewport": single["viewport"],
+                "screenshot_path": single["screenshot_path"],
+                "console_errors": single["console_errors"],
+                "page_errors": single["page_errors"],
+                "dom_metrics": single["dom_metrics"],
+                "eval_result": single["eval_result"],
             }
-            config_path.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+            if args.audit:
+                issues = _compute_audit_issues(single)
+                payload["audit"] = single["audit"]
+                payload["audit_passed"] = bool(single["ok"]) and not issues
+                payload["audit_issues"] = issues
+            return 0, payload
 
-            try:
-                proc = subprocess.run(
-                    [str(binary_path), str(config_path)],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout + 5.0,
-                    check=False,
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise _ProbeError("PROBE_TIMEOUT", f"UI probe process timed out after {timeout}s") from exc
-            except OSError as exc:
-                raise _ProbeError("ENGINE_UNAVAILABLE", f"Failed to launch UI probe helper: {exc}") from exc
+        viewport_entries: list[dict] = []
+        all_issues: list[str] = []
+        engine_name = "macos-webkit"
+        for width, height in viewports:
+            vp_out = _resolve_viewport_out_path(out_path, width, height, multi=True)
+            res = _execute_single_viewport(
+                binary_path,
+                mode=mode,
+                url_value=url_value,
+                html_content=html_content,
+                base_url_dir=base_url_dir,
+                width=width,
+                height=height,
+                wait_ms=wait_ms,
+                out_path=vp_out,
+                eval_js=eval_js,
+                timeout=timeout,
+            )
+            engine_name = res["engine"]
+            vp_label = f"{width}x{height}"
+            vp_issues = _compute_audit_issues(res)
+            all_issues.extend(_compute_audit_issues(res, prefix=vp_label))
+            entry: dict = {
+                "ok": res["ok"],
+                "viewport": res["viewport"],
+                "screenshot_path": res["screenshot_path"],
+                "console_errors": res["console_errors"],
+                "page_errors": res["page_errors"],
+                "dom_metrics": res["dom_metrics"],
+                "eval_result": res["eval_result"],
+                "audit": res["audit"],
+                "audit_passed": bool(res["ok"]) and not vp_issues,
+                "audit_issues": vp_issues,
+            }
+            viewport_entries.append(entry)
 
-            if not result_path.is_file():
-                detail = (proc.stderr or proc.stdout or "").strip()[:400]
-                raise _ProbeError(
-                    "PROBE_FAILED",
-                    f"UI probe helper exited {proc.returncode} without writing result: {detail}",
-                )
-
-            try:
-                raw_result = json.loads(result_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                raise _ProbeError("PROBE_FAILED", f"Failed to parse UI probe result JSON: {exc}") from exc
+        all_ok = all(entry.get("ok") is True for entry in viewport_entries)
+        multi_payload = {
+            "ok": all_ok,
+            "engine": engine_name,
+            "target": target,
+            "viewports": viewport_entries,
+            "audit_passed": all_ok and not all_issues,
+            "audit_issues": all_issues,
+        }
+        return 0, multi_payload
     finally:
         if fallback_cache is not None:
             fallback_cache.cleanup()
-
-    if not isinstance(raw_result, dict):
-        raise _ProbeError("PROBE_FAILED", "UI probe helper returned non-object JSON")
-
-    if raw_result.get("ok") is not True:
-        code = raw_result.get("code")
-        if not isinstance(code, str) or not code.strip():
-            err = raw_result.get("error")
-            code = err.get("code") if isinstance(err, dict) and isinstance(err.get("code"), str) else "PROBE_FAILED"
-        msg = ""
-        err = raw_result.get("error")
-        if isinstance(err, dict) and isinstance(err.get("message"), str):
-            msg = err["message"]
-        raise _ProbeError(code, msg or "UI probe failed")
-
-    screenshot_resolved: str | None = None
-    if out_path is not None:
-        resolved_png = out_path.resolve()
-        if not resolved_png.is_file():
-            raise _ProbeError("CAPTURE_FAILED", f"Screenshot file was not written: {resolved_png}")
-        screenshot_resolved = str(resolved_png)
-
-    payload = {
-        "ok": True,
-        "engine": str(raw_result.get("engine") or "macos-webkit"),
-        "target": target,
-        "viewport": {"width": width, "height": height},
-        "screenshot_path": screenshot_resolved,
-        "console_errors": list(raw_result.get("console_errors") or []),
-        "page_errors": list(raw_result.get("page_errors") or []),
-        "dom_metrics": dict(raw_result.get("dom_metrics") or {}),
-        "eval_result": raw_result.get("eval_result"),
-    }
-    return 0, payload
 
 
 def main(argv: list[str] | None = None) -> int:

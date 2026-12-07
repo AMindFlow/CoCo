@@ -2,6 +2,7 @@
 from copy import deepcopy
 
 from .errors import DeliveryError
+from .workspaces import _COMMIT
 
 CONTRACT_VERSION = "1.0"
 SENSITIVE_FIELD_NAMES = frozenset({
@@ -201,7 +202,7 @@ COMMAND_CONTRACTS.update({
         scope_kind="project", domain_validated=True,
         example_payload={"scope_id": "demo", "feedback_id": "feedback-1"}),
     "command.list": _contract(
-        {}, _SCOPE | {"category": "string"}, reject_unknown=True,
+        {}, _SCOPE | {"category": "string", "names_only": "boolean"}, reject_unknown=True,
         category="command", summary="List public commands, optionally filtered by category.",
         example_payload={"category": "project"}),
     "command.contract": _contract(
@@ -484,6 +485,7 @@ COMMAND_CONTRACTS["oracle.register"] = _contract(
 COMMAND_CONTRACTS["verification.local"] = _contract(
     {"scope_id": "string", "request_id": "string", "test_task_id": "string", "develop_task_id": "string"},
     {"run_id": "string", "expected_test_commit": "string", "expected_develop_commit": "string",
+     "develop_task_ids": "array", "expected_develop_commits": "object",
      "required_cases": "array", "test_targets": "array", "wall_seconds": "number",
      "test_runner": "string", "python_executable": "string", "node_executable": "string"}, reject_unknown=True,
     category="verification",
@@ -533,12 +535,23 @@ COMMAND_CONTRACTS["oracle.bind"] = _contract(
     {"scope_id": "string", "request_id": "string", "oracle_id": "string", "expected_revision": "integer",
      "target_task_ids": "array"},
     {"run_id": "string"}, reject_unknown=True, category="oracle",
-    summary="Bind a frozen Oracle to active Develop tasks using the same effective specs.",
+    summary="Bind a frozen Oracle to ready or planned Develop and verification Test tasks.",
     scope_kind="project", revision_field="revision",
     example_payload={"scope_id": "demo", "request_id": "bind-oracle", "oracle_id": "oracle-1",
                      "expected_revision": 1, "target_task_ids": ["hotfix"]})
 
 COMMAND_CONTRACTS.update({
+    "oracle.apply_decomposition": _contract(
+        _WRITE | {"task_id": "string", "expected_revision": "integer", "author_attempt_id": "string",
+                  "oracle_id": "string", "content_ref": "string", "review_ref": "string",
+                  "actor_id": "string", "raw_message": "string"},
+        {"run_id": "string", "workpacks": "object"}, reject_unknown=True, category="oracle",
+        summary="Freeze a reviewed Oracle and add its parallel workpacks in one operation.",
+        scope_kind="project", revision_field="task_revision",
+        example_payload={"scope_id": "demo", "request_id": "apply-workpacks", "task_id": "t-oracle",
+                         "expected_revision": 1, "author_attempt_id": "attempt-1", "oracle_id": "oracle-1",
+                         "content_ref": _DEMO_DIGEST, "review_ref": "c" * 64, "actor_id": "owner",
+                         "raw_message": "Approve the workpacks."}),
     "task.dispatch": _contract(
         {"scope_id": "string", "request_id": "string", "task_id": "string",
          "expected_revision": "integer", "config_groups": "array"},
@@ -557,6 +570,13 @@ COMMAND_CONTRACTS.update({
          "include_brief": "boolean"}, reject_unknown=True,
         category="project", summary="Wait for matching durable project events after a cursor.",
         scope_kind="project", example_payload={"scope_id": "demo", "after_cursor": 0}),
+    "task.batch_dispatch": _contract(
+        _WRITE | {"config_groups": "array"},
+        {"run_id": "string", "task_ids": "array", "base_commit": "string", "max_tasks": "integer",
+         "constraints": "object", "max_attempts_per_candidate": "integer", "max_total_attempts": "integer"},
+        reject_unknown=True, category="task", summary="Dispatch ready tasks within resource group capacity.",
+        scope_kind="project", example_payload={"scope_id": "demo", "request_id": "dispatch-wave",
+                                              "config_groups": ["local"]}),
     "review.record_local": _contract(
         {**dict.fromkeys(("scope_id", "request_id", "review_id", "target_sha", "scope_label",
                           "reviewer_family", "reviewer_model", "reviewer_effort", "reviewer_session",
@@ -575,7 +595,8 @@ COMMAND_CONTRACTS.update({
         scope_kind="project", example_payload={"scope_id": "demo", "target_sha": _DEMO_COMMIT}),
     "project.brief": _contract(
         {"scope_id": "string"},
-        {"include_details": "boolean", "target_sha": "string", "contributions": "object"}, reject_unknown=True,
+        {"include_details": "boolean", "target_sha": "string", "contributions": "object", "compact": "boolean"},
+        reject_unknown=True,
         category="project", summary="Summarize verified evidence, gaps, and pending decisions.",
         scope_kind="project", example_payload={"scope_id": "demo"}),
     "resources.update": _contract(
@@ -602,6 +623,12 @@ COMMAND_CONTRACTS.update({
         scope_kind="project", revision_field="revision",
         example_payload={"scope_id": "demo", "request_id": "complete-ready", "task_id": "implement",
                          "expected_revision": 1}),
+    "candidate.freeze_local": _contract(
+        _WRITE | {"candidate_id": "string"},
+        {"run_id": "string", "verification_id": "string", "bundle_sha256": "string", "notes": "string"},
+        reject_unknown=True, category="candidate", summary="Freeze an immutable verified local delivery candidate.",
+        scope_kind="project", example_payload={"scope_id": "demo", "request_id": "freeze-local",
+                                              "candidate_id": "local-v1"}),
     "candidate.evaluate": _contract(
         {"scope_id": "string", "candidate_id": "string"},
         {"target": "string", "release_target": "string", "current_main_sha": "string",
@@ -626,6 +653,8 @@ def validate_command_payload(command, payload):
     legacy = [{"field_path": _pointer(old), "replacement": _pointer(new)}
               for old, new in aliases.items() if old in payload]
     supplied_aliases = {new for old, new in aliases.items() if old in payload}
+    if command == "verification.local" and "develop_task_ids" in payload:
+        supplied_aliases.add("develop_task_id")
     missing = [_pointer(name) for name in contract["required_fields"]
                if name not in payload and name not in supplied_aliases]
     unknown = [_pointer(name) for name in payload
@@ -643,6 +672,8 @@ def validate_command_payload(command, payload):
                     or expected == "string" and not payload[name].strip()):
                 types.append({"field_path": _pointer(name), "expected_type": meta["type"], "actual_type": actual})
     if not (legacy or missing or unknown or types):
+        if command == "verification.local":
+            _validate_verification_develop_inputs(payload)
         return
     if legacy:
         path, message = legacy[0]["field_path"], "Replace legacy input fields with their current names"
@@ -656,6 +687,27 @@ def validate_command_payload(command, payload):
         "contract_version": CONTRACT_VERSION, "command": command, "field_path": path,
         "missing_fields": missing, "unknown_fields": unknown, "legacy_fields": legacy,
         "type_errors": types, "recoverable_action": "Inspect command.contract and correct the reported fields before retrying."})
+
+
+def _validate_verification_develop_inputs(payload):
+    for singular, plural in (("develop_task_id", "develop_task_ids"),
+                             ("expected_develop_commit", "expected_develop_commits")):
+        if singular in payload and plural in payload:
+            raise DeliveryError("INPUT_INVALID", f"Specify only one of {singular} and {plural}",
+                                details={"field_path": _pointer(plural)})
+    if "develop_task_ids" in payload:
+        ids = payload["develop_task_ids"]
+        if not (1 <= len(ids) <= 16
+                and all(isinstance(tid, str) and tid and tid == tid.strip() for tid in ids)
+                and len(set(ids)) == len(ids)):
+            raise DeliveryError("INPUT_INVALID", "develop_task_ids must contain 1..16 distinct trimmed non-blank IDs",
+                                details={"field_path": "/develop_task_ids"})
+    else:
+        ids = [payload["develop_task_id"]]
+    for tid, sha in payload.get("expected_develop_commits", {}).items():
+        if tid not in ids or not isinstance(sha, str) or not _COMMIT.fullmatch(sha.lower()):
+            raise DeliveryError("INPUT_INVALID", "Expected Develop commits must map selected task IDs to full Git SHAs",
+                                details={"field_path": "/expected_develop_commits" + _pointer(tid)})
 
 
 def inspect_command_contract(command):
@@ -677,10 +729,13 @@ def _catalog_entry(command, contract):
                                                       "optional_fields", "revision_field", "example_payload")})}
 
 
-def list_command_contracts(category=None):
+def list_command_contracts(category=None, *, names_only=False):
+    commands = [(command, contract) for command, contract in sorted(COMMAND_CONTRACTS.items())
+                if category is None or contract["category"] == category]
+    if names_only:
+        return {"commands": [command for command, _ in commands]}
     return {"contract_version": CONTRACT_VERSION,
-            "commands": [_catalog_entry(command, contract) for command, contract in sorted(COMMAND_CONTRACTS.items())
-                         if category is None or contract["category"] == category]}
+            "commands": [_catalog_entry(command, contract) for command, contract in commands]}
 
 
 def enrich_input_invalid(error, command, payload):

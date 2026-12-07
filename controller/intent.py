@@ -12,7 +12,7 @@ from urllib.parse import quote
 import uuid
 
 from adapters.cli_harnesses import _ADAPTER_BY_HARNESS, resolve_cli_invocation
-from . import changes, stages
+from . import changes, local_verification, stages
 from .candidate_gate import evaluate_candidate_in_store
 from .command_contracts import SENSITIVE_FIELD_NAMES
 from .context import PLACEHOLDER, dependency_satisfied, task_context, task_profile
@@ -20,7 +20,7 @@ from .errors import DeliveryError, require
 from .home_security import require_private_home
 from .observability import request_secrets
 from .recovery import _SECRET_TEXT, _transaction
-from .resources import RESOURCE_FAILURES
+from .resources import RESOURCE_FAILURES, resource_admission_inputs, resource_selection
 from .runner import _NAMED_CREDENTIAL, redact_text
 from .schemas import task_attempt_limit
 from .storage import canonical, digest
@@ -38,10 +38,10 @@ _DANGLING_CREDENTIAL = re.compile(rb"""(?ix)
        [ \t]*[:=][ \t]*(?:(?:Bearer|Basic)[ \t]*)?(?=["'},;\]&#]|$)
 """)
 _RESOURCE_FALLBACK_CLASSES = frozenset(RESOURCE_FAILURES)
-TASK_TERMINAL_EVENTS = frozenset({
-    "task.submit_result", "subagent.confirm_exit", "subagent.report_start_failure",
-    "subagent.suspect_resolved", "attempt.suspect", "subagent.waiting",
-})
+URGENT_INTERVENTION_EVENTS = frozenset({"attempt.suspect", "subagent.waiting", "subagent.report_start_failure"})
+TASK_TERMINAL_EVENTS = URGENT_INTERVENTION_EVENTS | {
+    "task.submit_result", "subagent.confirm_exit", "subagent.suspect_resolved",
+}
 _IN_FLIGHT_ATTEMPTS = frozenset({"RESERVED", "STARTING", "RUNNING", "WAITING_INPUT", "CANCEL_REQUESTED", "QUEUED"})
 _SAME_GIT_DIFF_PATH = re.compile(r'(?:a/(.+) b/\1|"a/(.+)" "b/\2")')
 _GIT_PATH_ESCAPE = re.compile(rb'\\(?:[0-3][0-7]{2}|[abfnrtv"\\])')
@@ -91,7 +91,7 @@ def _strings(values):
     return isinstance(values, list) and all(isinstance(value, str) and value.strip() for value in values)
 
 
-def prepare_dispatch(core, scope, payload, daemon_managed):
+def prepare_dispatch(core, scope, payload, daemon_managed, *, batch_member=False):
     task, project = core.task(scope, payload["task_id"]), core.project(scope)
     wp = payload.get("workspace_prepare")
     if wp is not None:
@@ -158,9 +158,10 @@ def prepare_dispatch(core, scope, payload, daemon_managed):
             "RESOURCE_UNAVAILABLE", "Chain must contain available role candidates")
     per_candidate = payload.get("max_attempts_per_candidate", 3)
     require(type(per_candidate) is int and per_candidate > 0, "INPUT_INVALID", "Positive candidate attempt limit required")
-    maximum = payload.get("max_total_attempts", len(option_ids) * per_candidate)
-    require(type(maximum) is int and 0 < maximum <= len(option_ids) * per_candidate,
-            "INPUT_INVALID", "Attempt budget must be positive and bounded by chain")
+    chain_limit = len(option_ids) * per_candidate
+    requested_limit = payload.get("max_total_attempts", chain_limit)
+    require(type(requested_limit) is int and requested_limit > 0, "INPUT_INVALID", "Positive total attempt limit required")
+    maximum = min(chain_limit, requested_limit)
     option = options[option_ids[0]]
     entry = option["entry"]
     invocation = payload.get("invocation")
@@ -197,7 +198,7 @@ def prepare_dispatch(core, scope, payload, daemon_managed):
             "task_id": task["task_id"], "task_revision": task["task_revision"],
             "attempt_id": context["attempt_id"], "workspace": task.get("workspace", project["workspace"]),
         })
-    return candidates["candidate_set_id"], option_ids, reserve, context, daemon_managed, workspace_version
+    return (candidates["candidate_set_id"], option_ids, reserve, context, maximum, workspace_version, batch_member)
 
 
 def launch_payload(scope, attempt, prefix):
@@ -246,19 +247,18 @@ def _check_dispatch_base(core, scope, task, workspace_prepare):
 
 
 def task_dispatch(core, scope, payload, caller, prepared):
-    candidate_set, option_ids, reserve, context, daemon_managed, _ = prepared
-    per_candidate = payload.get("max_attempts_per_candidate", 3)
-    maximum = payload.get("max_total_attempts", len(option_ids) * per_candidate)
+    candidate_set, option_ids, reserve, context, maximum, _, batch_member = prepared
     chain = core.subagent_plan_chain(scope, {
         "selection_reason": "task.dispatch",
-        "max_attempts_per_candidate": per_candidate,
-        "max_total_attempts": maximum,
+        "max_attempts_per_candidate": 3,
         **payload,
+        "max_total_attempts": maximum,
         "expected_revision": reserve["expected_revision"],
         "ordered_option_ids": option_ids,
         "source_candidate_set_id": candidate_set,
     }, caller, reuse_current_chain=True)
-    attempt = core.subagent_reserve(scope, {**reserve, "chain_id": chain["chain_id"]}, caller, prepared_context=context)
+    attempt = core.subagent_reserve(scope, {**reserve, "chain_id": chain["chain_id"]}, caller,
+                                    prepared_context=context, require_admission=batch_member)
     action = None
     if attempt["state"] == "QUEUED":
         state = "QUEUED"
@@ -273,6 +273,96 @@ def task_dispatch(core, scope, payload, caller, prepared):
     return {"dispatch_id": chain["chain_id"], "task_id": attempt["task_id"], "chain_id": chain["chain_id"],
             "attempt_id": attempt["attempt_id"], "dispatch_state": state, "attempt": attempt,
             "workspace": attempt["workspace"], "host_action": action}
+
+
+def prepare_batch_dispatch(core, scope, payload, project):
+    require(project["state"] == "EXECUTING" and project["control_status"] == "RUNNING",
+            "STATE_CONFLICT", "Project is not dispatching")
+    groups = payload["config_groups"]
+    require(_strings(groups) and groups, "INPUT_INVALID", "Provide nonempty configuration groups")
+    # Validate project-level group and constraint policy before selecting task-specific routes.
+    resource_selection(project, None, None, groups, payload.get("constraints"))
+    require(core.resources is not None, "RESOURCE_CONFIG_UNAVAILABLE", "No resource source configured")
+    capacity = _resource_summary(core)["groups"]
+    require(capacity or (core.resource_status or {}).get("loaded"),
+            "RESOURCE_CONFIG_UNAVAILABLE", "Load a valid resource configuration")
+    require(all(group in capacity for group in groups), "RESOURCE_GROUP_UNKNOWN",
+            "Configuration group is not present")
+    remaining = {group: _batch_admission_capacity(core, group, capacity[group]) for group in groups}
+    for field in ("max_tasks", "max_attempts_per_candidate", "max_total_attempts"):
+        require(field not in payload or payload[field] > 0, "INPUT_INVALID", f"{field} must be positive")
+    base = payload.get("base_commit")
+    require(base is None or _GIT_SHA_RE.fullmatch(base), "INPUT_INVALID", "Use a full Git base commit ID")
+    if base:
+        base = base.lower()
+
+    tasks = core.store.find(scope, "task")
+    attempts = core.store.find(scope, "attempt")
+    oracles = core.store.find(scope, "oracle")
+    eligible, _ = _ready_dispatch_tasks(core.store, project, tasks, oracles, attempts)
+    if "task_ids" in payload:
+        ids = payload["task_ids"]
+        require(_strings(ids) and ids and all(tid == tid.strip() for tid in ids) and len(set(ids)) == len(ids),
+                "INPUT_INVALID", "task_ids must contain distinct trimmed non-blank IDs")
+        ready_by_id = {task["task_id"]: task for task in eligible}
+        for tid in ids:
+            core.task(scope, tid)
+            require(tid in ready_by_id, "STATE_CONFLICT", f"Task {tid} is not eligible for dispatch")
+        eligible = [ready_by_id[tid] for tid in ids]
+
+    children, skipped, branches = [], [], None
+    limit = payload.get("max_tasks", len(eligible))
+    shared_fields = {key: payload[key] for key in ("constraints", "max_total_attempts", "max_attempts_per_candidate")
+                     if key in payload}
+    for task in eligible:
+        tid = task["task_id"]
+        if len(children) >= limit:
+            skipped.append({"task_id": tid, "reason": "max_tasks"})
+            continue
+        pinned = (task.get("resource_policy") or {}).get("config_group")
+        candidate_groups = [group for group in groups if remaining[group] > 0 and (not pinned or group == pinned)]
+        if not candidate_groups:
+            skipped.append({"task_id": tid, "reason": "capacity_or_group_unavailable"})
+            continue
+        candidates = core.candidates(task["role"], candidate_groups, project=project, task=task,
+                                     constraints=payload.get("constraints"))["candidates"]
+        if not candidates:
+            skipped.append({"task_id": tid, "reason": "RESOURCE_UNAVAILABLE"})
+            continue
+        group = candidates[0]["config_group"]
+        children.append({"scope_id": scope, "run_id": stages.run_id(project), "task_id": tid,
+                         "request_id": f"{payload['request_id']}:{tid}",
+                         "expected_revision": task["task_revision"], "config_groups": [group], **shared_fields})
+        remaining[group] -= 1
+
+    by_id = {task["task_id"]: task for task in eligible}
+    selected = [by_id[child["task_id"]] for child in children]
+    base_tasks = [task for task in selected if _needs_dispatch_workspace(task) or task.get("worktree_base_commit")]
+    workspace = project["workspace"]
+    if base_tasks and base is None:
+        frozen_bases = {commit for task in base_tasks
+                        if (commit := _frozen_oracle_test_base(task, tasks, oracles, attempts))}
+        require(len(frozen_bases) <= 1, "DEPENDENCY_UNSATISFIED", "Batch tasks require different Oracle Test bases")
+        base = next(iter(frozen_bases), None) or _target_branch_head(workspace, project["target_branch"])
+        require(base, "WORKSPACE_BASE_UNAVAILABLE", "The target branch has no local Git head")
+    for child, task in zip(children, selected):
+        if not _needs_dispatch_workspace(task):
+            require(task.get("worktree_base_commit") in {None, base}, "WORKSPACE_CONFLICT",
+                    f"Task {task['task_id']} already uses a different Git base")
+            continue
+        if branches is None:
+            refs = _git_readonly(workspace, "for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads/")
+            require(refs and refs.returncode == 0, "WORKSPACE_REQUIRED", "Cannot read local Git branches")
+            branches = set(refs.stdout.splitlines())
+        normal = f"coco/{task['task_id']}"
+        branch = next((name for name in (normal, f"{normal}-r{task['task_revision']}")
+                       if not any(name == ref or name.startswith(ref + "/") or ref.startswith(name + "/")
+                                  for ref in branches)), None)
+        require(branch, "WORKSPACE_CONFLICT", f"No available branch for task {task['task_id']}")
+        branches.add(branch)
+        child["workspace_prepare"] = {"branch": branch, "base_commit": base}
+        _check_dispatch_base(core, scope, task, child["workspace_prepare"])
+    return {"children": children, "skipped": skipped}
 
 
 def wait_timeout(payload):
@@ -298,12 +388,13 @@ def project_wait(core, scope, payload, caller):
     session_id = payload.get("session_id")
     ack_consumed = bool(payload.get("ack_consumed", False))
     wait_for = payload.get("wait_for", "any")
-    terminal = wait_for == "task_terminal"
-    if wait_for not in {"any", "task_terminal"}:
-        raise DeliveryError("INPUT_INVALID", "wait_for must be any or task_terminal",
+    wave = wait_for == "wave_terminal"
+    terminal = wave or wait_for == "task_terminal"
+    if wait_for not in {"any", "task_terminal", "wave_terminal"}:
+        raise DeliveryError("INPUT_INVALID", "wait_for must be any, task_terminal or wave_terminal",
                             details={"field_path": "/wait_for"})
     if terminal and ack_consumed:
-        raise DeliveryError("INPUT_INVALID", "task_terminal cannot be combined with ack_consumed",
+        raise DeliveryError("INPUT_INVALID", f"{wait_for} cannot be combined with ack_consumed",
                             details={"field_path": "/wait_for"})
     if ack_consumed:
         require(bool(session_id), "INPUT_INVALID", "ack_consumed requires session_id")
@@ -325,7 +416,7 @@ def project_wait(core, scope, payload, caller):
             or cursor > global_last
             or db.execute("SELECT 1 FROM events WHERE seq=?", (cursor,)).fetchone() is None
         )
-        events = []
+        events, intervention = [], False
         if not gap:
             for row in db.execute("SELECT seq,kind,data FROM events WHERE scope IN (?,?) AND seq>? ORDER BY seq",
                                   (*scopes, cursor)):
@@ -334,22 +425,25 @@ def project_wait(core, scope, payload, caller):
                 data = json.loads(row["data"])
                 if ((not tasks or data.get("task_id") in tasks)
                         and (not attempts or (data.get("attempt_id") or data.get("operation_id")) in attempts)):
-                    events.append({"seq": row["seq"], "kind": row["kind"], "data": data})
-                    if len(events) == limit:
+                    if len(events) < limit:
+                        events.append({"seq": row["seq"], "kind": row["kind"], "data": data})
+                    intervention |= wave and row["kind"] in URGENT_INTERVENTION_EVENTS
+                    if len(events) == limit and (not wave or intervention):
                         break
         latest = max(last or 0, global_last or 0) if gap else (last or 0)
         next_cursor = events[-1]["seq"] if events else (latest if gap else cursor)
-        idle = terminal and not events and not gap and not any(
-            attempt["state"] in _IN_FLIGHT_ATTEMPTS for attempt in core.store.find(scope, "attempt")
-        )
+        in_flight = stages.attempt_open if wave else lambda attempt: attempt["state"] in _IN_FLIGHT_ATTEMPTS
+        idle = terminal and (wave or not events) and not gap and not any(
+            in_flight(attempt) for attempt in core.store.find(scope, "attempt"))
     if events and session_id and ack_consumed:
         with _transaction(db, write=True):
             latest_session = core._owned_session(scope, session_id, caller)
             if next_cursor > latest_session["consumed_cursor"]:
                 core.save(scope, "session", session_id, {**latest_session, "consumed_cursor": next_cursor})
+    ready = intervention if wave else bool(events)
     result = {"scope_id": scope, "events": events, "after_cursor": cursor, "next_cursor": next_cursor,
               "latest_cursor": max(latest, next_cursor), "matched": bool(events),
-              "timed_out": not events and not gap and not idle, "idle": idle,
+              "timed_out": not ready and not gap and not idle, "idle": idle,
               "gap_detected": gap, "snapshot_required": gap, "stopped": False}
     if include_brief:
         result["brief"] = project_brief(core, scope, {"scope_id": scope})
@@ -515,6 +609,24 @@ def _resource_summary(core):
     }
 
 
+def _batch_admission_capacity(core, group, info):
+    available = info["available_for_admission"]
+    if available and info["queued"] and any(
+        attempt["state"] == "QUEUED" for _, attempt in core._eligible_waiters(group)
+    ):
+        return 0
+    return available
+
+
+def _brief_batch_group(core, project, tasks, groups):
+    if len(tasks) < 2:
+        return None
+    allowed = [resource_admission_inputs(project, task)["config_groups"] for task in tasks]
+    return next((group for group, info in groups.items()
+                 if _batch_admission_capacity(core, group, info) >= 2
+                 and sum(names is None or group in names for names in allowed) >= 2), None)
+
+
 def _cli_command(command, payload_dict):
     encoded = json.dumps(payload_dict, ensure_ascii=False, separators=(",", ":"))
     return f"deliveryctl {command} --payload {shlex.quote(encoded)}"
@@ -557,7 +669,7 @@ def oracle_author_current(oracle, attempt, task):
 
 
 def oracle_bind_target_current(oracle, task, open_attempt_tasks=None):
-    if (task.get("role") != "develop" or task.get("kind") != "change"
+    if ((task.get("role"), task.get("kind")) not in {("develop", "change"), ("test", "verification")}
             or task.get("state") not in {"PLANNED", "READY"}
             or (open_attempt_tasks is not None and task.get("task_id") in open_attempt_tasks)
             or task.get("oracle_ref") not in (None, oracle.get("oracle_id"))
@@ -625,22 +737,56 @@ def _ready_task_sort_key(task):
     return 3
 
 
-def _matching_verifications(verifications, dev_task):
-    dev_id = dev_task["task_id"]
-    dev_attempt = dev_task.get("current_attempt_id")
-    dev_output = dev_task.get("output_manifest_ref")
-    matches = []
-    for record in verifications:
-        if record.get("develop_task_id") != dev_id:
+def _ready_dispatch_tasks(store, project, tasks, oracles, attempts):
+    eligible, unpinned = [], []
+    if project["state"] != "EXECUTING" or project.get("control_status", "RUNNING") != "RUNNING":
+        return eligible, unpinned
+    task_by_id = {task["task_id"]: task for task in tasks}
+    oracles_by_id = {oracle["oracle_id"]: oracle for oracle in oracles}
+    open_tasks = {attempt["task_id"] for attempt in attempts if "task_id" in attempt and stages.attempt_open(attempt)}
+    for task in tasks:
+        if (task["state"] != "READY" or task.get("pending_change_id") or task.get("policy_revalidation")
+                or task["task_id"] in open_tasks):
             continue
-        rec_attempt = record.get("develop_attempt_id")
-        rec_output = record.get("develop_output_ref")
-        if dev_attempt and rec_attempt:
-            if rec_attempt == dev_attempt:
-                matches.append(record)
-        elif dev_output and rec_output and rec_output == dev_output:
-            matches.append(record)
-    return matches
+        if not all(dep in task_by_id and dependency_satisfied(task_by_id[dep], task)
+                   for dep in (task.get("dependencies") or [])):
+            continue
+        if _oracle_required(store, project, task) and not _task_has_frozen_oracle(task, oracles_by_id):
+            unpinned.append(task)
+        else:
+            eligible.append(task)
+    eligible.sort(key=_ready_task_sort_key)
+    return eligible, unpinned
+
+
+def _needs_dispatch_workspace(task):
+    return not task.get("workspace") and (
+        task["kind"] in {"change", "document"} or bool(task["owned_paths"])
+        or (task["role"], task["kind"]) == ("test", "verification"))
+
+
+def _develop_task_ids(record):
+    return record.get("develop_task_ids") or [record.get("develop_task_id")]
+
+
+def _matching_verifications(verifications, dev_task):
+    def matches(record):
+        ids = _develop_task_ids(record)
+        attempt_ids = record.get("develop_attempt_ids") or [record.get("develop_attempt_id")]
+        output_refs = record.get("develop_output_refs") or [record.get("develop_output_ref")]
+        task_id = dev_task["task_id"]
+        attempt = dev_task.get("current_attempt_id")
+        output = dev_task.get("output_manifest_ref")
+        for tid, attempt_id, output_ref in zip(ids, attempt_ids, output_refs):
+            if tid == task_id:
+                if record.get("develop_task_ids") and attempt_id and output_ref:
+                    return (attempt, output) == (attempt_id, output_ref)
+                if attempt and attempt_id:
+                    return attempt == attempt_id
+                return bool(output and output == output_ref)
+        return False
+
+    return [record for record in verifications if matches(record)]
 
 
 def _failed_verification_detail(record):
@@ -702,19 +848,29 @@ def _git_output_base_commit(store, scope, task):
     return None
 
 
+def _frozen_oracle_test_base(target_task, tasks, oracles, attempts):
+    oracle = next((row for row in oracles if row.get("oracle_id") == target_task.get("oracle_ref")
+                   and _is_frozen_oracle(row)), None)
+    if not oracle:
+        return None
+    author_id = oracle.get("author_attempt_id")
+    author = next((row for row in attempts if row.get("attempt_id") == author_id), None)
+    for task in tasks:
+        if ((author and task["task_id"] == author["task_id"]
+             or author_id and task.get("current_attempt_id") == author_id)
+                and (task.get("role"), task.get("kind")) == ("test", "verification")
+                and task.get("worktree_base_commit")):
+            return task["worktree_base_commit"]
+    return next((task["worktree_base_commit"] for task in tasks
+                 if (task.get("role"), task.get("kind")) == ("test", "verification")
+                 and task["state"] not in {"SUPERSEDED", "CANCELLED"}
+                 and task.get("oracle_ref") == oracle["oracle_id"] and task.get("worktree_base_commit")), None)
+
+
 def _default_base_commit(project, tasks, target_task=None, oracles=(), verifications=(), attempts=()):
     if target_task:
-        oracle = next((row for row in oracles if row.get("oracle_id") == target_task.get("oracle_ref")
-                       and _is_frozen_oracle(row)), None)
-        if oracle:
-            author_id = oracle.get("author_attempt_id")
-            author = next((row for row in attempts if row.get("attempt_id") == author_id), None)
-            test = next((row for row in tasks
-                         if (author and row["task_id"] == author["task_id"])
-                         or (author_id and row.get("current_attempt_id") == author_id)), None)
-            if (test and test.get("role") == "test" and test.get("kind") == "verification"
-                    and test.get("worktree_base_commit")):
-                return test["worktree_base_commit"]
+        if base := _frozen_oracle_test_base(target_task, tasks, oracles, attempts):
+            return base
         for other in tasks:
             if (other["task_id"] != target_task["task_id"]
                     and other.get("state") not in {"DONE", "SUPERSEDED", "CANCELLED"}
@@ -855,15 +1011,13 @@ def _build_local_delivery_summary(store, scope, project, tasks, verifications):
         for sha in task.get("verified_git_commits") or []:
             _add_commit(task, sha)
 
-    passed_verifications = [row for row in verifications if row.get("status") == "PASSED"]
-    latest_passed = passed_verifications[-1] if passed_verifications else None
+    passed_verifications = [row for row in verifications if row["status"] == "PASSED"]
+    latest_passed = local_verification.latest_passed_verification(passed_verifications)
     for row in passed_verifications:
-        for id_key, sha_key, role_name in (
-            ("test_task_id", "test_commit", "test"),
-            ("develop_task_id", "develop_commit", "develop"),
-        ):
-            tid = row.get(id_key)
-            sha = row.get(sha_key)
+        commits = [(row.get("test_task_id"), row.get("test_commit"), "test")]
+        commits.extend((tid, sha, "develop") for tid, sha in
+                       zip(_develop_task_ids(row), local_verification.develop_commits(row)))
+        for tid, sha, role_name in commits:
             task_rec = task_by_id.get(tid)
             if isinstance(task_rec, dict) and task_rec.get("state") in {"SUPERSEDED", "CANCELLED"}:
                 continue
@@ -885,8 +1039,7 @@ def _build_local_delivery_summary(store, scope, project, tasks, verifications):
         tree_proc = _git_readonly(workspace, "rev-parse", "--verify", "--quiet", f"{target_head}^{{tree}}")
         if tree_proc and tree_proc.returncode == 0:
             if tree_proc.stdout.strip().lower() == str(latest_passed["combined_tree"]).lower():
-                for sha_key in ("test_commit", "develop_commit"):
-                    sha = latest_passed.get(sha_key)
+                for sha in (latest_passed.get("test_commit"), *local_verification.develop_commits(latest_passed)):
                     if isinstance(sha, str) and sha.strip():
                         tree_covered_commits.add(sha.strip().lower())
 
@@ -1062,6 +1215,65 @@ def _eligible_verify_test_task(store, scope, tasks, dev_task, attempt_by_id):
         return None
     candidates.sort(key=lambda task: (0 if task.get("kind") == "verification" else 1))
     return candidates[0]
+
+
+def _local_verification_actions(store, scope, project, tasks, oracles, attempts, verifications):
+    by_id = {task["task_id"]: task for task in tasks}
+    groups = {}
+    for task in tasks:
+        if (task["role"], task["kind"]) == ("develop", "change"):
+            key = (task.get("oracle_ref"), task["baseline_ref"], task["effective_specs_digest"])
+            groups.setdefault(key, []).append(task)
+    retries, verify = [], []
+    for develops in groups.values():
+        pending = [dev for dev in develops if dev["state"] == "OUTPUT_READY"
+                   and not dev.get("pending_change_id") and not dev.get("policy_revalidation")]
+        if not pending:
+            continue
+        multi = len(develops) > 1
+        group_ids = {item["task_id"] for item in develops}
+        blocked = False
+        for dev in pending:
+            matches = _matching_verifications(verifications, dev)
+            if multi:
+                # A failed composition is stale once any participating output is replaced.
+                matches = [
+                    row for row in matches
+                    if all(tid in by_id and _matching_verifications((row,), by_id[tid])
+                           for tid in _develop_task_ids(row))
+                ]
+            passed = [row for row in matches if row["status"] == "PASSED"]
+            if any(set(_develop_task_ids(row)) == group_ids for row in passed):
+                blocked = True
+            failed = [row for row in matches if row["status"] == "FAILED"]
+            if any(set(_develop_task_ids(row)) == group_ids for row in failed):
+                blocked = True
+            if failed and not passed:
+                retries.append((dev, failed[-1]))
+                blocked = True
+        if blocked or len(develops) > 16 or any(
+            dev["state"] not in {"DONE", "OUTPUT_READY"}
+            or dev["state"] == "DONE" and dev.get("completion_tier") != "local"
+            or dev.get("pending_change_id") or dev.get("policy_revalidation")
+            or not dev.get("verified_git_commits") or not _attempt_confirmed_succeeded(attempts, dev)
+            or (multi or _oracle_required(store, project, dev)) and not _task_has_frozen_oracle(dev, oracles)
+            for dev in develops
+        ):
+            continue
+        test = _eligible_verify_test_task(store, scope, tasks, develops[0], attempts)
+        if not test:
+            continue
+        base = _git_output_base_commit(store, scope, test)
+        if any(_git_output_base_commit(store, scope, dev) != base for dev in develops[1:]):
+            continue
+        try:
+            local_verification.require_disjoint_owned_paths(Path(project["workspace"]), [test, *develops])
+        except DeliveryError as error:
+            if error.code != "WRITE_SCOPE_CONFLICT":
+                raise
+            continue
+        verify.append((test, develops))
+    return retries, verify
 
 
 _UNTERMINATED_SECRET_RE = re.compile(
@@ -1303,6 +1515,7 @@ def project_brief(core, scope, payload):
         attempts = store.find(scope, "attempt")
         historical_attempts = store.find(scope, "historical_attempt")
         verifications = store.find(scope, "local_verification")
+        local_candidates = store.find(scope, "local_candidate")
         reviews = store.find(scope, "local_review")
         candidates = store.find(scope, "candidate")
         controls = {record["candidate_id"]: record for record in store.find(scope, "candidate_control")}
@@ -1595,27 +1808,7 @@ def project_brief(core, scope, payload):
                 })
                 break
 
-        eligible_ready, unpinned_ready = [], []
-        if summary["state"] == "EXECUTING" and summary.get("control_status", "RUNNING") == "RUNNING":
-            for task in tasks:
-                if (
-                    task.get("state") != "READY"
-                    or task.get("pending_change_id")
-                    or task.get("policy_revalidation")
-                    or task["task_id"] in open_attempt_tasks
-                ):
-                    continue
-                deps = task.get("dependencies") or []
-                if not all(
-                    dep in task_by_id and dependency_satisfied(task_by_id[dep], task)
-                    for dep in deps
-                ):
-                    continue
-                if _oracle_required(store, project, task) and not _task_has_frozen_oracle(task, oracles_by_id):
-                    unpinned_ready.append(task)
-                    continue
-                eligible_ready.append(task)
-            eligible_ready.sort(key=_ready_task_sort_key)
+        eligible_ready, unpinned_ready = _ready_dispatch_tasks(store, project, tasks, oracles, attempts)
         if unpinned_ready and not next_actions:
             for oracle in reversed(oracles):
                 author = attempt_by_id.get(oracle.get("author_attempt_id"), {})
@@ -1641,7 +1834,17 @@ def project_brief(core, scope, payload):
                     }),
                 })
                 break
-        if eligible_ready:
+        batch_group = _brief_batch_group(core, project, eligible_ready, resource_summary["groups"])
+        if batch_group:
+            next_actions.insert(0, {
+                "code": "BATCH_DISPATCH_TASKS",
+                "summary": f"批量派发 {len(eligible_ready)} 项就绪任务，受资源组容量限制",
+                "command": _cli_command("task.batch_dispatch", {
+                    "scope_id": scope, "run_id": run_id, "config_groups": [batch_group],
+                    "request_id": _brief_request_id("dispatch-batch", scope, run_id, latest_cursor),
+                }),
+            })
+        elif eligible_ready:
             first_ready = eligible_ready[0]
             dispatch_payload = {
                 "scope_id": scope,
@@ -1650,15 +1853,7 @@ def project_brief(core, scope, payload):
                 "expected_revision": first_ready.get("task_revision", 1),
                 "config_groups": [default_group],
             }
-            needs_workspace = (
-                not first_ready.get("workspace")
-                and (
-                    first_ready.get("kind") in {"change", "document"}
-                    or bool(first_ready.get("owned_paths"))
-                    or (first_ready.get("role") == "test" and first_ready.get("kind") == "verification")
-                )
-            )
-            if needs_workspace:
+            if _needs_dispatch_workspace(first_ready):
                 branch = f"coco/{first_ready['task_id']}"
                 if first_ready.get("task_revision", 1) > 1:
                     exists = _git_readonly(project["workspace"], "show-ref", "--verify", "--quiet",
@@ -1688,32 +1883,8 @@ def project_brief(core, scope, payload):
                 "command": _cli_command("task.dispatch", dispatch_payload),
             })
 
-        retry_failed_devs = []
-        verify_pairs = []
-        for task in tasks:
-            if (
-                task.get("state") != "OUTPUT_READY"
-                or task.get("role") != "develop"
-                or task.get("kind") != "change"
-                or task.get("pending_change_id")
-                or task.get("policy_revalidation")
-            ):
-                continue
-            matched_vers = _matching_verifications(verifications, task)
-            has_passed = any(record.get("status") == "PASSED" for record in matched_vers)
-            if has_passed:
-                continue
-            failed_vers = [record for record in matched_vers if record.get("status") == "FAILED"]
-            if failed_vers:
-                retry_failed_devs.append((task, failed_vers[-1]))
-                continue
-            if not task.get("verified_git_commits") or not _attempt_confirmed_succeeded(attempt_by_id, task):
-                continue
-            if _oracle_required(store, project, task) and not _task_has_frozen_oracle(task, oracles_by_id):
-                continue
-            verify_test = _eligible_verify_test_task(store, scope, tasks, task, attempt_by_id)
-            if verify_test is not None:
-                verify_pairs.append((verify_test, task))
+        retry_failed_devs, verify_groups = _local_verification_actions(
+            store, scope, project, active_tasks, oracles_by_id, attempt_by_id, verifications)
 
         if retry_failed_devs:
             failed_dev, failed_ver = retry_failed_devs[0]
@@ -1754,14 +1925,21 @@ def project_brief(core, scope, payload):
                 )
             next_actions.append(retry_action)
 
-        if verify_pairs:
-            verify_test, verify_dev = verify_pairs[0]
+        if verify_groups:
+            verify_test, develops = verify_groups[0]
             test_commit = verify_test["verified_git_commits"][-1]
-            develop_commit = verify_dev["verified_git_commits"][-1]
+            commits = {dev["task_id"]: dev["verified_git_commits"][-1] for dev in develops}
+            if len(develops) == 1:
+                dev_id, dev_commit = next(iter(commits.items()))
+                develop_payload = {"develop_task_id": dev_id, "expected_develop_commit": dev_commit}
+                request_parts = (verify_test["task_id"], dev_id, test_commit[:12], dev_commit[:12])
+            else:
+                develop_payload = {"develop_task_ids": list(commits), "expected_develop_commits": commits}
+                request_parts = (verify_test["task_id"], digest([test_commit, list(commits.items())])[:12])
             next_actions.append({
                 "code": "VERIFY_LOCAL",
                 "summary": (
-                    f"独立测试任务 {verify_test['task_id']} 与实现任务 {verify_dev['task_id']} "
+                    f"独立测试任务 {verify_test['task_id']} 与 {len(develops)} 项实现任务"
                     "均已就绪，请执行 verification.local 组合验证"
                 ),
                 "command": _cli_command(
@@ -1769,19 +1947,10 @@ def project_brief(core, scope, payload):
                     {
                         "scope_id": scope,
                         "run_id": run_id,
-                        "request_id": _brief_request_id(
-                            "verify",
-                            scope,
-                            run_id,
-                            verify_test["task_id"],
-                            verify_dev["task_id"],
-                            test_commit[:12],
-                            develop_commit[:12],
-                        ),
+                        "request_id": _brief_request_id("verify", scope, run_id, *request_parts),
                         "test_task_id": verify_test["task_id"],
-                        "develop_task_id": verify_dev["task_id"],
                         "expected_test_commit": test_commit,
-                        "expected_develop_commit": develop_commit,
+                        **develop_payload,
                     },
                 ),
             })
@@ -2043,28 +2212,49 @@ def project_brief(core, scope, payload):
                 "code": "WAIT_FOR_TASKS",
                 "summary": "等待在飞任务产生终态或阻断事件，并返回最新项目简报",
                 "command": _cli_command("project.wait", {
-                    "scope_id": scope, "after_cursor": latest_cursor, "wait_for": "task_terminal",
+                    "scope_id": scope, "after_cursor": latest_cursor,
+                    "wait_for": "wave_terminal" if len(open_attempt_tasks) >= 2 else "task_terminal",
                     "timeout_seconds": 600, "include_brief": True,
                 }),
             })
 
-    task_views = [_fields(task, "task_id", "role", "kind", "state", "task_revision", "deliver_to",
-                          "delivery_outcome", "completion_tier", "verified_output_ref", "completion_review_ref")
-                  for task in tasks]
+    latest_passed = local_verification.latest_passed_verification(verifications)
+    if local_delivery_complete and latest_passed and not any(
+        candidate["verification_id"] == latest_passed["verification_id"] for candidate in local_candidates
+    ):
+        verification_id = latest_passed["verification_id"]
+        candidate_id = f"local-{verification_id[:12]}"
+        next_actions.append({
+            "code": "FREEZE_LOCAL_CANDIDATE",
+            "summary": "冻结已通过本地验证的交付候选",
+            "command": _cli_command("candidate.freeze_local", {
+                "scope_id": scope, "run_id": run_id, "candidate_id": candidate_id, "verification_id": verification_id,
+                "request_id": _brief_request_id("freeze-local", scope, run_id, verification_id),
+            }),
+        })
+
+    compact = payload.get("compact", False)
+    task_fields = ("task_id", "role", "kind", "state", "task_revision")
+    task_fields += (("revision", "oracle_ref") if compact else
+                    ("deliver_to", "delivery_outcome", "completion_tier", "verified_output_ref", "completion_review_ref"))
+    task_views = [_fields(task, *task_fields) for task in tasks]
     attempts_by_id = {attempt["attempt_id"]: attempt for attempt in attempts if "attempt_id" in attempt}
     for task, view in zip(tasks, task_views):
         if task.get("state") == "BLOCKED":
             attempt = attempts_by_id.get(task.get("current_attempt_id"), {})
             if detail := _attempt_error_summary(attempt):
                 view["last_error"] = detail
-            view.update(_fields(attempt, "diagnostic_ref"))
+            if not compact:
+                view.update(_fields(attempt, "diagnostic_ref"))
     verification_views = [
         {
             **_fields(record, "verification_id", "status", "evidence_ref", "delivery_outcome",
                       "test_task_id", "develop_task_id", "test_commit", "develop_commit",
+                      "develop_task_ids", "develop_attempt_ids", "develop_output_refs", "develop_commits",
                       "combined_tree", "closed_task_ids", "failure_class", "exit_code", "command",
                       "passed_cases", "failed_cases", "skipped_cases"),
-            "stdout_excerpt": _verification_stdout_excerpt(record),
+            **({} if compact and record["status"] == "PASSED"
+               else {"stdout_excerpt": _verification_stdout_excerpt(record)}),
         }
         for record in verifications
     ]
@@ -2107,7 +2297,7 @@ def project_brief(core, scope, payload):
                 detail["oracle_candidate_paths"] = candidate_paths
             oracle_details.append(detail)
         details = {
-            "tasks_full": tasks,
+            "tasks_full": task_views if compact else tasks,
             "oracles": oracle_details,
             "local_verifications": verification_views,
             "local_reviews": reviews,
@@ -2154,5 +2344,5 @@ def project_brief(core, scope, payload):
             "resource_summary": resource_summary,
             "candidate_evaluations": candidate_evaluations,
             "cross_review_summary": cross_review,
-            "local_delivery_summary": local_delivery_summary,
+            "local_delivery_summary": local_delivery_summary, "local_candidates": local_candidates,
             "details": details, "markdown": markdown})

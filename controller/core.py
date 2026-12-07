@@ -6,6 +6,7 @@ import fcntl
 import json
 import math
 import os
+import re
 import secrets
 from pathlib import Path, PurePosixPath
 import stat
@@ -28,7 +29,7 @@ from .jobs import PHASE_INTEGRATION_COMMANDS, TASK_WRITE_COMMANDS
 from .observability import correlation, identifier
 from .permissions import permission_view, require_supported_permission
 from .recovery import _machine_path
-from .resources import RESOURCE_FAILURES, resource_selection
+from .resources import RESOURCE_FAILURES, ResourceError, resource_selection
 from .storage import Store, canonical, digest
 from .specs import ACTIVATION_OBSERVATION, validate_profile, validate_oracle
 from .schemas import DEFAULT_CLI_WALL_SECONDS, RESULT, execution_wall_limit, task_attempt_limit, validate_task
@@ -199,6 +200,7 @@ class Controller:
             "subagent_cancel", "subagent_confirm_exit", "subagent_reconcile_suspect", "subagent_waiting", "subagent_resume", "subagent_next_fallback",
             "task_submit_result", "task_complete", "task_retry", "events_ack", "checkpoint_create",
             "oracle_register", "oracle_draft", "oracle_review", "oracle_bind", "object_put",
+            "oracle_apply_decomposition", "candidate_freeze_local",
             "resources_observe", "resources_recheck_failure", "resources_bootstrap_local", "harness_observe", "session_bind", "session_yield",
             "change_propose", "change_apply", "feedback_record")}
         self.handlers["project.policy.apply"] = self.project_policy_apply
@@ -292,7 +294,7 @@ class Controller:
             stages.require_caller_run(self.project(scope), caller)
 
     def require_mutation_authority(self, scope, command):
-        if command in self.handlers and command != "project.register" and scope != "authority":
+        if (command in self.handlers or command == "task.batch_dispatch") and command != "project.register" and scope != "authority":
             assert_authority(self.project(scope), allow_recovery=command in {"project.attach", "object.put"})
 
     def prepare_materialize_local(self, payload, caller):
@@ -325,15 +327,18 @@ class Controller:
             enrich_input_invalid(error, command, payload)
             raise
 
-    def execute(self, command, payload, caller, *, daemon_managed=False, preprobed=None):
+    def execute(self, command, payload, caller, *, daemon_managed=False, preprobed=None, batch_member=False):
         try:
-            return self._execute(command, payload, caller, daemon_managed=daemon_managed, preprobed=preprobed)
+            return self._execute(command, payload, caller, daemon_managed=daemon_managed, preprobed=preprobed,
+                                 batch_member=batch_member)
         except DeliveryError as error:
             enrich_input_invalid(error, command, payload)
             raise
 
-    def _execute(self, command, payload, caller, *, daemon_managed=False, preprobed=None):
+    def _execute(self, command, payload, caller, *, daemon_managed=False, preprobed=None, batch_member=False):
         require(isinstance(payload, dict), "INPUT_INVALID", "Payload must be an object")
+        if command == "task.batch_dispatch":
+            return self.task_batch_dispatch(payload, caller)
         scope = payload.get("scope_id")
         if command in {"daemon.health", "command.contract", "command.list"} and "scope_id" not in payload:
             scope = default_health_scope(caller)
@@ -355,7 +360,8 @@ class Controller:
             )
         self.authorize(caller, scope, command)
         if command in {"task.dispatch", "review.record_local", "review.evaluate_local", "project.brief",
-                       "candidate.evaluate", "verification.materialize_local", "oracle.bind"}:
+                       "candidate.evaluate", "candidate.freeze_local", "verification.materialize_local",
+                       "oracle.bind", "oracle.apply_decomposition"}:
             require(scope != "authority", "PERMISSION_REQUIRED", "Command requires project scope")
         self.require_mutation_authority(scope, command)
         if command in {"subagent.reserve", "subagent.begin", "subagent.start"}:
@@ -459,7 +465,7 @@ class Controller:
             intent.require_ready(task, payload)
             prepared_context = intent.prepare_context(self, project, task, payload)
         elif command == "task.dispatch":
-            prepared = intent.prepare_dispatch(self, scope, payload, daemon_managed)
+            prepared = intent.prepare_dispatch(self, scope, payload, daemon_managed, batch_member=batch_member)
             workspace_version = prepared[5]
         if command == "task.submit_result" and RESULT.is_valid(payload.get("manifest")):
             manifest = payload["manifest"]
@@ -1082,7 +1088,7 @@ class Controller:
                 "RETRY_EXHAUSTED", "Task or approved chain attempt budget exhausted")
         return prior
 
-    def subagent_reserve(self, scope, p, caller, *, prepared_context):
+    def subagent_reserve(self, scope, p, caller, *, prepared_context, require_admission=False):
         from .context import context_budget, context_dependencies
         task = self.task(scope, p["task_id"])
         project = self.project(scope)
@@ -1114,6 +1120,8 @@ class Controller:
         capacity = current["capacity_by_group"][option["config_group"]]["available_for_admission"]
         has_queued_waiters = any(a["state"] == "QUEUED" for _, a in self._eligible_waiters(option["config_group"]))
         state = "RESERVED" if capacity > 0 and not has_queued_waiters else "QUEUED"
+        require(not require_admission or state == "RESERVED", "RESOURCE_CAPACITY_FULL",
+                "No immediate capacity for batch dispatch")
         observed = self.harness_observation(option)
         attempt = {"attempt_id": attempt_id, "ticket": str(uuid.uuid4()), "project_id": scope, "task_id": task["task_id"],
             "task_revision": task["task_revision"], "task_brief_digest": task["brief_digest"], "chain_id": chain["chain_id"],
@@ -1503,7 +1511,7 @@ class Controller:
         failed_verification = None
         if successful_output:
             receipts = [row for row in self.store.find(scope, local_verification.KIND)
-                        if row["develop_attempt_id"] == attempt["attempt_id"]]
+                        if attempt["attempt_id"] in (row.get("develop_attempt_ids") or [row.get("develop_attempt_id")])]
             if receipts and all(row["status"] == "FAILED" for row in receipts):
                 failed_verification = receipts[-1]["verification_id"]
         missing_git_output = (successful_output and task["kind"] in {"change", "verification"}
@@ -1540,7 +1548,7 @@ class Controller:
         task.update(state="READY", retry_reason=reason.strip())
         return self.save(scope, "task", task["task_id"], task)
 
-    def task_complete(self, scope, p, caller):
+    def task_complete(self, scope, p, caller, *, completed_local=False):
         task = self.task(scope, p["task_id"])
         self.current(task, p)
         require(task["kind"] in {"analysis", "document"}, "DEPENDENCY_UNSATISFIED", "This task kind requires independent execution/integration evidence")
@@ -1551,7 +1559,7 @@ class Controller:
         self.store.object_get(scope, p["review_ref"])
         require(not any(a["task_id"] == task["task_id"] and stages.attempt_active(a) for a in self.store.find(scope, "attempt")), "OPERATION_UNKNOWN", "Execution remains active")
         task.update(state="DONE", completion_review_ref=p["review_ref"], verified_output_ref=task["output_manifest_ref"])
-        if task.get("deliver_to") == "local" or any(dep.get("completion_tier") == "local" for dep in deps):
+        if completed_local or task.get("deliver_to") == "local" or any(dep.get("completion_tier") == "local" for dep in deps):
             task.update(completion_tier="local", delivery_outcome="completed_local")
         result = self.save(scope, "task", task["task_id"], task)
         unlock_ready_tasks(self.store, scope)
@@ -1559,6 +1567,33 @@ class Controller:
 
     def verification_local(self, scope, p, caller, *, prepared):
         return local_verification.persist(self, scope, prepared)
+
+    def candidate_freeze_local(self, scope, p, caller):
+        key = p["candidate_id"]
+        require(key == key.strip() and "\0" not in key, "INPUT_INVALID", "Use a trimmed non-blank candidate_id")
+        bundle_sha = p.get("bundle_sha256")
+        require(bundle_sha is None or re.fullmatch(r"[0-9a-fA-F]{64}", bundle_sha),
+                "INPUT_INVALID", "bundle_sha256 must be a 64-character hexadecimal digest")
+        if "verification_id" in p:
+            verification = local_verification._find(self.store, scope, local_verification.KIND, p["verification_id"])
+        else:
+            verification = local_verification.latest_passed_verification(self.store.find(scope, local_verification.KIND))
+        tasks = [task for task in self.store.find(scope, "task") if task["state"] not in {"SUPERSEDED", "CANCELLED"}]
+        require(verification and verification["status"] == "PASSED" and tasks
+                and all(task["state"] == "DONE" and task.get("completion_tier") == "local" for task in tasks),
+                "CANDIDATE_PHASE_INCOMPLETE", "A passed local verification and local completion of all active tasks are required")
+        result = self.store.put(scope, "local_candidate", key, {
+            "candidate_id": key, "run_id": stages.run_id(self.project(scope)),
+            "verification_id": verification["verification_id"], "combined_tree": verification["combined_tree"],
+            "oracle_id": verification.get("oracle_id"), "test_commit": verification["test_commit"],
+            "develop_commits": local_verification.develop_commits(verification),
+            "bundle_sha256": bundle_sha, "notes": p.get("notes"),
+        }, None)
+        self.store.event(scope, "candidate.frozen_local", {
+            "candidate_id": identifier(key), "verification_id": verification["verification_id"],
+            "run_id": result["run_id"],
+        })
+        return result
 
     def _oracle_target_tasks(self, scope, ids, effective_specs_digest):
         if not (isinstance(ids, list) and all(isinstance(key, str) and key.strip() for key in ids)):
@@ -1710,6 +1745,61 @@ class Controller:
         self._bind_oracle_tasks(scope, key, tasks)
         return result
 
+    def oracle_apply_decomposition(self, scope, p, caller):
+        task = self.task(scope, p["task_id"])
+        project = self.project(scope)
+        _require_revision("task_revision", p["expected_revision"], task["task_revision"])
+        require((task["role"], task["kind"], task["state"]) == ("test", "analysis", "OUTPUT_READY"),
+                "STATE_CONFLICT", "Decomposition requires an output-ready Oracle analysis task")
+        require(task.get("current_attempt_id") == p["author_attempt_id"],
+                "ORACLE_NOT_READY", "Use the current independent Oracle author attempt")
+        require(task["baseline_ref"] == project["baseline_ref"]
+                and task["effective_specs_digest"] == project["effective_specs_digest"],
+                "EVIDENCE_STALE", "Oracle analysis does not use the current project inputs")
+        require(task.get("oracle_ref") in {None, p["oracle_id"]}, "STATE_CONFLICT",
+                "Oracle analysis already belongs to another Oracle")
+        from .architect import extract_and_validate_workpacks
+
+        workpacks = p.get("workpacks")
+        if workpacks is None:
+            try:
+                workpacks = self.store.object_get(scope, p["content_ref"]).decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise DeliveryError("INPUT_INVALID", "Oracle workpacks must be UTF-8 text") from exc
+        workpacks = extract_and_validate_workpacks(workpacks)
+        additions = workpacks["tasks"]
+        require(all(new.get("effective_specs_digest", project["effective_specs_digest"])
+                    == project["effective_specs_digest"] for new in additions),
+                "EVIDENCE_STALE", "Workpacks must use the current project specification snapshot")
+        new_ids = [new["task_id"] for new in additions]
+        active = [existing for existing in self.store.find(scope, "task")
+                  if existing["state"] not in {"SUPERSEDED", "CANCELLED"}]
+        local_verification.require_disjoint_owned_paths(Path(project["workspace"]), [*active, *additions],
+                                                        added_ids=set(new_ids))
+        key = p["oracle_id"]
+        oracle = self.oracle_register(scope, {**p, "intent_decisions": workpacks["intent_decisions"],
+                                               "acceptance_checks": workpacks["acceptance_checks"]}, caller)
+        self.task_complete(scope, {"task_id": task["task_id"], "review_ref": p["review_ref"],
+                                   "expected_revision": self.task(scope, task["task_id"])["revision"]},
+                           caller, completed_local=True)
+        change_id = f"oracle-decomposition:{key}"
+        proposal = self.change_propose(scope, {
+            "change_id": change_id, "expected_plan_revision": project["plan_revision"],
+            "expected_baseline_revision": project["baseline_revision"], "new_tasks": additions,
+            "actor_id": p["actor_id"], "raw_message": p["raw_message"],
+        }, caller)
+        decision = self.decision_submit(scope, {
+            "decision_id": change_id, "kind": "change_plan", "expected_revision": project["baseline_revision"],
+            "change_id": change_id, "proposal_digest": proposal["proposal_digest"], "task_ids": new_ids,
+            "actor_id": p["actor_id"], "raw_message": p["raw_message"],
+        }, caller)
+        self.change_apply(scope, {"change_id": change_id, "expected_revision": proposal["revision"],
+                                  "decision_ref": decision["decision_id"]}, caller)
+        require(all(self.task(scope, tid)["state"] == "READY" for tid in new_ids),
+                "DEPENDENCY_UNSATISFIED", "Parallel workpacks must be ready when the Oracle is frozen")
+        return self.oracle_bind(scope, {"oracle_id": key, "expected_revision": oracle["revision"],
+                                        "target_task_ids": new_ids}, caller)
+
     def oracle_draft(self, scope, p, caller):
         oracle, tasks = self._new_oracle(scope, p)
         key = oracle["oracle_id"]
@@ -1801,7 +1891,7 @@ class Controller:
                     "STATE_CONFLICT",
                     f"Cannot bind Oracle to task {task['task_id']} in state {task.get('state')}")
             require(intent.oracle_bind_target_current(oracle, task, open_attempt_tasks), "EVIDENCE_STALE",
-                    f"Oracle does not match active Develop task inputs for {task['task_id']}")
+                    f"Oracle does not match active task inputs for {task['task_id']}")
         input_digests = oracle.setdefault("task_input_digests", {oracle["task_ids"][0]: oracle.get("task_input_digest")})
         input_digests.update({task["task_id"]: changes.oracle_input_digest(task) for task in tasks})
         oracle["task_ids"] = list(dict.fromkeys([*oracle["task_ids"], *target_ids]))
@@ -1947,13 +2037,95 @@ class Controller:
     def task_dispatch(self, scope, p, caller, *, prepared):
         return intent.task_dispatch(self, scope, p, caller, prepared)
 
+    def prepare_task_batch_dispatch(self, payload, caller):
+        from .recovery import _transaction
+
+        command = "task.batch_dispatch"
+        validate_command_payload(command, payload)
+        scope, request = payload["scope_id"], payload["request_id"]
+        self.authorize(caller, scope, command)
+        require(scope != "authority", "PERMISSION_REQUIRED", "Command requires project scope")
+        self.require_mutation_authority(scope, command)
+        fingerprint = digest({"command": command, "payload": payload})
+        if self.resources is not None:
+            self.refresh_resources()
+        db = self.store.db
+        with _transaction(db, write=True):
+            self.require_mutation_authority(scope, command)
+            previous = db.execute("SELECT digest,response FROM commands WHERE caller=? AND request_id=?",
+                                  (caller.identity, request)).fetchone()
+            if previous:
+                require(previous["digest"] == fingerprint, "STATE_CONFLICT", "request_id was used for different input")
+                entry = json.loads(previous["response"])
+                if "batch_plan" in entry:
+                    stages.require_current_run(self.project(scope), entry["batch_plan"]["run_id"])
+                return entry
+            project = self.project(scope)
+            stages.require_current_run(project, payload.get("run_id"))
+            plan = intent.prepare_batch_dispatch(self, scope, payload, project)
+            for child in plan["children"]:
+                require(db.execute("SELECT 1 FROM commands WHERE caller=? AND request_id=?",
+                                   (caller.identity, child["request_id"])).fetchone() is None,
+                        "STATE_CONFLICT", "A batch child request_id already exists")
+            # Pin input revisions and workspace choices before any child creates a worktree.
+            entry = {"batch_plan": {**plan, "run_id": stages.run_id(project)}}
+            db.execute("INSERT INTO commands VALUES(?,?,?,?)", (caller.identity, request, fingerprint, canonical(entry)))
+            return entry
+
+    def finish_task_batch_dispatch(self, payload, caller, plan, outcomes):
+        from .recovery import _transaction
+
+        dispatched, skipped = [], list(plan["skipped"])
+        for child, outcome in zip(plan["children"], outcomes, strict=True):
+            if isinstance(outcome, (DeliveryError, ResourceError)) and outcome.code not in {
+                "PERMISSION_REQUIRED", "AUTHORITY_LOST",
+            }:
+                skipped.append({"task_id": child["task_id"], "reason": outcome.code})
+            elif isinstance(outcome, BaseException):
+                raise outcome
+            else:
+                dispatched.append(outcome["result"])
+        db = self.store.db
+        scope, request = payload["scope_id"], payload["request_id"]
+        with _transaction(db, write=True):
+            row = db.execute("SELECT response FROM commands WHERE caller=? AND request_id=?",
+                             (caller.identity, request)).fetchone()
+            entry = json.loads(row["response"])
+            if "batch_plan" not in entry:
+                return entry
+            self.require_mutation_authority(scope, "task.batch_dispatch")
+            stages.require_current_run(self.project(scope), plan["run_id"])
+            cursor = self.store.event(scope, "task.batch_dispatch", {
+                "request_id": identifier(request), "caller": identifier(caller.identity),
+                "dispatched_count": len(dispatched), "run_id": plan["run_id"],
+            })
+            result = {"scope_id": scope, "dispatched": dispatched, "skipped": skipped,
+                      "dispatched_count": len(dispatched), "latest_cursor": cursor}
+            response = {"accepted": True, "result": result, "events_cursor": cursor}
+            db.execute("UPDATE commands SET response=? WHERE caller=? AND request_id=?",
+                       (canonical(response), caller.identity, request))
+            return response
+
+    def task_batch_dispatch(self, payload, caller):
+        entry = self.prepare_task_batch_dispatch(payload, caller)
+        if "batch_plan" not in entry:
+            return entry
+        plan = entry["batch_plan"]
+        outcomes = []
+        for child in plan["children"]:
+            try:
+                outcomes.append(self.execute("task.dispatch", child, caller, batch_member=True))
+            except (DeliveryError, ResourceError) as error:
+                outcomes.append(error)
+        return self.finish_task_batch_dispatch(payload, caller, plan, outcomes)
+
     def review_record_local(self, scope, p, caller):
         return intent.record_local_review(self, scope, p)
 
     def query(self, command, p, caller):
         if command == "command.list":
             validate_command_payload("command.list", p)
-            return list_command_contracts(p.get("category"))
+            return list_command_contracts(p.get("category"), names_only=p.get("names_only", False))
         scope = p["scope_id"]
         if command == "project.wait":
             result = intent.project_wait(self, scope, p, caller)

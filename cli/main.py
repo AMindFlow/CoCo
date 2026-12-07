@@ -86,6 +86,11 @@ def main():
                                      epilog=COMMAND_HELP)
     parser.add_argument("--home", type=Path, default=default_home())
     parser.add_argument("--json", action="store_true", help="JSON output (also the default)")
+    parser.add_argument(
+        "--compact",
+        action="store_true",
+        help="Emit single-line compact JSON (and default compact=true for project.brief)",
+    )
     parser.add_argument("command", help="domain.action or domain action")
     parser.add_argument("action", nargs="?")
     parser.add_argument("--payload", default="{}", help="JSON object; use @path for a UTF-8 JSON file")
@@ -155,6 +160,8 @@ def main():
         else:
             raw = Path(args.payload[1:]).read_text() if args.payload.startswith("@") else args.payload
             payload = json.loads(raw)
+            if args.compact and command == "project.brief" and isinstance(payload, dict) and "compact" not in payload:
+                payload["compact"] = True
             if command == "doctor" and isinstance(payload, dict):
                 payload.setdefault("scope_id", "authority")
                 if args.request_id:
@@ -184,7 +191,10 @@ def main():
                     result = asyncio.run(request(command, payload, home=args.home))
                 except (FileNotFoundError, ConnectionRefusedError):
                     raise _daemon_unavailable(args.home) from None
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        if args.compact:
+            print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+        else:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
     except (DeliveryError, OSError, ValueError) as exc:
         if isinstance(exc, DeliveryError) and exc.code == "INPUT_INVALID":
             enrich_input_invalid(exc, command, payload if isinstance(payload, dict) else {})

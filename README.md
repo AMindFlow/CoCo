@@ -7,13 +7,13 @@ read_when:
 
 # CoCo
 
-CoCo 是本地多 Agent 软件交付协调工具。用户在受支持的 Harness 中启动 Leader，由 Leader 协调 Test、Integrate 和 Develop，利用 GitHub 的 PR、CI 和 Review 流程交付可验收的候选版本。
+CoCo 是本地多 Agent 软件交付协调工具。用户在受支持的 Harness 中启动 Leader，由 Leader 协调 Test、Integrate 和 Develop，利用隔离验证与 GitHub PR/CI/Review 流程交付可验收的候选版本。
 
 CoCo 由角色 Skill、独立运行的本地 Controller、CLI/MCP 和 Harness 适配器组成。Leader 负责任务规划、协调和交付产物及报告。Controller 负责持久状态、资源调度、并发控制、确定性门禁与恢复。CLI 和 MCP 共用同一内核。
 
 ## 当前状态
 
-当前开发版本已有本地 Controller、CLI/MCP（`deliveryd`、`deliveryctl`、`delivery-mcp`、`coco-console`、`coco-ui-probe`）、资源与规格模块、受控进程 Runner 和四角色 Skill。本地交付支持低摩擦 **2-Worker 闭环**（1 个 `verification` Test 任务同出 `ORACLE.md` 与独立测试 + 1 个 `change` Develop 任务）、单次终态阻塞 `project.wait(wait_for="task_terminal", include_brief=true)`、默认防套娃单职责 `codex_exec`（`--disable multi_agent`）、自动识别 `pytest` 与原生 `node_test`（`node --test`）的隔离 `verification.local`、Oracle `intent_decisions`/`acceptance_checks` 锁定与同规格快速热修 `oracle.bind`，以及内置零依赖离屏 UI 渲染探针 `coco-ui-probe`。安装及公开命令见[本地运行](docs/project/Local_Runtime.md)与[本地首跑速查](skills/SKILL.md)。项目亦支持通过 `verification.prepare` 和 `verification.observe` 核验独立 Test 与 Develop PR 的组合结果，命令参数及未知推送的对账方式见[组合验证](docs/project/Local_Runtime.md#组合验证)。GitHub 工程闭环、迁移和真实端到端验收仍在实施，尚未达到 v1.0 完成定义。
+当前开发版本已有本地 Controller、CLI/MCP（`deliveryd`、`deliveryctl`、`delivery-mcp`、`coco-console`、`coco-ui-probe`、`coco-architect`）、资源与规格模块、受控进程 Runner 和四角色 Skill。本地交付提供技术栈与领域无关的 **Architect-First 并行波次**（同样适用于 Python CLI/库、纯本地数据/金融 Web 应用、静态工具及含服务端的多模块应用，亦兼容 2-Worker 精简闭环）：通过分层并发资源池（`maxConcurrent: 4`）、只读拆解校验（`coco-architect` + 原子 `oracle.apply_decomposition`）、批量派发（`task.batch_dispatch`）、波次终态阻塞等待（`project.wait(wait_for="wave_terminal", include_brief=true)`）、默认防套娃 `codex_exec`（`--disable multi_agent`）、支持多路并行 `develop_task_ids` 与 `pytest`/`node_test` 自动识别的隔离 `verification.local`、不可变本地候选冻结（`candidate.freeze_local`）、精简输出（`deliveryctl --compact`、`command.list` `names_only`）、同规格热修 `oracle.bind`，以及面向 Web UI 的内置多视口美学探针 `coco-ui-probe --viewports 1440x900,390x844 --audit`。安装及公开命令见[本地运行](docs/project/Local_Runtime.md)与[本地首跑速查](skills/SKILL.md)。项目亦支持通过 `verification.prepare` 和 `verification.observe` 核验独立 Test 与 Develop PR 的组合结果，命令参数及未知推送的对账方式见[组合验证](docs/project/Local_Runtime.md#组合验证)。GitHub 工程闭环、迁移和真实端到端验收仍在实施，尚未达到 v1.0 完成定义。
 
 ## 开发入口
 

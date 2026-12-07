@@ -141,7 +141,7 @@ class Daemon:
         async with self._event_cond:
             while True:
                 result = self.core.execute("project.wait", query, caller)
-                if result["matched"] or result["gap_detected"] or result["idle"]:
+                if not result["timed_out"]:
                     break
                 if self.stopping:
                     result.update(timed_out=False, stopped=True)
@@ -157,8 +157,18 @@ class Daemon:
             result["brief"] = self.core.execute("project.brief", {"scope_id": scope}, caller)
         return result
 
-    async def dispatch(self, payload, caller):
-        response = self.core.execute("task.dispatch", payload, caller, daemon_managed=True)
+    async def batch_dispatch(self, payload, caller):
+        entry = self.core.prepare_task_batch_dispatch(payload, caller)
+        if "batch_plan" not in entry:
+            return entry
+        plan = entry["batch_plan"]
+        outcomes = await asyncio.gather(*(self.dispatch(child, caller, batch_member=True)
+                                          for child in plan["children"]), return_exceptions=True)
+        return self.core.finish_task_batch_dispatch(payload, caller, plan, outcomes)
+
+    async def dispatch(self, payload, caller, *, batch_member=False):
+        response = self.core.execute("task.dispatch", payload, caller, daemon_managed=True,
+                                     batch_member=batch_member)
         result = response["result"]
         if result["dispatch_state"] != "STARTING" or result["attempt"]["invocation"]["mode"] != "cli":
             return response
@@ -270,7 +280,8 @@ class Daemon:
                     )
                 self.core.authorize(caller, scope, command)
                 validate_command_payload(command, payload)
-                result = (list_command_contracts(payload.get("category")) if command == "command.list"
+                result = (list_command_contracts(payload.get("category"), names_only=payload.get("names_only", False))
+                          if command == "command.list"
                           else inspect_command_contract(payload["command"]))
             elif command == "daemon.stop":
                 require(caller.role == "operator" and not caller.delegated,
@@ -505,6 +516,8 @@ class Daemon:
                 result = await self.project_wait(payload, caller)
             elif command == "task.dispatch":
                 result = await self.dispatch(payload, caller)
+            elif command == "task.batch_dispatch":
+                result = await self.batch_dispatch(payload, caller)
             elif command == "subagent.start":
                 result = await self.start(payload, caller)
             elif command == "resources.bootstrap_local":
