@@ -173,6 +173,8 @@ class Daemon:
                                             payload, caller)
 
     async def _coalesce_request(self, command, pending, run, payload, caller, *args):
+        if isinstance(payload, dict) and isinstance(scope := payload.get("scope_id"), str) and scope.strip():
+            self.core.authorize(caller, scope, command)
         req_id = payload.get("request_id") if isinstance(payload, dict) else None
         if not isinstance(req_id, str) or not req_id.strip():
             return await run(payload, caller, *args)

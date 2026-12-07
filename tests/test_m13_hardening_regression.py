@@ -400,6 +400,7 @@ def test_m13_h7_daemon_wave_advance_coalesces_before_prepare_and_guards_stopping
             res = await daemon.wave_advance(payload, leader)
             assert res["result"]["wait"]["stopped"] is True
             assert res["result"]["verification"] is None
+            assert "next_actions" in res["result"]["brief"] and "accepted" not in res["result"]["brief"], res["result"]["brief"]
             row = harness.controller.store.db.execute(
                 "SELECT response FROM commands WHERE caller=? AND request_id=?",
                 (leader.identity, "wave-stop-1"),
@@ -444,6 +445,13 @@ def test_m13_h7_daemon_wave_advance_coalesces_before_prepare_and_guards_stopping
             }
             t1 = asyncio.create_task(daemon.wave_advance(payload, leader))
             await entered.wait()
+            # Unauthorized / stale-run caller sharing the SAME identity + request_id MUST be rejected before coalescing.
+            stale_same_id = Caller(
+                role="leader", project_id="m13-daemon-guard", identity=leader.identity, run_id="run-old-999"
+            )
+            with pytest.raises(DeliveryError) as auth_err:
+                await daemon.wave_advance(payload, stale_same_id)
+            assert auth_err.value.code == "PERMISSION_REQUIRED"
             # Same request_id with different payload -> STATE_CONFLICT without calling prepare_wave_advance again.
             with pytest.raises(DeliveryError) as conflict:
                 await daemon.wave_advance({**payload, "timeout_seconds": 10}, leader)
