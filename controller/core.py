@@ -11,6 +11,7 @@ import secrets
 from pathlib import Path, PurePosixPath
 import stat
 import sys
+import threading
 import time
 import uuid
 
@@ -184,6 +185,8 @@ def default_health_scope(caller):
 class Controller:
     def __init__(self, state_dir, resource_source=None):
         self.store = Store(state_dir)
+        self._batch_locks = {}
+        self._batch_locks_guard = threading.Lock()
         self.resources = None
         self.resource_status = None
         if resource_source is not None:
@@ -1578,12 +1581,36 @@ class Controller:
             verification = local_verification._find(self.store, scope, local_verification.KIND, p["verification_id"])
         else:
             verification = local_verification.latest_passed_verification(self.store.find(scope, local_verification.KIND))
+        project = self.project(scope)
         tasks = [task for task in self.store.find(scope, "task") if task["state"] not in {"SUPERSEDED", "CANCELLED"}]
         require(verification and verification["status"] == "PASSED" and tasks
                 and all(task["state"] == "DONE" and task.get("completion_tier") == "local" for task in tasks),
                 "CANDIDATE_PHASE_INCOMPLETE", "A passed local verification and local completion of all active tasks are required")
+        require(verification.get("baseline_ref") == project.get("baseline_ref")
+                and verification.get("effective_specs_digest") == project.get("effective_specs_digest"),
+                "CANDIDATE_PHASE_INCOMPLETE", "Local verification does not match the current project baseline and specs")
+        verif_dev_ids = verification.get("develop_task_ids") or [verification.get("develop_task_id")]
+        verif_dev_commits = local_verification.develop_commits(verification)
+        dev_commit_map = {
+            tid: sha.lower()
+            for tid, sha in zip(verif_dev_ids, verif_dev_commits)
+            if isinstance(tid, str) and isinstance(sha, str)
+        }
+        verif_test_id = verification.get("test_task_id")
+        verif_test_commit = str(verification.get("test_commit") or "").lower()
+        for task in tasks:
+            if (task.get("role"), task.get("kind")) == ("develop", "change"):
+                commits = [c.lower() for c in (task.get("verified_git_commits") or []) if isinstance(c, str)]
+                require(task["task_id"] in dev_commit_map and bool(commits) and commits[-1] == dev_commit_map[task["task_id"]],
+                        "CANDIDATE_PHASE_INCOMPLETE",
+                        f"Local verification does not cover the current verified commit of {task['task_id']}")
+            elif (task.get("role"), task.get("kind")) == ("test", "verification"):
+                commits = [c.lower() for c in (task.get("verified_git_commits") or []) if isinstance(c, str)]
+                require(task["task_id"] == verif_test_id and bool(commits) and commits[-1] == verif_test_commit,
+                        "CANDIDATE_PHASE_INCOMPLETE",
+                        f"Local verification does not cover the current verified commit of {task['task_id']}")
         result = self.store.put(scope, "local_candidate", key, {
-            "candidate_id": key, "run_id": stages.run_id(self.project(scope)),
+            "candidate_id": key, "run_id": stages.run_id(project),
             "verification_id": verification["verification_id"], "combined_tree": verification["combined_tree"],
             "oracle_id": verification.get("oracle_id"), "test_commit": verification["test_commit"],
             "develop_commits": local_verification.develop_commits(verification),
@@ -1760,13 +1787,31 @@ class Controller:
                 "Oracle analysis already belongs to another Oracle")
         from .architect import extract_and_validate_workpacks
 
+        raw_bytes = self.store.object_get(scope, p["content_ref"])
         workpacks = p.get("workpacks")
         if workpacks is None:
             try:
-                workpacks = self.store.object_get(scope, p["content_ref"]).decode("utf-8")
+                raw_text = raw_bytes.decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise DeliveryError("INPUT_INVALID", "Oracle workpacks must be UTF-8 text") from exc
-        workpacks = extract_and_validate_workpacks(workpacks)
+            workpacks = extract_and_validate_workpacks(raw_text)
+        else:
+            workpacks = extract_and_validate_workpacks(workpacks)
+            try:
+                raw_text = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                raw_text = None
+            if raw_text is not None:
+                try:
+                    embedded = extract_and_validate_workpacks(raw_text)
+                except DeliveryError:
+                    embedded = None
+                if embedded is not None and embedded != workpacks:
+                    raise DeliveryError(
+                        "INPUT_INVALID",
+                        "Explicit workpacks must match the coco-workpacks block embedded in content_ref",
+                        details={"field_path": "/workpacks"},
+                    )
         additions = workpacks["tasks"]
         require(all(new.get("effective_specs_digest", project["effective_specs_digest"])
                     == project["effective_specs_digest"] for new in additions),
@@ -2062,7 +2107,10 @@ class Controller:
                 return entry
             project = self.project(scope)
             stages.require_current_run(project, payload.get("run_id"))
-            plan = intent.prepare_batch_dispatch(self, scope, payload, project)
+            try:
+                plan = intent.prepare_batch_dispatch(self, scope, payload, project)
+            except DeliveryError as error:
+                raise enrich_input_invalid(error, command, payload) from error
             for child in plan["children"]:
                 require(db.execute("SELECT 1 FROM commands WHERE caller=? AND request_id=?",
                                    (caller.identity, child["request_id"])).fetchone() is None,
@@ -2106,18 +2154,37 @@ class Controller:
                        (canonical(response), caller.identity, request))
             return response
 
+    def _batch_lock(self, caller, payload):
+        req_id = payload.get("request_id") if isinstance(payload, dict) else None
+        if not isinstance(req_id, str) or not req_id.strip():
+            return None
+        key = (caller.identity, req_id)
+        with self._batch_locks_guard:
+            lock = self._batch_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._batch_locks[key] = lock
+            return lock
+
     def task_batch_dispatch(self, payload, caller):
-        entry = self.prepare_task_batch_dispatch(payload, caller)
-        if "batch_plan" not in entry:
-            return entry
-        plan = entry["batch_plan"]
-        outcomes = []
-        for child in plan["children"]:
-            try:
-                outcomes.append(self.execute("task.dispatch", child, caller, batch_member=True))
-            except (DeliveryError, ResourceError) as error:
-                outcomes.append(error)
-        return self.finish_task_batch_dispatch(payload, caller, plan, outcomes)
+        lock = self._batch_lock(caller, payload)
+        if lock is not None:
+            lock.acquire()
+        try:
+            entry = self.prepare_task_batch_dispatch(payload, caller)
+            if "batch_plan" not in entry:
+                return entry
+            plan = entry["batch_plan"]
+            outcomes = []
+            for child in plan["children"]:
+                try:
+                    outcomes.append(self.execute("task.dispatch", child, caller, batch_member=True))
+                except (DeliveryError, ResourceError) as error:
+                    outcomes.append(error)
+            return self.finish_task_batch_dispatch(payload, caller, plan, outcomes)
+        finally:
+            if lock is not None:
+                lock.release()
 
     def review_record_local(self, scope, p, caller):
         return intent.record_local_review(self, scope, p)

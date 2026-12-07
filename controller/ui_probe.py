@@ -229,26 +229,99 @@ _COLLECT_METRICS_JS = """(function() {
     scanCssTextForCustomProps(body.getAttribute('style'));
   }
 
+  function parseChannel(token, unitScale) {
+    if (!token) { return NaN; }
+    if (token.slice(-1) === '%') {
+      var pct = parseFloat(token.slice(0, -1));
+      return isNaN(pct) ? NaN : pct * 2.55;
+    }
+    var val = parseFloat(token);
+    return isNaN(val) ? NaN : val * unitScale;
+  }
+
+  function parseAlpha(token) {
+    if (!token) { return 1; }
+    if (token.slice(-1) === '%') {
+      var pct = parseFloat(token.slice(0, -1));
+      return isNaN(pct) ? NaN : pct / 100;
+    }
+    return parseFloat(token);
+  }
+
+  function parseColorViaCanvas(s) {
+    try {
+      if (!doc || !doc.createElement) { return null; }
+      var cv = doc.createElement('canvas');
+      if (!cv || !cv.getContext) { return null; }
+      cv.width = 1;
+      cv.height = 1;
+      var ctx = cv.getContext('2d');
+      if (!ctx) { return null; }
+      ctx.fillStyle = '#010203';
+      var sentinelA = ctx.fillStyle;
+      ctx.fillStyle = s;
+      var afterA = ctx.fillStyle;
+      ctx.fillStyle = '#040506';
+      var sentinelB = ctx.fillStyle;
+      ctx.fillStyle = s;
+      var afterB = ctx.fillStyle;
+      if (afterA !== afterB && afterA === sentinelA && afterB === sentinelB) { return null; }
+      ctx.clearRect(0, 0, 1, 1);
+      ctx.fillStyle = s;
+      ctx.fillRect(0, 0, 1, 1);
+      var px = ctx.getImageData(0, 0, 1, 1).data;
+      return { r: px[0], g: px[1], b: px[2], a: px[3] / 255 };
+    } catch (e) {
+      return null;
+    }
+  }
+
   function parseColor(raw) {
     if (!raw) { return null; }
     var s = String(raw).trim().toLowerCase();
     if (s === 'transparent') { return { r: 0, g: 0, b: 0, a: 0 }; }
     var open = s.indexOf('(');
     var close = s.lastIndexOf(')');
-    if (open === -1 || close <= open) { return null; }
-    var inner = s.slice(open + 1, close).split('/').join(' ').split(',').join(' ').trim();
-    var rawParts = inner.split(' ');
-    var parts = [];
-    for (var pi = 0; pi < rawParts.length; pi++) {
-      if (rawParts[pi]) { parts.push(rawParts[pi]); }
+    if (open !== -1 && close > open) {
+      var fn = s.slice(0, open).trim();
+      var inner = s.slice(open + 1, close).split('/').join(' ').split(',').join(' ').trim();
+      var rawParts = inner.split(' ');
+      var parts = [];
+      for (var pi = 0; pi < rawParts.length; pi++) {
+        if (rawParts[pi]) { parts.push(rawParts[pi]); }
+      }
+      if ((fn === 'rgb' || fn === 'rgba') && parts.length >= 3) {
+        var r = parseChannel(parts[0], 1);
+        var g = parseChannel(parts[1], 1);
+        var b = parseChannel(parts[2], 1);
+        var a = parts.length >= 4 ? parseAlpha(parts[3]) : 1;
+        if (!isNaN(r) && !isNaN(g) && !isNaN(b) && !isNaN(a)) {
+          return {
+            r: Math.max(0, Math.min(255, Math.round(r))),
+            g: Math.max(0, Math.min(255, Math.round(g))),
+            b: Math.max(0, Math.min(255, Math.round(b))),
+            a: Math.max(0, Math.min(1, a))
+          };
+        }
+      } else if (fn === 'color' && parts.length >= 4) {
+        var space = parts[0];
+        if (space === 'srgb' || space === 'srgb-linear' || space === 'display-p3') {
+          var cr = parseChannel(parts[1], 255);
+          var cg = parseChannel(parts[2], 255);
+          var cb = parseChannel(parts[3], 255);
+          var ca = parts.length >= 5 ? parseAlpha(parts[4]) : 1;
+          if (!isNaN(cr) && !isNaN(cg) && !isNaN(cb) && !isNaN(ca)) {
+            return {
+              r: Math.max(0, Math.min(255, Math.round(cr))),
+              g: Math.max(0, Math.min(255, Math.round(cg))),
+              b: Math.max(0, Math.min(255, Math.round(cb))),
+              a: Math.max(0, Math.min(1, ca))
+            };
+          }
+        }
+      }
     }
-    if (parts.length < 3) { return null; }
-    var r = parseFloat(parts[0]);
-    var g = parseFloat(parts[1]);
-    var b = parseFloat(parts[2]);
-    var a = parts.length >= 4 ? parseFloat(parts[3]) : 1;
-    if (isNaN(r) || isNaN(g) || isNaN(b) || isNaN(a)) { return null; }
-    return { r: Math.round(r), g: Math.round(g), b: Math.round(b), a: a };
+    return parseColorViaCanvas(s);
   }
 
   function compositeOver(fg, bg) {
@@ -263,17 +336,20 @@ _COLLECT_METRICS_JS = """(function() {
 
   var white = { r: 255, g: 255, b: 255, a: 1 };
   var effBg = white;
+  var rawBodyBg = '';
   if (de) {
     var htmlBg = parseColor(window.getComputedStyle(de).backgroundColor);
     if (htmlBg && htmlBg.a > 0) { effBg = compositeOver(htmlBg, effBg); }
   }
   if (body) {
-    var bodyBg = parseColor(window.getComputedStyle(body).backgroundColor);
+    rawBodyBg = String(window.getComputedStyle(body).backgroundColor || '').trim().toLowerCase();
+    var bodyBg = parseColor(rawBodyBg);
     if (bodyBg && bodyBg.a > 0) { effBg = compositeOver(bodyBg, effBg); }
   }
   var bodyContrastOk = true;
   if (body) {
-    var fg = parseColor(window.getComputedStyle(body).color);
+    var rawBodyFg = String(window.getComputedStyle(body).color || '').trim().toLowerCase();
+    var fg = parseColor(rawBodyFg);
     if (fg) {
       if (fg.a <= 0) {
         bodyContrastOk = false;
@@ -281,6 +357,8 @@ _COLLECT_METRICS_JS = """(function() {
         var effFg = compositeOver(fg, effBg);
         bodyContrastOk = !(effFg.r === effBg.r && effFg.g === effBg.g && effFg.b === effBg.b);
       }
+    } else if (rawBodyFg && rawBodyBg && rawBodyBg !== 'transparent' && rawBodyFg === rawBodyBg) {
+      bodyContrastOk = false;
     }
   }
 

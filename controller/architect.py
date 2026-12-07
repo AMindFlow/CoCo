@@ -22,9 +22,11 @@ from collections import deque
 from copy import deepcopy
 import json
 import math
+import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import signal
 import subprocess
 import sys
 from typing import Any
@@ -320,6 +322,7 @@ def extract_and_validate_workpacks(raw: str | dict[str, Any]) -> dict[str, Any]:
             or set(entry.keys()) != _ALLOWED_INTENT_KEYS
             or not _is_non_blank_str(entry.get("topic"))
             or not _is_non_blank_str(entry.get("decision"))
+            or not isinstance(entry.get("source"), str)
             or entry.get("source") not in _ALLOWED_INTENT_SOURCES
         ):
             raise DeliveryError(
@@ -723,6 +726,66 @@ def _run_validate(args: argparse.Namespace) -> dict[str, Any]:
     return _summarize_workpacks(workpacks)
 
 
+def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    if hasattr(os, "killpg"):
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        except OSError:
+            proc.terminate()
+    else:
+        proc.terminate()
+    try:
+        proc.wait(timeout=1.0)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    if hasattr(os, "killpg"):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        except OSError:
+            proc.kill()
+    else:
+        proc.kill()
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _run_architect_process(cmd: list[str], timeout: float) -> tuple[int, str, str]:
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _terminate_process_group(proc)
+        try:
+            proc.communicate(timeout=1.0)
+        except Exception:
+            pass
+        raise
+    except BaseException:
+        _terminate_process_group(proc)
+        try:
+            proc.communicate(timeout=1.0)
+        except Exception:
+            pass
+        raise
+    return proc.returncode, stdout or "", stderr or ""
+
+
 def _run_decompose(args: argparse.Namespace) -> dict[str, Any]:
     brief_text = _load_brief_input(args.brief)
     if not _is_non_blank_str(args.workspace) or "\x00" in args.workspace:
@@ -772,14 +835,7 @@ def _run_decompose(args: argparse.Namespace) -> dict[str, Any]:
         prompt,
     ]
     try:
-        proc = subprocess.run(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=args.timeout,
-            check=False,
-        )
+        returncode, stdout, stderr = _run_architect_process(cmd, timeout=args.timeout)
     except subprocess.TimeoutExpired as exc:
         raise DeliveryError(
             "ARCHITECT_OUTPUT_INVALID",
@@ -793,15 +849,15 @@ def _run_decompose(args: argparse.Namespace) -> dict[str, Any]:
             details={"binary": resolved_binary},
         ) from exc
 
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()[:500]
+    if returncode != 0:
+        detail = (stderr or stdout).strip()[:500]
         raise DeliveryError(
             "ARCHITECT_OUTPUT_INVALID",
-            f"Architect subagent exited with status {proc.returncode}: {detail or 'no output'}",
-            details={"returncode": proc.returncode},
+            f"Architect subagent exited with status {returncode}: {detail or 'no output'}",
+            details={"returncode": returncode},
         )
 
-    raw_output = _extract_codex_text(proc.stdout or "")
+    raw_output = _extract_codex_text(stdout)
     try:
         workpacks = extract_and_validate_workpacks(raw_output)
     except DeliveryError as exc:

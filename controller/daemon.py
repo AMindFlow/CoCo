@@ -104,6 +104,7 @@ class Daemon:
         self._event_cond = asyncio.Condition()
         self._wait_connections = set()
         self._dispatch_starts = {}
+        self._batch_dispatches = {}
         self.samples = deque(maxlen=1024)
         self.stopping = False
         self.stop_event = None
@@ -157,7 +158,7 @@ class Daemon:
             result["brief"] = self.core.execute("project.brief", {"scope_id": scope}, caller)
         return result
 
-    async def batch_dispatch(self, payload, caller):
+    async def _run_batch_dispatch(self, payload, caller):
         entry = self.core.prepare_task_batch_dispatch(payload, caller)
         if "batch_plan" not in entry:
             return entry
@@ -165,6 +166,24 @@ class Daemon:
         outcomes = await asyncio.gather(*(self.dispatch(child, caller, batch_member=True)
                                           for child in plan["children"]), return_exceptions=True)
         return self.core.finish_task_batch_dispatch(payload, caller, plan, outcomes)
+
+    async def batch_dispatch(self, payload, caller):
+        req_id = payload.get("request_id") if isinstance(payload, dict) else None
+        if not isinstance(req_id, str) or not req_id.strip():
+            return await self._run_batch_dispatch(payload, caller)
+        fingerprint = digest({"command": "task.batch_dispatch", "payload": payload})
+        key = (caller.identity, req_id)
+        inflight = self._batch_dispatches.get(key)
+        if inflight is not None:
+            existing_fp, task = inflight
+            require(existing_fp == fingerprint, "STATE_CONFLICT", "request_id was used for different input")
+            return await asyncio.shield(task)
+        task = asyncio.create_task(self._run_batch_dispatch(payload, caller))
+        self._batch_dispatches[key] = (fingerprint, task)
+        self.inflight.add(task)
+        task.add_done_callback(self.inflight.discard)
+        task.add_done_callback(lambda _: self._batch_dispatches.pop(key, None))
+        return await asyncio.shield(task)
 
     async def dispatch(self, payload, caller, *, batch_member=False):
         response = self.core.execute("task.dispatch", payload, caller, daemon_managed=True,

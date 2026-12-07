@@ -418,7 +418,7 @@ def develop_commits(record):
 
 def latest_passed_verification(verifications):
     # Store.find returns insertion order. Explicit timestamps take precedence when present.
-    passed = ((row.get("created_at", 0), i, row)
+    passed = ((row.get("created_at") or 0, i, row)
               for i, row in enumerate(verifications) if row.get("status") == "PASSED")
     return max(passed, default=(0, 0, None))[2]
 
@@ -496,7 +496,9 @@ def prepare_and_execute(core, scope, payload, caller):
     test_attempt, test_commit, base = _output(core, scope, test, payload.get("expected_test_commit"))
     expected_commits = {tid: sha.lower() for tid, sha in payload.get("expected_develop_commits", {}).items()}
     if "expected_develop_commit" in payload:
-        expected_commits = {dev_ids[-1]: payload["expected_develop_commit"]}
+        require(len(dev_ids) == 1, "INPUT_INVALID",
+                "Use expected_develop_commits instead of expected_develop_commit for multi-Develop verification")
+        expected_commits = {dev_ids[0]: payload["expected_develop_commit"].lower()}
     dev_attempts, dev_commits = [], []
     for develop in develops:
         expected = expected_commits.get(develop["task_id"])

@@ -673,7 +673,10 @@ def validate_command_payload(command, payload):
                 types.append({"field_path": _pointer(name), "expected_type": meta["type"], "actual_type": actual})
     if not (legacy or missing or unknown or types):
         if command == "verification.local":
-            _validate_verification_develop_inputs(payload)
+            try:
+                _validate_verification_develop_inputs(payload)
+            except DeliveryError as error:
+                raise enrich_input_invalid(error, command, payload) from error
         return
     if legacy:
         path, message = legacy[0]["field_path"], "Replace legacy input fields with their current names"
@@ -704,6 +707,12 @@ def _validate_verification_develop_inputs(payload):
                                 details={"field_path": "/develop_task_ids"})
     else:
         ids = [payload["develop_task_id"]]
+    if "expected_develop_commit" in payload and len(ids) > 1:
+        raise DeliveryError(
+            "INPUT_INVALID",
+            "Use expected_develop_commits instead of expected_develop_commit when verifying multiple Develop tasks",
+            details={"field_path": "/expected_develop_commit"},
+        )
     for tid, sha in payload.get("expected_develop_commits", {}).items():
         if tid not in ids or not isinstance(sha, str) or not _COMMIT.fullmatch(sha.lower()):
             raise DeliveryError("INPUT_INVALID", "Expected Develop commits must map selected task IDs to full Git SHAs",
