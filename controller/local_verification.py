@@ -6,17 +6,21 @@ from hashlib import sha256
 from itertools import combinations
 import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
 import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory, gettempdir
+from urllib.parse import unquote
 from xml.etree import ElementTree
 
+from .command_contracts import SENSITIVE_FIELD_NAMES
 from .context import task_profile, unlock_ready_tasks
 from .errors import DeliveryError, require
+from .observability import request_secrets
+from .runner import redact_text
 from .schemas import DEFAULT_CLI_WALL_SECONDS
 from .stages import run_id
 from .storage import canonical, digest
@@ -24,6 +28,7 @@ from .workspaces import _COMMIT, _git, _repo, registered_checkout_digest
 
 
 KIND = "local_verification"
+RETRY_MARKERS = ("reopen_completed_local", "retry_escalated_from", "retry_escalated_to")
 _NODE_SUFFIXES = {".mjs", ".js", ".cjs"}
 _JS_ESCAPE_RE = re.compile(
     r"""\\(?:\r\n|\n|\r|u\{([0-9a-fA-F]+)\}|u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|(.))""",
@@ -460,6 +465,45 @@ def verification_covers_active_tasks(verification, project, active_tasks):
     return True, ""
 
 
+def _ui_probe_settings(probe):
+    from .ui_probe import _ProbeError, _parse_viewports
+
+    defaults = {"inline_assets": True, "viewports": ["1440x900", "390x844"], "audit": True, "eval_js": None}
+    if not isinstance(probe, dict):
+        raise DeliveryError("INPUT_INVALID", "ui_probe must be an object", details={"field_path": "/ui_probe"})
+    if unknown := sorted(probe.keys() - (defaults.keys() | {"html"})):
+        paths = ["/ui_probe/" + key.replace("~", "~0").replace("/", "~1") for key in unknown]
+        raise DeliveryError("INPUT_INVALID", "Remove unsupported ui_probe fields",
+                            details={"field_path": paths[0], "unknown_fields": paths})
+    html = probe.get("html")
+    clean = isinstance(html, str) and html.strip() and "\\" not in html and "\0" not in html
+    path = PurePosixPath(html) if clean else None
+    if (path is None or path.is_absolute() or PureWindowsPath(html).drive or not path.parts
+            or ".." in path.parts or path.as_posix() != html):
+        raise DeliveryError("INPUT_INVALID", "ui_probe.html must be a clean repository-relative POSIX path",
+                            details={"field_path": "/ui_probe/html",
+                                     "missing_fields": [] if "html" in probe else ["/ui_probe/html"]})
+    settings = {**defaults, **probe}
+    for option in ("inline_assets", "audit"):
+        if type(settings[option]) is not bool:
+            raise DeliveryError("INPUT_INVALID", f"ui_probe.{option} must be a boolean",
+                                details={"field_path": f"/ui_probe/{option}"})
+    if settings["eval_js"] is not None and not isinstance(settings["eval_js"], str):
+        raise DeliveryError("INPUT_INVALID", "ui_probe.eval_js must be a string or null",
+                            details={"field_path": "/ui_probe/eval_js"})
+    viewports = settings["viewports"]
+    viewport_error = DeliveryError("INPUT_INVALID", "ui_probe.viewports must contain 1..16 WxH sizes within 1..8192",
+                                   details={"field_path": "/ui_probe/viewports"})
+    if not isinstance(viewports, list) or not all(isinstance(v, str) and "," not in v for v in viewports):
+        raise viewport_error
+    try:
+        dimensions = _parse_viewports(",".join(viewports))
+    except (ValueError, _ProbeError) as error:
+        raise viewport_error from error
+    settings["viewports"] = [f"{width}x{height}" for width, height in dimensions]
+    return settings
+
+
 def _settings(payload):
     if "required_cases" in payload and payload["required_cases"] is not None:
         require(isinstance(payload["required_cases"], list) and len(payload["required_cases"]) > 0,
@@ -497,6 +541,8 @@ def _settings(payload):
     if incompatible in settings:
         raise DeliveryError("INPUT_INVALID", f"{incompatible} is incompatible with {runner}",
                             details={"field_path": f"/{incompatible}"})
+    if "ui_probe" in payload:
+        settings["ui_probe"] = _ui_probe_settings(payload["ui_probe"])
     return settings
 
 
@@ -594,7 +640,7 @@ def prepare_and_execute(core, scope, payload, caller):
     require(any(dev["state"] == "OUTPUT_READY" for dev in develops),
             "DEPENDENCY_UNSATISFIED", "At least one Develop output must be awaiting verification")
     inputs.update(ordered_inputs)
-    evidence = _run(workspace, inputs, resolved_settings, runner, executable, changed, home=store.root)
+    evidence = _run(workspace, inputs, resolved_settings, runner, executable, changed, develops, home=store.root)
     return verification_id, checkout, tasks, attempts, oracle, {**inputs, **evidence, "verification_id": verification_id}
 
 
@@ -955,13 +1001,78 @@ def materialize_local(core, scope, p, caller):
     return execute_materialize_local(prepare_materialize_local(core, scope, p, caller))
 
 
-def _run(workspace, inputs, settings, runner, executable, changed, *, home=None):
+def _suspect_develops(evidence, develops, repo, probe_settings):
+    if evidence["status"] == "PASSED":
+        return []
+    probe = evidence.get("ui_probe_result")
+    if probe and evidence["failure_class"] == "VERIFICATION_UI_PROBE_FAILED":
+        html = PurePosixPath(probe_settings["html"])
+        owners = [task["task_id"] for task in develops
+                  if any(html.is_relative_to(path) for path in task["owned_paths"])]
+        if owners:
+            return owners
+    diagnostic = "\n".join((evidence["stdout"], evidence["stderr"], *evidence["failed_cases"],
+                            canonical(probe) if probe else ""))
+    diagnostic = unquote(diagnostic).replace(f"file://{repo}/", "").replace(f"{repo}/", "")
+    return [
+        task["task_id"] for task in develops
+        if any(re.search(r"(?<![\w./\\%+-])(?:\./)?" + re.escape(str(PurePosixPath(path)))
+                         + r"(?=/|$|[\s:'\"\x60),>\]])", diagnostic)
+               for path in task["owned_paths"])
+    ]
+
+
+def _probe_receipt(value, repo):
+    if isinstance(value, dict):
+        return {_probe_receipt(key, repo): _probe_receipt(item, repo) for key, item in value.items()
+                if key != "screenshot_path" and key.lower().replace("-", "_") not in SENSITIVE_FIELD_NAMES
+                and not key.lower().endswith(("_token", "_api_key", "_secret", "_password"))}
+    if isinstance(value, list):
+        return [_probe_receipt(item, repo) for item in value]
+    if isinstance(value, str):
+        value = value.replace(f"file://{repo}/", "").replace(f"{repo}/", "")
+        return redact_text(value.replace(str(repo.parent), "<verification>"), request_secrets.get())
+    return value
+
+
+def _run_ui_probe(repo, settings):
+    from .ui_probe import _ProbeError, run_probe
+
+    html = settings["html"]
+    try:
+        try:
+            target = (repo / html).resolve(strict=True)
+        except (OSError, RuntimeError) as error:
+            raise _ProbeError("INPUT_INVALID", "UI probe HTML could not be resolved in the combined tree") from error
+        if not target.is_relative_to(repo) or target.is_relative_to(repo / ".git") or not target.is_file():
+            raise _ProbeError("INPUT_INVALID", "UI probe HTML must be a file inside the combined tree")
+        with TemporaryDirectory(prefix="ui-probe-", dir=repo.parent) as out:
+            args = ["--html", str(target), "--viewports", ",".join(settings["viewports"]), "--out", out]
+            if settings["inline_assets"]:
+                args.append("--inline-assets")
+            if settings["audit"]:
+                args.append("--audit")
+            if settings["eval_js"] is not None:
+                # The probe CLI interprets @ as a file input. Give it only a file we own.
+                script = Path(out) / "eval.js"
+                script.write_text(settings["eval_js"], encoding="utf-8")
+                args.extend(("--eval-js", f"@{script}"))
+            _, result = run_probe(args)
+    except _ProbeError as error:
+        result = error.as_payload()
+    return _probe_receipt({**result, "target": html}, repo)
+
+
+def _run(workspace, inputs, settings, runner, executable, changed, develops, *, home=None):
     root, common = _repo(str(workspace))
     temp_parent = _verification_tmp_parent(home, root)
     isolation = {}
     with TemporaryDirectory(prefix="coco-local-verify-", dir=temp_parent) as directory:
+        directory = Path(directory)
         evidence = _run_in_directory(workspace, common, inputs, settings, runner, executable, changed,
                                      home, directory, isolation)
+        evidence["suspect_develop_task_ids"] = _suspect_develops(
+            evidence, develops, directory / "repo", settings.get("ui_probe"))
     isolation["cleaned_up"] = True
     return evidence
 
@@ -1079,6 +1190,11 @@ def _run_in_directory(workspace, common, inputs, settings, runner, executable, c
         failure = "VERIFICATION_TREE_MUTATED"
     else:
         failure = None
+    if failure is None and (probe_settings := settings.get("ui_probe")) is not None:
+        probe = _run_ui_probe(repo, probe_settings)
+        evidence["ui_probe_result"] = probe
+        if probe.get("ok") is not True or (probe_settings["audit"] and probe.get("audit_passed") is not True):
+            failure = "VERIFICATION_UI_PROBE_FAILED"
     return {**evidence, "status": "FAILED" if failure else "PASSED", "failure_class": failure,
             "tree_mutated": mutated, "missing_required_cases": missing,
             "passed_cases": passed, "failed_cases": failed, "skipped_cases": skipped}
@@ -1132,7 +1248,8 @@ def persist(core, scope, prepared):
     for task in (*develops, test):
         task_id = task["task_id"]
         if task_id in closed:
-            store.put(scope, "task", task_id, {**task, **verification, "state": "DONE", "completion_tier": "local",
+            completed = {key: value for key, value in task.items() if key not in RETRY_MARKERS}
+            store.put(scope, "task", task_id, {**completed, **verification, "state": "DONE", "completion_tier": "local",
                       "completion_review_ref": evidence_ref, "verified_output_ref": task["output_manifest_ref"]}, task["revision"])
         elif task["role"] == "develop" and task["state"] == "OUTPUT_READY" and outcome == "local_verified_remote_target_pending":
             store.put(scope, "task", task_id, {**task, **verification}, task["revision"])

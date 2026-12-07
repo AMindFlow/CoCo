@@ -5,6 +5,7 @@ from .errors import DeliveryError
 from .workspaces import _COMMIT
 
 CONTRACT_VERSION = "1.0"
+DEFAULT_WAVE_TIMEOUT_SECONDS = 900
 SENSITIVE_FIELD_NAMES = frozenset({
     "token", "coco_token", "github_token", "gh_token", "access_token", "api_key",
     "private_key", "access_key", "bearer", "authorization", "password", "passwd",
@@ -77,6 +78,13 @@ _WRITE = _SCOPE | {"request_id": "string"}
 _CAS = _WRITE | {"expected_revision": "integer"}
 _ATTEMPT_CAS = _CAS | {"attempt_id": "string"}
 _RUN = {"run_id": "string"}
+_BATCH_DISPATCH_FIELDS = {
+    **_RUN, "task_ids": "array", "base_commit": "string", "max_tasks": "integer",
+    "constraints": "object", "max_attempts_per_candidate": "integer", "max_total_attempts": "integer",
+}
+_VERIFICATION_OVERRIDES = {
+    "test_runner": "string", "python_executable": "string", "node_executable": "string", "ui_probe": "object",
+}
 _DEMO_COMMIT = "a" * 40
 _DEMO_DIGEST = "b" * 64
 _ORACLE_DOCUMENT_PATH_SUMMARY = (
@@ -273,7 +281,8 @@ COMMAND_CONTRACTS.update({
         example_payload={"scope_id": "demo", "request_id": "complete-inspect", "task_id": "inspect",
                          "expected_revision": 3, "review_ref": _DEMO_DIGEST}, domain_validated=True),
     "task.retry": _contract(
-        _CAS | {"task_id": "string", "reason": "string"}, _RUN,
+        _CAS | {"task_id": "string", "reason": "string"},
+        _RUN | {"escalate_effort": "boolean", "reopen_completed_local": "boolean"},
         category="task", summary="Return an eligible task to ready after confirmed execution failure.",
         scope_kind="project", revision_field="revision",
         example_payload={"scope_id": "demo", "request_id": "retry-inspect", "task_id": "inspect",
@@ -487,7 +496,7 @@ COMMAND_CONTRACTS["verification.local"] = _contract(
     {"run_id": "string", "expected_test_commit": "string", "expected_develop_commit": "string",
      "develop_task_ids": "array", "expected_develop_commits": "object",
      "required_cases": "array", "test_targets": "array", "wall_seconds": "number",
-     "test_runner": "string", "python_executable": "string", "node_executable": "string"}, reject_unknown=True,
+     **_VERIFICATION_OVERRIDES}, reject_unknown=True,
     category="verification",
     summary=(
         "Run independent Test and Develop evidence checks locally in an isolated temporary directory; "
@@ -572,10 +581,17 @@ COMMAND_CONTRACTS.update({
         scope_kind="project", example_payload={"scope_id": "demo", "after_cursor": 0}),
     "task.batch_dispatch": _contract(
         _WRITE | {"config_groups": "array"},
-        {"run_id": "string", "task_ids": "array", "base_commit": "string", "max_tasks": "integer",
-         "constraints": "object", "max_attempts_per_candidate": "integer", "max_total_attempts": "integer"},
+        _BATCH_DISPATCH_FIELDS,
         reject_unknown=True, category="task", summary="Dispatch ready tasks within resource group capacity.",
         scope_kind="project", example_payload={"scope_id": "demo", "request_id": "dispatch-wave",
+                                              "config_groups": ["local"]}),
+    "wave.advance": _contract(
+        _WRITE | {"config_groups": "array"},
+        _BATCH_DISPATCH_FIELDS | _VERIFICATION_OVERRIDES | {
+            "timeout_seconds": "number", "auto_verify": "boolean", "compact": "boolean",
+        },
+        reject_unknown=True, category="wave", summary="Dispatch, wait for, and optionally verify a project wave.",
+        scope_kind="project", example_payload={"scope_id": "demo", "request_id": "advance-wave",
                                               "config_groups": ["local"]}),
     "review.record_local": _contract(
         {**dict.fromkeys(("scope_id", "request_id", "review_id", "target_sha", "scope_label",
@@ -677,6 +693,10 @@ def validate_command_payload(command, payload):
                 _validate_verification_develop_inputs(payload)
             except DeliveryError as error:
                 raise enrich_input_invalid(error, command, payload) from error
+        if command == "wave.advance" and not 0 <= payload.get("timeout_seconds", DEFAULT_WAVE_TIMEOUT_SECONDS) <= 1800:
+            error = DeliveryError("INPUT_INVALID", "timeout_seconds must be finite and within 0..1800",
+                                  details={"field_path": "/timeout_seconds"})
+            raise enrich_input_invalid(error, command, payload)
         return
     if legacy:
         path, message = legacy[0]["field_path"], "Replace legacy input fields with their current names"

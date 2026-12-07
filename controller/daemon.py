@@ -105,6 +105,7 @@ class Daemon:
         self._wait_connections = set()
         self._dispatch_starts = {}
         self._batch_dispatches = {}
+        self._wave_advances = {}
         self.samples = deque(maxlen=1024)
         self.stopping = False
         self.stop_event = None
@@ -168,23 +169,46 @@ class Daemon:
         return self.core.finish_task_batch_dispatch(payload, caller, plan, outcomes)
 
     async def batch_dispatch(self, payload, caller):
+        return await self._coalesce_request("task.batch_dispatch", self._batch_dispatches, self._run_batch_dispatch,
+                                            payload, caller)
+
+    async def _coalesce_request(self, command, pending, run, payload, caller, *args):
         req_id = payload.get("request_id") if isinstance(payload, dict) else None
         if not isinstance(req_id, str) or not req_id.strip():
-            return await self._run_batch_dispatch(payload, caller)
-        fingerprint = digest({"command": "task.batch_dispatch", "payload": payload})
+            return await run(payload, caller, *args)
+        fingerprint = digest({"command": command, "payload": payload})
         key = (caller.identity, req_id)
-        inflight = self._batch_dispatches.get(key)
+        inflight = pending.get(key)
         if inflight is not None:
             existing_fp, task = inflight
             require(existing_fp == fingerprint, "STATE_CONFLICT", "request_id was used for different input")
             return await asyncio.shield(task)
-        task = asyncio.create_task(self._run_batch_dispatch(payload, caller))
-        self._batch_dispatches[key] = (fingerprint, task)
+        task = asyncio.create_task(run(payload, caller, *args))
+        pending[key] = (fingerprint, task)
         self.inflight.add(task)
         task.add_done_callback(self.inflight.discard)
-        task.add_done_callback(lambda fut: (self._batch_dispatches.pop(key, None),
+        task.add_done_callback(lambda fut: (pending.pop(key, None),
                                             fut.exception() if not fut.cancelled() else None))
         return await asyncio.shield(task)
+
+    async def wave_advance(self, payload, caller):
+        entry = self.core.prepare_wave_advance(payload, caller)
+        if "wave_plan" not in entry:
+            return entry
+        return await self._coalesce_request("wave.advance", self._wave_advances, self._run_wave_advance,
+                                            payload, caller, entry["wave_plan"])
+
+    async def _run_wave_advance(self, payload, caller, plan):
+        dispatch = (await self.batch_dispatch(plan["batch"], caller))["result"] if plan["batch"] else plan["dispatch"]
+        wait = plan.get("wait")
+        if wait is None:
+            wait = await self.project_wait(plan["wait_payload"], caller)
+        verify = self.core.prepare_wave_verification(payload, caller, plan, wait)
+        verification = None
+        if verify is not None:
+            response = await self._run_thread(self.run_policy_command, "verification.local", verify, caller)
+            verification = response["result"]
+        return self.core.finish_wave_advance(payload, caller, plan, dispatch, wait, verification)
 
     async def dispatch(self, payload, caller, *, batch_member=False):
         response = self.core.execute("task.dispatch", payload, caller, daemon_managed=True,
@@ -538,6 +562,8 @@ class Daemon:
                 result = await self.dispatch(payload, caller)
             elif command == "task.batch_dispatch":
                 result = await self.batch_dispatch(payload, caller)
+            elif command == "wave.advance":
+                result = await self.wave_advance(payload, caller)
             elif command == "subagent.start":
                 result = await self.start(payload, caller)
             elif command == "resources.bootstrap_local":

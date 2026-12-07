@@ -1951,7 +1951,13 @@ class GitHubFlow:
 
     def _complete_pr_task(self, scope, task, evidence, *, ready=False, tier2=False):
         self.store.object_get(scope, task["output_manifest_ref"])
-        updated = {key: value for key, value in task.items() if key not in {"completion_tier", "delivery_outcome"}}
+        updated = {
+            key: value for key, value in task.items()
+            if key not in {
+                "completion_tier", "delivery_outcome",
+                "reopen_completed_local", "retry_escalated_from", "retry_escalated_to",
+            }
+        }
         if ready:
             updated.update(completion_tier="pr_ready", delivery_outcome="ready_for_human_pr_merge")
         elif tier2:

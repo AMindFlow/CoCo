@@ -1091,6 +1091,8 @@ def test_r45_task_retry_escalate_effort_ladder_events_context_and_candidates(tmp
     harness = ControllerFixture(tmp_path)
     try:
         tasks = [
+            task("t-test", owned_paths=["tests"])
+            | {"role": "test", "kind": "verification", "deliver_to": "local"},
             task("dev-default", owned_paths=["src/core"])
             | {
                 "role": "develop",
@@ -1113,6 +1115,8 @@ def test_r45_task_retry_escalate_effort_ladder_events_context_and_candidates(tmp
             },
         ]
         p = _MultiNodeDelivery(harness, tmp_path / "repo", scope="m13-r45-escalate", tasks=tasks)
+        p.produce_git("t-test", {"tests/app.test.mjs": NODE_CORE_ONLY_TEST})
+        p.register_oracle("t-test", oracle_id="oracle-r45-esc", target_task_ids=["dev-default", "dev-ladder", "dev-unset"])
         _write_five_tier_pool(harness, max_concurrent=4)
 
         # 1) `command.contract` for `task.retry` exposes `escalate_effort` & `reopen_completed_local` booleans.
@@ -1711,12 +1715,63 @@ def test_r46_task_context_baseline_content_redacted_bounded_and_rendered_before_
         assert req_marker in oracle_prompt, oracle_prompt
         assert secret_a not in oracle_prompt and secret_b not in oracle_prompt
 
+        # Complete `t-oracle` and bind a reviewed Oracle so `dev-core` satisfies the Oracle-before-Develop invariant.
+        oracle_body = "# Reviewed Oracle\n\nAll totals must match exact weighted sums.\n"
+        oracle_content_ref = harness.write("object.put", "m13-base", content=oracle_body)["result"]["object_ref"]
+        oracle_review_ref = harness.write("object.put", "m13-base", content="Reviewed.")["result"]["object_ref"]
+        begun_o = harness.write(
+            "subagent.begin",
+            "m13-base",
+            attempt_id=oracle_att["attempt_id"],
+            expected_revision=oracle_att["revision"],
+            ticket=oracle_att["ticket"],
+            plan_digest=oracle_att["plan_digest"],
+        )["result"]
+        running_o = harness.write(
+            "subagent.bind",
+            "m13-base",
+            attempt_id=begun_o["attempt_id"],
+            expected_revision=begun_o["revision"],
+            handle=f"m13-base:{begun_o['attempt_id']}",
+        )["result"]
+        rec_o = harness.query("task.get", "m13-base", task_id="t-oracle")
+        harness.write(
+            "task.submit_result",
+            "m13-base",
+            attempt_id=running_o["attempt_id"],
+            expected_revision=rec_o["task_revision"],
+            execution_ended=True,
+            exit_code=0,
+            manifest={
+                "schema_version": 1,
+                "project_id": "m13-base",
+                "task_id": "t-oracle",
+                "task_revision": rec_o["task_revision"],
+                "task_brief_digest": rec_o["brief_digest"],
+                "attempt_id": running_o["attempt_id"],
+                "authority_epoch": harness.query("project.status", "m13-base")["project"]["epoch"],
+                "outcome": "OUTPUT_READY",
+                "outputs": [{"kind": "object", "ref": oracle_content_ref}],
+            },
+        )
+        harness.write(
+            "oracle.register",
+            "m13-base",
+            task_id="t-oracle",
+            expected_revision=harness.query("task.get", "m13-base", task_id="t-oracle")["task_revision"],
+            author_attempt_id=running_o["attempt_id"],
+            content_ref=oracle_content_ref,
+            review_ref=oracle_review_ref,
+            oracle_id="oracle-base-1",
+            target_task_ids=["dev-core"],
+        )
+
         # Dispatch `dev-core` (`kind="change"`) and verify ordering: `Confirmed Baseline Requirements:` < `Reviewed Oracle:`.
         dev_att = harness.write(
             "task.dispatch",
             "m13-base",
             task_id="dev-core",
-            expected_revision=1,
+            expected_revision=harness.query("task.get", "m13-base", task_id="dev-core")["task_revision"],
             config_groups=["g"],
             workspace_prepare={"branch": "coco/dev-core", "base_commit": base},
             invocation={"mode": "native", "tool": "spawn", "arguments": {}, "harness_family": "codex"},
@@ -1726,7 +1781,6 @@ def test_r46_task_context_baseline_content_redacted_bounded_and_rendered_before_
         assert isinstance(bc_dev, str) and req_marker in bc_dev, dev_ctx.get("inputs")
         assert secret_a not in bc_dev and secret_b not in bc_dev
 
-        oracle_body = "# Reviewed Oracle\n\nAll totals must match exact weighted sums.\n"
         dev_prompt = cli_harnesses._build_prompt(dev_ctx, oracle_body)
         assert "Confirmed Baseline Requirements:" in dev_prompt, dev_prompt
         assert "Reviewed Oracle:" in dev_prompt, dev_prompt

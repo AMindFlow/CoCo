@@ -730,6 +730,14 @@ def oracle_author_current(oracle, attempt, task):
             and task.get("effective_specs_digest") == oracle["effective_specs_digest"])
 
 
+def oracle_input_digest(task):
+    current = changes.oracle_input_digest(task)
+    binding = task.get("effort_oracle_binding")
+    if binding and binding["current"] == current:
+        return binding["reviewed"]
+    return current
+
+
 def oracle_bind_target_current(oracle, task, open_attempt_tasks=None):
     if ((task.get("role"), task.get("kind")) not in {("develop", "change"), ("test", "verification")}
             or task.get("state") not in {"PLANNED", "READY"}
@@ -740,7 +748,7 @@ def oracle_bind_target_current(oracle, task, open_attempt_tasks=None):
         return False
     input_digests = oracle.get("task_input_digests") or {}
     task_id = task["task_id"]
-    return task_id not in input_digests or input_digests[task_id] == changes.oracle_input_digest(task)
+    return task_id not in input_digests or input_digests[task_id] == oracle_input_digest(task)
 
 
 def _task_has_frozen_oracle(task, oracles_by_id):
@@ -1233,6 +1241,13 @@ def _task_retry_budget(store, scope, task, attempts, cur_attempt):
         return None, False, False
     if not isinstance(chain, dict):
         return None, False, False
+    prior, total_exhausted = _attempt_budget(task, chain, attempts)
+    same_opt = sum(1 for a in prior if a.get("option_id") == cur_attempt.get("option_id"))
+    candidate_exhausted = same_opt >= chain.get("max_attempts_per_candidate", 1)
+    return chain, total_exhausted, candidate_exhausted
+
+
+def _attempt_budget(task, chain, attempts):
     prior = [
         a for a in attempts
         if a.get("task_id") == task["task_id"]
@@ -1240,12 +1255,11 @@ def _task_retry_budget(store, scope, task, attempts, cur_attempt):
         and a.get("began_at")
         and not a.get("not_started")
     ]
-    same_opt = sum(1 for a in prior if a.get("option_id") == cur_attempt.get("option_id"))
-    chain_limit = chain.get("max_total_attempts", 1)
-    total_limit = min(task_attempt_limit(task) or chain_limit, chain_limit)
-    total_exhausted = len(prior) >= total_limit
-    candidate_exhausted = same_opt >= chain.get("max_attempts_per_candidate", 1)
-    return chain, total_exhausted, candidate_exhausted
+    task_limit = task_attempt_limit(task)
+    # A new chain starts at the new effort tier or reopened completion. The task cap spans both chains.
+    chain_prior = [a for a in prior if a["chain_id"] == chain["chain_id"]] if chain.get("retry_from_chain_id") else prior
+    return chain_prior, (len(chain_prior) >= chain.get("max_total_attempts", 1)
+                         or task_limit is not None and len(prior) >= task_limit)
 
 
 def _eligible_verify_test_task(store, scope, tasks, dev_task, attempt_by_id):
@@ -1320,6 +1334,7 @@ def _local_verification_actions(store, scope, project, tasks, oracles, attempts,
                    and not dev.get("pending_change_id") and not dev.get("policy_revalidation")]
         if not pending:
             continue
+        pending_ids = {dev["task_id"] for dev in pending}
         multi = len(develops) > 1
         group_ids = {item["task_id"] for item in develops}
         blocked = False
@@ -1342,8 +1357,12 @@ def _local_verification_actions(store, scope, project, tasks, oracles, attempts,
             if any(set(_develop_task_ids(row)) == group_ids for row in failed):
                 blocked = True
             if failed and not passed:
-                retries.append((dev, failed[-1]))
                 blocked = True
+                receipt = failed[-1]
+                suspects = (pending_ids.intersection(receipt.get("suspect_develop_task_ids", []))
+                            if len(_develop_task_ids(receipt)) > 1 else set())
+                if not suspects or dev["task_id"] in suspects:
+                    retries.append((dev, receipt))
         if blocked or len(develops) > 16 or any(
             dev["state"] not in {"DONE", "OUTPUT_READY"}
             or dev["state"] == "DONE" and dev.get("completion_tier") != "local"
@@ -1600,6 +1619,10 @@ def _resolve_oracle_preview(store, scope, oracle, *, max_chars=600, prior_md_has
 
 
 def project_brief(core, scope, payload):
+    return _project_brief(core, scope, payload)[0]
+
+
+def _project_brief(core, scope, payload):
     store = core.store
     with _transaction(store.db):
         project = core.project(scope)
@@ -1716,6 +1739,7 @@ def project_brief(core, scope, payload):
     default_group = enabled_groups[0] if enabled_groups else "<group>"
 
     next_actions = []
+    verification_payload = None
     run_id = summary["run_id"]
     if summary["state"] == "DRAFT":
         revision = project.get("baseline_revision", 0)
@@ -1979,8 +2003,7 @@ def project_brief(core, scope, payload):
         retry_failed_devs, verify_groups = _local_verification_actions(
             store, scope, project, active_tasks, oracles_by_id, attempt_by_id, verifications)
 
-        if retry_failed_devs:
-            failed_dev, failed_ver = retry_failed_devs[0]
+        for failed_dev, failed_ver in retry_failed_devs:
             detail = _failed_verification_detail(failed_ver)
             cur_attempt = attempt_by_id.get(failed_dev.get("current_attempt_id"))
             _, total_ex, cand_ex = _task_retry_budget(store, scope, failed_dev, attempts, cur_attempt)
@@ -2029,23 +2052,21 @@ def project_brief(core, scope, payload):
             else:
                 develop_payload = {"develop_task_ids": list(commits), "expected_develop_commits": commits}
                 request_parts = (verify_test["task_id"], digest([test_commit, list(commits.items())])[:12])
+            verification_payload = {
+                "scope_id": scope,
+                "run_id": run_id,
+                "request_id": _brief_request_id("verify", scope, run_id, *request_parts),
+                "test_task_id": verify_test["task_id"],
+                "expected_test_commit": test_commit,
+                **develop_payload,
+            }
             next_actions.append({
                 "code": "VERIFY_LOCAL",
                 "summary": (
                     f"独立测试任务 {verify_test['task_id']} 与 {len(develops)} 项实现任务"
                     "均已就绪，请执行 verification.local 组合验证"
                 ),
-                "command": _cli_command(
-                    "verification.local",
-                    {
-                        "scope_id": scope,
-                        "run_id": run_id,
-                        "request_id": _brief_request_id("verify", scope, run_id, *request_parts),
-                        "test_task_id": verify_test["task_id"],
-                        "expected_test_commit": test_commit,
-                        **develop_payload,
-                    },
-                ),
+                "command": _cli_command("verification.local", verification_payload),
             })
 
         completable_oracles = []
@@ -2347,6 +2368,7 @@ def project_brief(core, scope, payload):
                       "develop_task_ids", "develop_attempt_ids", "develop_output_refs", "develop_commits",
                       "combined_tree", "closed_task_ids", "failure_class", "exit_code", "command",
                       "passed_cases", "failed_cases", "skipped_cases"),
+            "suspect_develop_task_ids": record.get("suspect_develop_task_ids", []),
             **({} if compact and record["status"] == "PASSED"
                else {"stdout_excerpt": _verification_stdout_excerpt(record)}),
         }
@@ -2439,4 +2461,4 @@ def project_brief(core, scope, payload):
             "candidate_evaluations": candidate_evaluations,
             "cross_review_summary": cross_review,
             "local_delivery_summary": local_delivery_summary, "local_candidates": local_candidates,
-            "details": details, "markdown": markdown})
+            "details": details, "markdown": markdown}), verification_payload

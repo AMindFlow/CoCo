@@ -526,6 +526,12 @@ def _classify_failure(*, code: str | None = None, text: str = "") -> str | None:
     return None
 
 
+def _is_readonly_analysis(context: dict) -> bool:
+    kind = (context.get("task_brief") or {}).get("kind")
+    owned = context.get("owned_paths") or []
+    return kind == "analysis" and not owned
+
+
 def _build_prompt(
     context: dict,
     oracle_text: str | None,
@@ -538,6 +544,9 @@ def _build_prompt(
         parts.append("Owned paths: " + ", ".join(str(item) for item in owned))
     inputs = context.get("inputs")
     if isinstance(inputs, dict):
+        baseline_content = inputs.get("baseline_content")
+        if isinstance(baseline_content, str) and baseline_content.strip():
+            parts.append("Confirmed Baseline Requirements:\n" + baseline_content.strip())
         intent_decisions = inputs.get("oracle_intent_decisions")
         if isinstance(intent_decisions, list) and intent_decisions:
             decision_lines: list[str] = []
@@ -561,24 +570,62 @@ def _build_prompt(
                 parts.append("Mandatory Acceptance Checks:\n" + "\n".join(check_lines))
     if oracle_text is not None:
         parts.append("Reviewed Oracle:\n" + oracle_text)
-    hygiene = (
-        "Execution & Hygiene: do not attempt direct `git commit` against an external `.git` index when sandboxed; "
-        "leave clean tracked or untracked edits within your owned paths and CoCo's Runner will automatically commit "
-        "them after exit. Place temporary or scratch files in `$TMPDIR`, and never create or leave symlinks, "
-        "temporary snapshots, `__pycache__`/`.pyc` bytecode caches, or hardcoded host temporary absolute paths "
-        "inside the Git worktree or generated docs."
-    )
-    if not allow_nested_subagents:
-        hygiene += (
-            " Work directly in this worktree without spawning nested subagents or recursive sub-orchestrators; "
-            "verify concrete behavior before finishing."
+    is_readonly_analysis = _is_readonly_analysis(context)
+    if is_readonly_analysis:
+        hygiene = (
+            "Execution Mode (Read-Only Analysis): you are running in a strict read-only sandbox with NO owned write paths. "
+            "Do NOT write, modify, edit, or create any files in the repository or workspace, and do not attempt `git commit`. "
+            "Return your complete analysis, contracts, and deliverable directly in your final response."
         )
+        if not allow_nested_subagents:
+            hygiene += (
+                " Work directly without spawning nested subagents or recursive sub-orchestrators; "
+                "ground all conclusions in concrete repository facts."
+            )
+    else:
+        hygiene = (
+            "Execution & Hygiene: do not attempt direct `git commit` against an external `.git` index when sandboxed; "
+            "leave clean tracked or untracked edits within your owned paths and CoCo's Runner will automatically commit "
+            "them after exit. Place temporary or scratch files in `$TMPDIR`, and never create or leave symlinks, "
+            "temporary snapshots, `__pycache__`/`.pyc` bytecode caches, or hardcoded host temporary absolute paths "
+            "inside the Git worktree or generated docs."
+        )
+        if not allow_nested_subagents:
+            hygiene += (
+                " Work directly in this worktree without spawning nested subagents or recursive sub-orchestrators; "
+                "verify concrete behavior before finishing."
+            )
     parts.append(hygiene)
+    if context.get("role") == "test" and (context.get("task_brief") or {}).get("kind") == "analysis":
+        parts.append(
+            "Architect Decomposition Contract (`coco-workpacks` v1):\n"
+            "End your response with EXACTLY ONE fenced ```coco-workpacks JSON block containing:\n"
+            '- `"schema_version": 1`\n'
+            '- `"intent_decisions"`: non-empty array of `{"topic": "...", "decision": "...", "source": "user_explicit" | "agent_default"}`\n'
+            '- `"acceptance_checks"`: non-empty array of concrete, observable pass/fail check strings\n'
+            '- `"tasks"`: 1 independent verification test task (`role: "test"`, `kind: "verification"`, `deliver_to: "local"`) '
+            'plus 1..4 adaptive parallel develop tasks (`role: "develop"`, `kind: "change"`, `deliver_to: "local"`), sized to real '
+            "architectural seams without over-fragmentation. Every task must declare unique `task_id`, concise `goal`, "
+            "`dependencies: []`, non-empty repository-relative pairwise-disjoint `owned_paths` (no overlaps, parent/child containment, "
+            "`..`, or leading `/`), and optional `resource_policy: {\"constraints\": {\"effort\": \"medium\" | \"high\"}}`.\n"
+            "UI Visual Contract (ONLY when the confirmed baseline includes a Web UI; omit for pure CLI/library/headless projects): "
+            "define clear first-screen visual hierarchy, explicit empty-state and populated-state structures, `:root` CSS custom properties "
+            "with verified foreground/background contrast, zero `0x0` interactive controls, and responsive desktop (`1440x900`) + mobile "
+            "(`390x844`) layouts with zero horizontal overflow."
+        )
     retry = context.get("retry_context")
     if isinstance(retry, dict):
-        parts.append("Retry Context\n" + json.dumps(retry, ensure_ascii=False, indent=2)
-                     + "\nInspect the bound worktree and fix the reported failure within the owned paths. "
-                     "Produce the required Git changes for code or test delivery. Do not repeat the prior failing change.")
+        if is_readonly_analysis:
+            retry_footer = (
+                "\nAddress the reported feedback directly in your final read-only response without writing files. "
+                "Do not repeat the prior failing output."
+            )
+        else:
+            retry_footer = (
+                "\nInspect the bound worktree and fix the reported failure within the owned paths. "
+                "Produce the required Git changes for code or test delivery. Do not repeat the prior failing change."
+            )
+        parts.append("Retry Context\n" + json.dumps(retry, ensure_ascii=False, indent=2) + retry_footer)
     return "\n\n".join(parts)
 
 
@@ -625,6 +672,11 @@ def _requires_git_output(context: dict) -> bool:
 
 
 def _detect_outputs(context: dict, *, head_before: str | None, text_output: str | None) -> list[dict]:
+    if _is_readonly_analysis(context):
+        if isinstance(text_output, str) and text_output.strip():
+            object_ref = _put_object(context, text_output)
+            return [{"kind": "object", "ref": object_ref}]
+        return []
     workspace = context["workspace"]
     if _is_git_worktree(workspace):
         status = _git_run(workspace, "status", "--porcelain=v1", "-z", "--untracked-files=all")
@@ -811,7 +863,8 @@ def _run_codex_exec(
     oracle_text = _fetch_oracle(context)
     prompt = _build_prompt(context, oracle_text, allow_nested_subagents=allow_nested_subagents)
     workspace = context["workspace"]
-    head_before = _git_head(workspace) if _is_git_worktree(workspace) else None
+    is_readonly_analysis = _is_readonly_analysis(context)
+    head_before = None if is_readonly_analysis else (_git_head(workspace) if _is_git_worktree(workspace) else None)
 
     cmd = [binary, "exec", "--json"]
     if not allow_nested_subagents:
@@ -820,7 +873,8 @@ def _run_codex_exec(
         cmd.extend(["-m", model])
     if effort:
         cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
-    cmd.extend(["--sandbox", "workspace-write", "-C", workspace, prompt])
+    sandbox_mode = "read-only" if is_readonly_analysis else "workspace-write"
+    cmd.extend(["--sandbox", sandbox_mode, "-C", workspace, prompt])
 
     completed = _run_streamed(cmd, workspace)
 
@@ -892,7 +946,7 @@ def _run_dsh_headless(
     oracle_text = _fetch_oracle(context)
     prompt = _build_prompt(context, oracle_text)
     workspace = context["workspace"]
-    head_before = _git_head(workspace) if _is_git_worktree(workspace) else None
+    head_before = None if _is_readonly_analysis(context) else (_git_head(workspace) if _is_git_worktree(workspace) else None)
 
     cmd = [binary, "--profile", "headless", "--json", prompt]
     completed = _run_streamed(cmd, workspace)

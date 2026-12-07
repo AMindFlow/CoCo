@@ -25,29 +25,31 @@ read_when:
 
 候选可交付后，按[候选与发布](../procedures/release.md)核对实际产物，准备需求实现、自测、遗留事项和人工验收指引。反馈涉及产品行为时先交 Test 固化失败复现或验收条件，再交 Develop 修复；发布授权与确切候选一起登记。
 
-## 本地交付闭环（Architect-First 并行波次，通用多技术栈，无 GitHub 写权限）
+## 本地交付闭环（极简 2 波次自主推进，通用多技术栈，无 GitHub 写权限）
 
-对本地单仓库交付（无论是 Python CLI/库、纯本地数据/金融 Web 应用、静态工具还是含服务端的多模块应用），Leader 按以下顺序推进：
+对本地单仓库交付（无论是 Python CLI/库、纯本地数据/金融 Web 应用、静态工具还是含服务端的多模块应用），Leader 按以下 2 波次主路径推进，并采用 2 段批处理保持外层上下文紧凑：
 
-1. **环境、分层资源池与精简上下文**：确保 `COCO_HOME` 已执行 `chmod 700` 且 `deliveryd` 运行中；统一使用 `deliveryctl --compact` 输出单行紧凑 JSON（执行 `project.brief` 时自动注入 `compact: true`），并用 `command.list` 的 `{"names_only":true}` 控制外层上下文体积。在 `resources.json` 中推荐配置 `maxConcurrent: 4` 与分层推理池（`t-oracle` 拆解任务路由 `ultra`，叶任务 `t-test`/`t-dev-*` 路由 `high`/`medium`）。需要 MCP 接入时按[共同规则](../common.md)的 3 步流程先由 operator 签发项目级 `leader` token。通过 `daemon.health`、`resources.bootstrap_local` 与 `doctor` 核实本机宿主与本地检查通过。
-2. **Architect-First 拆解与 `oracle.apply_decomposition`**：按 `project.register` → `baseline.confirm` → `plan.commit` → `run.start` 推进。对具备清晰模块边界的项目，先以单任务 `t-oracle`（`role: "test"`, `kind: "analysis"`, `resource_policy.constraints.effort: "ultra"`）或离线只读 `coco-architect decompose` / `coco-architect validate` 冻结接口契约、领域不变量与 `coco-workpacks` 代码块：按真实解耦边界自适应拆出 **1 个独立 `verification` Test 任务 + 1～4 个两两路径不相交的 `change` Develop 任务**（轻量纯本地工具 1～2 个，计算引擎与 UI/接口分离 2～3 个，多子系统 3～4 个，避免过度拆分）。`t-oracle` 就绪后，执行单次原子 `oracle.apply_decomposition` 一次性冻结 `oracle-v1`（附 `intent_decisions` 与 `acceptance_checks`）、结单 `t-oracle` 为 `DONE` 并以 `READY` 态预绑定解锁全部并行任务；极简单模块项目亦可直接走 2-Worker（1 `t-test` + 1 `t-dev`）闭环与 `oracle.register`（若存在独立分析类 Oracle 任务，随后执行 `task.complete` 结单）。
-3. **批量派发、波次终态等待与多 Develop 组合验证**：当 `>= 2` 项就绪任务可并行时，优先执行 `project.brief` 给出的 `BATCH_DISPATCH_TASKS`（`task.batch_dispatch`）单次并行拉起全波次（自动对齐共享 `base_commit` 与不冲突分支名，`codex_exec` 默认 `--disable multi_agent` 防套娃）。随后单次阻塞调用 `project.wait`（多任务在飞使用 `wait_for: "wave_terminal"`，单任务使用 `wait_for: "task_terminal"`，携带 `include_brief: true` 与实时 `after_cursor`），禁止外层轮询、sleep 或另起冗余外部 QA 子代理。全波次就绪后执行 `verification.local`（多路并行传 `develop_task_ids` 与 `expected_develop_commits`，单路传 `develop_task_id`；`test_runner: "auto"` 自动识别 `pytest` 与原生 `node_test`）。若某模块失败，仅对该模块执行 `task.retry` 透传 `retry_context` 并复验，不重做已绿模块。若项目包含 Web UI，执行单次 `coco-ui-probe --html <page.html> --inline-assets --viewports 1440x900,390x844 --audit --out "$TMPDIR/probe.png"` 验证双视口渲染、横向溢出、`audit_passed` 与零控制台错误。
-4. **物化、本地候选冻结与同规格热修 `oracle.bind`**：全部有效本地任务达 `DONE`（`completed_local`）时，`project.brief` 返回 `project_summary.local_delivery_complete: true` 与覆盖全部提交的 `local_delivery_summary`。需独立运行产物时执行 `verification.materialize_local`；随后执行 `candidate.freeze_local`（零 GitHub ID 依赖）冻结不可变本地候选。同项目演进切勿重复 `plan.commit`，应走 `change.propose` → `decision.submit`（`kind: "change_plan"`）→ `change.apply`；同规格热修直接调用 `oracle.bind`（同时支持预执行态 `verification` Test 与 `change` Develop）复用既有冻结 Oracle。
+1. **环境、分层资源池与外层上下文克制**：确保 `COCO_HOME` 已执行 `chmod 700` 且 `deliveryd` 运行中；统一使用 `deliveryctl --compact` 输出单行紧凑 JSON（执行 `project.brief` 时自动注入 `compact: true`），并用 `command.list` 的 `{"names_only":true}` 控制上下文体积。在 `resources.json` 中推荐配置 `maxConcurrent: 4` 与分层推理池（`t-oracle` 拆解任务路由 `ultra`，叶任务 `t-test`/`t-dev-*` 路由 `high`/`medium`）。需要 MCP 接入时按[共同规则](../common.md)的 3 步流程先由 operator 签发项目级 `leader` token（MCP 复合波次工具为 `delivery_wave_advance`）。通过 `daemon.health`、`resources.bootstrap_local` 与 `doctor` 核实本机宿主与本地检查通过。
+2. **波次 1（零盲区只读 `t-oracle`）与 `oracle.apply_decomposition`**：按批处理段合并 `project.register` → `baseline.confirm` → `plan.commit` → `run.start`。对具备清晰模块边界的项目，先以只读 `t-oracle`（`role: "test"`, `kind: "analysis"`, `owned_paths: []`, `resource_policy.constraints.effort: "ultra"`）调用 `wave.advance(..., auto_verify=false)`（或离线 `coco-architect decompose` / `coco-architect validate`）：Controller 自动将脱敏且有界的已确认 `baseline_content` 注入提示词，强制 `--sandbox read-only` 防写脏主仓，并自动追加 `coco-workpacks` v1 契约，首轮即按真实解耦边界自适应拆出 **1 个独立 `verification` Test + 1～4 个路径两两不相交的 `change` Develop**。`t-oracle` 就绪后执行一次原子 `oracle.apply_decomposition` 同时冻结 `oracle-v1`（附 `intent_decisions` 与 `acceptance_checks`）、结单 `t-oracle` 为 `DONE` 并预绑定解锁全波次任务；极简单模块项目亦可直接走 2-Worker 闭环与 `oracle.register`（独立分析类 Oracle 任务随后用 `task.complete` 结单）。
+3. **波次 2（单调用 `wave.advance` 复合推进）与故障归因重试**：主路径直接调用一次 `wave.advance`（`auto_verify: true`, `timeout_seconds: 900`；Web UI 项目按需附 `ui_probe`，纯 CLI/库省略零开销），在 daemon 内自动完成批量派发（`task.batch_dispatch`）、全波次终态等待（`project.wait` `wait_for: "wave_terminal"`）与多 Develop 组合验证（`verification.local` `develop_task_ids` + `test_runner: "auto"` 自动识别 `pytest` / `node_test`），一次返回紧凑 `brief`。波次推进期间**严禁**外层轮询/`sleep`、反复读取 `spool/*/stdout.log`、编写重复外部 QA 脚本或逐个 `git show` 审查已由门禁验证的模块（亦严禁另起冗余外部 QA 子代理）。如验证失败，直接读取回执与简报中的 `suspect_develop_task_ids`，仅对疑似故障模块调用 `task.retry`（透传 `retry_context`，复杂缺陷可加 `escalate_effort: true` 自动按 `low → medium → high → xhigh → ultra` 升档）后再次 `wave.advance` 复验；需要单步排障时仍可独立调用 `task.batch_dispatch`、`project.wait(wait_for="wave_terminal", include_brief=true)`、`verification.local` 或独立 `coco-ui-probe --html <page.html> --inline-assets --viewports 1440x900,390x844 --audit --out "$TMPDIR/probe.png"`。
+4. **本地完成态微调重开、候选冻结与同规格演进**：全部有效本地任务达 `DONE`（`completed_local`）时，`project.brief` 返回 `project_summary.local_delivery_complete: true` 与 `local_delivery_summary`。若人工或视觉复核发现已 `DONE`（`local`）的 `develop/change` 任务需小范围修整，直接调用 `task.retry(..., reopen_completed_local=true, reason=...)` 原地重开同工作区（保留 `oracle_ref` 与 `worktree_base_commit`）后再 `wave.advance` 复验，无需退场旧任务重绑 Oracle。仅在需要新增/变更任务结构时走 `change.propose` → `decision.submit`（`kind: "change_plan"`）→ `change.apply` → `oracle.bind`。确认无误后按需执行 `verification.materialize_local` 并执行 `candidate.freeze_local` 冻结不可变本地候选。
 5. **可视化复核与收尾**：启动 `coco-console --home "$COCO_HOME" --host 127.0.0.1 --port 0 --project <project_id>` 复核资源池与交付简报，结束后执行 `daemon.stop`（仅传 `{"scope_id":"authority"}`，勿附 `request_id`）。
 
 ```bash
-# 关键编排检查点示例（全程 --compact 控制上下文）
+# 极简 2 波次主路径检查点（全程 --compact 控制外层上下文）
 deliveryctl --home "$COCO_HOME" --compact command.list --payload '{"names_only":true}'
+deliveryctl --home "$COCO_HOME" --compact wave.advance \
+  --payload '{"scope_id":"demo","request_id":"wave-oracle-1","config_groups":["local"],"auto_verify":false,"timeout_seconds":900}'
 deliveryctl --home "$COCO_HOME" --compact oracle.apply_decomposition \
   --payload '{"scope_id":"demo","request_id":"decomp-1","task_id":"t-oracle","expected_revision":<task_revision>,"author_attempt_id":"<oracle_attempt_id>","oracle_id":"oracle-v1","content_ref":"<oracle_content_ref>","review_ref":"<review_ref>","actor_id":"owner","raw_message":"Approve parallel workpacks"}'
-deliveryctl --home "$COCO_HOME" --compact task.batch_dispatch \
-  --payload '{"scope_id":"demo","request_id":"batch-wave-1","config_groups":["local"]}'
-deliveryctl --home "$COCO_HOME" --compact project.wait \
-  --payload '{"scope_id":"demo","after_cursor":<latest_cursor>,"wait_for":"wave_terminal","include_brief":true,"timeout_seconds":600}'
-deliveryctl --home "$COCO_HOME" --compact verification.local \
-  --payload '{"scope_id":"demo","request_id":"verify-wave-1","test_task_id":"t-test","develop_task_ids":["t-dev-core","t-dev-ui"],"expected_develop_commits":{"t-dev-core":"<sha_core>","t-dev-ui":"<sha_ui>"}}'
-# 若含 Web UI，单次多视口美学探针自检（无 UI 的纯 CLI/库跳过）：
-coco-ui-probe --html /path/to/index.html --inline-assets --viewports 1440x900,390x844 --audit --out "$TMPDIR/probe.png"
+deliveryctl --home "$COCO_HOME" --compact wave.advance \
+  --payload '{"scope_id":"demo","request_id":"wave-impl-1","config_groups":["local"],"auto_verify":true,"timeout_seconds":900,"ui_probe":{"html":"public/index.html","inline_assets":true,"viewports":["1440x900","390x844"],"audit":true}}'
+# 若失败仅按 suspect_develop_task_ids 重试（可选 escalate_effort: true）；已 DONE(local) 微调传 reopen_completed_local: true：
+deliveryctl --home "$COCO_HOME" --compact task.retry \
+  --payload '{"scope_id":"demo","request_id":"retry-1","task_id":"t-dev-ui","expected_revision":<revision>,"reason":"Fix attributed defect","escalate_effort":true}'
+deliveryctl --home "$COCO_HOME" --compact task.retry \
+  --payload '{"scope_id":"demo","request_id":"reopen-1","task_id":"t-dev-ui","expected_revision":<revision>,"reason":"Post-review visual polish","reopen_completed_local":true}'
+# 细粒度单步备选：task.batch_dispatch / project.wait(wait_for="wave_terminal") / verification.local(develop_task_ids) / coco-ui-probe --audit
 deliveryctl --home "$COCO_HOME" --compact candidate.freeze_local \
   --payload '{"scope_id":"demo","request_id":"freeze-cand-1","candidate_id":"cand-local-v1","notes":"Local verification passed"}'
 deliveryctl --home "$COCO_HOME" --compact daemon.stop --payload '{"scope_id":"authority"}'

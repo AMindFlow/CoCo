@@ -9,6 +9,7 @@ warnings.filterwarnings("ignore", message=r"Field 'lifespan' has an incomplete d
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from cli.client import request
+from controller.command_contracts import DEFAULT_WAVE_TIMEOUT_SECONDS
 from controller.errors import DeliveryError
 
 server = FastMCP("CoCo Delivery")
@@ -22,7 +23,7 @@ async def delivery_command(command: str, payload: dict) -> dict:
     Scope and authority are bound to COCO_TOKEN, never to a role supplied in payload.
     First local run: discover commands with command.list, then use resources.bootstrap_local,
     project.register, baseline.confirm, plan.commit, run.start, oracle.apply_decomposition,
-    task.batch_dispatch, project.wait, verification.local, candidate.freeze_local, and project.brief.
+    wave.advance, candidate.freeze_local, and project.brief.
     Read project.status/task.get/events.read before planning a mutation.
     Poll branch.push jobs with job.status. Use branch.push.reconcile with the
     original_request_id to observe an unknown push without repeating it.
@@ -95,6 +96,20 @@ async def delivery_task_batch_dispatch(project_id: str, request_id: str, config_
     """Dispatch a wave of ready tasks within available resource group capacity."""
     payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
     return await delivery_command("task.batch_dispatch", {"scope_id": project_id, **payload})
+
+
+@server.tool()
+async def delivery_wave_advance(project_id: str, request_id: str, config_groups: list[str],
+                                run_id: str | None = None, task_ids: list[str] | None = None,
+                                base_commit: str | None = None, max_tasks: int | None = None,
+                                constraints: dict | None = None, max_attempts_per_candidate: int | None = None,
+                                max_total_attempts: int | None = None, timeout_seconds: float = DEFAULT_WAVE_TIMEOUT_SECONDS,
+                                auto_verify: bool = True, test_runner: str | None = None,
+                                python_executable: str | None = None, node_executable: str | None = None,
+                                ui_probe: dict | None = None, compact: bool = True) -> dict:
+    """Dispatch ready tasks, wait for the wave, and optionally run local verification."""
+    payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
+    return await delivery_command("wave.advance", {"scope_id": project_id, **payload})
 
 
 @server.tool()

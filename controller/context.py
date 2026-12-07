@@ -4,6 +4,7 @@ from importlib.resources import files
 import json
 from os.path import lexists
 from pathlib import Path
+import re
 
 from .errors import DeliveryError, require
 from .git_inputs import MarkdownTree
@@ -15,6 +16,14 @@ from .workspaces import _COMMIT, _git, _git_value, _repo
 
 PLACEHOLDER = "@COCO_CONTEXT@"
 RULES_SNAPSHOT_KIND = "rules_snapshot"
+_BASELINE_CONTENT_MAX_BYTES = 16384
+_BASELINE_TRUNCATION_SUFFIX = "\n...[truncated]"
+_BASELINE_SECRET_RE = re.compile(
+    r"(?i)\b(Bearer|Basic)([ \t]+)([A-Za-z0-9._~+/=-]{8,})"
+    r"|\b(?:sk-(?:live-|proj-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}"
+    r"|github_pat_[A-Za-z0-9_]{12,}|AKIA[A-Z0-9]{16})\b"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+)
 _RULES_BINDING_FIELDS = {"task_id", "task_revision", "task_brief_digest", "effective_specs_digest",
                          "spec_profile_revision", "role"}
 _BRIEF_FIELDS = ("inputs", "requirements", "contracts", "architecture", "protected_inputs", "acceptance_criteria",
@@ -121,12 +130,81 @@ def _retry_text(text):
     return _scrub_unterminated_secrets(_brief_view(text))
 
 
+def _scrub_baseline_tokens(text):
+    return _BASELINE_SECRET_RE.sub(
+        lambda m: (m.group(1) + m.group(2) + "[REDACTED]") if m.group(1) else "[REDACTED]",
+        text,
+    )
+
+
+def _scrub_baseline_text(text):
+    from .runner import redact_text
+
+    return _scrub_baseline_tokens(redact_text(_retry_text(text)))
+
+
+def _scrub_baseline_value(value):
+    if isinstance(value, dict):
+        return {key: _scrub_baseline_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_scrub_baseline_value(item) for item in value]
+    if isinstance(value, str):
+        return _scrub_baseline_text(value)
+    return value
+
+
+def _truncate_utf8(text, max_bytes):
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    suffix = _BASELINE_TRUNCATION_SUFFIX
+    suffix_bytes = suffix.encode("utf-8")
+    if max_bytes <= len(suffix_bytes):
+        return encoded[:max_bytes].decode("utf-8", errors="ignore")
+    head = encoded[: max_bytes - len(suffix_bytes)].decode("utf-8", errors="ignore").rstrip()
+    return head + suffix
+
+
+def _baseline_content_for_context(store, scope, baseline_ref):
+    if not isinstance(baseline_ref, str) or not baseline_ref.strip():
+        return None
+    try:
+        raw = store.object_get(scope, baseline_ref)
+    except DeliveryError:
+        return None
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    if not text.strip():
+        return None
+    from .intent import _brief_view
+
+    try:
+        parsed = json.loads(text)
+    except (ValueError, TypeError):
+        cleaned = _scrub_baseline_text(text)
+    else:
+        scrubbed_obj = _scrub_baseline_value(_brief_view(parsed))
+        if isinstance(scrubbed_obj, (dict, list)):
+            formatted = json.dumps(scrubbed_obj, ensure_ascii=False, indent=2)
+        else:
+            formatted = str(scrubbed_obj)
+        cleaned = _scrub_baseline_tokens(formatted)
+    cleaned = cleaned.strip()
+    if not cleaned:
+        return None
+    return _truncate_utf8(cleaned, _BASELINE_CONTENT_MAX_BYTES)
+
+
 def _retry_context(store, scope, task):
     from .local_verification import KIND, _find
 
     reason, prior_id = task.get("retry_reason"), task.get("retry_from_attempt_id")
     safe_reason = _retry_text(str(reason))[:1200].rstrip() if reason else reason
     retry = {"retry_reason": safe_reason, "prior_attempt_id": prior_id}
+    if task.get("reopen_completed_local"):
+        retry["reopen_completed_local"] = True
+    if task.get("retry_escalated_to"):
+        retry["escalated_from"] = task.get("retry_escalated_from")
+        retry["escalated_to"] = task.get("retry_escalated_to")
     if prior_id and (prior := _find(store, scope, "attempt", prior_id)) is not None:
         retry["prior_verified_commits"] = prior.get("verified_git_commits") or []
         if failure := prior.get("failure_class"):
@@ -221,6 +299,11 @@ def task_context(store, project, task, attempt):
     inputs = {"effective_specs_digest": task["effective_specs_digest"], "spec_object_ref": snapshot["content_ref"],
               "baseline_ref": task["baseline_ref"], "spec_profile_revision": task["spec_workflow_profile"]["revision"],
               "instruction_source_commit": None}
+    baseline_content = _baseline_content_for_context(
+        store, project["project_id"], inputs.get("baseline_ref") or project.get("baseline_ref")
+    )
+    if baseline_content:
+        inputs["baseline_content"] = baseline_content
     source = _task_instruction_tree(store, project, task, snapshot)
     instructions = []
     if source is not None:
@@ -245,10 +328,15 @@ def task_context(store, project, task, attempt):
                             "fields": ["schema_version", "project_id", "task_id", "attempt_id", "task_revision",
                                        "task_brief_digest", "authority_epoch", "outcome", "outputs"],
                             "outcome": "OUTPUT_READY", "objects_command": "object.get"}}
-    if task.get("retry_reason") or task.get("retry_from_attempt_id"):
+    if (task.get("retry_reason") or task.get("retry_from_attempt_id")
+            or task.get("reopen_completed_local") or task.get("retry_escalated_to")):
         context["retry_context"] = _retry_context(store, project["project_id"], task)
         if len(canonical(context).encode("utf-8")) > budget:
             _fit_retry_context(context, budget)
+    if len(canonical(context).encode("utf-8")) > budget and "baseline_content" in inputs:
+        _trim_string_to_budget(context, inputs, "baseline_content", budget)
+        if not inputs.get("baseline_content"):
+            inputs.pop("baseline_content", None)
     require(len(canonical(context).encode("utf-8")) <= budget, "CONTEXT_BUDGET_EXCEEDED",
             "Required task inputs exceed the configured context budget; narrow the task or explicitly revise its budget")
     return context
