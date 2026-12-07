@@ -1586,29 +1586,8 @@ class Controller:
         require(verification and verification["status"] == "PASSED" and tasks
                 and all(task["state"] == "DONE" and task.get("completion_tier") == "local" for task in tasks),
                 "CANDIDATE_PHASE_INCOMPLETE", "A passed local verification and local completion of all active tasks are required")
-        require(verification.get("baseline_ref") == project.get("baseline_ref")
-                and verification.get("effective_specs_digest") == project.get("effective_specs_digest"),
-                "CANDIDATE_PHASE_INCOMPLETE", "Local verification does not match the current project baseline and specs")
-        verif_dev_ids = verification.get("develop_task_ids") or [verification.get("develop_task_id")]
-        verif_dev_commits = local_verification.develop_commits(verification)
-        dev_commit_map = {
-            tid: sha.lower()
-            for tid, sha in zip(verif_dev_ids, verif_dev_commits)
-            if isinstance(tid, str) and isinstance(sha, str)
-        }
-        verif_test_id = verification.get("test_task_id")
-        verif_test_commit = str(verification.get("test_commit") or "").lower()
-        for task in tasks:
-            if (task.get("role"), task.get("kind")) == ("develop", "change"):
-                commits = [c.lower() for c in (task.get("verified_git_commits") or []) if isinstance(c, str)]
-                require(task["task_id"] in dev_commit_map and bool(commits) and commits[-1] == dev_commit_map[task["task_id"]],
-                        "CANDIDATE_PHASE_INCOMPLETE",
-                        f"Local verification does not cover the current verified commit of {task['task_id']}")
-            elif (task.get("role"), task.get("kind")) == ("test", "verification"):
-                commits = [c.lower() for c in (task.get("verified_git_commits") or []) if isinstance(c, str)]
-                require(task["task_id"] == verif_test_id and bool(commits) and commits[-1] == verif_test_commit,
-                        "CANDIDATE_PHASE_INCOMPLETE",
-                        f"Local verification does not cover the current verified commit of {task['task_id']}")
+        covered, reason = local_verification.verification_covers_active_tasks(verification, project, tasks)
+        require(covered, "CANDIDATE_PHASE_INCOMPLETE", reason)
         result = self.store.put(scope, "local_candidate", key, {
             "candidate_id": key, "run_id": stages.run_id(project),
             "verification_id": verification["verification_id"], "combined_tree": verification["combined_tree"],
@@ -2154,22 +2133,33 @@ class Controller:
                        (canonical(response), caller.identity, request))
             return response
 
-    def _batch_lock(self, caller, payload):
+    def _acquire_batch_lock(self, caller, payload):
         req_id = payload.get("request_id") if isinstance(payload, dict) else None
         if not isinstance(req_id, str) or not req_id.strip():
-            return None
+            return None, None
         key = (caller.identity, req_id)
         with self._batch_locks_guard:
-            lock = self._batch_locks.get(key)
-            if lock is None:
-                lock = threading.Lock()
-                self._batch_locks[key] = lock
-            return lock
+            entry = self._batch_locks.get(key)
+            if entry is None:
+                entry = [threading.Lock(), 0]
+                self._batch_locks[key] = entry
+            entry[1] += 1
+        entry[0].acquire()
+        return key, entry
+
+    def _release_batch_lock(self, key, entry):
+        if key is None or entry is None:
+            return
+        try:
+            entry[0].release()
+        finally:
+            with self._batch_locks_guard:
+                entry[1] -= 1
+                if entry[1] <= 0 and self._batch_locks.get(key) is entry:
+                    self._batch_locks.pop(key, None)
 
     def task_batch_dispatch(self, payload, caller):
-        lock = self._batch_lock(caller, payload)
-        if lock is not None:
-            lock.acquire()
+        lock_key, lock_entry = self._acquire_batch_lock(caller, payload)
         try:
             entry = self.prepare_task_batch_dispatch(payload, caller)
             if "batch_plan" not in entry:
@@ -2183,8 +2173,7 @@ class Controller:
                     outcomes.append(error)
             return self.finish_task_batch_dispatch(payload, caller, plan, outcomes)
         finally:
-            if lock is not None:
-                lock.release()
+            self._release_batch_lock(lock_key, lock_entry)
 
     def review_record_local(self, scope, p, caller):
         return intent.record_local_review(self, scope, p)

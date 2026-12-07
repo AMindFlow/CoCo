@@ -104,6 +104,39 @@ def test_architect_timeout_reaps_descendant_process_group(tmp_path):
     assert not alive, f"Grandchild process {grandchild_pid} survived architect timeout!"
 
 
+def test_architect_timeout_reaps_pipe_holding_grandchild_after_parent_exits(tmp_path):
+    pid_file = tmp_path / "orphan_grandchild.pid"
+    launcher = tmp_path / "early_exit_launcher.py"
+    launcher.write_text(
+        "import subprocess, sys\n"
+        "from pathlib import Path\n"
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8')\n"
+        # Parent exits immediately while grandchild inherits stdout/stderr pipes!
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        _run_architect_process([sys.executable, str(launcher)], timeout=0.5)
+
+    grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    alive = True
+    for _ in range(25):
+        try:
+            os.kill(grandchild_pid, 0)
+        except ProcessLookupError:
+            alive = False
+            break
+        time.sleep(0.05)
+    if alive:
+        try:
+            os.kill(grandchild_pid, 9)
+        except OSError:
+            pass
+    assert not alive, f"Pipe-holding grandchild {grandchild_pid} survived parent exit + timeout!"
+
+
 # ---------------------------------------------------------------------------
 # 2. controller/ui_probe.py: color(srgb ...) invisible-text contrast check
 # ---------------------------------------------------------------------------
@@ -117,7 +150,7 @@ def test_architect_timeout_reaps_descendant_process_group(tmp_path):
         ("color(srgb 1 1 1)", "rgb(255, 255, 255)", False),
         ("color(srgb 0.2 0.4 0.6)", "color(srgb 0.2 0.4 0.6)", False),
         ("color(srgb 0 0 0)", "rgb(255, 255, 255)", True),
-        ("color(display-p3 0 0 0 / 1)", "rgb(0, 0, 0)", False),
+        ("color(srgb-linear 0.2158605 0.2158605 0.2158605)", "rgb(128, 128, 128)", False),
     ],
 )
 def test_ui_probe_color_srgb_contrast_detection(body_bg, body_fg, expected_ok):
@@ -451,7 +484,20 @@ def test_oracle_free_multi_develop_emits_verify_local(tmp_path):
             )
 
         brief = harness.query("project.brief", scope)
-        assert "VERIFY_LOCAL" in _action_codes(brief), brief["next_actions"]
+        _, cmd, verify_payload = _find_action(brief, "VERIFY_LOCAL")
+        assert cmd == "verification.local"
+        assert set(verify_payload["develop_task_ids"]) == {"dev-a", "dev-b"}, verify_payload
+        verif = harness.controller.execute("verification.local", verify_payload, harness.leader(scope))["result"]
+        assert verif["status"] == "PASSED", verif
+        # Now candidate.freeze_local MUST succeed cleanly on the combined oracle-free verification!
+        frozen = harness.write(
+            "candidate.freeze_local",
+            scope,
+            candidate_id="cand-oracle-free",
+            verification_id=verif["verification_id"],
+        )["result"]
+        assert frozen["candidate_id"] == "cand-oracle-free"
+        assert frozen["verification_id"] == verif["verification_id"]
     finally:
         harness.controller.close()
 

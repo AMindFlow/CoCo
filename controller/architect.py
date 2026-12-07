@@ -29,6 +29,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from typing import Any
 
 from controller.errors import DeliveryError
@@ -727,31 +728,45 @@ def _run_validate(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
-    if proc.poll() is not None:
-        return
+    pgid = proc.pid
     if hasattr(os, "killpg"):
         try:
-            os.killpg(proc.pid, signal.SIGTERM)
+            os.killpg(pgid, signal.SIGTERM)
         except ProcessLookupError:
-            return
+            pass
         except OSError:
+            if proc.poll() is None:
+                proc.terminate()
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            proc.poll()
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                break
+            except PermissionError:
+                break
+            time.sleep(0.05)
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            if proc.poll() is None:
+                proc.kill()
+    else:
+        if proc.poll() is None:
             proc.terminate()
-    else:
-        proc.terminate()
-    try:
-        proc.wait(timeout=1.0)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    if hasattr(os, "killpg"):
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            return
-        except OSError:
-            proc.kill()
-    else:
-        proc.kill()
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
     try:
         proc.wait(timeout=2.0)
     except subprocess.TimeoutExpired:
@@ -771,17 +786,9 @@ def _run_architect_process(cmd: list[str], timeout: float) -> tuple[int, str, st
         stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         _terminate_process_group(proc)
-        try:
-            proc.communicate(timeout=1.0)
-        except Exception:
-            pass
         raise
     except BaseException:
         _terminate_process_group(proc)
-        try:
-            proc.communicate(timeout=1.0)
-        except Exception:
-            pass
         raise
     return proc.returncode, stdout or "", stderr or ""
 

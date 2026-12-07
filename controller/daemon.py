@@ -182,7 +182,8 @@ class Daemon:
         self._batch_dispatches[key] = (fingerprint, task)
         self.inflight.add(task)
         task.add_done_callback(self.inflight.discard)
-        task.add_done_callback(lambda _: self._batch_dispatches.pop(key, None))
+        task.add_done_callback(lambda fut: (self._batch_dispatches.pop(key, None),
+                                            fut.exception() if not fut.cancelled() else None))
         return await asyncio.shield(task)
 
     async def dispatch(self, payload, caller, *, batch_member=False):

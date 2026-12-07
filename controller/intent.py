@@ -252,7 +252,7 @@ def _check_dispatch_base(core, scope, task, workspace_prepare):
         return
     test_base = test_task.get("worktree_base_commit")
     dev_base = workspace_prepare["base_commit"]
-    if test_base and test_base != dev_base:
+    if test_base and test_base.lower() != dev_base.lower():
         raise DeliveryError(
             "DEPENDENCY_UNSATISFIED", "Test and Develop outputs must share a Git base",
             details={"expected_base_commit": test_base, "provided_base_commit": dev_base,
@@ -1292,8 +1292,8 @@ def _test_matches_verification(record, by_id):
     output = test_task.get("output_manifest_ref")
     if attempt_id and output_ref:
         return (attempt, output) == (attempt_id, output_ref)
-    if attempt and attempt_id:
-        return attempt == attempt_id
+    if attempt_id:
+        return bool(attempt and attempt == attempt_id)
     if output_ref:
         return bool(output and output == output_ref)
     return True
@@ -1307,11 +1307,10 @@ def _local_verification_actions(store, scope, project, tasks, oracles, attempts,
             continue
         if (task["role"], task["kind"]) == ("develop", "change"):
             oracle_ref = task.get("oracle_ref")
-            key = (
-                (oracle_ref, task["baseline_ref"], task["effective_specs_digest"])
-                if oracle_ref is not None
-                else (None, task["task_id"], task["baseline_ref"], task["effective_specs_digest"])
-            )
+            if oracle_ref is not None or not _oracle_required(store, project, task):
+                key = (oracle_ref, task["baseline_ref"], task["effective_specs_digest"])
+            else:
+                key = (None, task["task_id"], task["baseline_ref"], task["effective_specs_digest"])
             groups.setdefault(key, []).append(task)
     retries, verify = [], []
     for develops in groups.values():
@@ -1348,7 +1347,7 @@ def _local_verification_actions(store, scope, project, tasks, oracles, attempts,
             or dev["state"] == "DONE" and dev.get("completion_tier") != "local"
             or dev.get("pending_change_id") or dev.get("policy_revalidation")
             or not dev.get("verified_git_commits") or not _attempt_confirmed_succeeded(attempts, dev)
-            or (multi or _oracle_required(store, project, dev)) and not _task_has_frozen_oracle(dev, oracles)
+            or _oracle_required(store, project, dev) and not _task_has_frozen_oracle(dev, oracles)
             for dev in develops
         ):
             continue
@@ -2311,9 +2310,10 @@ def project_brief(core, scope, payload):
             })
 
     latest_passed = local_verification.latest_passed_verification(verifications)
-    if local_delivery_complete and latest_passed and not any(
-        candidate["verification_id"] == latest_passed["verification_id"] for candidate in local_candidates
-    ):
+    if (local_delivery_complete and latest_passed
+            and local_verification.verification_covers_active_tasks(latest_passed, project, active_tasks)[0]
+            and not any(candidate["verification_id"] == latest_passed["verification_id"]
+                        for candidate in local_candidates)):
         verification_id = latest_passed["verification_id"]
         candidate_id = f"local-{verification_id[:12]}"
         next_actions.append({

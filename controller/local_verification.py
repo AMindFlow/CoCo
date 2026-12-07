@@ -374,7 +374,8 @@ def _oracle(store, scope, project, test, develops):
     develop = develops[0]
     oracle_id = develop.get("oracle_ref")
     multi = len(develops) > 1
-    required = multi or task_profile(store, project, develop)["oracle_required_before_delegated_implementation"]
+    required = any(task_profile(store, project, dev)["oracle_required_before_delegated_implementation"]
+                   for dev in develops)
     require(all(task.get("oracle_ref") == oracle_id for task in develops)
             and test.get("oracle_ref") in {None, oracle_id},
             "ORACLE_NOT_READY", "Test and Develop must share an Oracle")
@@ -421,6 +422,42 @@ def latest_passed_verification(verifications):
     passed = ((row.get("created_at") or 0, i, row)
               for i, row in enumerate(verifications) if row.get("status") == "PASSED")
     return max(passed, default=(0, 0, None))[2]
+
+
+def verification_covers_active_tasks(verification, project, active_tasks):
+    if not verification or verification.get("status") != "PASSED":
+        return False, "A passed local verification is required"
+    if (verification.get("baseline_ref") != project.get("baseline_ref")
+            or verification.get("effective_specs_digest") != project.get("effective_specs_digest")):
+        return False, "Local verification does not match the current project baseline and specs"
+    verif_dev_ids = verification.get("develop_task_ids") or [verification.get("develop_task_id")]
+    verif_dev_commits = develop_commits(verification)
+    if (not verif_dev_ids or len(verif_dev_ids) != len(verif_dev_commits)
+            or not all(isinstance(tid, str) and tid for tid in verif_dev_ids)
+            or not all(isinstance(sha, str) and sha for sha in verif_dev_commits)):
+        return False, "Local verification has malformed Develop commit bindings"
+    dev_commit_map = {tid: sha.lower() for tid, sha in zip(verif_dev_ids, verif_dev_commits)}
+    if len(dev_commit_map) != len(verif_dev_ids):
+        return False, "Local verification contains duplicate Develop task IDs"
+    verif_test_id = verification.get("test_task_id")
+    verif_test_commit = str(verification.get("test_commit") or "").lower()
+    active_devs = [t for t in active_tasks if (t.get("role"), t.get("kind")) == ("develop", "change")]
+    active_tests = [t for t in active_tasks if (t.get("role"), t.get("kind")) == ("test", "verification")]
+    active_dev_ids = {t["task_id"] for t in active_devs}
+    active_test_ids = {t["task_id"] for t in active_tests}
+    if not active_dev_ids or set(dev_commit_map) != active_dev_ids:
+        return False, "Local verification must cover the exact set of active Develop tasks"
+    if active_test_ids != {verif_test_id} or not verif_test_commit:
+        return False, "Local verification must cover the exact active verification Test task"
+    for task in active_devs:
+        commits = [c.lower() for c in (task.get("verified_git_commits") or []) if isinstance(c, str)]
+        if not commits or commits[-1] != dev_commit_map[task["task_id"]]:
+            return False, f"Local verification does not cover the current verified commit of {task['task_id']}"
+    for task in active_tests:
+        commits = [c.lower() for c in (task.get("verified_git_commits") or []) if isinstance(c, str)]
+        if not commits or commits[-1] != verif_test_commit:
+            return False, f"Local verification does not cover the current verified commit of {task['task_id']}"
+    return True, ""
 
 
 def _settings(payload):

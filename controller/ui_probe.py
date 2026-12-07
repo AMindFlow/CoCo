@@ -305,16 +305,24 @@ _COLLECT_METRICS_JS = """(function() {
         }
       } else if (fn === 'color' && parts.length >= 4) {
         var space = parts[0];
-        if (space === 'srgb' || space === 'srgb-linear' || space === 'display-p3') {
-          var cr = parseChannel(parts[1], 255);
-          var cg = parseChannel(parts[2], 255);
-          var cb = parseChannel(parts[3], 255);
+        if (space === 'srgb' || space === 'srgb-linear') {
+          var cr = parseChannel(parts[1], 1);
+          var cg = parseChannel(parts[2], 1);
+          var cb = parseChannel(parts[3], 1);
           var ca = parts.length >= 5 ? parseAlpha(parts[4]) : 1;
           if (!isNaN(cr) && !isNaN(cg) && !isNaN(cb) && !isNaN(ca)) {
+            var toSrgbUnit = function(rawVal, token) {
+              var u = token.slice(-1) === '%' ? rawVal / 255 : rawVal;
+              u = Math.max(0, Math.min(1, u));
+              if (space === 'srgb-linear') {
+                u = u <= 0.0031308 ? u * 12.92 : 1.055 * Math.pow(u, 1 / 2.4) - 0.055;
+              }
+              return Math.max(0, Math.min(255, Math.round(u * 255)));
+            };
             return {
-              r: Math.max(0, Math.min(255, Math.round(cr))),
-              g: Math.max(0, Math.min(255, Math.round(cg))),
-              b: Math.max(0, Math.min(255, Math.round(cb))),
+              r: toSrgbUnit(cr, parts[1]),
+              g: toSrgbUnit(cg, parts[2]),
+              b: toSrgbUnit(cb, parts[3]),
               a: Math.max(0, Math.min(1, ca))
             };
           }
