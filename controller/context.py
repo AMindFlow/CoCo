@@ -150,16 +150,25 @@ def _retry_context(store, scope, task):
         for category in ("passed", "failed", "skipped"):
             failure[category + "_count"] = len(rec.get(category + "_cases") or [])
         cases = [_retry_text(str(case))[:240] for case in (rec.get("failed_cases") or [])[:25]]
-        lines = _retry_text("\n".join(rec.get(stream) or "" for stream in ("stdout", "stderr"))).splitlines()
-        summaries = [line for line in lines if line.lstrip().startswith(("FAILED ", "not ok ", "✖"))]
-        assertions = [line for line in lines if "AssertionError" in line or "ERR_ASSERTION" in line]
-        error_lines = [line for line in lines if line.startswith(("ERROR ", "E   "))
+        missing = [_retry_text(str(case))[:240] for case in (rec.get("missing_required_cases") or [])[:25]]
+        raw_lines = "\n".join(rec.get(stream) or "" for stream in ("stdout", "stderr")).splitlines()
+        summaries = [line for line in raw_lines if line.lstrip().startswith(("FAILED ", "not ok ", "✖"))]
+        assertions = [line for line in raw_lines if "AssertionError" in line or "ERR_ASSERTION" in line]
+        error_lines = [line for line in raw_lines if line.startswith(("ERROR ", "E   "))
                        or any(token in line for token in (
                            "ImportPathMismatchError", "ModuleNotFoundError", "ImportError",
-                           "SyntaxError", "import file mismatch", "ERROR collecting"))]
-        selected = cases[:1] + summaries[:4] + error_lines[:8] + assertions[:3] + lines[-3:]
+                           "SyntaxError", "import file mismatch", "ERROR collecting",
+                           "ERR_MODULE_NOT_FOUND", "ERR_REQUIRE_ESM", "ERR_TEST_FAILURE",
+                           "TypeError:", "ReferenceError:", "RangeError:"))]
+        non_info_lines = [line for line in raw_lines if line.strip() and not line.lstrip().startswith("ℹ")]
+        tail_lines = non_info_lines[-3:] if non_info_lines else raw_lines[-3:]
+        selected = cases[:1] + missing[:4] + summaries[:4] + error_lines[:8] + assertions[:3] + tail_lines
         failure["failed_cases"] = cases
-        failure["failure_excerpt"] = "\n".join(line[:240] for line in dict.fromkeys(selected) if line.strip())
+        if missing:
+            failure["missing_required_cases"] = missing
+        failure["failure_excerpt"] = "\n".join(
+            _retry_text(line)[:240] for line in dict.fromkeys(selected) if line.strip()
+        )
         retry["failed_verification"] = failure
     return retry
 

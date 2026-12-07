@@ -18,6 +18,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -37,6 +38,7 @@ _ATTR_RE = re.compile(
 )
 _CLOSE_STYLE_RE = re.compile(r"</style", re.IGNORECASE)
 _CLOSE_SCRIPT_RE = re.compile(r"</script", re.IGNORECASE)
+_BODY_CLOSE_RE = re.compile(r"</body\s*>", re.IGNORECASE)
 
 _PROBE_SHIM_JS = """(function() {
   if (window.__cocoProbeInstalled) { return; }
@@ -233,7 +235,11 @@ final class ProbeRunner: NSObject, WebFrameLoadDelegate, WebResourceLoadDelegate
                         evalResult = parsed["value"] ?? NSNull()
                     }} else if let errStr = parsed["error"] as? String {{
                         evalErrors.append("eval-js error: \\(errStr)")
+                    }} else {{
+                        evalErrors.append("eval-js error: malformed JS evaluation payload")
                     }}
+                }} else {{
+                    evalErrors.append("eval-js error: failed to evaluate or decode JS result")
                 }}
             }}
         }}
@@ -266,29 +272,22 @@ final class ProbeRunner: NSObject, WebFrameLoadDelegate, WebResourceLoadDelegate
         }})();
         \"\"\"
 
-        var domMetrics: [String: Any] = [
-            "title": "",
-            "root_text_len": 0,
-            "scroll_width": 0,
-            "client_width": config.width,
-            "horizontal_overflow": false,
-            "interactive_count": 0,
-        ]
-        var consoleErrors: [String] = []
-        var pageErrors: [String] = []
-
-        if let rawMetrics = webView.stringByEvaluatingJavaScript(from: collectJS),
-           let data = rawMetrics.data(using: .utf8),
-           let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {{
-            if let dm = parsed["dom_metrics"] as? [String: Any] {{
-                domMetrics = dm
-            }}
-            if let ce = parsed["console_errors"] as? [String] {{
-                consoleErrors = ce
-            }}
-            if let pe = parsed["page_errors"] as? [String] {{
-                pageErrors = pe
-            }}
+        guard let rawMetrics = webView.stringByEvaluatingJavaScript(from: collectJS),
+              let data = rawMetrics.data(using: .utf8),
+              let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let domMetrics = parsed["dom_metrics"] as? [String: Any],
+              let consoleErrors = parsed["console_errors"] as? [String],
+              var pageErrors = parsed["page_errors"] as? [String] else {{
+            writeResult([
+                "ok": false,
+                "code": "CAPTURE_FAILED",
+                "error": [
+                    "code": "CAPTURE_FAILED",
+                    "message": "Failed to collect DOM metrics and error logs from WebView",
+                ],
+            ])
+            NSApp.terminate(nil)
+            return
         }}
         pageErrors.append(contentsOf: evalErrors)
 
@@ -545,6 +544,8 @@ def _resolve_local_asset(base_dir: Path, raw_ref: str) -> Path | None:
 
 
 def _inline_local_assets(html_text: str, base_dir: Path) -> str:
+    deferred_scripts: list[str] = []
+
     def replace_link(match: re.Match[str]) -> str:
         attrs = _parse_tag_attrs(match.group(1))
         rel_tokens = {tok.lower() for tok in attrs.get("rel", "").split()}
@@ -559,6 +560,10 @@ def _inline_local_assets(html_text: str, base_dir: Path) -> str:
         except (OSError, UnicodeError):
             return match.group(0)
         safe_css = _CLOSE_STYLE_RE.sub(r"<\\/style", css)
+        media = attrs.get("media", "").strip()
+        if media:
+            escaped_media = html_lib.escape(media, quote=True)
+            return f'<style media="{escaped_media}">\n{safe_css}\n</style>'
         return f"<style>\n{safe_css}\n</style>"
 
     def replace_script(match: re.Match[str]) -> str:
@@ -575,12 +580,26 @@ def _inline_local_assets(html_text: str, base_dir: Path) -> str:
             return match.group(0)
         safe_js = _CLOSE_SCRIPT_RE.sub(r"<\\/script", js)
         script_type = attrs.get("type", "").strip()
-        if script_type and not any(ch in script_type for ch in ('"', "'", "<", ">")):
-            return f'<script type="{script_type}">\n{safe_js}\n</script>'
-        return f"<script>\n{safe_js}\n</script>"
+        if script_type:
+            escaped_type = html_lib.escape(script_type, quote=True)
+            tag = f'<script type="{escaped_type}">\n{safe_js}\n</script>'
+        else:
+            tag = f"<script>\n{safe_js}\n</script>"
+        if ("defer" in attrs or "async" in attrs) and script_type.lower() != "module":
+            deferred_scripts.append(tag)
+            return ""
+        return tag
 
     out = _LINK_TAG_RE.sub(replace_link, html_text)
     out = _SCRIPT_SRC_TAG_RE.sub(replace_script, out)
+    if deferred_scripts:
+        block = "\n" + "\n".join(deferred_scripts) + "\n"
+        body_matches = list(_BODY_CLOSE_RE.finditer(out))
+        if body_matches:
+            pos = body_matches[-1].start()
+            out = out[:pos] + block + out[pos:]
+        else:
+            out = out + block
     return out
 
 
@@ -594,28 +613,37 @@ def _inject_probe_shim(html_text: str) -> str:
     return shim_tag + "\n" + html_text
 
 
-def _ensure_macos_webkit_binary() -> Path:
-    if sys.platform != "darwin":
-        raise _ProbeError(
-            "ENGINE_UNAVAILABLE",
-            f"Local UI probe engine unavailable on platform {sys.platform!r}; requires macOS with swiftc.",
-        )
-    swiftc = shutil.which("swiftc")
-    if not swiftc:
-        raise _ProbeError(
-            "ENGINE_UNAVAILABLE",
-            "Local UI probe engine unavailable: `swiftc` not found on PATH.",
-        )
-    source_hash = hashlib.sha256(_SWIFT_SOURCE.encode("utf-8")).hexdigest()[:12]
-    cache_dir = Path(tempfile.gettempdir()) / "coco-ui-probe-cache"
-    binary_path = cache_dir / f"webkit-probe-{source_hash}"
-    if binary_path.is_file() and os.access(binary_path, os.X_OK):
-        return binary_path
+def _is_safe_private_dir(path: Path, uid: int) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return (
+        stat.S_ISDIR(st.st_mode)
+        and not stat.S_ISLNK(st.st_mode)
+        and st.st_uid == uid
+        and (st.st_mode & 0o077) == 0
+    )
 
-    cache_dir.mkdir(parents=True, exist_ok=True)
+
+def _is_safe_executable(path: Path, uid: int) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return (
+        stat.S_ISREG(st.st_mode)
+        and not stat.S_ISLNK(st.st_mode)
+        and st.st_uid == uid
+        and (st.st_mode & 0o022) == 0
+        and os.access(path, os.X_OK)
+    )
+
+
+def _compile_macos_webkit_binary(swiftc: str, target_dir: Path, binary_path: Path) -> Path:
     token = f"{os.getpid()}-{uuid.uuid4().hex[:10]}"
-    tmp_swift = cache_dir / f".webkit-probe-{token}.swift"
-    tmp_bin = cache_dir / f".webkit-probe-{token}.bin"
+    tmp_swift = target_dir / f".webkit-probe-{token}.swift"
+    tmp_bin = target_dir / f".webkit-probe-{token}.bin"
     try:
         tmp_swift.write_text(_SWIFT_SOURCE, encoding="utf-8")
         proc = subprocess.run(
@@ -653,10 +681,58 @@ def _ensure_macos_webkit_binary() -> Path:
     finally:
         for leftover in (tmp_swift, tmp_bin):
             try:
-                if leftover.exists():
+                if leftover.exists() or leftover.is_symlink():
                     leftover.unlink()
             except OSError:
                 pass
+
+
+def _ensure_macos_webkit_binary() -> tuple[Path, tempfile.TemporaryDirectory[str] | None]:
+    if sys.platform != "darwin":
+        raise _ProbeError(
+            "ENGINE_UNAVAILABLE",
+            f"Local UI probe engine unavailable on platform {sys.platform!r}; requires macOS with swiftc.",
+        )
+    swiftc = shutil.which("swiftc")
+    if not swiftc:
+        raise _ProbeError(
+            "ENGINE_UNAVAILABLE",
+            "Local UI probe engine unavailable: `swiftc` not found on PATH.",
+        )
+    uid = os.geteuid()
+    source_hash = hashlib.sha256(_SWIFT_SOURCE.encode("utf-8")).hexdigest()[:12]
+    cache_dir = Path(tempfile.gettempdir()) / f"coco-ui-probe-cache-{uid}"
+    binary_path = cache_dir / f"webkit-probe-{source_hash}"
+
+    try:
+        if not os.path.lexists(cache_dir):
+            os.mkdir(cache_dir, 0o700)
+            os.chmod(cache_dir, 0o700)
+    except OSError:
+        pass
+
+    if _is_safe_private_dir(cache_dir, uid):
+        if os.path.lexists(binary_path):
+            if _is_safe_executable(binary_path, uid):
+                return binary_path, None
+        else:
+            compiled = _compile_macos_webkit_binary(swiftc, cache_dir, binary_path)
+            if _is_safe_executable(compiled, uid):
+                return compiled, None
+
+    # Untrusted cache directory or binary (e.g. symlink / wrong owner / loose mode):
+    # fall back cleanly to an isolated private temporary directory.
+    fallback = tempfile.TemporaryDirectory(prefix="coco-ui-probe-priv-")
+    try:
+        fallback_dir = Path(fallback.name)
+        os.chmod(fallback_dir, 0o700)
+        compiled = _compile_macos_webkit_binary(
+            swiftc, fallback_dir, fallback_dir / f"webkit-probe-{source_hash}"
+        )
+        return compiled, fallback
+    except Exception:
+        fallback.cleanup()
+        raise
 
 
 def _build_parser() -> _ProbeArgumentParser:
@@ -719,53 +795,56 @@ def run_probe(argv: list[str]) -> tuple[int, dict]:
             raw_html = _inline_local_assets(raw_html, html_path.parent)
         html_content = _inject_probe_shim(raw_html)
 
-    binary_path = _ensure_macos_webkit_binary()
+    binary_path, fallback_cache = _ensure_macos_webkit_binary()
+    try:
+        with tempfile.TemporaryDirectory(prefix="coco-ui-probe-run-") as run_dir:
+            run_root = Path(run_dir)
+            config_path = run_root / "config.json"
+            result_path = run_root / "result.json"
+            out_abs = str(out_path.resolve()) if out_path is not None else None
+            config = {
+                "mode": mode,
+                "url": url_value,
+                "html": html_content,
+                "baseURL": base_url_dir,
+                "width": width,
+                "height": height,
+                "waitMs": wait_ms,
+                "outPath": out_abs,
+                "evalJs": eval_js,
+                "resultPath": str(result_path),
+                "timeoutSec": timeout,
+            }
+            config_path.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
 
-    with tempfile.TemporaryDirectory(prefix="coco-ui-probe-run-") as run_dir:
-        run_root = Path(run_dir)
-        config_path = run_root / "config.json"
-        result_path = run_root / "result.json"
-        out_abs = str(out_path.resolve()) if out_path is not None else None
-        config = {
-            "mode": mode,
-            "url": url_value,
-            "html": html_content,
-            "baseURL": base_url_dir,
-            "width": width,
-            "height": height,
-            "waitMs": wait_ms,
-            "outPath": out_abs,
-            "evalJs": eval_js,
-            "resultPath": str(result_path),
-            "timeoutSec": timeout,
-        }
-        config_path.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+            try:
+                proc = subprocess.run(
+                    [str(binary_path), str(config_path)],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout + 5.0,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise _ProbeError("PROBE_TIMEOUT", f"UI probe process timed out after {timeout}s") from exc
+            except OSError as exc:
+                raise _ProbeError("ENGINE_UNAVAILABLE", f"Failed to launch UI probe helper: {exc}") from exc
 
-        try:
-            proc = subprocess.run(
-                [str(binary_path), str(config_path)],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=timeout + 5.0,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise _ProbeError("PROBE_TIMEOUT", f"UI probe process timed out after {timeout}s") from exc
-        except OSError as exc:
-            raise _ProbeError("ENGINE_UNAVAILABLE", f"Failed to launch UI probe helper: {exc}") from exc
+            if not result_path.is_file():
+                detail = (proc.stderr or proc.stdout or "").strip()[:400]
+                raise _ProbeError(
+                    "PROBE_FAILED",
+                    f"UI probe helper exited {proc.returncode} without writing result: {detail}",
+                )
 
-        if not result_path.is_file():
-            detail = (proc.stderr or proc.stdout or "").strip()[:400]
-            raise _ProbeError(
-                "PROBE_FAILED",
-                f"UI probe helper exited {proc.returncode} without writing result: {detail}",
-            )
-
-        try:
-            raw_result = json.loads(result_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise _ProbeError("PROBE_FAILED", f"Failed to parse UI probe result JSON: {exc}") from exc
+            try:
+                raw_result = json.loads(result_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise _ProbeError("PROBE_FAILED", f"Failed to parse UI probe result JSON: {exc}") from exc
+    finally:
+        if fallback_cache is not None:
+            fallback_cache.cleanup()
 
     if not isinstance(raw_result, dict):
         raise _ProbeError("PROBE_FAILED", "UI probe helper returned non-object JSON")

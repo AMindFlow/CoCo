@@ -285,6 +285,10 @@ def project_wait(core, scope, payload, caller):
     include_authority = payload.get("include_authority", False)
     require(not (scope == "authority" or bool(include_authority)) or (caller.role == "operator" and not caller.delegated),
             "PERMISSION_REQUIRED", "Authority events require operator access")
+    include_brief = bool(payload.get("include_brief", False))
+    if include_brief:
+        require(scope != "authority", "INPUT_INVALID", "include_brief cannot be used with authority scope")
+        core.authorize(caller, scope, "project.brief")
     wait_timeout(payload)
     limit = payload.get("limit", 100)
     require(type(limit) is int and 1 <= limit <= 500, "INPUT_INVALID", "limit must be 1..500")
@@ -307,7 +311,7 @@ def project_wait(core, scope, payload, caller):
                 "ack_consumed cannot be combined with event filters")
     event_filter = kinds or None
     if terminal:
-        event_filter = TASK_TERMINAL_EVENTS & kinds if "event_types" in payload else TASK_TERMINAL_EVENTS
+        event_filter = (TASK_TERMINAL_EVENTS & kinds) if kinds else TASK_TERMINAL_EVENTS
     db = core.store.db
     with _transaction(db, write=False):
         session = core._owned_session(scope, session_id, caller) if session_id else None
@@ -343,10 +347,13 @@ def project_wait(core, scope, payload, caller):
             latest_session = core._owned_session(scope, session_id, caller)
             if next_cursor > latest_session["consumed_cursor"]:
                 core.save(scope, "session", session_id, {**latest_session, "consumed_cursor": next_cursor})
-    return {"scope_id": scope, "events": events, "after_cursor": cursor, "next_cursor": next_cursor,
-            "latest_cursor": max(latest, next_cursor), "matched": bool(events),
-            "timed_out": not events and not gap and not idle, "idle": idle,
-            "gap_detected": gap, "snapshot_required": gap, "stopped": False}
+    result = {"scope_id": scope, "events": events, "after_cursor": cursor, "next_cursor": next_cursor,
+              "latest_cursor": max(latest, next_cursor), "matched": bool(events),
+              "timed_out": not events and not gap and not idle, "idle": idle,
+              "gap_detected": gap, "snapshot_required": gap, "stopped": False}
+    if include_brief:
+        result["brief"] = project_brief(core, scope, {"scope_id": scope})
+    return result
 
 
 _REVIEWERS = {"Gemini": {"GPT"}, "GPT": {"Gemini"}, "Claude": {"GPT", "Gemini"}}
@@ -543,13 +550,17 @@ def oracle_bindable(oracle):
 
 def oracle_author_current(oracle, attempt, task):
     return (attempt.get("state") == "SUCCEEDED" and task.get("role") == "test"
+            and task.get("state") not in {"CANCELLED", "SUPERSEDED"}
+            and not task.get("pending_change_id")
             and task.get("task_revision") == attempt.get("task_revision") and not task.get("policy_revalidation")
             and task.get("effective_specs_digest") == oracle["effective_specs_digest"])
 
 
-def oracle_bind_target_current(oracle, task):
+def oracle_bind_target_current(oracle, task, open_attempt_tasks=None):
     if (task.get("role") != "develop" or task.get("kind") != "change"
-            or task.get("state") in {"DONE", "SUPERSEDED", "CANCELLED"}
+            or task.get("state") not in {"PLANNED", "READY"}
+            or (open_attempt_tasks is not None and task.get("task_id") in open_attempt_tasks)
+            or task.get("oracle_ref") not in (None, oracle.get("oracle_id"))
             or task.get("pending_change_id") or task.get("policy_revalidation")
             or task.get("effective_specs_digest") != oracle["effective_specs_digest"]):
         return False
@@ -1518,7 +1529,8 @@ def project_brief(core, scope, payload):
                 ):
                     continue
                 if any(
-                    o.get("author_attempt_id") == author_attempt_id and o.get("state") == "rejected"
+                    o.get("author_attempt_id") == author_attempt_id
+                    and (o.get("state") in {"rejected", "draft"} or _is_frozen_oracle(o))
                     for o in oracles
                 ):
                     continue
@@ -1605,12 +1617,16 @@ def project_brief(core, scope, payload):
                 eligible_ready.append(task)
             eligible_ready.sort(key=_ready_task_sort_key)
         if unpinned_ready and not next_actions:
-            for oracle in oracles:
+            for oracle in reversed(oracles):
                 author = attempt_by_id.get(oracle.get("author_attempt_id"), {})
                 author_task = task_by_id.get(author.get("task_id"), {})
                 if not oracle_bindable(oracle) or not oracle_author_current(oracle, author, author_task):
                     continue
-                target_ids = [task["task_id"] for task in unpinned_ready if oracle_bind_target_current(oracle, task)]
+                target_ids = [
+                    task["task_id"]
+                    for task in unpinned_ready
+                    if oracle_bind_target_current(oracle, task, open_attempt_tasks)
+                ]
                 if not target_ids:
                     continue
                 oracle_id, revision = oracle["oracle_id"], oracle["revision"]

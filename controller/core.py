@@ -1583,13 +1583,20 @@ class Controller:
     def _new_oracle(self, scope, p):
         locked = {}
         if "intent_decisions" in p:
+            normalized_decisions = []
             for idx, entry in enumerate(p["intent_decisions"]):
                 if (not isinstance(entry, dict)
+                        or set(entry.keys()) != {"topic", "decision", "source"}
                         or not all(isinstance(entry.get(key), str) and entry[key].strip() for key in ("topic", "decision"))
                         or entry.get("source") not in ("user_explicit", "agent_default")):
-                    raise DeliveryError("INPUT_INVALID", "Each intent decision requires a topic, decision and valid source",
+                    raise DeliveryError("INPUT_INVALID", "Each intent decision requires exact keys topic, decision and valid source",
                                         details={"field_path": f"/intent_decisions/{idx}"})
-            locked["intent_decisions"] = p["intent_decisions"]
+                normalized_decisions.append({
+                    "topic": entry["topic"],
+                    "decision": entry["decision"],
+                    "source": entry["source"],
+                })
+            locked["intent_decisions"] = normalized_decisions
         if "acceptance_checks" in p:
             for idx, check in enumerate(p["acceptance_checks"]):
                 if not isinstance(check, str) or not check.strip():
@@ -1766,9 +1773,9 @@ class Controller:
         require(intent.oracle_bindable(oracle), "STATE_CONFLICT", "Only an accepted frozen Oracle can be bound")
         target_ids = p["target_task_ids"]
         if (not isinstance(target_ids, list) or not target_ids
-                or not all(isinstance(task_id, str) and task_id.strip() for task_id in target_ids)
+                or not all(isinstance(task_id, str) and task_id and task_id == task_id.strip() for task_id in target_ids)
                 or len(set(target_ids)) != len(target_ids)):
-            raise DeliveryError("INPUT_INVALID", "Oracle binding requires distinct non-blank target task IDs",
+            raise DeliveryError("INPUT_INVALID", "Oracle binding requires distinct trimmed non-blank target task IDs",
                                 details={"field_path": "/target_task_ids"})
         try:
             author = self.attempt(scope, oracle["author_attempt_id"])
@@ -1779,9 +1786,21 @@ class Controller:
             raise DeliveryError("EVIDENCE_STALE", "Oracle author attempt is no longer available") from error
         require(intent.oracle_author_current(oracle, author, author_task),
                 "EVIDENCE_STALE", "Oracle author attempt is no longer current for the effective specs")
+        open_attempt_tasks = {
+            attempt["task_id"]
+            for attempt in self.store.find(scope, "attempt")
+            if "task_id" in attempt and "state" in attempt and stages.attempt_open(attempt)
+        }
         tasks = [self.task(scope, task_id) for task_id in target_ids]
         for task in tasks:
-            require(intent.oracle_bind_target_current(oracle, task), "EVIDENCE_STALE",
+            require(task.get("oracle_ref") in (None, key), "STATE_CONFLICT",
+                    f"Task {task['task_id']} is already bound to Oracle {task.get('oracle_ref')}")
+            require(not task.get("pending_change_id"), "STATE_CONFLICT",
+                    f"An approved change is waiting for task {task['task_id']}")
+            require(task.get("state") in {"PLANNED", "READY"} and task["task_id"] not in open_attempt_tasks,
+                    "STATE_CONFLICT",
+                    f"Cannot bind Oracle to task {task['task_id']} in state {task.get('state')}")
+            require(intent.oracle_bind_target_current(oracle, task, open_attempt_tasks), "EVIDENCE_STALE",
                     f"Oracle does not match active Develop task inputs for {task['task_id']}")
         input_digests = oracle.setdefault("task_input_digests", {oracle["task_ids"][0]: oracle.get("task_input_digest")})
         input_digests.update({task["task_id"]: changes.oracle_input_digest(task) for task in tasks})

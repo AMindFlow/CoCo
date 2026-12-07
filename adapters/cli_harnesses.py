@@ -396,13 +396,13 @@ def resolve_cli_invocation(
 
     if adapter == "codex_exec":
         allow_nested = invocation.get("allow_nested_subagents")
-        if "allow_nested_subagents" in invocation and allow_nested is not None:
+        if "allow_nested_subagents" in invocation:
             require(
                 type(allow_nested) is bool,
                 "LAUNCH_PLAN_INVALID",
                 "allow_nested_subagents must be a boolean",
             )
-        binary = invocation.get("binary") or "codex"
+        binary = (invocation.get("binary") or "codex").strip()
         argv = [sys.executable, driver, "run", "--adapter", "codex_exec", "--binary", binary]
         if model:
             argv.extend(["--model", model])
@@ -410,7 +410,7 @@ def resolve_cli_invocation(
         if allow_nested is True:
             argv.append("--allow-nested-subagents")
     elif adapter == "dsh_headless":
-        binary = invocation.get("binary") or "dsh"
+        binary = (invocation.get("binary") or "dsh").strip()
         argv = [sys.executable, driver, "run", "--adapter", "dsh_headless", "--binary", binary]
         if model:
             argv.extend(["--model", model])

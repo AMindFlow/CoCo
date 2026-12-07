@@ -25,12 +25,42 @@ from .workspaces import _COMMIT, _git, _repo, registered_checkout_digest
 KIND = "local_verification"
 _NODE_SUFFIXES = {".mjs", ".js", ".cjs"}
 _JS_STRING = r'"(?:\\[^\n]|[^"\\\r\n])*"' + "|" + r"'(?:\\[^\n]|[^'\\\r\n])*'"
+_JS_STATIC_TEMPLATE = r"`(?:\\[\s\S]|[^`\\$]|\$(?!\{))*`"
+_JS_NAME_LITERAL = rf"(?:{_JS_STRING}|{_JS_STATIC_TEMPLATE})"
+_JS_REGEX_LITERAL = r"(?:(?<=^)|(?<=[=({\[,;:!?&|^~+\-*])|(?<=\breturn)|(?<=\bcase))[ \t]*/(?:\\.|\[(?:\\.|[^\]\r\n])*\]|[^/\\\r\n])+/[a-z]*"
 _NODE_CASE = re.compile(
     r"""(?<![\w$.])(?:test|it)(?:\.(?:skip|todo|only))?\s*\(\s*"""
-    rf"(?P<name>{_JS_STRING})(?=\s*[,)])"
-    rf"|//[^\r\n]*|/\*[\s\S]*?\*/|`(?:\\[\s\S]|[^`\\])*`|{_JS_STRING}",
-    re.VERBOSE,
+    rf"(?P<name>{_JS_NAME_LITERAL})(?=\s*[,)])"
+    rf"|//[^\r\n]*|/\*[\s\S]*?\*/|{_JS_REGEX_LITERAL}|`(?:\\[\s\S]|[^`\\])*`|{_JS_STRING}",
+    re.VERBOSE | re.MULTILINE,
 )
+_JS_ESCAPE_RE = re.compile(
+    r"""\\(?:\r\n|\n|\r|u\{([0-9a-fA-F]+)\}|u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|(.))""",
+    re.DOTALL,
+)
+_JS_SIMPLE_ESCAPES = {
+    "n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f", "v": "\v", "0": "\0",
+    "\\": "\\", "'": "'", '"': '"', "`": "`",
+}
+
+
+def _unescape_js_literal(literal):
+    body = literal[1:-1]
+
+    def _replace(match):
+        if match.group(1) is not None:
+            codepoint = int(match.group(1), 16)
+            return chr(codepoint) if 0 <= codepoint <= 0x10FFFF else match.group(0)
+        if match.group(2) is not None:
+            return chr(int(match.group(2), 16))
+        if match.group(3) is not None:
+            return chr(int(match.group(3), 16))
+        ch = match.group(4)
+        if ch is None:
+            return ""  # line continuation
+        return _JS_SIMPLE_ESCAPES.get(ch, ch)
+
+    return _JS_ESCAPE_RE.sub(_replace, body)
 
 
 def _find(store, scope, kind, key):
@@ -185,15 +215,22 @@ def prepare_and_execute(core, scope, payload, caller):
         "oracle_id": oracle["oracle_id"] if oracle else None,
         "oracle_object_ref": oracle["oracle_content_ref"] if oracle else None,
     }
-    verification_id = digest([checkout, inputs, settings])
-    if _find(store, scope, KIND, verification_id):
-        return verification_id, checkout, tasks, attempts, oracle, None
     changed = []
     if runner != "pytest" or settings["required_cases"] is None:
         changed = _changed_test_paths(workspace, base, test_commit, settings["test_targets"])
     if runner == "auto":
         suffixes = {path.suffix for path in changed}
+        if not suffixes and settings["test_targets"]:
+            suffixes = {PurePosixPath(target.split("::", 1)[0]).suffix for target in settings["test_targets"]}
         runner = "node_test" if ".py" not in suffixes and suffixes & _NODE_SUFFIXES else "pytest"
+    resolved_settings = {**settings, "test_runner": runner}
+    verification_id = digest([checkout, inputs, resolved_settings])
+    if _find(store, scope, KIND, verification_id):
+        return verification_id, checkout, tasks, attempts, oracle, None
+    if settings["test_runner"] == "auto":
+        raw_id = digest([checkout, inputs, settings])
+        if _find(store, scope, KIND, raw_id):
+            return raw_id, checkout, tasks, attempts, oracle, None
     if "test_runner" not in payload and runner == "pytest":
         # A default Python request can still retrieve a receipt from before runner selection was added.
         legacy_settings = {key: value for key, value in settings.items() if key != "test_runner"}
@@ -201,7 +238,7 @@ def prepare_and_execute(core, scope, payload, caller):
         if _find(store, scope, KIND, legacy_id):
             return legacy_id, checkout, tasks, attempts, oracle, None
     require(develop["state"] == "OUTPUT_READY", "DEPENDENCY_UNSATISFIED", "Develop output must be awaiting verification")
-    evidence = _run(workspace, inputs, settings, runner, executable, changed, home=store.root)
+    evidence = _run(workspace, inputs, resolved_settings, runner, executable, changed, home=store.root)
     return verification_id, checkout, tasks, attempts, oracle, {**inputs, **evidence, "verification_id": verification_id}
 
 
@@ -232,7 +269,7 @@ def _discover_node(git, test, changed):
         if path.suffix not in _NODE_SUFFIXES:
             continue
         source = git("show", f"{test}:{path}").stdout.decode("utf-8", errors="replace")
-        names = [re.sub(r'''\\([\\'"])''', r"\1", match["name"][1:-1])
+        names = [_unescape_js_literal(match["name"])
                  for match in _NODE_CASE.finditer(source) if match["name"] is not None]
         required.update(names)
         if (names or path.stem == "test" or path.stem.startswith("test-")
@@ -242,11 +279,15 @@ def _discover_node(git, test, changed):
     return targets, sorted(required)
 
 
-def _cases(path):
+def _cases(path, *, include_suites=False):
     passed, failed, skipped = [], [], []
+    passed_suites, skipped_suites = [], []
     if path.is_file():
-        for case in ElementTree.parse(path).iter("testcase"):
-            name = case.attrib["name"]
+        root = ElementTree.parse(path).getroot()
+        for case in root.iter("testcase"):
+            name = case.get("name")
+            if not name:
+                raise ValueError("JUnit testcase missing name attribute")
             if classname := case.get("classname"):
                 name = f"{classname}::{name}"
             if case.find("failure") is not None or case.find("error") is not None:
@@ -255,6 +296,30 @@ def _cases(path):
                 skipped.append(name)
             else:
                 passed.append(name)
+        if include_suites:
+            for suite in root.iter("testsuite"):
+                suite_name = suite.get("name")
+                if not suite_name:
+                    continue
+                descendants = list(suite.iter("testcase"))
+                if not descendants:
+                    continue
+                has_fail = (
+                    any(c.find("failure") is not None or c.find("error") is not None for c in descendants)
+                    or suite.get("failures", "0") != "0"
+                    or suite.get("errors", "0") != "0"
+                )
+                has_skip = (
+                    any(c.find("skipped") is not None for c in descendants)
+                    or suite.get("skipped", "0") != "0"
+                    or suite.get("disabled", "0") != "0"
+                )
+                if has_skip:
+                    skipped_suites.append(suite_name)
+                elif not has_fail:
+                    passed_suites.append(suite_name)
+    if include_suites:
+        return passed, failed, skipped, passed_suites, skipped_suites
     return passed, failed, skipped
 
 
@@ -305,18 +370,23 @@ def _select_pytest(workspace, probe_cwd, executable, env):
 
 def _select_node(probe_cwd, executable, env):
     executable = executable or shutil.which("node") or "node"
+    detected_version = ""
+    stderr_text = ""
     try:
         probe = subprocess.run([executable, "--version"], cwd=probe_cwd, env=env,
                                capture_output=True, timeout=15)
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+    except (OSError, subprocess.TimeoutExpired) as error:
+        stderr_text = str(error)
     else:
-        version = probe.stdout.decode("utf-8", errors="replace").strip()
-        match = re.fullmatch(r"v(\d+)\.\d+\.\d+", version)
+        detected_version = probe.stdout.decode("utf-8", errors="replace").strip()
+        stderr_text = probe.stderr.decode("utf-8", errors="replace").strip()
+        match = re.fullmatch(r"v(\d+)\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", detected_version)
         if probe.returncode == 0 and match and int(match[1]) >= 22:
-            return executable, version
+            return executable, detected_version
     raise DeliveryError("TEST_RUNNER_UNAVAILABLE", f"Node.js 22+ is unavailable in {executable}", details={
         "node_executable": executable,
+        "detected_version": detected_version,
+        "stderr": stderr_text,
         "recoverable_action": "Install Node.js 22+ supporting `--test-reporter=junit` or pass a Node 22+ binary via `node_executable`.",
     })
 
@@ -620,14 +690,20 @@ def _run_in_directory(workspace, common, inputs, settings, runner, executable, c
     post_tree = git("rev-parse", "HEAD^{tree}", check=False)
     status = git("status", "--porcelain=v1", "-z", "--untracked-files=all", check=False)
     mutated = bool(post_tree.returncode or post_tree.stdout != tree or status.returncode or status.stdout)
+    passed_suites, skipped_suites = [], []
     try:
-        passed, failed, skipped = _cases(junit)
-    except ElementTree.ParseError:
+        if runner == "node_test":
+            passed, failed, skipped, passed_suites, skipped_suites = _cases(junit, include_suites=True)
+        else:
+            passed, failed, skipped = _cases(junit)
+    except (ElementTree.ParseError, ValueError):
         passed, failed, skipped = [], [], []
         if not timed_out and evidence["exit_code"] == 0:
             failed.append(f"Invalid {runner} JUnit evidence")
-    missing = [case for case in required if not any(_matches(p, case) for p in passed)
-               or any(_matches(s, case) for s in skipped)]
+    passed_match = passed + passed_suites
+    skipped_match = skipped + skipped_suites
+    missing = [case for case in required if not any(_matches(p, case) for p in passed_match)
+               or any(_matches(s, case) for s in skipped_match)]
     exit_code = evidence["exit_code"]
     if timed_out:
         failure = "EXECUTION_TIMEOUT"

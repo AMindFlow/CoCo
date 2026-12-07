@@ -130,11 +130,14 @@ class Daemon:
                 "Authority events require operator access",
             )
         validate_command_payload("project.wait", payload)
+        include_brief = bool(payload.get("include_brief", False))
+        if include_brief:
+            require(scope != "authority", "INPUT_INVALID", "include_brief cannot be used with authority scope")
+            self.core.authorize(caller, scope, "project.brief")
         timeout = intent.wait_timeout(payload)
         deadline = time.monotonic() + timeout
         query = {**payload, "timeout_seconds": 0}
-        include_brief = query.pop("include_brief", False)
-        terminal = payload.get("wait_for") == "task_terminal"
+        query.pop("include_brief", False)
         async with self._event_cond:
             while True:
                 result = self.core.execute("project.wait", query, caller)
@@ -147,11 +150,11 @@ class Daemon:
                 if remaining <= 0:
                     break
                 try:
-                    await asyncio.wait_for(self._event_cond.wait(), remaining if terminal else min(remaining, 0.25))
+                    await asyncio.wait_for(self._event_cond.wait(), min(remaining, 0.25))
                 except TimeoutError:
                     pass
         if include_brief:
-            result["brief"] = intent.project_brief(self.core, scope, {"scope_id": scope})
+            result["brief"] = self.core.execute("project.brief", {"scope_id": scope}, caller)
         return result
 
     async def dispatch(self, payload, caller):
