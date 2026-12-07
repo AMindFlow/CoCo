@@ -24,7 +24,7 @@ description: 在 CoCo 中协调指定项目的交付，或执行 Controller 派�
 
 - **Architect-First 自适应并行波次与分层推理路由**：配置 `maxConcurrent: 4` 与分层 `resources.json`（`t-oracle` 拆解/冻结契约可用 `effort: "ultra"`，叶任务 `t-test`/`t-dev-*` 按复杂度路由 `effort: "high"` 或 `"medium"`）。复杂/多模块项目先派发只读 `t-oracle`（`kind: "analysis"`，或离线运行 `coco-architect decompose` / `coco-architect validate`）按真实架构边界自适应拆出 **1 个独立 `verification` Test 任务 + 1～4 个路径两两不相交的 `change` Develop 任务**（轻量纯本地工具拆 1～2 个，计算引擎与展示/接口分离拆 2～3 个，多子系统拆 3～4 个，避免过度拆分），并输出 `coco-workpacks` 代码块；再由一次原子 `oracle.apply_decomposition` 同时冻结 `oracle-v1`、结单 `t-oracle` 并解锁全波次任务。极简单模块项目亦可直接走 2-Worker（1 `t-test` + 1 `t-dev`）精简闭环。`codex_exec` 默认附加 `--disable multi_agent` 防止递归嵌套子代理；严禁另起冗余外部 QA 子代理。
 - **批量并行派发、波次终态阻塞与精简上下文**：使用 `deliveryctl --compact` 输出单行紧凑 JSON（对 `project.brief` 自动注入 `compact: true`），查询命令清单时传 `{"names_only":true}` 控制外层上下文。多任务就绪时优先调用 `task.batch_dispatch` 一次拉起整波任务，随后单次阻塞调用 `project.wait`（并行波次用 `wait_for: "wave_terminal"`，单任务用 `wait_for: "task_terminal"`，均携带 `include_brief: true` 与 `timeout_seconds: 600`，上限 `1800`；无在飞任务立即返回 `idle: true`），醒来一次拿齐终态事件与最新 `brief`。`deliveryctl` CLI 与通用 MCP `delivery_command` 使用 `scope_id`（authority 命令传 `"authority"`，项目命令传项目 ID）；专用 MCP 工具使用顶层 `project_id`。
-- **多 Develop 组合验证（`pytest` + `node_test`）、多视口美学探针与本地候选冻结**：`verification.local` 默认 `test_runner: "auto"` 自动识别 `pytest`（`.py`）与原生 `node_test`（`.mjs`/`.js`/`.cjs`，Node >= 22）；多路并行 Develop 通过 `develop_task_ids` 与 `expected_develop_commits` 一次顺序合并验证，单模块失败仅 `task.retry` 该模块并透传 `retry_context`。涉及 Web UI 交付时，单次执行 `coco-ui-probe --html <page.html> --inline-assets --viewports 1440x900,390x844 --audit --out "$TMPDIR/probe.png"` 核验双视口渲染、溢出、`audit_passed` 与零报错（无 Web UI 的纯 CLI/库跳过即可）。全员 `DONE`（`completed_local`）后执行 `candidate.freeze_local` 冻结不可变本地候选；同规格小修经 `change.propose` → `decision.submit` → `change.apply` 后直接用 `oracle.bind`（同时支持预执行 `verification` Test 与 `change` Develop）复用既有冻结 Oracle。
+- **多 Develop 组合验证（`pytest` + `node_test`）、多视口美学探针与本地候选冻结**：`verification.local` 默认 `test_runner: "auto"` 自动识别 `pytest`（`.py`）与原生 `node_test`（`.mjs`/`.js`/`.cjs`，Node >= 22）；Python 目标仓如需独立 `.venv` 隔离（避免与 CoCo 运行环境混用），可显式传入 `python_executable` 指向目标项目 `.venv/bin/python`，且验证临时目录默认隔离在 `$COCO_HOME/tmp`（防系统 `/tmp` 污染）。多路并行 Develop 通过 `develop_task_ids` 与 `expected_develop_commits` 一次顺序合并验证，单模块失败仅 `task.retry` 该模块并透传 `retry_context`。涉及 Web UI 交付时，单次执行 `coco-ui-probe --html <page.html> --inline-assets --viewports 1440x900,390x844 --audit --out "$TMPDIR/probe.png"` 核验双视口渲染、溢出、`audit_passed` 与零报错（无 Web UI 的纯 CLI/库跳过即可）。全员 `DONE`（`completed_local`）后执行 `candidate.freeze_local` 冻结不可变本地候选；同规格小修经 `change.propose` → `decision.submit` → `change.apply` 后直接用 `oracle.bind`（同时支持预执行 `verification` Test 与 `change` Develop）复用既有冻结 Oracle。
 
 ```bash
 # 1. 初始化私有状态目录（0700）与分层并发资源配置（maxConcurrent=4，统一 local 组与 codex_exec）
@@ -38,13 +38,13 @@ cat > "$COCO_HOME/resources.json" <<'EOF'
       "maxConcurrent": 4,
       "pool": {
         "test": [
+          {"model": "gpt-6-astra", "effort": "medium", "harness": "codex_exec"},
           {"model": "gpt-6.2-sol", "effort": "ultra", "harness": "codex_exec"},
-          {"model": "gpt-6.2-sol", "effort": "high", "harness": "codex_exec"},
-          {"model": "gpt-6-astra", "effort": "medium", "harness": "codex_exec"}
+          {"model": "gpt-6.2-sol", "effort": "high", "harness": "codex_exec"}
         ],
         "develop": [
-          {"model": "gpt-6.2-sol", "effort": "high", "harness": "codex_exec"},
-          {"model": "gpt-6-astra", "effort": "medium", "harness": "codex_exec"}
+          {"model": "gpt-6-astra", "effort": "medium", "harness": "codex_exec"},
+          {"model": "gpt-6.2-sol", "effort": "high", "harness": "codex_exec"}
         ]
       }
     }
@@ -94,7 +94,18 @@ deliveryctl --home "$COCO_HOME" --compact verification.materialize_local --paylo
 deliveryctl --home "$COCO_HOME" --compact candidate.freeze_local \
   --payload '{"scope_id":"demo","request_id":"freeze-cand-1","candidate_id":"cand-local-v1","notes":"All tests and audits passed"}'
 
-# 5. 同规格热修（change.propose -> decision.submit -> change.apply -> oracle.bind）与优雅停服
+# 5. 单模块手工 Oracle 注册/结单（须从 task.get 或 project.brief 读取当前 task_revision，勿硬编码 1）与同项目二轮演进
+deliveryctl --home "$COCO_HOME" --compact oracle.register \
+  --payload '{"scope_id":"demo","request_id":"reg-oracle-1","task_id":"t-test","expected_revision":<task_revision>,"author_attempt_id":"<attempt_id>","oracle_id":"oracle-v1","content_ref":"<content_ref>","review_ref":"<review_ref>","target_task_ids":["t-dev"]}'
+deliveryctl --home "$COCO_HOME" --compact task.complete \
+  --payload '{"scope_id":"demo","request_id":"comp-oracle-1","task_id":"t-oracle","expected_revision":<revision>,"review_ref":"<review_ref>"}'
+# 同项目追加演进 / 同规格热修（change.propose -> decision.submit -> change.apply -> oracle.bind）与优雅停服
+deliveryctl --home "$COCO_HOME" --compact change.propose \
+  --payload '{"scope_id":"demo","request_id":"prop-2","change_id":"chg-2","expected_plan_revision":<plan_revision>,"expected_baseline_revision":<baseline_revision>,"actor_id":"owner","raw_message":"Follow-up hotfix","new_tasks":[{"task_id":"t-dev-hotfix","role":"develop","kind":"change","goal":"Scoped hotfix","owned_paths":["src/hotfix"],"dependencies":[],"deliver_to":"local"}]}'
+deliveryctl --home "$COCO_HOME" --compact decision.submit \
+  --payload '{"scope_id":"demo","request_id":"dec-2","decision_id":"chg-2","kind":"change_plan","expected_revision":<baseline_revision>,"change_id":"chg-2","proposal_digest":"<proposal_digest>","task_ids":["t-dev-hotfix"],"actor_id":"owner","raw_message":"Approve follow-up hotfix"}'
+deliveryctl --home "$COCO_HOME" --compact change.apply \
+  --payload '{"scope_id":"demo","request_id":"apply-2","change_id":"chg-2","expected_revision":1,"decision_ref":"chg-2"}'
 deliveryctl --home "$COCO_HOME" --compact oracle.bind \
   --payload '{"scope_id":"demo","request_id":"bind-oracle-2","oracle_id":"oracle-v1","expected_revision":<oracle_revision>,"target_task_ids":["t-dev-hotfix"]}'
 deliveryctl --home "$COCO_HOME" --compact task.dispatch \

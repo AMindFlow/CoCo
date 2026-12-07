@@ -801,7 +801,7 @@ def _ready_task_sort_key(task):
 
 def _ready_dispatch_tasks(store, project, tasks, oracles, attempts):
     eligible, unpinned = [], []
-    if project["state"] != "EXECUTING" or project.get("control_status", "RUNNING") != "RUNNING":
+    if project.get("state") != "EXECUTING" or project.get("control_status", "RUNNING") != "RUNNING":
         return eligible, unpinned
     task_by_id = {task["task_id"]: task for task in tasks}
     oracles_by_id = {oracle["oracle_id"]: oracle for oracle in oracles}
@@ -1305,12 +1305,14 @@ def _local_verification_actions(store, scope, project, tasks, oracles, attempts,
     for task in tasks:
         if task.get("state") in {"SUPERSEDED", "CANCELLED"}:
             continue
-        if (task["role"], task["kind"]) == ("develop", "change"):
+        if (task.get("role"), task.get("kind")) == ("develop", "change"):
             oracle_ref = task.get("oracle_ref")
+            baseline_ref = task.get("baseline_ref")
+            specs_digest = task.get("effective_specs_digest")
             if oracle_ref is not None or not _oracle_required(store, project, task):
-                key = (oracle_ref, task["baseline_ref"], task["effective_specs_digest"])
+                key = (oracle_ref, baseline_ref, specs_digest)
             else:
-                key = (None, task["task_id"], task["baseline_ref"], task["effective_specs_digest"])
+                key = (None, task["task_id"], baseline_ref, specs_digest)
             groups.setdefault(key, []).append(task)
     retries, verify = [], []
     for develops in groups.values():
