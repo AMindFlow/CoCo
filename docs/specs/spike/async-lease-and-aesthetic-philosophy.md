@@ -25,7 +25,7 @@ read_when:
      - `coco-workpacks` v1 新增可选 `requirement_coverage` 数组（每项为 `{requirement, entry_point, behavior_ids, verification_ids}`，省略时 100% 兼容 M0–M15）：校验引用 `behavior_ids` 属于 `design_decisions` 且 `verification_ids` 属于 `verification_plan`，防止原始显性需求（如排行榜、筛选、导出等）被静默降级为无入口或无排序断言的内部函数。
      - `review.record_visual` 新增可选布尔字段 `ergonomics_passed` 与 `aesthetics_passed`（省略时向后兼容）；若任一为 `false` 却提交 `verdict == "PASS"`，报 `INPUT_INVALID`，防止“布局过关”掩盖“美术平庸”。
 - **验收标准**：`design_references.py` 默认输出不含 Linear/Vercel 单一风格偏置且支持全部 5 种 `design_profile` 与自定义 `design_guidance` 覆盖；非法 `design_profile`、`requirement_coverage` 悬空引用及 `aesthetics_passed=false` 搭配 `verdict="PASS"` 均报 `INPUT_INVALID`；历史项目零回归。
-- **来源**：2026-12-08 用户意见 #1、#2、#7 与联合取证报告；状态 `approved / in_progress`。
+- **来源**：2026-12-08 用户意见 #1、#2、#7 与联合取证报告；状态 `approved / complete`（候选 `4a76892`，待人工 `verified`）。
 
 ## COCO-BETA-R57 可扩展异步波次唤醒（`codex`/`agy`）与部分配额信号量租约
 
@@ -45,7 +45,7 @@ read_when:
        - `file_signal`：本地结构化事件落盘钩子（供无网络单测与第三方自定义扩展）。
      - **`wave.start`**（与 `wave.advance(..., async_mode=true)` 等价）：立即返回持久化 `wave_job_id` 与初始授额/派发快照，由 `deliveryd` 后台异步监控（支持 `notify_on: "wave_terminal" | "any_terminal"`）与自动验证，终态时幂等触发一次已注册的 `callback` 唤醒主会话 Leader，使 Leader 可安全交出 turn 并在唤醒后零轮询继续；**`wave.status`** 只读查询作业状态与唤醒回执；`deliveryctl` 在 `session_id: "auto"` 时自动从调用环境读取 `CODEX_THREAD_ID` 或 `ANTIGRAVITY_CONVERSATION_ID`。
 - **验收标准**：4 任务对 3 并发池场景下 `wave.acquire` 精准授予 3、延迟 1；单个失败或完成任务经 `lease.release` 立即归还 1 槽位并成功补派第 4 任务或重试失败任务；异家族自动走 `cli_sandbox` 而同家族走 `native_lease` 且隔离 prompt 互不泄露兄弟路径；租约过期自动回收；`wave.start` 立即返回并在后台完成后触发可插拔唤醒适配器（验证 `codex`、`agy` 命令行构造/校验与 `file_signal` 端到端唤醒回执及幂等不重发）。
-- **来源**：2026-12-08 用户意见 #3、#8；状态 `approved / in_progress`。
+- **来源**：2026-12-08 用户意见 #3、#8；状态 `approved / complete`（候选 `4a76892`，待人工 `verified`）。
 
 ## COCO-BETA-R58 五处状态机与契约摩擦清零（`T#44–48`、`T#114`、`T#127`、`T#38`、`T#149`）
 
@@ -62,7 +62,7 @@ read_when:
   5. **`T#149` `verification.materialize_local` 默认安全目录**：
      - `verification.materialize_local` 将 `output_dir` 改为可选，省略时默认输出至 `<COCO_HOME>/deliveries/<scope_id>-<verification_id[:12]>`；传入非法 `COCO_HOME` 子目录时在 `recoverable_action` 中明确提示合法 `deliveries/...` 路径。
 - **验收标准**：以上 5 处真实回归场景均有独立契约测试覆盖（含未传 `amendment_reason` 负例、独立 `test` 失败原地重试并保留原 worktree、`OUTPUT_READY` 传 `reopen_completed_local=true` 与 `DONE/local` + `NEEDS_POLISH` 省参重试、`subagent.status` 仅传 `task_id`、`materialize_local` 省 `output_dir`）。
-- **来源**：2026-12-08 用户意见 #4、#5；状态 `approved / in_progress`。
+- **来源**：2026-12-08 用户意见 #4、#5；状态 `approved / complete`（候选 `4a76892`，待人工 `verified`）。
 
 ## COCO-BETA-R59 保留沙箱下的受管真浏览器 Mock 数据 UI 自测与技能手册对齐
 
@@ -82,4 +82,4 @@ read_when:
      - `adapters/cli_harnesses.py` 在 `quality` UI 提示中明确告知 UI Worker：可直接调用 `coco-ui-mock-preview --entry <html_path> [--mock-routes <mock.json>] --viewports 1440x900,390x844 --audit --strict-ergonomics` 用**真实浏览器 + Mock 数据**自测界面与看图自修（沙箱内由受管预览桥自动代跑），无需也禁止手写 `render.swift`；同时严禁 Leader 将补充约束塞入目标仓根 `AGENTS.md`（必须走 `oracle.apply_decomposition(amendment_reason=...)` 或 `task.retry`）。
      - 同步更新 `skills/SKILL.md`、`skills/roles/{leader,test,develop,integrate}.md` 与 `README.md`，保持全部既有契约锚点与防过拟合纪律。
 - **验收标准**：`coco-ui-mock-preview` 在直连模式与受管文件桥模式（`COCO_PREVIEW_BRIDGE_DIR`）下均通过真实回环 Mock API + 真实 `coco-ui-probe` 浏览器渲染，准确拦截 Mock 页面 JS 报错/布局问题与越界路径/符号链接逃逸，并对干净 Mock 页面产出有效双视口脱敏 PNG 与 `passed=True`；`_build_prompt`、`skills/*` 与 `README.md` 完整反映 R56–R59，全量回归与防过拟合审计通过，`managit check --root .` 0 错误。
-- **来源**：2026-12-08 用户意见 #4、#6（明确允许沙箱 UI 子代理经受管桥用真实浏览器+Mock数据自测）、#7；状态 `approved / in_progress`。
+- **来源**：2026-12-08 用户意见 #4、#6（明确允许沙箱 UI 子代理经受管桥用真实浏览器+Mock数据自测）、#7；状态 `approved / complete`（候选 `4a76892`，待人工 `verified`）。
