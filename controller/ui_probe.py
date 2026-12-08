@@ -564,49 +564,60 @@ _COLLECT_METRICS_JS = """(function() {
     return true;
   }
 
-  function hasExplicitNumericGridRow(cs) {
-    if (!cs) { return false; }
+  function parseExplicitGridRow(cs) {
+    if (!cs) { return null; }
     var grs = String(cs.gridRowStart || '').trim().toLowerCase();
     if (grs && grs !== 'auto' && grs !== 'normal') {
       var parsedStart = parseInt(grs, 10);
-      if (!isNaN(parsedStart)) { return true; }
+      if (!isNaN(parsedStart)) { return parsedStart; }
     }
     var gr = String(cs.gridRow || '').trim().toLowerCase();
     if (gr && gr !== 'auto' && gr !== 'auto / auto' && gr !== 'normal') {
       var slashIdx = gr.indexOf('/');
       var head = (slashIdx !== -1 ? gr.slice(0, slashIdx) : gr).trim();
       var parsedRow = parseInt(head, 10);
-      if (!isNaN(parsedRow)) { return true; }
+      if (!isNaN(parsedRow)) { return parsedRow; }
     }
-    return false;
+    return null;
   }
 
-  function hasExplicitReorderBetween(elA, elB) {
-    if (!elA || !elB) { return false; }
-    var checkChain = function(startEl, otherEl) {
-      var cur = startEl;
-      var steps = 0;
-      while (cur && cur.nodeType === 1 && steps < 8) {
-        if (nodeContains(cur, otherEl)) { break; }
-        var cCs = window.getComputedStyle(cur);
-        if (cCs) {
-          var ord = parseInt(cCs.order, 10);
-          if (!isNaN(ord) && ord !== 0) { return true; }
-          if (hasExplicitNumericGridRow(cCs)) { return true; }
+  function hasDirectionalReorderBefore(anchorEl, candEl) {
+    if (!anchorEl || !candEl) { return false; }
+    var aChain = [];
+    var curA = anchorEl;
+    while (curA && curA.nodeType === 1 && aChain.length < 16) {
+      aChain.push(curA);
+      curA = curA.parentElement;
+    }
+    var curB = candEl;
+    var bPrev = null;
+    var stepsB = 0;
+    while (curB && curB.nodeType === 1 && stepsB < 16) {
+      var idxA = aChain.indexOf(curB);
+      if (idxA !== -1) {
+        if (idxA === 0 || !bPrev) { return false; }
+        var aItem = aChain[idxA - 1];
+        var bItem = bPrev;
+        var commonCs = window.getComputedStyle(curB);
+        if (commonCs && String(commonCs.flexDirection || '').toLowerCase() === 'column-reverse') {
+          return true;
         }
-        var par = cur.parentElement;
-        if (par) {
-          var pCs = window.getComputedStyle(par);
-          if (pCs && String(pCs.flexDirection || '').toLowerCase() === 'column-reverse') {
-            return true;
-          }
-        }
-        cur = par;
-        steps += 1;
+        var aCs = window.getComputedStyle(aItem);
+        var bCs = window.getComputedStyle(bItem);
+        var aOrd = (aCs && !isNaN(parseInt(aCs.order, 10))) ? parseInt(aCs.order, 10) : 0;
+        var bOrd = (bCs && !isNaN(parseInt(bCs.order, 10))) ? parseInt(bCs.order, 10) : 0;
+        if (bOrd < aOrd) { return true; }
+        var aRow = parseExplicitGridRow(aCs);
+        var bRow = parseExplicitGridRow(bCs);
+        if (bRow !== null && aRow !== null && bRow < aRow) { return true; }
+        if (bRow !== null && aRow === null && bRow === 1) { return true; }
+        return false;
       }
-      return false;
-    };
-    return checkChain(elA, elB) || checkChain(elB, elA);
+      bPrev = curB;
+      curB = curB.parentElement;
+      stepsB += 1;
+    }
+    return false;
   }
 
   var viewportHeight = window.innerHeight || (de ? de.clientHeight : 0) || 0;
@@ -831,17 +842,18 @@ _COLLECT_METRICS_JS = """(function() {
       });
     }
 
+    var addAdvisory = function(id, message, sel) {
+      ergSignals.push({
+        id: id,
+        severity: 'advisory',
+        message: message,
+        evidence_selector: sel || 'body'
+      });
+      ergWarnings.push(id + ': ' + message);
+    };
+
     // 4. Advisory ergonomics signals (run ONLY when applicable=true).
     if (ergApplicable) {
-      function addAdvisory(id, message, sel) {
-        ergSignals.push({
-          id: id,
-          severity: 'advisory',
-          message: message,
-          evidence_selector: sel || 'body'
-        });
-        ergWarnings.push(id + ': ' + message);
-      }
 
       // A1_SCROLL_BACK
       if (bestBtn && !primaryCta.sticky && visibleFormControls.length > 0 && viewportHeight > 0) {
@@ -1250,7 +1262,7 @@ _COLLECT_METRICS_JS = """(function() {
       // V1_CTA_BELOW_FOLD (desktop advisory)
       if (viewportWidth >= 1024 && viewportHeight > 0 && bestBtn && !primaryCta.sticky) {
         if (bestBtn.rect.bottom > viewportHeight + 4) {
-          ctaFoldOverflowPx = Math.round(bestBtn.rect.bottom - viewportHeight);
+          ctaFoldOverflowPx = Math.round((bestBtn.rect.bottom - viewportHeight) * 10) / 10;
           addAdvisory(
             'V1_CTA_BELOW_FOLD',
             'Primary CTA (' + primaryCta.selector + ') extends ' + ctaFoldOverflowPx + 'px below desktop fold (bottom=' + Math.round(bestBtn.rect.bottom) + ', vh=' + viewportHeight + ')',
@@ -1259,102 +1271,7 @@ _COLLECT_METRICS_JS = """(function() {
         }
       }
 
-      // V2_VISUAL_DOM_ORDER (mobile visual vs DOM inversion; strict-ergonomics blocking)
-      if (viewportWidth > 0 && viewportWidth <= 640 && visibleFormControls.length > 0) {
-        var primaryInputEl = null;
-        var formEls = doc.querySelectorAll('form');
-        var bestFormCount = 0;
-        for (var fi = 0; fi < formEls.length; fi++) {
-          var fe = formEls[fi];
-          if (!isVisibleWithArea(fe)) { continue; }
-          var fCnt = 0;
-          for (var fci2 = 0; fci2 < visibleFormControls.length; fci2++) {
-            if (nodeContains(fe, visibleFormControls[fci2].el)) { fCnt += 1; }
-          }
-          if (fCnt > bestFormCount) {
-            bestFormCount = fCnt;
-            primaryInputEl = fe;
-          }
-        }
-        if (!primaryInputEl) {
-          var fallbackUp = visibleFormControls[0].el.parentElement;
-          while (fallbackUp && fallbackUp !== body && fallbackUp !== de) {
-            var fbTag = String(fallbackUp.tagName || '').toUpperCase();
-            if (fbTag === 'SECTION' || fbTag === 'ARTICLE' || fbTag === 'DIV') {
-              primaryInputEl = fallbackUp;
-              break;
-            }
-            fallbackUp = fallbackUp.parentElement;
-          }
-        }
-        if (primaryInputEl) {
-          var inputRefEl = primaryInputEl;
-          var curUp = primaryInputEl;
-          while (curUp && curUp.parentElement && curUp.parentElement !== de) {
-            var upPar = curUp.parentElement;
-            var upParCs = window.getComputedStyle(upPar);
-            var upDisp = upParCs ? String(upParCs.display || '').toLowerCase() : '';
-            if (upDisp.indexOf('grid') !== -1 || upDisp.indexOf('flex') !== -1) {
-              inputRefEl = curUp;
-              break;
-            }
-            if (upPar === body) { break; }
-            curUp = upPar;
-          }
-          var v2Cands = doc.querySelectorAll('section,aside,article,div');
-          var v2InvertedEl = null;
-          var v2AnchorEl = null;
-          for (var v2i = 0; v2i < v2Cands.length; v2i++) {
-            var v2c = v2Cands[v2i];
-            if (!isVisibleWithArea(v2c)) { continue; }
-            var v2Cs = window.getComputedStyle(v2c);
-            if (v2Cs && (v2Cs.position === 'fixed' || v2Cs.position === 'sticky')) { continue; }
-            var v2r = getRect(v2c);
-            if (!v2r || v2r.width < 40 || v2r.height < 20) { continue; }
-            if (typeof v2c.querySelector === 'function') {
-              if (v2c.querySelector("input:not([type='hidden']):not([type='button']):not([type='submit']):not([type='reset']),select,textarea")) {
-                continue;
-              }
-            }
-            var anchorEl = inputRefEl;
-            if (nodeContains(anchorEl, v2c) || nodeContains(v2c, anchorEl)) {
-              anchorEl = null;
-              var walkCtrl = visibleFormControls[0].el;
-              while (walkCtrl && walkCtrl.parentElement && walkCtrl.parentElement !== body && walkCtrl.parentElement !== de) {
-                if (!nodeContains(walkCtrl.parentElement, v2c)) {
-                  walkCtrl = walkCtrl.parentElement;
-                } else {
-                  break;
-                }
-              }
-              if (walkCtrl && !nodeContains(walkCtrl, v2c) && !nodeContains(v2c, walkCtrl)) {
-                anchorEl = walkCtrl;
-              }
-            }
-            if (!anchorEl || typeof anchorEl.compareDocumentPosition !== 'function') { continue; }
-            if ((anchorEl.compareDocumentPosition(v2c) & 4) === 0) { continue; }
-            var aRect = getRect(anchorEl);
-            if (!aRect) { continue; }
-            if (v2r.bottom <= aRect.top + 8 || v2r.top < aRect.top - 24) {
-              if (hasExplicitReorderBetween(anchorEl, v2c)) {
-                v2InvertedEl = v2c;
-                v2AnchorEl = anchorEl;
-                break;
-              }
-            }
-          }
-          if (v2InvertedEl) {
-            mobileVisualDomInverted = true;
-            addAdvisory(
-              'V2_VISUAL_DOM_ORDER',
-              'Non-form container (' + selectorFor(v2InvertedEl) + ') follows primary input (' + selectorFor(v2AnchorEl) + ') in DOM order but is visually hoisted above it on narrow viewport via CSS reordering',
-              selectorFor(v2InvertedEl)
-            );
-          }
-        }
-      }
-
-      // V3_COLUMN_IMBALANCE (desktop advisory)
+      // V3_COLUMN_IMBALANCE (desktop advisory — top-level dual columns without occupied space below shorter column)
       if (viewportWidth >= 1024 && viewportHeight > 0) {
         var allLayoutEls = doc.querySelectorAll('body,div,main,section,article,aside,form');
         var imbalancedColEl = null;
@@ -1377,19 +1294,34 @@ _COLLECT_METRICS_JS = """(function() {
             if (!kRect || kRect.width < 200 || kRect.height < 40) { continue; }
             visCols.push({ el: kEl, rect: kRect });
           }
+          if (visCols.length < 2) { continue; }
           for (var ca = 0; ca < visCols.length; ca++) {
             for (var cb = ca + 1; cb < visCols.length; cb++) {
               var colA = visCols[ca];
               var colB = visCols[cb];
               var hSep = (colA.rect.right <= colB.rect.left + 8) || (colB.rect.right <= colA.rect.left + 8);
               if (!hSep) { continue; }
+              if ((colA.rect.width + colB.rect.width) < 0.55 * viewportWidth && visCols.length > 2) { continue; }
               var vOv = Math.min(colA.rect.bottom, colB.rect.bottom) - Math.max(colA.rect.top, colB.rect.top);
               var topAligned = Math.abs(colA.rect.top - colB.rect.top) <= 48;
               if (vOv < 20 && !topAligned) { continue; }
-              var gapPx = Math.round(Math.abs(colA.rect.bottom - colB.rect.bottom));
+              var shorterCol = (colA.rect.bottom < colB.rect.bottom) ? colA : colB;
+              var tallerCol = (colA.rect.bottom < colB.rect.bottom) ? colB : colA;
+              var spaceBelowOccupied = false;
+              for (var cc = 0; cc < visCols.length; cc++) {
+                if (cc === ca || cc === cb) { continue; }
+                var otherR = visCols[cc].rect;
+                var hOvOther = Math.min(shorterCol.rect.right, otherR.right) - Math.max(shorterCol.rect.left, otherR.left);
+                if (hOvOther > 20 && otherR.top >= shorterCol.rect.bottom - 8 && otherR.top < tallerCol.rect.bottom) {
+                  spaceBelowOccupied = true;
+                  break;
+                }
+              }
+              if (spaceBelowOccupied) { continue; }
+              var gapPx = Math.round(tallerCol.rect.bottom - shorterCol.rect.bottom);
               if (gapPx > columnBottomGapPx) {
                 columnBottomGapPx = gapPx;
-                imbalancedColEl = (colA.rect.bottom < colB.rect.bottom) ? colA.el : colB.el;
+                imbalancedColEl = shorterCol.el;
               }
             }
           }
@@ -1414,13 +1346,13 @@ _COLLECT_METRICS_JS = """(function() {
         if (!v4Cs) { continue; }
         var v4OvY = String(v4Cs.overflowY || v4Cs.overflow || 'visible').toLowerCase();
         var isCodeOrText = (v4Tag === 'TEXTAREA' || v4Tag === 'PRE' || v4Tag === 'CODE');
+        var hasClipOverflow = (v4OvY === 'auto' || v4OvY === 'scroll' || v4OvY === 'hidden' || v4OvY === 'clip');
         if (isCodeOrText) {
-          if (v4Tag !== 'TEXTAREA' && v4OvY !== 'auto' && v4OvY !== 'scroll' && v4OvY !== 'hidden' && v4OvY !== 'clip') {
-            continue;
-          }
+          if (v4Tag !== 'TEXTAREA' && !hasClipOverflow) { continue; }
         } else {
-          if (v4OvY !== 'auto' && v4OvY !== 'scroll') { continue; }
+          if (!hasClipOverflow) { continue; }
           if (!String(v4e.innerText || v4e.textContent || '').trim()) { continue; }
+          if (typeof v4e.querySelector === 'function' && v4e.querySelector('button,input,select,textarea')) { continue; }
         }
         if (v4e.clientHeight > 0 && v4e.scrollHeight > v4e.clientHeight + 4) {
           var v4Fs = parseFloat(v4Cs.fontSize);
@@ -1449,6 +1381,10 @@ _COLLECT_METRICS_JS = """(function() {
       for (var v5i = 0; v5i < choiceInputs.length; v5i++) {
         var cInp = choiceInputs[v5i];
         if (!isVisibleWithArea(cInp)) { continue; }
+        var cInpCs = window.getComputedStyle(cInp);
+        var cAppStd = String((cInpCs && cInpCs.appearance) || '').toLowerCase();
+        var cAppWk = String((cInpCs && cInpCs.webkitAppearance) || '').toLowerCase();
+        if (cAppStd === 'none' || cAppWk === 'none') { continue; }
         var cRect5 = getRect(cInp);
         if (!cRect5 || cRect5.width <= 2 || cRect5.height <= 2) { continue; }
         var cLbl = closestTag(cInp, 'LABEL');
@@ -1500,63 +1436,158 @@ _COLLECT_METRICS_JS = """(function() {
       if (v5HitEl) {
         addAdvisory('V5_REDUNDANT_CHOICE_AFFORDANCE', v5Reason, selectorFor(v5HitEl));
       }
+    }
 
-      // V6_BORDER_NESTING (advisory) & visual telemetry counts
-      var borderTags = {
-        DIV: 1, SECTION: 1, ARTICLE: 1, ASIDE: 1, MAIN: 1,
-        FORM: 1, FIELDSET: 1, PRE: 1, NAV: 1, HEADER: 1, FOOTER: 1
-      };
-      var borderContainers = doc.querySelectorAll('div,section,article,aside,main,form,fieldset,pre,nav,header,footer');
-      var deepestBorderEl = null;
-      for (var bi6 = 0; bi6 < borderContainers.length; bi6++) {
-        var bEl6 = borderContainers[bi6];
-        if (!isVisibleWithArea(bEl6)) { continue; }
-        var bCs6 = window.getComputedStyle(bEl6);
-        if (!hasVisibleBorder(bCs6)) { continue; }
-        var depth6 = 1;
-        var curB6 = bEl6.parentElement;
-        while (curB6 && curB6.nodeType === 1) {
-          var curBTag = String(curB6.tagName || '').toUpperCase();
-          if (borderTags[curBTag] && isVisibleWithArea(curB6)) {
-            if (hasVisibleBorder(window.getComputedStyle(curB6))) {
-              depth6 += 1;
+    // 5. Page-wide visual telemetry & mobile visual-vs-DOM inversion check (runs even for 1..2 control mobile forms).
+    if (viewportWidth > 0 && viewportWidth <= 640 && visibleFormControls.length > 0) {
+      var primaryInputEl = null;
+      var formEls = doc.querySelectorAll('form');
+      var bestFormCount = 0;
+      for (var fi = 0; fi < formEls.length; fi++) {
+        var fe = formEls[fi];
+        if (!isVisibleWithArea(fe)) { continue; }
+        var fCnt = 0;
+        for (var fci2 = 0; fci2 < visibleFormControls.length; fci2++) {
+          if (nodeContains(fe, visibleFormControls[fci2].el)) { fCnt += 1; }
+        }
+        if (fCnt > bestFormCount) {
+          bestFormCount = fCnt;
+          primaryInputEl = fe;
+        }
+      }
+      if (!primaryInputEl) {
+        var fallbackUp = visibleFormControls[0].el.parentElement;
+        while (fallbackUp && fallbackUp !== body && fallbackUp !== de) {
+          var fbTag = String(fallbackUp.tagName || '').toUpperCase();
+          if (fbTag === 'SECTION' || fbTag === 'ARTICLE' || fbTag === 'DIV') {
+            primaryInputEl = fallbackUp;
+            break;
+          }
+          fallbackUp = fallbackUp.parentElement;
+        }
+      }
+      if (primaryInputEl) {
+        var inputRefEl = primaryInputEl;
+        var curUp = primaryInputEl;
+        while (curUp && curUp.parentElement && curUp.parentElement !== de) {
+          var upPar = curUp.parentElement;
+          var upParCs = window.getComputedStyle(upPar);
+          var upDisp = upParCs ? String(upParCs.display || '').toLowerCase() : '';
+          if (upDisp.indexOf('grid') !== -1 || upDisp.indexOf('flex') !== -1) {
+            inputRefEl = curUp;
+            break;
+          }
+          if (upPar === body) { break; }
+          curUp = upPar;
+        }
+        var v2Cands = doc.querySelectorAll('section,aside,article,div');
+        var v2InvertedEl = null;
+        var v2AnchorEl = null;
+        for (var v2i = 0; v2i < v2Cands.length; v2i++) {
+          var v2c = v2Cands[v2i];
+          if (!isVisibleWithArea(v2c)) { continue; }
+          var v2Cs = window.getComputedStyle(v2c);
+          if (v2Cs && (v2Cs.position === 'fixed' || v2Cs.position === 'sticky')) { continue; }
+          var v2r = getRect(v2c);
+          if (!v2r || v2r.width < 40 || v2r.height < 20) { continue; }
+          if (typeof v2c.querySelector === 'function') {
+            if (v2c.querySelector("input:not([type='hidden']):not([type='button']):not([type='submit']):not([type='reset']),select,textarea")) {
+              continue;
             }
           }
-          curB6 = curB6.parentElement;
-        }
-        if (depth6 > maxBorderNesting) {
-          maxBorderNesting = depth6;
-          deepestBorderEl = bEl6;
-        }
-      }
-      if (maxBorderNesting >= 4 && deepestBorderEl) {
-        addAdvisory(
-          'V6_BORDER_NESTING',
-          'Visible bordered container nesting depth reaches ' + maxBorderNesting + ' levels (max recommended: 2..3; deepest: ' + selectorFor(deepestBorderEl) + ')',
-          selectorFor(deepestBorderEl)
-        );
-      }
-
-      var fontSizeSet = {};
-      var fontNodes = doc.querySelectorAll('h1,h2,h3,h4,h5,h6,p,label,button,input,textarea,select,pre,small,span');
-      for (var fsi = 0; fsi < fontNodes.length; fsi++) {
-        var fse = fontNodes[fsi];
-        if (!isVisibleWithArea(fse)) { continue; }
-        var fsTag = String(fse.tagName || '').toUpperCase();
-        if (fsTag === 'INPUT' && String(fse.type || '').toLowerCase() === 'hidden') { continue; }
-        var hasTxt = (fsTag === 'INPUT' || fsTag === 'TEXTAREA' || fsTag === 'SELECT')
-          || (String(fse.innerText || fse.textContent || '').trim().length > 0);
-        if (!hasTxt) { continue; }
-        var fsCs = window.getComputedStyle(fse);
-        if (fsCs && fsCs.fontSize) {
-          var fsVal = parseFloat(fsCs.fontSize);
-          if (!isNaN(fsVal) && fsVal > 0) {
-            fontSizeSet[String(Math.round(fsVal))] = true;
+          var anchorEl = inputRefEl;
+          if (nodeContains(anchorEl, v2c) || nodeContains(v2c, anchorEl)) {
+            anchorEl = null;
+            var walkCtrl = visibleFormControls[0].el;
+            while (walkCtrl && walkCtrl.parentElement && walkCtrl.parentElement !== body && walkCtrl.parentElement !== de) {
+              if (!nodeContains(walkCtrl.parentElement, v2c)) {
+                walkCtrl = walkCtrl.parentElement;
+              } else {
+                break;
+              }
+            }
+            if (walkCtrl && !nodeContains(walkCtrl, v2c) && !nodeContains(v2c, walkCtrl)) {
+              anchorEl = walkCtrl;
+            }
+          }
+          if (!anchorEl || typeof anchorEl.compareDocumentPosition !== 'function') { continue; }
+          if ((anchorEl.compareDocumentPosition(v2c) & 4) === 0) { continue; }
+          var aRect = getRect(anchorEl);
+          if (!aRect) { continue; }
+          var horizOverlap = Math.min(v2r.right, aRect.right) - Math.max(v2r.left, aRect.left);
+          var verticallyHoisted = (v2r.bottom <= aRect.top + 8) || (v2r.top < aRect.top - 24 && v2r.bottom < aRect.bottom - 24);
+          if (horizOverlap > 20 && verticallyHoisted && hasDirectionalReorderBefore(anchorEl, v2c)) {
+            v2InvertedEl = v2c;
+            v2AnchorEl = anchorEl;
+            break;
           }
         }
+        if (v2InvertedEl) {
+          mobileVisualDomInverted = true;
+          addAdvisory(
+            'V2_VISUAL_DOM_ORDER',
+            'Non-form container (' + selectorFor(v2InvertedEl) + ') follows primary input (' + selectorFor(v2AnchorEl) + ') in DOM order but is visually hoisted above it on narrow viewport via CSS reordering',
+            selectorFor(v2InvertedEl)
+          );
+        }
       }
-      distinctFontSizes = Object.keys(fontSizeSet).length;
     }
+
+    // Border nesting & distinct font size telemetry (measured on all pages; V6 warning gated by ergApplicable).
+    var borderTags = {
+      DIV: 1, SECTION: 1, ARTICLE: 1, ASIDE: 1, MAIN: 1,
+      FORM: 1, FIELDSET: 1, PRE: 1, NAV: 1, HEADER: 1, FOOTER: 1
+    };
+    var borderContainers = doc.querySelectorAll('div,section,article,aside,main,form,fieldset,pre,nav,header,footer');
+    var deepestBorderEl = null;
+    for (var bi6 = 0; bi6 < borderContainers.length; bi6++) {
+      var bEl6 = borderContainers[bi6];
+      if (!isVisibleWithArea(bEl6)) { continue; }
+      var bCs6 = window.getComputedStyle(bEl6);
+      if (!hasVisibleBorder(bCs6)) { continue; }
+      var depth6 = 1;
+      var curB6 = bEl6.parentElement;
+      while (curB6 && curB6.nodeType === 1) {
+        var curBTag = String(curB6.tagName || '').toUpperCase();
+        if (borderTags[curBTag] && isVisibleWithArea(curB6)) {
+          if (hasVisibleBorder(window.getComputedStyle(curB6))) {
+            depth6 += 1;
+          }
+        }
+        curB6 = curB6.parentElement;
+      }
+      if (depth6 > maxBorderNesting) {
+        maxBorderNesting = depth6;
+        deepestBorderEl = bEl6;
+      }
+    }
+    if (ergApplicable && maxBorderNesting >= 4 && deepestBorderEl) {
+      addAdvisory(
+        'V6_BORDER_NESTING',
+        'Visible bordered container nesting depth reaches ' + maxBorderNesting + ' levels (max recommended: 2..3; deepest: ' + selectorFor(deepestBorderEl) + ')',
+        selectorFor(deepestBorderEl)
+      );
+    }
+
+    var fontSizeSet = {};
+    var fontNodes = doc.querySelectorAll('h1,h2,h3,h4,h5,h6,p,label,button,input,textarea,select,pre,small,span');
+    for (var fsi = 0; fsi < fontNodes.length; fsi++) {
+      var fse = fontNodes[fsi];
+      if (!isVisibleWithArea(fse)) { continue; }
+      var fsTag = String(fse.tagName || '').toUpperCase();
+      if (fsTag === 'INPUT' && String(fse.type || '').toLowerCase() === 'hidden') { continue; }
+      var hasTxt = (fsTag === 'INPUT' || fsTag === 'TEXTAREA' || fsTag === 'SELECT')
+        || (String(fse.innerText || fse.textContent || '').trim().length > 0);
+      if (!hasTxt) { continue; }
+      var fsCs = window.getComputedStyle(fse);
+      if (fsCs && fsCs.fontSize) {
+        var fsVal = parseFloat(fsCs.fontSize);
+        if (!isNaN(fsVal) && fsVal > 0) {
+          fontSizeSet[String(Math.round(fsVal))] = true;
+        }
+      }
+    }
+    distinctFontSizes = Object.keys(fontSizeSet).length;
   } catch (e) {}
 
   return JSON.stringify({

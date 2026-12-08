@@ -2446,6 +2446,8 @@ class Controller:
                                 details={"field_path": "/findings"})
         active_run = stages.run_id(self.project(scope))
         verification = local_verification.active_probe_verification(self.store, scope, active_run, p["verification_id"])
+        require(verdict != "PASS" or verification.get("status") == "PASSED",
+                "STATE_CONFLICT", "Cannot record visual PASS on a FAILED verification")
         require(local_verification.resolve_screenshots(self.store, scope, verification),
                 "CANDIDATE_PHASE_INCOMPLETE", "Visual review requires persisted screenshots")
         review_id = digest([caller.identity, p["request_id"]])

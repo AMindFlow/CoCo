@@ -1251,17 +1251,52 @@ def _viewport_label(entry):
     return f"{viewport['width']}x{viewport['height']}"
 
 
+def _read_probe_screenshot_in_dir(out, raw_screenshot):
+    if not isinstance(raw_screenshot, str) or not raw_screenshot or "\0" in raw_screenshot:
+        raise ValueError("Invalid screenshot path")
+    candidate = Path(raw_screenshot)
+    out_resolved = out.resolve(strict=True)
+    if candidate.is_absolute():
+        rel = candidate.relative_to(out_resolved)
+    else:
+        rel = candidate
+    if not rel.parts or ".." in rel.parts:
+        raise ValueError("Screenshot escapes probe output directory")
+    dir_fd = os.open(out_resolved, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        for part in rel.parts[:-1]:
+            nxt = os.open(part, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = nxt
+        file_fd = os.open(rel.parts[-1], os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
+        try:
+            st = os.fstat(file_fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError("Screenshot is not a regular file")
+            if st.st_size > _SCREENSHOT_LIMIT:
+                raise ValueError("Screenshot exceeds size limit")
+            with os.fdopen(file_fd, "rb") as stream:
+                file_fd = -1
+                data = stream.read(_SCREENSHOT_LIMIT + 1)
+            if len(data) > _SCREENSHOT_LIMIT:
+                raise ValueError("Screenshot exceeds size limit")
+            return data
+        finally:
+            if file_fd >= 0:
+                os.close(file_fd)
+    finally:
+        os.close(dir_fd)
+
+
 def _persist_probe_screenshots(result, out, home, scope):
     screenshots = []
     for entry in result.get("viewports", [result]):
         if not (screenshot := entry.get("screenshot_path")):
             continue
-        viewport = _viewport_label(entry)
+        viewport = "unknown"
         try:
-            path = out / screenshot
-            if not path.resolve(strict=True).is_relative_to(out):
-                raise ValueError("Screenshot is outside the probe output directory")
-            clean = _sanitize_png(_read_screenshot(path))
+            viewport = _viewport_label(entry)
+            clean = _sanitize_png(_read_probe_screenshot_in_dir(out, screenshot))
             sha = sha256(clean).hexdigest()
             filename = f"{sha}.png"
             fd, _ = _open_screenshot_dir(home, scope, create=True)
@@ -1269,7 +1304,7 @@ def _persist_probe_screenshots(result, out, home, scope):
                 _write_screenshot(fd, filename, clean)
             finally:
                 os.close(fd)
-        except (OSError, ValueError, RuntimeError):
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError):
             result["ok"] = False
             result.setdefault("audit_issues", []).append(f"[{viewport}] Screenshot could not be safely persisted")
             continue

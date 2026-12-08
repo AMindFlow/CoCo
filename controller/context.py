@@ -228,11 +228,25 @@ def _retry_context(store, scope, task):
         return retry
     if probe := rec.get("ui_probe_result"):
         polish = latest_matching_visual_review(rec, store.find(scope, "visual_review"), verdict="NEEDS_POLISH")
-        retry["ui_probe_feedback"] = {
-            "verification_id": verification_id, **ui_probe_summary(probe),
-            "findings": [_retry_text(finding) for finding in polish["findings"]] if polish else [],
-            "screenshots": resolve_screenshots(store, scope, rec),
+        summary = ui_probe_summary(probe)
+        try:
+            shots = resolve_screenshots(store, scope, rec)
+            shots_unavailable = False
+        except DeliveryError:
+            shots = []
+            shots_unavailable = True
+        feedback = {
+            "verification_id": verification_id,
+            "audit_passed": summary["audit_passed"],
+            "audit_issues": [_retry_text(str(item))[:240] for item in (summary.get("audit_issues") or [])[:16]],
+            "ergonomics_warnings": [_retry_text(str(item))[:240] for item in (summary.get("ergonomics_warnings") or [])[:16]],
+            "visual_telemetry": summary.get("visual_telemetry") or {},
+            "findings": [_retry_text(str(finding))[:240] for finding in (polish["findings"] if polish else [])[:16]],
+            "screenshots": shots,
         }
+        if shots_unavailable:
+            feedback["screenshots_unavailable"] = True
+        retry["ui_probe_feedback"] = feedback
     if rec["status"] == "FAILED":
         failure = {key: rec[key] for key in ("verification_id", "evidence_ref", "status", "failure_class",
                                            "test_task_id", "develop_task_id", "develop_commit", "test_commit")}
@@ -294,6 +308,17 @@ def _fit_retry_context(context, budget):
                 failure["failed_cases"] = cases
             if len(canonical(context).encode("utf-8")) > budget and cases:
                 failure["failed_cases"] = [cases[0][:80]]
+    feedback = retry.get("ui_probe_feedback")
+    if isinstance(feedback, dict) and len(canonical(context).encode("utf-8")) > budget:
+        for list_key in ("ergonomics_warnings", "audit_issues", "findings"):
+            items = list(feedback.get(list_key) or [])
+            while len(items) > 1 and len(canonical(context).encode("utf-8")) > budget:
+                items.pop()
+                feedback[list_key] = items
+            if len(canonical(context).encode("utf-8")) > budget and items:
+                feedback[list_key] = [items[0][:80]]
+        if len(canonical(context).encode("utf-8")) > budget and feedback.get("visual_telemetry"):
+            feedback["visual_telemetry"] = {}
     if len(canonical(context).encode("utf-8")) > budget:
         _trim_string_to_budget(context, retry, "prior_error", budget)
     if len(canonical(context).encode("utf-8")) > budget:

@@ -713,6 +713,9 @@ def validate_command_payload(command, payload):
             if (actual != expected and (expected, actual) != ("number", "integer")
                     or expected == "string" and not payload[name].strip()):
                 types.append({"field_path": _pointer(name), "expected_type": meta["type"], "actual_type": actual})
+            elif meta.get("enum") and payload[name] not in meta["enum"]:
+                types.append({"field_path": _pointer(name), "expected_type": meta["type"], "actual_type": actual,
+                              "allowed_values": meta["enum"]})
     if not (legacy or missing or unknown or types):
         if command == "verification.local":
             try:

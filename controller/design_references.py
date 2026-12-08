@@ -74,5 +74,5 @@ def render_design_catalogue_summary() -> str:
         entry = DESIGN_REFERENCE_CATALOGUE[archetype]
         lines.append(f"- {archetype} — {entry['spatial_balance']}")
         for name, exemplar in entry["exemplars"].items():
-            lines.append(f"  {name} — Borrow {exemplar['borrow']}. {exemplar['adapt_or_reject']}.")
+            lines.append(f"  {name} — Borrow: {exemplar['borrow']}. Adapt/Reject: {exemplar['adapt_or_reject']}.")
     return "\n".join(lines)

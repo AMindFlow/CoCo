@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+from typing import Literal
 import warnings
 
 warnings.filterwarnings("ignore", message=r"Field 'lifespan' has an incomplete definition.*", category=UserWarning)
@@ -153,7 +154,8 @@ async def delivery_verification_screenshots(project_id: str, verification_id: st
 
 @server.tool()
 async def delivery_review_record_visual(project_id: str, request_id: str, verification_id: str,
-                                        verdict: str, summary: str, findings: list[str] | None = None,
+                                        verdict: Literal["PASS", "NEEDS_POLISH"], summary: str,
+                                        findings: list[str] | None = None,
                                         reviewer_id: str | None = None) -> dict:
     """Record a PASS or NEEDS_POLISH review of the verification's persisted screenshots."""
     payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}

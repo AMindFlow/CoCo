@@ -735,8 +735,8 @@ def visual_review_required(verification, project, active_tasks, oracles):
         return False
     bound_refs = {task.get("oracle_ref") for task in active_tasks}
     for oracle in oracles:
-        if oracle["oracle_id"] == verification.get("oracle_id") and _is_frozen_oracle(oracle):
-            return bool(oracle.get("design_brief"))
+        if oracle["oracle_id"] == verification.get("oracle_id") and _is_frozen_oracle(oracle) and oracle.get("design_brief"):
+            return True
     return any(
         oracle["oracle_id"] in bound_refs and _is_frozen_oracle(oracle)
         and oracle.get("effective_specs_digest") == project.get("effective_specs_digest")
