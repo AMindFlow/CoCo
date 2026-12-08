@@ -76,6 +76,7 @@ def test_ui_probe_opacity_zero_ancestor_not_occluded_and_h5_code_exempt(tmp_path
   .hidden-drawer { position: fixed; inset: 0; opacity: 0; pointer-events: none; z-index: 1; }
   .overlay-bar { position: fixed; top: 16px; left: 16px; width: 220px; height: 48px; background: #1d4ed8; color: #fff; z-index: 10; display: flex; align-items: center; padding: 0 12px; }
   .btn { padding: 10px 18px; min-height: 40px; border-radius: 8px; border: 0; background: #1d4ed8; color: #fff; font-size: 14px; }
+  @media (min-width: 99999px) { select { height: 14px; } }
 </style>
 </head>
 <body>
@@ -92,7 +93,7 @@ def test_ui_probe_opacity_zero_ancestor_not_occluded_and_h5_code_exempt(tmp_path
     <label for="expr">Expression</label>
     <input id="expr" type="text" value="100 + 25" style="min-height:36px;padding:6px 10px;" />
     <label for="preset">Preset</label>
-    <select id="preset" style="min-height:38px;width:240px;"><option>Standard</option></select>
+    <select id="preset"><option>Standard</option></select>
     <label style="display:inline-flex;align-items:center;min-height:32px;gap:6px;"><input type="checkbox" checked style="appearance:none;-webkit-appearance:none;width:14px;height:14px;border:1px solid #333;" /> Enable custom preview</label>
     <button type="submit" class="btn">Evaluate</button>
   </main>
@@ -122,7 +123,9 @@ def test_ui_probe_opacity_zero_ancestor_not_occluded_and_h5_code_exempt(tmp_path
     for slug, extra_ctrl in (
         ("tiny-btn", '<button type="button" id="tiny-act" style="width:16px;height:16px;padding:0;font-size:10px;">x</button>'),
         ("author-select", '<label for="s-tiny">Pick</label><select id="s-tiny" style="height:16px;width:120px;"><option>A</option></select>'),
+        ("logical-select", '<label for="s-log">Pick</label><select id="s-log" style="block-size:16px;inline-size:120px;"><option>A</option></select>'),
         ("wrong-label-cb", '<label for="i1" style="display:inline-flex;min-height:32px;"><input id="cb-orphan" type="checkbox" style="appearance:none;-webkit-appearance:none;width:14px;height:14px;border:1px solid #333;" /> Misbound</label>'),
+        ("dup-id-cb", '<label for="dup-x" style="display:inline-flex;min-height:32px;">Bound to first</label><input id="dup-x" value="ok" style="height:36px" /><input id="dup-x" type="checkbox" aria-label="Second dup" style="appearance:none;-webkit-appearance:none;width:14px;height:14px;border:1px solid #333;" />'),
         ("custom-range", '<label style="display:inline-flex;min-height:36px;"><input type="range" style="appearance:none;-webkit-appearance:none;width:120px;height:12px;" /> Scale</label>'),
     ):
         neg_html = tmp_path / f"{slug}.html"
