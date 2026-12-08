@@ -740,7 +740,7 @@ class Controller:
         require(isinstance(baseline, dict) and bool(baseline), "INPUT_INVALID", "baseline must be a non-empty object")
         for key in ("raw_message", "actor_id"):
             require(bool(p.get(key)), "INPUT_INVALID", f"{key} required")
-        mode = p.get("delivery_mode", project.get("policy", {}).get("delivery_mode") or "quality")
+        mode = p.get("delivery_mode", (project.get("policy") or {}).get("delivery_mode") or "quality")
         project["delivery_mode"] = validate_delivery_mode(mode, "/delivery_mode")
         baseline_ref = self.store.object_put(scope, canonical(baseline))
         message_ref = self.store.object_put(scope, p["raw_message"])

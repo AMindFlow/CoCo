@@ -22,7 +22,7 @@ def validate_delivery_mode(value, field_path):
 
 
 def project_delivery_mode(project):
-    return project.get("delivery_mode") or project.get("policy", {}).get("delivery_mode") or "quality"
+    return project.get("delivery_mode") or (project.get("policy") or {}).get("delivery_mode") or "quality"
 
 
 def json_type_name(value):

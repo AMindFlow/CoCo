@@ -191,13 +191,22 @@ _COLLECT_METRICS_JS = """(function() {
     return true;
   }
 
+  function hasZeroOpacityAncestor(el) {
+    var cur = el;
+    while (cur && (cur.nodeType === 1 || cur === el)) {
+      var curCs = window.getComputedStyle(cur);
+      if (curCs && curCs.opacity !== undefined && curCs.opacity !== '') {
+        var op = parseFloat(curCs.opacity);
+        if (!isNaN(op) && op <= 0.01) { return true; }
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
   function isVisibleWithArea(el) {
     if (!isElementVisible(el)) { return false; }
-    var cs = window.getComputedStyle(el);
-    if (cs && cs.opacity !== undefined && cs.opacity !== '') {
-      var op = parseFloat(cs.opacity);
-      if (!isNaN(op) && op <= 0.01) { return false; }
-    }
+    if (hasZeroOpacityAncestor(el)) { return false; }
     var r = getRect(el);
     return Boolean(r && r.width > 0 && r.height > 0);
   }
@@ -707,11 +716,37 @@ _COLLECT_METRICS_JS = """(function() {
       };
     }
 
-    // 3. Deterministic HARD defects (run on ALL pages).
+    // 3. Deterministic HARD defects (run on ALL pages; exempt code/pre/kbd/samp & explicit literal-token containers).
+    function collectLeakScanText(node) {
+      if (!node) { return ''; }
+      if (node.nodeType === 3) { return String(node.nodeValue || ''); }
+      if (node.nodeType !== 1) { return ''; }
+      var tag = String(node.tagName || '').toUpperCase();
+      if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE'
+          || tag === 'CODE' || tag === 'PRE' || tag === 'KBD' || tag === 'SAMP') {
+        return '';
+      }
+      if (node.hasAttribute && node.hasAttribute('data-coco-allow-literal-tokens')) {
+        return '';
+      }
+      if (tag !== 'BODY' && (!isElementVisible(node) || hasZeroOpacityAncestor(node))) {
+        return '';
+      }
+      var kids = node.childNodes;
+      if (!kids || !kids.length) {
+        return String(node.innerText || node.textContent || '');
+      }
+      var out = '';
+      for (var ci = 0; ci < kids.length; ci++) {
+        out += ' ' + collectLeakScanText(kids[ci]);
+      }
+      return out;
+    }
+    var leakScanText = (body && body.childNodes && body.childNodes.length) ? collectLeakScanText(body) : text;
     var leakTokens = [];
-    if (hasWholeWord(text, 'undefined')) { leakTokens.push('undefined'); }
-    if (hasWholeWord(text, 'NaN')) { leakTokens.push('NaN'); }
-    if (text.indexOf('[object Object]') !== -1) { leakTokens.push('[object Object]'); }
+    if (hasWholeWord(leakScanText, 'undefined')) { leakTokens.push('undefined'); }
+    if (hasWholeWord(leakScanText, 'NaN')) { leakTokens.push('NaN'); }
+    if (leakScanText.indexOf('[object Object]') !== -1) { leakTokens.push('[object Object]'); }
     if (leakTokens.length > 0) {
       ergSignals.push({
         id: 'H5_RENDER_LEAK',

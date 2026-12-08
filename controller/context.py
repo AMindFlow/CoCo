@@ -6,6 +6,7 @@ from os.path import lexists
 from pathlib import Path
 import re
 
+from .command_contracts import project_delivery_mode
 from .errors import DeliveryError, require
 from .git_inputs import MarkdownTree
 from .specs import resolve_instruction_refs
@@ -299,7 +300,7 @@ def task_context(store, project, task, attempt):
     snapshot = store.get(project["project_id"], "spec_snapshot", task["effective_specs_digest"])
     inputs = {"effective_specs_digest": task["effective_specs_digest"], "spec_object_ref": snapshot["content_ref"],
               "baseline_ref": task["baseline_ref"], "spec_profile_revision": task["spec_workflow_profile"]["revision"],
-              "instruction_source_commit": None, "delivery_mode": project.get("delivery_mode", "quality")}
+              "instruction_source_commit": None, "delivery_mode": project_delivery_mode(project)}
     baseline_content = _baseline_content_for_context(
         store, project["project_id"], inputs.get("baseline_ref") or project.get("baseline_ref")
     )

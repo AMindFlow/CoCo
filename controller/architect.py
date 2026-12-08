@@ -32,7 +32,7 @@ import sys
 import time
 from typing import Any
 
-from controller.command_contracts import DELIVERY_MODES
+from controller.command_contracts import DELIVERY_MODES, validate_delivery_mode
 from controller.errors import DeliveryError
 
 
@@ -299,6 +299,7 @@ def _validate_traceability_entries(data, field, required_strings, references, op
     if layers:
         allowed.add("layer")
     ids = set()
+    normalized = []
     for idx, entry in enumerate(entries):
         entry_path = f"{path}/{idx}"
         if not isinstance(entry, dict) or entry.keys() - allowed:
@@ -308,6 +309,9 @@ def _validate_traceability_entries(data, field, required_strings, references, op
             if not _is_non_blank_str(entry.get(key)):
                 raise DeliveryError("INPUT_INVALID", f"{key} must be a non-blank string",
                                     details={"field_path": f"{entry_path}/{key}"})
+        if not _is_trimmed_non_blank_str(entry["id"]):
+            raise DeliveryError("INPUT_INVALID", "id must be a trimmed non-blank string",
+                                details={"field_path": f"{entry_path}/id"})
         values = entry.get(references)
         if not isinstance(values, list) or not values or not all(map(_is_non_blank_str, values)):
             raise DeliveryError("INPUT_INVALID", f"{references} must be a non-empty array of non-blank strings",
@@ -319,7 +323,9 @@ def _validate_traceability_entries(data, field, required_strings, references, op
             raise DeliveryError("INPUT_INVALID", f"{field} IDs must be unique",
                                 details={"field_path": f"{entry_path}/id"})
         ids.add(entry["id"])
-    return entries
+        copied = {**entry, references: [v.strip() for v in values]}
+        normalized.append(copied)
+    return normalized
 
 
 def validate_oracle_design(data: dict[str, Any]) -> dict[str, Any]:
@@ -635,6 +641,7 @@ def extract_and_validate_workpacks(raw: str | dict[str, Any]) -> dict[str, Any]:
 
 def build_architect_prompt(brief_text: str, *, leaf_effort: str = "high", delivery_mode: str = "quality") -> str:
     """Build a domain- and stack-agnostic Principal Systems & Software Architect prompt."""
+    delivery_mode = validate_delivery_mode(delivery_mode, "/delivery_mode")
     guidance = (
         "Use industry standards, established design patterns, and HCI knowledge to adopt high-value, low-cost "
         "design decisions that honor baseline constraints. For interactive UIs, communicate value and trust at a "

@@ -1,0 +1,398 @@
+"""M14 (Beta 11) cross-family review hardening regression suite.
+
+Covers all P2/P3 defects identified during independent cross-family reviews of
+commit `11325550b1344ad59b70a1211dee46535f6b2450`:
+1. `controller/ui_probe.py`:
+   - Hidden `opacity: 0` ancestors do not trigger `H2_OCCLUDED_CTA`.
+   - `H5_RENDER_LEAK` exempts `<code>`/`<pre>`/`<kbd>`/`<samp>`,
+     `data-coco-allow-literal-tokens`, and invisible containers while still
+     catching visible prose leaks.
+2. `controller/local_verification.py`:
+   - `ui_probe.audit=False` with `strict_ergonomics=True` still enforces
+     `audit_passed` (`VERIFICATION_UI_PROBE_FAILED`).
+   - `ui_probe.server` rejects colliding `port_env == host_env`, reserved or
+     sensitive env names, and whitespace/control characters in `ready_path`/`path`.
+   - `_suspect_develops` strips `http://127.0.0.1:<port>/` prefixes and maps
+     `server.argv` script paths when server startup fails.
+   - `_run_ui_probe` normalizes `result["target"]` to `server.path` even on
+     spawn `OSError`.
+3. `controller/context.py`, `controller/command_contracts.py`, `controller/core.py`:
+   - `project_delivery_mode` and `task.context` handle `policy=None` and legacy
+     projects storing `delivery_mode` only under `project["policy"]`.
+4. `controller/intent.py`:
+   - `project.brief` handles attempts with `ended_at=None` or boolean timestamps
+     without `TypeError`.
+5. `controller/architect.py`:
+   - `validate_oracle_design` rejects untrimmed IDs and returns non-mutating
+     copies with trimmed reference lists.
+   - `build_architect_prompt` validates `delivery_mode` strictly.
+"""
+
+from copy import deepcopy
+import shutil
+import sys
+
+import pytest
+
+from controller import local_verification, ui_probe
+from controller.architect import build_architect_prompt, validate_oracle_design
+from controller.command_contracts import project_delivery_mode
+from controller.errors import DeliveryError
+from test_controller_contract import ControllerFixture, task
+from test_m12_r39_r43_parallel_decomposition_and_composition_contract import (
+    NODE_CORE_GOOD,
+    _MultiNodeDelivery,
+)
+from test_m14_r48_r51_world_knowledge_design_and_pruned_qa_contract import (
+    ANTI_ERGONOMIC_HTML,
+    NODE_CORE_ONLY_TEST,
+)
+
+
+# ---------------------------------------------------------------------------
+# 1. controller/ui_probe.py: opacity:0 ancestor & H5_RENDER_LEAK exemptions
+# ---------------------------------------------------------------------------
+
+
+def test_ui_probe_opacity_zero_ancestor_not_occluded_and_h5_code_exempt(tmp_path):
+    if not (sys.platform == "darwin" and shutil.which("swiftc")):
+        pytest.skip("macOS with swiftc required for live coco-ui-probe WebKit rendering")
+
+    clean_code_html = tmp_path / "code-and-hidden-drawer.html"
+    clean_code_html.write_text(
+        """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Workbench Docs</title>
+<style>
+  body { margin: 0; font-family: system-ui, sans-serif; color: #111827; background: #ffffff; padding: 24px; }
+  .card { max-width: 720px; border: 1px solid #d1d5db; border-radius: 10px; padding: 16px; }
+  .hidden-drawer { position: fixed; inset: 0; opacity: 0; pointer-events: none; z-index: 1; }
+  .overlay-bar { position: fixed; top: 16px; left: 16px; width: 220px; height: 48px; background: #1d4ed8; color: #fff; z-index: 10; display: flex; align-items: center; padding: 0 12px; }
+  .btn { padding: 10px 18px; min-height: 40px; border-radius: 8px; border: 0; background: #1d4ed8; color: #fff; font-size: 14px; }
+</style>
+</head>
+<body>
+  <div class="overlay-bar">Active Header</div>
+  <div class="hidden-drawer">
+    <button type="button" style="position: fixed; top: 16px; left: 16px; width: 200px; height: 44px;">Hidden CTA</button>
+  </div>
+  <main class="card" style="margin-top: 72px;">
+    <h1>Formula Reference</h1>
+    <p>Missing values serialize as <code>undefined</code> or <pre>NaN</pre> in JS docs.</p>
+    <p data-coco-allow-literal-tokens>Literal preview token: [object Object] / undefined</p>
+    <div style="opacity: 0;">Hidden leak token: undefined NaN [object Object]</div>
+    <label for="expr">Expression</label>
+    <input id="expr" type="text" value="100 + 25" />
+    <button type="submit" class="btn">Evaluate</button>
+  </main>
+</body>
+</html>
+""",
+        encoding="utf-8",
+    )
+    rc, res = ui_probe.run_probe([
+        "--html",
+        str(clean_code_html),
+        "--viewports",
+        "1440x900",
+        "--audit",
+        "--strict-ergonomics",
+        "--out",
+        str(tmp_path / "out-clean"),
+    ])
+    assert rc == 0, res
+    assert res["ok"] is True and res["audit_passed"] is True, res
+    sig_ids = {s["id"] for s in res["viewports"][0]["audit"]["ergonomics"]["signals"]}
+    assert "H2_OCCLUDED_CTA" not in sig_ids, sig_ids
+    assert "H5_RENDER_LEAK" not in sig_ids, sig_ids
+
+    # Visible prose leak must still fail H5_RENDER_LEAK.
+    prose_leak_html = tmp_path / "prose-leak.html"
+    prose_leak_html.write_text(
+        """<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Leak</title></head>
+<body style="color:#111;background:#fff;padding:24px;font-family:sans-serif;">
+  <main><h1>Balance</h1><p>Total amount: undefined</p></main>
+</body>
+</html>
+""",
+        encoding="utf-8",
+    )
+    rc2, res2 = ui_probe.run_probe([
+        "--html",
+        str(prose_leak_html),
+        "--viewports",
+        "1440x900",
+        "--audit",
+        "--out",
+        str(tmp_path / "out-leak"),
+    ])
+    assert rc2 == 0, res2
+    assert res2["ok"] is True and res2["audit_passed"] is False, res2
+    sig_ids2 = {s["id"] for s in res2["viewports"][0]["audit"]["ergonomics"]["signals"]}
+    assert "H5_RENDER_LEAK" in sig_ids2, sig_ids2
+
+
+# ---------------------------------------------------------------------------
+# 2. controller/local_verification.py: strict_ergonomics, server validation, suspect attribution
+# ---------------------------------------------------------------------------
+
+
+def test_local_verification_strict_ergonomics_without_audit_flag_enforces_audit_passed(tmp_path):
+    if not (sys.platform == "darwin" and shutil.which("swiftc")):
+        pytest.skip("macOS with swiftc required for live coco-ui-probe WebKit rendering")
+
+    ctrl = tmp_path / "ctrl"
+    ctrl.mkdir()
+    harness = ControllerFixture(ctrl)
+    try:
+        p = _MultiNodeDelivery(
+            harness,
+            tmp_path / "repo",
+            scope="m14-hard-strict",
+            tasks=[
+                task("t-test", owned_paths=["tests"]) | {"role": "test", "kind": "verification", "deliver_to": "local"},
+                task("dev-core", owned_paths=["src/core"]) | {"role": "develop", "kind": "change", "deliver_to": "local"},
+                task("dev-ui", owned_paths=["public"]) | {"role": "develop", "kind": "change", "deliver_to": "local"},
+            ],
+        )
+        p.produce_git("t-test", {"tests/app.test.mjs": NODE_CORE_ONLY_TEST})
+        p.register_oracle("t-test", oracle_id="oracle-v1", target_task_ids=["dev-core", "dev-ui"])
+        p.produce_git("dev-core", {"src/core/calc.mjs": NODE_CORE_GOOD})
+        p.produce_git("dev-ui", {"public/index.html": ANTI_ERGONOMIC_HTML})
+
+        res = p.write(
+            "verification.local",
+            test_task_id="t-test",
+            develop_task_ids=["dev-core", "dev-ui"],
+            test_runner="node_test",
+            ui_probe={
+                "html": "public/index.html",
+                "viewports": ["1440x900"],
+                "audit": False,
+                "strict_ergonomics": True,
+            },
+            wall_seconds=30,
+        )
+        assert res["status"] == "FAILED", res
+        assert res["failure_class"] == "VERIFICATION_UI_PROBE_FAILED", res
+        assert res["closed_task_ids"] == [], res
+    finally:
+        harness.controller.close()
+
+
+@pytest.mark.parametrize(
+    "server_override",
+    [
+        {"port_env": "PORT", "host_env": "PORT"},
+        {"port_env": "HOME"},
+        {"host_env": "TMPDIR"},
+        {"port_env": "PYTHONDONTWRITEBYTECODE"},
+        {"host_env": "PYTHONPYCACHEPREFIX"},
+        {"port_env": "MY_API_KEY"},
+        {"host_env": "SERVICE_TOKEN"},
+        {"ready_path": "/api /health"},
+        {"path": "/app\tview"},
+        {"path": "/app\x7f"},
+    ],
+)
+def test_ui_probe_server_settings_rejects_reserved_colliding_env_and_bad_paths(server_override):
+    cfg = {
+        "argv": [sys.executable, "public/server.py"],
+        "ready_path": "/api/health",
+        "path": "/",
+    } | server_override
+    with pytest.raises(DeliveryError) as exc_info:
+        local_verification._ui_probe_server_settings(cfg)
+    assert exc_info.value.code == "INPUT_INVALID"
+
+
+def test_suspect_develops_strips_loopback_url_and_matches_server_argv(tmp_path):
+    develops = [
+        {"task_id": "dev-core", "owned_paths": ["src/core"]},
+        {"task_id": "dev-ui", "owned_paths": ["public"]},
+    ]
+    evidence_url = {
+        "status": "FAILED",
+        "failure_class": "VERIFICATION_UI_PROBE_FAILED",
+        "stdout": "",
+        "stderr": "",
+        "failed_cases": [],
+        "ui_probe_result": {
+            "ok": True,
+            "audit_passed": False,
+            "audit_issues": ["runtime error in http://127.0.0.1:43123/public/app.js:12"],
+        },
+    }
+    assert local_verification._suspect_develops(
+        evidence_url, develops, tmp_path, {"server": {"argv": ["node", "server.js"]}}
+    ) == ["dev-ui"]
+
+    evidence_crash = {
+        "status": "FAILED",
+        "failure_class": "VERIFICATION_UI_PROBE_FAILED",
+        "stdout": "",
+        "stderr": "",
+        "failed_cases": [],
+        "ui_probe_result": {
+            "ok": False,
+            "audit_passed": False,
+            "error": {"code": "UI_PROBE_SERVER_START_FAILED", "message": "server exited with status 1"},
+        },
+    }
+    assert local_verification._suspect_develops(
+        evidence_crash, develops, tmp_path, {"server": {"argv": [sys.executable, "./public/crash_server.py"]}}
+    ) == ["dev-ui"]
+
+
+def test_run_ui_probe_normalizes_target_even_on_spawn_oserror(tmp_path):
+    settings = {
+        "html": None,
+        "server": {
+            "argv": ["/nonexistent-coco-probe-binary-xyz", "server.py"],
+            "ready_path": "/health",
+            "path": "/workbench",
+            "startup_timeout_seconds": 2,
+            "port_env": "PORT",
+            "host_env": "HOST",
+            "env": {},
+        },
+        "viewports": ("1440x900",),
+        "audit": True,
+        "strict_ergonomics": False,
+        "eval_js": None,
+        "wait_ms": 0,
+    }
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    env = {
+        "HOME": str(scratch),
+        "TMPDIR": str(scratch),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPYCACHEPREFIX": str(scratch / "pycache"),
+        "PATH": "/usr/bin:/bin",
+    }
+    receipt = local_verification._run_ui_probe(tmp_path, settings, scratch, env)
+    assert receipt["ok"] is False
+    assert receipt["target"] == "/workbench"
+
+
+# ---------------------------------------------------------------------------
+# 3 & 4. context.py / command_contracts.py / core.py / intent.py null-safety
+# ---------------------------------------------------------------------------
+
+
+def test_delivery_mode_legacy_policy_null_safety_and_brief_null_ended_at(tmp_path):
+    assert project_delivery_mode({"policy": None}) == "quality"
+    assert project_delivery_mode({"policy": {"delivery_mode": "prototype"}}) == "prototype"
+
+    ctrl = tmp_path / "ctrl"
+    ctrl.mkdir()
+    harness = ControllerFixture(ctrl)
+    try:
+        p = _MultiNodeDelivery(
+            harness,
+            tmp_path / "repo",
+            scope="m14-hard-legacy",
+            tasks=[
+                task("t-test", owned_paths=["tests"]) | {"role": "test", "kind": "analysis", "deliver_to": "local"},
+            ],
+        )
+        # Simulate a legacy project row without top-level `delivery_mode` and with `policy={"delivery_mode": "prototype"}`.
+        proj = harness.controller.store.get("m14-hard-legacy", "project", "m14-hard-legacy")
+        proj.pop("delivery_mode", None)
+        proj["policy"] = {"delivery_mode": "prototype"}
+        harness.controller.store.put("m14-hard-legacy", "project", "m14-hard-legacy", proj, proj["revision"])
+
+        att = p.dispatch("t-test")
+        ctx = p.read("task.context", task_id="t-test", attempt_id=att["attempt_id"])
+        assert ctx["inputs"]["delivery_mode"] == "prototype"
+
+        # Inject a corrupted/legacy attempt timestamp (`ended_at: None`) and verify `project.brief` never crashes.
+        stored_att = harness.controller.store.get("m14-hard-legacy", "attempt", att["attempt_id"])
+        stored_att["began_at"] = 100.0
+        stored_att["ended_at"] = None
+        harness.controller.store.put(
+            "m14-hard-legacy", "attempt", att["attempt_id"], stored_att, stored_att["revision"]
+        )
+
+        brief = p.read("project.brief")
+        assert brief["project_summary"]["delivery_mode"] == "prototype"
+        assert "latest_attempt_timing" not in brief["project_summary"]
+
+        # Also verify `baseline.confirm` survives a DRAFT project whose `policy` is `None`.
+        draft_repo = tmp_path / "repo-draft"
+        draft_repo.mkdir()
+        harness.write(
+            "project.register",
+            "m14-hard-null-policy",
+            caller=harness.operator,
+            expected_absent=True,
+            repository_id="local-m14-hard-null-policy",
+            name="Null Policy Draft",
+            target_branch="main",
+            workspace=str(draft_repo),
+            policy={},
+        )
+        draft_proj = harness.controller.store.get("m14-hard-null-policy", "project", "m14-hard-null-policy")
+        draft_proj["policy"] = None
+        harness.controller.store.put(
+            "m14-hard-null-policy", "project", "m14-hard-null-policy", draft_proj, draft_proj["revision"]
+        )
+        harness.write(
+            "baseline.confirm",
+            "m14-hard-null-policy",
+            expected_revision=0,
+            baseline={"summary": "Baseline with null policy"},
+            raw_message="Set baseline with null policy",
+            actor_id="owner",
+        )
+        updated_brief = harness.query("project.brief", "m14-hard-null-policy")
+        assert updated_brief["project_summary"]["delivery_mode"] == "quality"
+    finally:
+        harness.controller.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. controller/architect.py: trimmed IDs, non-mutating copy, delivery_mode check
+# ---------------------------------------------------------------------------
+
+
+def test_architect_traceability_trimmed_ids_no_mutation_and_prompt_mode_validation():
+    raw_payload = {
+        "design_decisions": [
+            {
+                "id": "dd-1",
+                "topic": "layout",
+                "decision": "Single-screen workbench",
+                "rationale": "Avoids scroll-back",
+                "satisfies_constraints": [" REQ-1 "],
+            }
+        ],
+        "verification_plan": [
+            {
+                "id": "vp-1",
+                "covers": [" dd-1 ", "REQ-1"],
+                "layer": "browser",
+                "outcome": "Verify single-screen ergonomics",
+            }
+        ],
+    }
+    snapshot = deepcopy(raw_payload)
+    cleaned = validate_oracle_design(raw_payload)
+    assert raw_payload == snapshot, "validate_oracle_design must not mutate caller input"
+    assert cleaned["design_decisions"][0]["satisfies_constraints"] == ["REQ-1"]
+    assert cleaned["verification_plan"][0]["covers"] == ["dd-1", "REQ-1"]
+
+    bad_id = deepcopy(snapshot)
+    bad_id["design_decisions"][0]["id"] = "dd-1 "
+    with pytest.raises(DeliveryError) as exc_info:
+        validate_oracle_design(bad_id)
+    assert exc_info.value.code == "INPUT_INVALID"
+
+    with pytest.raises(DeliveryError) as mode_exc:
+        build_architect_prompt("Build a tool", delivery_mode="turbo")
+    assert mode_exc.value.code == "INPUT_INVALID"

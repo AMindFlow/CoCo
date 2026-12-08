@@ -826,39 +826,57 @@ def test_r48_oracle_register_and_apply_decomposition_persist_and_inject_context(
         ctrl_decomp = tmp_path / "ctrl-decomp"
         ctrl_decomp.mkdir()
         harness2 = ControllerFixture(ctrl_decomp)
-        p_decomp = _MultiNodeDelivery(
-            harness2,
-            tmp_path / "repo-decomp",
-            scope="m14-r48-decomp",
-            tasks=[
-                task("t-oracle", owned_paths=[])
-                | {
-                    "role": "test",
-                    "kind": "analysis",
-                    "deliver_to": "local",
-                    "resource_policy": {"constraints": {"effort": "ultra"}},
-                }
-            ],
-            max_concurrent=4,
-            tiered_pool=True,
-        )
-        wp = _sample_workpacks_payload()
-        wp["design_decisions"] = decisions
-        wp["verification_plan"] = plan
-        decomp_content_ref, _ = p_decomp.produce_object("t-oracle", _render_workpacks_markdown(wp))
-        decomp_author = p_decomp.get("t-oracle")
-        decomp_review_ref = p_decomp.object("Leader reviewed decomposed workpacks.")
+        try:
+            p_decomp = _MultiNodeDelivery(
+                harness2,
+                tmp_path / "repo-decomp",
+                scope="m14-r48-decomp",
+                tasks=[
+                    task("t-oracle", owned_paths=[])
+                    | {
+                        "role": "test",
+                        "kind": "analysis",
+                        "deliver_to": "local",
+                        "resource_policy": {"constraints": {"effort": "ultra"}},
+                    }
+                ],
+                max_concurrent=4,
+                tiered_pool=True,
+            )
+            wp = _sample_workpacks_payload()
+            wp["design_decisions"] = decisions
+            wp["verification_plan"] = plan
+            decomp_content_ref, _ = p_decomp.produce_object("t-oracle", _render_workpacks_markdown(wp))
+            decomp_author = p_decomp.get("t-oracle")
+            decomp_review_ref = p_decomp.object("Leader reviewed decomposed workpacks.")
 
-        # Explicit bad workpacks with uncovered design decision must fail closed with zero partial mutation.
-        bad_wp = deepcopy(wp)
-        bad_wp["design_decisions"].append({
-            "id": "dd-missing-test",
-            "topic": "density",
-            "decision": "Keep forms compact.",
-            "rationale": "Reduces vertical scrolling.",
-            "satisfies_constraints": ["REQ-UI-05"],
-        })
-        with pytest.raises(DeliveryError) as bad_decomp_err:
+            # Explicit bad workpacks with uncovered design decision must fail closed with zero partial mutation.
+            bad_wp = deepcopy(wp)
+            bad_wp["design_decisions"].append({
+                "id": "dd-missing-test",
+                "topic": "density",
+                "decision": "Keep forms compact.",
+                "rationale": "Reduces vertical scrolling.",
+                "satisfies_constraints": ["REQ-UI-05"],
+            })
+            with pytest.raises(DeliveryError) as bad_decomp_err:
+                p_decomp.write(
+                    "oracle.apply_decomposition",
+                    task_id="t-oracle",
+                    expected_revision=decomp_author["task_revision"],
+                    author_attempt_id=decomp_author["current_attempt_id"],
+                    oracle_id="oracle-v1",
+                    content_ref=decomp_content_ref,
+                    review_ref=decomp_review_ref,
+                    actor_id="owner",
+                    raw_message="Reject uncovered design decision.",
+                    workpacks=bad_wp,
+                )
+            assert bad_decomp_err.value.code == "INPUT_INVALID", bad_decomp_err.value.as_dict()
+            assert p_decomp.get("t-oracle")["state"] == "OUTPUT_READY"
+            assert len(p_decomp.read("project.status")["tasks"]) == 1
+
+            # Omitting `design_decisions` / `verification_plan` from payload auto-extracts from `coco-workpacks`.
             p_decomp.write(
                 "oracle.apply_decomposition",
                 task_id="t-oracle",
@@ -868,39 +886,23 @@ def test_r48_oracle_register_and_apply_decomposition_persist_and_inject_context(
                 content_ref=decomp_content_ref,
                 review_ref=decomp_review_ref,
                 actor_id="owner",
-                raw_message="Reject uncovered design decision.",
-                workpacks=bad_wp,
+                raw_message="Approve decomposed workpacks with design decisions.",
             )
-        assert bad_decomp_err.value.code == "INPUT_INVALID", bad_decomp_err.value.as_dict()
-        assert p_decomp.get("t-oracle")["state"] == "OUTPUT_READY"
-        assert len(p_decomp.read("project.status")["tasks"]) == 1
+            decomp_oracles = {
+                row["oracle_id"]: row
+                for row in p_decomp.read("project.brief", include_details=True)["details"]["oracles"]
+            }
+            assert decomp_oracles["oracle-v1"].get("design_decisions") == decisions, decomp_oracles["oracle-v1"]
+            assert decomp_oracles["oracle-v1"].get("verification_plan") == plan, decomp_oracles["oracle-v1"]
 
-        # Omitting `design_decisions` / `verification_plan` from payload auto-extracts from `coco-workpacks`.
-        p_decomp.write(
-            "oracle.apply_decomposition",
-            task_id="t-oracle",
-            expected_revision=decomp_author["task_revision"],
-            author_attempt_id=decomp_author["current_attempt_id"],
-            oracle_id="oracle-v1",
-            content_ref=decomp_content_ref,
-            review_ref=decomp_review_ref,
-            actor_id="owner",
-            raw_message="Approve decomposed workpacks with design decisions.",
-        )
-        decomp_oracles = {
-            row["oracle_id"]: row
-            for row in p_decomp.read("project.brief", include_details=True)["details"]["oracles"]
-        }
-        assert decomp_oracles["oracle-v1"].get("design_decisions") == decisions, decomp_oracles["oracle-v1"]
-        assert decomp_oracles["oracle-v1"].get("verification_plan") == plan, decomp_oracles["oracle-v1"]
-
-        for child_tid in ("t-test", "t-dev-core"):
-            child_att = p_decomp.dispatch(child_tid)
-            child_ctx = p_decomp.read("task.context", task_id=child_tid, attempt_id=child_att["attempt_id"])
-            child_inputs = child_ctx.get("inputs") or {}
-            assert child_inputs.get("oracle_design_decisions") == decisions, (child_tid, child_inputs)
-            assert child_inputs.get("oracle_verification_plan") == plan, (child_tid, child_inputs)
-        harness2.controller.close()
+            for child_tid in ("t-test", "t-dev-core"):
+                child_att = p_decomp.dispatch(child_tid)
+                child_ctx = p_decomp.read("task.context", task_id=child_tid, attempt_id=child_att["attempt_id"])
+                child_inputs = child_ctx.get("inputs") or {}
+                assert child_inputs.get("oracle_design_decisions") == decisions, (child_tid, child_inputs)
+                assert child_inputs.get("oracle_verification_plan") == plan, (child_tid, child_inputs)
+        finally:
+            harness2.controller.close()
     finally:
         harness.controller.close()
 
@@ -1350,75 +1352,77 @@ def test_r50_ui_probe_server_live_e2e_secret_stripping_and_zero_orphan_cleanup(t
         ctrl_fail = tmp_path / "ctrl-fail"
         ctrl_fail.mkdir()
         harness2 = ControllerFixture(ctrl_fail)
-        p_fail = _MultiNodeDelivery(
-            harness2,
-            tmp_path / "repo-fail",
-            scope="m14-r50-srv-fail",
-            tasks=[
-                task("t-test", owned_paths=["tests"]) | {"role": "test", "kind": "verification", "deliver_to": "local"},
-                task("dev-core", owned_paths=["src/core"]) | {"role": "develop", "kind": "change", "deliver_to": "local"},
-                task("dev-ui", owned_paths=["public"]) | {"role": "develop", "kind": "change", "deliver_to": "local"},
-            ],
-        )
-        p_fail.produce_git("t-test", {"tests/app.test.mjs": NODE_CORE_ONLY_TEST})
-        p_fail.register_oracle("t-test", oracle_id="oracle-v1", target_task_ids=["dev-core", "dev-ui"])
-        p_fail.produce_git("dev-core", {"src/core/calc.mjs": NODE_CORE_GOOD})
-        p_fail.produce_git(
-            "dev-ui",
-            {
-                "public/crash_server.py": CRASHING_SERVER_PY,
-                "public/hang_server.py": HANGING_503_SERVER_PY,
-            },
-        )
-
-        crash_res = p_fail.write(
-            "verification.local",
-            test_task_id="t-test",
-            develop_task_ids=["dev-core", "dev-ui"],
-            test_runner="node_test",
-            ui_probe={
-                "server": {
-                    "argv": [sys.executable, "public/crash_server.py"],
-                    "ready_path": "/api/health",
-                    "path": "/",
-                    "startup_timeout_seconds": 5,
+        try:
+            p_fail = _MultiNodeDelivery(
+                harness2,
+                tmp_path / "repo-fail",
+                scope="m14-r50-srv-fail",
+                tasks=[
+                    task("t-test", owned_paths=["tests"]) | {"role": "test", "kind": "verification", "deliver_to": "local"},
+                    task("dev-core", owned_paths=["src/core"]) | {"role": "develop", "kind": "change", "deliver_to": "local"},
+                    task("dev-ui", owned_paths=["public"]) | {"role": "develop", "kind": "change", "deliver_to": "local"},
+                ],
+            )
+            p_fail.produce_git("t-test", {"tests/app.test.mjs": NODE_CORE_ONLY_TEST})
+            p_fail.register_oracle("t-test", oracle_id="oracle-v1", target_task_ids=["dev-core", "dev-ui"])
+            p_fail.produce_git("dev-core", {"src/core/calc.mjs": NODE_CORE_GOOD})
+            p_fail.produce_git(
+                "dev-ui",
+                {
+                    "public/crash_server.py": CRASHING_SERVER_PY,
+                    "public/hang_server.py": HANGING_503_SERVER_PY,
                 },
-                "viewports": ["1440x900"],
-                "audit": True,
-            },
-            wall_seconds=30,
-        )
-        assert crash_res["status"] == "FAILED", crash_res
-        assert crash_res["failure_class"] == "VERIFICATION_UI_PROBE_FAILED", crash_res
-        assert crash_res["closed_task_ids"] == [], crash_res
-        assert "dev-ui" in (crash_res.get("suspect_develop_task_ids") or []), crash_res
+            )
 
-        hang_pid_file = tmp_path / "hang-server.pid"
-        hang_res = p_fail.write(
-            "verification.local",
-            test_task_id="t-test",
-            develop_task_ids=["dev-core", "dev-ui"],
-            test_runner="node_test",
-            ui_probe={
-                "server": {
-                    "argv": [sys.executable, "public/hang_server.py"],
-                    "ready_path": "/api/health",
-                    "path": "/",
-                    "startup_timeout_seconds": 1.5,
-                    "env": {"COCO_TEST_PID_FILE": str(hang_pid_file)},
+            crash_res = p_fail.write(
+                "verification.local",
+                test_task_id="t-test",
+                develop_task_ids=["dev-core", "dev-ui"],
+                test_runner="node_test",
+                ui_probe={
+                    "server": {
+                        "argv": [sys.executable, "public/crash_server.py"],
+                        "ready_path": "/api/health",
+                        "path": "/",
+                        "startup_timeout_seconds": 5,
+                    },
+                    "viewports": ["1440x900"],
+                    "audit": True,
                 },
-                "viewports": ["1440x900"],
-                "audit": True,
-            },
-            wall_seconds=30,
-        )
-        assert hang_res["status"] == "FAILED", hang_res
-        assert hang_res["failure_class"] == "VERIFICATION_UI_PROBE_FAILED", hang_res
-        assert hang_res["closed_task_ids"] == [], hang_res
-        assert hang_pid_file.is_file(), "Hanging 503 server never started"
-        hang_pid = int(hang_pid_file.read_text(encoding="utf-8").strip())
-        _assert_process_dead(hang_pid)
-        harness2.controller.close()
+                wall_seconds=30,
+            )
+            assert crash_res["status"] == "FAILED", crash_res
+            assert crash_res["failure_class"] == "VERIFICATION_UI_PROBE_FAILED", crash_res
+            assert crash_res["closed_task_ids"] == [], crash_res
+            assert "dev-ui" in (crash_res.get("suspect_develop_task_ids") or []), crash_res
+
+            hang_pid_file = tmp_path / "hang-server.pid"
+            hang_res = p_fail.write(
+                "verification.local",
+                test_task_id="t-test",
+                develop_task_ids=["dev-core", "dev-ui"],
+                test_runner="node_test",
+                ui_probe={
+                    "server": {
+                        "argv": [sys.executable, "public/hang_server.py"],
+                        "ready_path": "/api/health",
+                        "path": "/",
+                        "startup_timeout_seconds": 1.5,
+                        "env": {"COCO_TEST_PID_FILE": str(hang_pid_file)},
+                    },
+                    "viewports": ["1440x900"],
+                    "audit": True,
+                },
+                wall_seconds=30,
+            )
+            assert hang_res["status"] == "FAILED", hang_res
+            assert hang_res["failure_class"] == "VERIFICATION_UI_PROBE_FAILED", hang_res
+            assert hang_res["closed_task_ids"] == [], hang_res
+            assert hang_pid_file.is_file(), "Hanging 503 server never started"
+            hang_pid = int(hang_pid_file.read_text(encoding="utf-8").strip())
+            _assert_process_dead(hang_pid)
+        finally:
+            harness2.controller.close()
     finally:
         harness.controller.close()
 

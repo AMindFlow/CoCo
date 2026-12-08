@@ -1674,9 +1674,15 @@ def _project_brief(core, scope, payload):
         wave = json.loads(latest_wave["data"])
         if wave.get("run_id") == summary["run_id"] and "timings" in wave:
             summary["latest_wave_timings"] = wave["timings"]
-    latest_attempt = max((attempt for attempt in attempts if "ended_at" in attempt
-                          and attempt.get("began_at") and stages.run_id(attempt) == summary["run_id"]),
-                         default=None, key=lambda attempt: attempt["ended_at"])
+    latest_attempt = max(
+        (attempt for attempt in attempts
+         if isinstance(attempt.get("ended_at"), (int, float))
+         and not isinstance(attempt.get("ended_at"), bool)
+         and isinstance(attempt.get("began_at"), (int, float))
+         and not isinstance(attempt.get("began_at"), bool)
+         and stages.run_id(attempt) == summary["run_id"]),
+        default=None, key=lambda attempt: attempt["ended_at"],
+    )
     if latest_attempt:
         summary["latest_attempt_timing"] = {
             "attempt_id": latest_attempt["attempt_id"], "task_id": latest_attempt["task_id"],
