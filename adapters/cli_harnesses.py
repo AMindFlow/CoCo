@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import codecs
+import inspect
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import shutil
 import signal
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from threading import Event, Thread
 import time
 
@@ -532,13 +534,49 @@ def _is_readonly_analysis(context: dict) -> bool:
     return kind == "analysis" and not owned
 
 
-def _design_catalogue_summary() -> str:
+def _design_catalogue_summary(
+    design_profile: str = "auto",
+    design_guidance: str | None = None,
+) -> str:
     try:
         from controller.design_references import render_design_catalogue_summary
     except ModuleNotFoundError:
         return ""
-    summary = render_design_catalogue_summary()
+    try:
+        params = inspect.signature(render_design_catalogue_summary).parameters
+    except (TypeError, ValueError):
+        params = {}
+    kwargs: dict[str, object] = {}
+    if "design_profile" in params:
+        kwargs["design_profile"] = design_profile
+    if "design_guidance" in params:
+        kwargs["design_guidance"] = design_guidance
+    summary = render_design_catalogue_summary(**kwargs)
     return summary.strip() if isinstance(summary, str) else ""
+
+
+def _render_requirement_coverage(coverage: list) -> str:
+    lines: list[str] = []
+    for item in coverage:
+        if not isinstance(item, dict):
+            continue
+        req = str(item.get("requirement", "")).strip()
+        entry_point = str(item.get("entry_point", "")).strip()
+        behaviors = [str(b).strip() for b in (item.get("behavior_ids") or []) if isinstance(b, str) and b.strip()]
+        verifs = [str(v).strip() for v in (item.get("verification_ids") or []) if isinstance(v, str) and v.strip()]
+        if req or entry_point:
+            detail_parts: list[str] = []
+            if entry_point:
+                detail_parts.append(f"entry_point: {entry_point}")
+            if behaviors:
+                detail_parts.append("behaviors: " + ", ".join(behaviors))
+            if verifs:
+                detail_parts.append("verifications: " + ", ".join(verifs))
+            suffix = " | " + "; ".join(detail_parts) if detail_parts else ""
+            lines.append(f"- {req or 'Requirement'}{suffix}")
+    if not lines:
+        return ""
+    return "Requirement Coverage Map:\n" + "\n".join(lines)
 
 
 def _render_design_brief(brief: dict) -> str:
@@ -662,11 +700,20 @@ def _build_prompt(
     inputs = context.get("inputs")
     raw_mode = inputs.get("delivery_mode") if isinstance(inputs, dict) else None
     delivery_mode = raw_mode if isinstance(raw_mode, str) and raw_mode in {"quality", "prototype"} else "quality"
+    raw_profile = (inputs.get("design_profile") if isinstance(inputs, dict) else None) or context.get("design_profile")
+    has_explicit_profile = isinstance(raw_profile, str) and bool(raw_profile.strip())
+    design_profile = raw_profile.strip() if has_explicit_profile else "auto"
+    raw_guidance = (inputs.get("design_guidance") if isinstance(inputs, dict) else None) or context.get("design_guidance")
+    design_guidance = raw_guidance.strip() if isinstance(raw_guidance, str) and raw_guidance.strip() else None
     if isinstance(inputs, dict):
         baseline_content = inputs.get("baseline_content")
         if isinstance(baseline_content, str) and baseline_content.strip():
             parts.append("Confirmed Baseline Requirements:\n" + baseline_content.strip())
         parts.append(f"Delivery Mode: {delivery_mode}")
+        if has_explicit_profile:
+            parts.append(f"Design Profile: {design_profile}")
+        if design_guidance:
+            parts.append(f"Custom Design Guidance:\n{design_guidance}")
         intent_decisions = inputs.get("oracle_intent_decisions")
         if isinstance(intent_decisions, list) and intent_decisions:
             decision_lines: list[str] = []
@@ -759,6 +806,16 @@ def _build_prompt(
                     vp_lines.append(line)
             if vp_lines:
                 parts.append("Verification Plan (Pruned & Traceable):\n" + "\n".join(vp_lines))
+        req_coverage = inputs.get("oracle_requirement_coverage") or inputs.get("requirement_coverage")
+        if isinstance(req_coverage, list) and req_coverage:
+            rendered_cov = _render_requirement_coverage(req_coverage)
+            if rendered_cov:
+                parts.append(rendered_cov)
+    else:
+        if has_explicit_profile:
+            parts.append(f"Design Profile: {design_profile}")
+        if design_guidance:
+            parts.append(f"Custom Design Guidance:\n{design_guidance}")
     if oracle_text is not None:
         parts.append("Reviewed Oracle:\n" + oracle_text)
     is_readonly_analysis = _is_readonly_analysis(context)
@@ -807,6 +864,10 @@ def _build_prompt(
             'Behavior vs Craft Manhole-Cover rule: every `"behavior"` decision MUST appear in at least one `verification_plan` entry\'s `covers`; '
             '`"craft"` decisions may be covered by `verification_plan` OR governed by a declared `design_brief` and visual screenshot review gate, '
             "while lower-level checks already implied by stronger adopted invariants should be pruned.\n"
+            '- `"requirement_coverage"` (optional array, recommended in `quality` mode): '
+            '`{"requirement": "...", "entry_point": "...", "behavior_ids": ["..."], "verification_ids": ["..."]}` mapping every explicit baseline requirement '
+            'to a discoverable user-facing `entry_point`, its governing `behavior_ids` (from `design_decisions`), and its `verification_ids` '
+            '(from `verification_plan`) so no explicit baseline feature is silently dropped or demoted to an unexposed internal helper.\n'
             '- `"tasks"`: 1 independent verification test task (`role: "test"`, `kind: "verification"`, `deliver_to: "local"`) '
             'plus 1..4 adaptive parallel develop tasks (`role: "develop"`, `kind: "change"`, `deliver_to: "local"`), sized to real '
             "architectural seams without over-fragmentation. Every task must declare unique `task_id`, concise `goal`, "
@@ -815,16 +876,23 @@ def _build_prompt(
             "(assign `high` or `ultra` to heavy user-facing UI/craft or intricate core workpacks so UI craftsmanship is never starved)."
         )
         if delivery_mode == "quality":
-            catalogue_summary = _design_catalogue_summary()
+            catalogue_summary = _design_catalogue_summary(
+                design_profile=design_profile,
+                design_guidance=design_guidance,
+            )
             catalogue_section = f"\n\nDesign Reference Catalogue:\n{catalogue_summary}" if catalogue_summary else ""
             workpacks_block += (
                 "\n\nExemplar-Driven Design Craftsmanship (`quality` mode):\n"
                 "Proactively apply established design systems, mature product exemplars, and HCI ergonomics to propose concrete, "
-                "high-value `design_brief` and `design_decisions` that elevate usability and craft without contradicting baseline constraints. "
+                "high-value `design_brief`, `design_decisions`, and `requirement_coverage` that elevate usability and visual craft without contradicting baseline constraints. "
+                "Match visual identity, tactile materials, lighting, and surface hierarchy to the product's semantics and configured `Design Profile` / `Custom Design Guidance` "
+                "(never force flat neutral gray or ban crafted surfaces, gradients, or brand personality unless `neutral_utility` is requested). "
                 "ONLY emit UI `design_brief` guidance when the confirmed baseline involves an interactive UI (omit for pure CLI/library/headless projects):\n"
                 "- Ground interactive UIs in the Design Reference Catalogue: choose the best-fitting `layout_archetype`, select 2–3 named `exemplars` "
                 "(stating explicit `borrow` principles and `adapt_or_reject` trade-offs), and specify coherent `tokens`, `responsive_rule` "
                 "(preserving matching mobile DOM and visual reading order), and `anti_patterns`.\n"
+                "- Map every explicit baseline requirement in `requirement_coverage` with its user-facing `entry_point`, `behavior_ids`, and `verification_ids` "
+                "so required capabilities remain discoverable and explicitly verified.\n"
                 '- Layer decisions cleanly with `"kind": "behavior"` vs `"kind": "craft"`: use `"behavior"` for functional invariants, API/data contracts, '
                 "accessibility/reachability, zero-friction sample defaults/presets, and no scroll-back (primary CTA at the natural end of the input path or sticky); "
                 'use `"craft"` for visual hierarchy, spatial balance, typography, and control polish.\n'
@@ -864,16 +932,21 @@ def _build_prompt(
         if delivery_mode == "quality":
             parts.append(
                 "Product Craftsmanship (`quality` mode):\n"
-                "Take full ownership of product craftsmanship and usability within your owned paths. Faithfully implement all adopted design decisions "
-                "and locked intent decisions. For interactive UI work, embody the `Oracle Design Brief` exemplars and tokens as a senior product designer "
-                "and frontend engineer: deliver zero-friction first use with ready-to-use defaults/samples, balanced stretch-aligned rows/columns without dead voids, "
-                "a single focal primary CTA comfortably above the desktop 900px fold at the natural end of the input path (zero scroll-back), "
-                "custom-styled controls (never render visible native radio/checkbox circles inside bordered choice chips; keep adjacent inputs and selects uniform in height), "
-                "at most 2 visible border nesting levels, monospace typography for code/data payloads paired with proportional typography for prose, "
-                "and matching DOM and visual reading order on mobile viewports (`390x844`, never hoisting an empty preview above primary inputs). "
-                "Keep normal live-server Web architecture compatible with managed `ui_probe.server` (never downgrade to `file://` classic scripts). "
-                "Do NOT waste turns fighting sandbox loopback Playwright or Chromium — deliver clean, verified code to CoCo's managed `ui_probe.server`, "
-                "which persists real desktop (`1440x900`) and mobile (`390x844`) screenshots, and inspect `Retry Visual Feedback` directly on polish or fix retries. "
+                "Take full ownership of product craftsmanship and usability within your owned paths. Faithfully implement all adopted design decisions, "
+                "locked intent decisions, and `Requirement Coverage Map` entry points. For interactive UI work, embody the `Oracle Design Brief` exemplars, "
+                "tokens, and configured `Design Profile` / `Custom Design Guidance` as a senior product designer and frontend engineer (honor requested surface craft, "
+                "materials, warmth, or lighting rather than flattening to sterile gray): deliver zero-friction first use with ready-to-use defaults/samples, "
+                "balanced stretch-aligned rows/columns without dead voids, a single focal primary CTA comfortably above the desktop 900px fold at the natural end "
+                "of the input path (zero scroll-back), custom-styled controls (never render visible native radio/checkbox circles inside bordered choice chips; "
+                "keep adjacent inputs and selects uniform in height), at most 2 visible border nesting levels, monospace typography for code/data payloads paired "
+                "with proportional typography for prose, and matching DOM and visual reading order on mobile viewports (`390x844`, never hoisting an empty preview "
+                "above primary inputs). Keep normal live-server Web architecture compatible with managed `ui_probe.server` (never downgrade to `file://` classic scripts). "
+                "For interactive Web UI self-testing, do NOT fight raw sandbox loopback Playwright or Chromium or write ad-hoc `render.swift` scripts; instead run "
+                "`coco-ui-mock-preview --entry <html_path> [--mock-routes <mock.json>] --viewports 1440x900,390x844 --audit --strict-ergonomics` "
+                "to render your UI in a real browser with declarative mock-data routes (transparently routed through CoCo's managed preview bridge when sandboxed) "
+                "and inspect the returned sanitized PNG screenshots, console errors, and ergonomics telemetry directly inside your turn. "
+                "Deliver clean, verified code to CoCo's managed `ui_probe.server`, which persists real desktop (`1440x900`) and mobile (`390x844`) screenshots, "
+                "and inspect `Retry Visual Feedback` directly on polish or fix retries. "
                 "Avoid unrequested defensive boilerplate without contract backing."
             )
         else:
@@ -992,7 +1065,12 @@ _STDERR_RETAIN_LIMIT = 131072
 _STREAM_CHUNK_BYTES = 16384
 
 
-def _run_streamed(cmd: list[str], workspace: str) -> subprocess.CompletedProcess[str]:
+def _run_streamed(
+    cmd: list[str],
+    workspace: str,
+    *,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     stdout, stderr = [], []
     errors = []
     stop_event = Event()
@@ -1047,10 +1125,15 @@ def _run_streamed(cmd: list[str], workspace: str) -> subprocess.CompletedProcess
         except (OSError, ValueError) as error:
             errors.append(error)
 
+    child_env = _safe_env()
+    if extra_env:
+        for key, value in extra_env.items():
+            if key not in _FORBIDDEN_CHILD_ENV:
+                child_env[key] = value
     proc = subprocess.Popen(
         cmd,
         cwd=workspace,
-        env=_safe_env(),
+        env=child_env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -1148,9 +1231,28 @@ def _run_codex_exec(
     if effort:
         cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
     sandbox_mode = "read-only" if is_readonly_analysis else "workspace-write"
-    cmd.extend(["--sandbox", sandbox_mode, "-C", workspace, prompt])
+    use_preview_bridge = (
+        not is_readonly_analysis
+        and context.get("role") == "develop"
+        and (context.get("task_brief") or {}).get("kind") == "change"
+        and Path(workspace).is_dir()
+    )
+    if use_preview_bridge:
+        from controller.ui_mock_preview import PreviewBridge
 
-    completed = _run_streamed(cmd, workspace)
+        with TemporaryDirectory(prefix="coco-preview-") as bridge_dir:
+            bridge_path = Path(bridge_dir)
+            os.chmod(bridge_path, 0o700)
+            cmd.extend(["--sandbox", sandbox_mode, "--add-dir", str(bridge_path), "-C", workspace, prompt])
+            with PreviewBridge(Path(workspace), bridge_path, max_requests=12):
+                completed = _run_streamed(
+                    cmd,
+                    workspace,
+                    extra_env={"COCO_PREVIEW_BRIDGE_DIR": str(bridge_path)},
+                )
+    else:
+        cmd.extend(["--sandbox", sandbox_mode, "-C", workspace, prompt])
+        completed = _run_streamed(cmd, workspace)
 
     turn_completed = False
     turn_failed = False

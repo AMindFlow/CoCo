@@ -107,10 +107,77 @@ async def delivery_wave_advance(project_id: str, request_id: str, config_groups:
                                 max_total_attempts: int | None = None, timeout_seconds: float = DEFAULT_WAVE_TIMEOUT_SECONDS,
                                 auto_verify: bool = True, test_runner: str | None = None,
                                 python_executable: str | None = None, node_executable: str | None = None,
-                                ui_probe: dict | None = None, compact: bool = True) -> dict:
+                                ui_probe: dict | None = None, compact: bool = True,
+                                async_mode: bool = False, callback: dict | None = None,
+                                caller_harness: str | None = None, execution_mode: str | None = None,
+                                lease_ttl_seconds: int | None = None, max_grants: int | None = None,
+                                notify_on: str | None = None) -> dict:
     """Dispatch ready tasks, wait for the wave, and optionally run local verification."""
     payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
     return await delivery_command("wave.advance", {"scope_id": project_id, **payload})
+
+
+@server.tool()
+async def delivery_wave_acquire(project_id: str, request_id: str, config_groups: list[str],
+                               run_id: str | None = None, task_ids: list[str] | None = None,
+                               execution_mode: Literal["auto", "native_lease", "cli_sandbox"] = "auto",
+                               caller_harness: str | None = None, lease_ttl_seconds: int | None = None,
+                               max_grants: int | None = None, base_commit: str | None = None,
+                               constraints: dict | None = None, max_attempts_per_candidate: int | None = None,
+                               max_total_attempts: int | None = None) -> dict:
+    """Grant ready tasks leases up to available resource capacity."""
+    payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
+    return await delivery_command("wave.acquire", {"scope_id": project_id, **payload})
+
+
+@server.tool()
+async def delivery_lease_release(project_id: str, request_id: str, releases: list[dict], run_id: str | None = None) -> dict:
+    """Release one or more finished attempts and report available capacity."""
+    payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
+    return await delivery_command("lease.release", {"scope_id": project_id, **payload})
+
+
+@server.tool()
+async def delivery_lease_renew(project_id: str, request_id: str, attempt_id: str | None = None,
+                              lease_id: str | None = None, lease_ttl_seconds: int | None = None,
+                              run_id: str | None = None) -> dict:
+    """Extend the expiry of an active lease."""
+    payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
+    return await delivery_command("lease.renew", {"scope_id": project_id, **payload})
+
+
+@server.tool()
+async def delivery_wave_collect_and_verify(project_id: str, request_id: str, run_id: str | None = None,
+                                          releases: list[dict] | None = None, attempt_ids: list[str] | None = None,
+                                          test_task_id: str | None = None, develop_task_ids: list[str] | None = None,
+                                          test_runner: str | None = None, python_executable: str | None = None,
+                                          node_executable: str | None = None, ui_probe: dict | None = None,
+                                          wall_seconds: float | None = None, compact: bool = True) -> dict:
+    """Collect completed attempts and run combined local verification."""
+    payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
+    return await delivery_command("wave.collect_and_verify", {"scope_id": project_id, **payload})
+
+
+@server.tool()
+async def delivery_wave_start(project_id: str, request_id: str, config_groups: list[str],
+                              run_id: str | None = None, task_ids: list[str] | None = None,
+                              caller_harness: str | None = None, execution_mode: str | None = None,
+                              lease_ttl_seconds: int | None = None, max_grants: int | None = None,
+                              auto_verify: bool = True, test_runner: str | None = None,
+                              python_executable: str | None = None, node_executable: str | None = None,
+                              ui_probe: dict | None = None, timeout_seconds: float = DEFAULT_WAVE_TIMEOUT_SECONDS,
+                              callback: dict | None = None, notify_on: Literal["wave_terminal", "any_terminal"] = "wave_terminal",
+                              base_commit: str | None = None, constraints: dict | None = None,
+                              max_attempts_per_candidate: int | None = None, max_total_attempts: int | None = None) -> dict:
+    """Start a durable background wave with an optional wakeup callback."""
+    payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
+    return await delivery_command("wave.start", {"scope_id": project_id, **payload})
+
+
+@server.tool()
+async def delivery_wave_status(project_id: str, wave_job_id: str) -> dict:
+    """Read the dispatch, verification and wakeup receipts for a background wave."""
+    return await delivery_command("wave.status", {"scope_id": project_id, "wave_job_id": wave_job_id})
 
 
 @server.tool()
@@ -137,7 +204,8 @@ async def delivery_oracle_apply_decomposition(project_id: str, request_id: str, 
                                               author_attempt_id: str, oracle_id: str, content_ref: str,
                                               review_ref: str, actor_id: str, raw_message: str,
                                               run_id: str | None = None, workpacks: dict | None = None,
-                                              design_brief: dict | None = None) -> dict:
+                                              design_brief: dict | None = None,
+                                              amendment_reason: str | None = None) -> dict:
     """Freeze a reviewed analysis Oracle and append its bound workpacks atomically."""
     payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
     return await delivery_command("oracle.apply_decomposition", {"scope_id": project_id, **payload})
@@ -156,7 +224,8 @@ async def delivery_verification_screenshots(project_id: str, verification_id: st
 async def delivery_review_record_visual(project_id: str, request_id: str, verification_id: str,
                                         verdict: Literal["PASS", "NEEDS_POLISH"], summary: str,
                                         findings: list[str] | None = None,
-                                        reviewer_id: str | None = None) -> dict:
+                                        reviewer_id: str | None = None, ergonomics_passed: bool | None = None,
+                                        aesthetics_passed: bool | None = None) -> dict:
     """Record a PASS or NEEDS_POLISH review of the verification's persisted screenshots."""
     payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
     return await delivery_command("review.record_visual", {"scope_id": project_id, **payload})

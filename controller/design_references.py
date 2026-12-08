@@ -1,6 +1,29 @@
 """Named references for choosing and adapting a layout to the user's workflow."""
 
 DESIGN_CATALOGUE_VERSION = 1
+DESIGN_PHILOSOPHY_VERSION = 1
+DESIGN_PHILOSOPHY_PROFILES = ("auto", "tactile_glass", "editorial_craft", "neutral_utility", "none")
+DESIGN_PHILOSOPHY_GUIDANCE = {
+    "auto": (
+        "Draw on physical objects for materiality, tactile depth and layered translucency. Use intentional light, "
+        "material contrast and typographic rhythm to establish hierarchy. Match art direction to the product and its "
+        "domain. Use gradients and branded headers where they express identity or clarify the experience."
+    ),
+    "tactile_glass": (
+        "Draw on Apple Liquid Glass and the restrained elegance of physical objects. Layer translucent materials "
+        "with subtle specular edge highlights and depth shadows. Use tactile affordances and generous breathing "
+        "room while preserving contrast and legibility."
+    ),
+    "editorial_craft": (
+        "Use warm paper and ink tones, expressive typographic pacing, a distinctive branded header, and "
+        "high-contrast content regions that support the reading sequence."
+    ),
+    "neutral_utility": (
+        "Use a low-saturation palette and compact, consistent controls. Keep dense information scannable through "
+        "alignment, legible typography and clear action priority."
+    ),
+    "none": "",
+}
 LAYOUT_ARCHETYPES = (
     "workbench", "master_detail", "data_table", "conversational", "canvas_inspector",
     "wizard_flow", "dashboard_grid", "settings_form",
@@ -10,8 +33,8 @@ DESIGN_REFERENCE_CATALOGUE = {
     "workbench": {
         "spatial_balance": "Align peer inputs and keep the primary action near them. Give growing output room below.",
         "exemplars": {
-            "Linear": {"borrow": "Restrained accent and compact action groups", "adapt_or_reject": "Omit deep navigation on focused tasks"},
-            "Vercel": {"borrow": "Distinct text and structured output surfaces", "adapt_or_reject": "Omit marketing-scale padding"},
+            "VS Code": {"borrow": "Keep editing and its live output in adjacent regions", "adapt_or_reject": "Collapse panes that are inactive"},
+            "Material 3": {"borrow": "Keep related operations in local action groups", "adapt_or_reject": "Move groups with their content on narrow screens"},
             "Refactoring UI": {"borrow": "Group with spacing and contrast", "adapt_or_reject": "Avoid outlines on every nested group"},
         },
     },
@@ -67,12 +90,17 @@ DESIGN_REFERENCE_CATALOGUE = {
 }
 
 
-def render_design_catalogue_summary() -> str:
+def render_design_catalogue_summary(design_profile: str = "auto", design_guidance: str | None = None) -> str:
     """Render the catalogue for prompts without duplicating its guidance."""
+    if design_profile not in DESIGN_PHILOSOPHY_PROFILES:
+        raise ValueError(f"Unknown design profile {design_profile!r}")
     lines = [f"Design reference catalogue v{DESIGN_CATALOGUE_VERSION}"]
     for archetype in LAYOUT_ARCHETYPES:
         entry = DESIGN_REFERENCE_CATALOGUE[archetype]
         lines.append(f"- {archetype} — {entry['spatial_balance']}")
         for name, exemplar in entry["exemplars"].items():
             lines.append(f"  {name} — Borrow: {exemplar['borrow']}. Adapt/Reject: {exemplar['adapt_or_reject']}.")
+    guidance = DESIGN_PHILOSOPHY_GUIDANCE[design_profile] if design_guidance is None else design_guidance
+    if guidance:
+        lines.extend((f"Design philosophy v{DESIGN_PHILOSOPHY_VERSION} ({design_profile})", guidance))
     return "\n".join(lines)

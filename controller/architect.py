@@ -33,13 +33,13 @@ import time
 from typing import Any
 
 from controller.command_contracts import DELIVERY_MODES, validate_delivery_mode
-from controller.design_references import LAYOUT_ARCHETYPES, render_design_catalogue_summary
+from controller.design_references import DESIGN_PHILOSOPHY_PROFILES, LAYOUT_ARCHETYPES, render_design_catalogue_summary
 from controller.errors import DeliveryError
 
 
 _ALLOWED_TOP_KEYS = frozenset({
     "schema_version", "intent_decisions", "acceptance_checks", "tasks", "design_brief",
-    "design_decisions", "verification_plan",
+    "design_decisions", "verification_plan", "requirement_coverage",
 })
 _DESIGN_BRIEF_FIELDS = {"layout_archetype", "design_system_basis", "exemplars", "responsive_rule", "anti_patterns"}
 _EXEMPLAR_FIELDS = {"name", "borrow", "adapt_or_reject"}
@@ -392,6 +392,32 @@ def validate_oracle_design(data: dict[str, Any]) -> dict[str, Any]:
         if decision["id"] not in covered:
             raise DeliveryError("INPUT_INVALID", f"Verification plan does not cover design decision {decision['id']!r}",
                                 details={"field_path": "/verification_plan"})
+    if "requirement_coverage" in data:
+        rows = data["requirement_coverage"]
+        fields = {"requirement", "entry_point", "behavior_ids", "verification_ids"}
+        references = {
+            "behavior_ids": {row["id"] for row in result.get("design_decisions", [])
+                             if row.get("kind", "behavior") == "behavior"},
+            "verification_ids": {row["id"] for row in result.get("verification_plan", [])},
+        }
+        if not isinstance(rows, list) or not rows:
+            raise DeliveryError("INPUT_INVALID", "requirement_coverage must be a non-empty array",
+                                details={"field_path": "/requirement_coverage"})
+        for index, row in enumerate(rows):
+            path = f"/requirement_coverage/{index}"
+            if not isinstance(row, dict) or row.keys() != fields:
+                raise DeliveryError("INPUT_INVALID", "Use exactly requirement, entry_point, behavior_ids and verification_ids",
+                                    details={"field_path": path})
+            for field in ("requirement", "entry_point"):
+                if not _is_non_blank_str(row[field]):
+                    raise DeliveryError("INPUT_INVALID", f"{field} must be a non-blank string",
+                                        details={"field_path": f"{path}/{field}"})
+            for field, available in references.items():
+                ids = row[field]
+                if not isinstance(ids, list) or not ids or not all(isinstance(ref, str) and ref in available for ref in ids):
+                    raise DeliveryError("INPUT_INVALID", f"{field} must be a non-empty array of known IDs",
+                                        details={"field_path": f"{path}/{field}"})
+        result["requirement_coverage"] = deepcopy(rows)
     return result
 
 
@@ -690,7 +716,8 @@ def extract_and_validate_workpacks(
     return result
 
 
-def build_architect_prompt(brief_text: str, *, leaf_effort: str = "high", delivery_mode: str = "quality") -> str:
+def build_architect_prompt(brief_text: str, *, leaf_effort: str = "high", delivery_mode: str = "quality",
+                           design_profile: str = "auto", design_guidance: str | None = None) -> str:
     """Build a domain- and stack-agnostic Principal Systems & Software Architect prompt."""
     delivery_mode = validate_delivery_mode(delivery_mode, "/delivery_mode")
     guidance = (
@@ -699,7 +726,7 @@ def build_architect_prompt(brief_text: str, *, leaf_effort: str = "high", delive
         "around the actual workflow. Prefer normal runnable Web service architecture "
         "with a managed `ui_probe.server` when the project calls for a service. Route complex interaction work "
         "to higher reasoning effort where warranted.\n\n"
-        f"{render_design_catalogue_summary()}\n\n"
+        f"{render_design_catalogue_summary(design_profile, design_guidance)}\n\n"
         "When the baseline includes a UI, choose the best-fitting layout_archetype and 2–3 named exemplars. "
         "Emit a top-level `design_brief` object in the workpacks with `layout_archetype`, non-blank "
         "`design_system_basis`, `exemplars` (1–4 objects with non-blank `name`, `borrow`, `adapt_or_reject`), "
@@ -763,6 +790,9 @@ def build_architect_prompt(brief_text: str, *, leaf_effort: str = "high", delive
         "array `covers`, `layer` (`unit`, `integration`, `browser`, or `manual`), and optional `prunes_redundant`. "
         "Use non-blank strings for text fields. Cover every behavior decision ID and every craft decision "
         "without a design brief.\n"
+        "     - Optional `requirement_coverage`: use a non-empty array mapping each explicit requirement "
+        "to its user-facing `entry_point` and non-empty `behavior_ids` and `verification_ids` arrays. "
+        "Reference IDs from the design decisions and verification plan.\n"
         "     - `tasks`: array of 2..8 tasks (typically 2..5: exact 1 independent verification `test` task + "
         "1..4 adaptive parallel `develop` tasks). The `test` task MUST have `role: \"test\"`, "
         "`kind: \"verification\"`, `deliver_to: \"local\"`; each `develop` task MUST have `role: \"develop\"`, "
@@ -972,7 +1002,8 @@ def _run_decompose(args: argparse.Namespace) -> dict[str, Any]:
                 details={"binary": args.binary},
             )
 
-    prompt = build_architect_prompt(brief_text, leaf_effort=args.leaf_effort, delivery_mode=args.mode)
+    prompt = build_architect_prompt(brief_text, leaf_effort=args.leaf_effort, delivery_mode=args.mode,
+                                    design_profile=args.design_profile, design_guidance=args.design_guidance)
     cmd = [
         resolved_binary,
         "exec",
@@ -1070,6 +1101,8 @@ def _build_parser() -> _ArchitectArgumentParser:
     p_dec.add_argument("--effort", default="ultra", help="Architect reasoning effort (default: ultra)")
     p_dec.add_argument("--leaf-effort", default="high", help="Default effort hint for leaf tasks (default: high)")
     p_dec.add_argument("--mode", choices=DELIVERY_MODES, default="quality", help="Delivery mode (default: quality)")
+    p_dec.add_argument("--design-profile", choices=DESIGN_PHILOSOPHY_PROFILES, default="auto")
+    p_dec.add_argument("--design-guidance", help="Custom design guidance that overrides the profile philosophy")
     p_dec.add_argument("--binary", default="codex", help="Codex CLI binary name or path (default: codex)")
     p_dec.add_argument("--out", required=True, help="Output path for validated blueprint.json")
     p_dec.add_argument("--timeout", type=float, default=600.0, help="Subagent timeout in seconds (default: 600)")

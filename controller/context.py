@@ -120,7 +120,8 @@ def oracle_context_inputs(store, scope, task):
                 and oracle.get("effective_specs_digest") == task["effective_specs_digest"]):
             inputs = {"oracle_object_ref": oracle["oracle_content_ref"], "oracle_id": oracle["oracle_id"],
                       "oracle_revision": oracle["revision"]}
-            for field in ("intent_decisions", "acceptance_checks", "design_brief", "design_decisions", "verification_plan"):
+            for field in ("intent_decisions", "acceptance_checks", "design_brief", "design_decisions", "verification_plan",
+                          "requirement_coverage"):
                 if oracle.get(field):
                     inputs[f"oracle_{field}"] = oracle[field]
             return inputs
@@ -332,9 +333,11 @@ def task_context(store, project, task, attempt):
     rules = [{"source": name, "content": skill_root.joinpath(name).read_text(encoding="utf-8")}
              for name in ("common.md", "roles/" + role + ".md")]
     snapshot = store.get(project["project_id"], "spec_snapshot", task["effective_specs_digest"])
+    policy = project.get("policy") or {}
     inputs = {"effective_specs_digest": task["effective_specs_digest"], "spec_object_ref": snapshot["content_ref"],
               "baseline_ref": task["baseline_ref"], "spec_profile_revision": task["spec_workflow_profile"]["revision"],
-              "instruction_source_commit": None, "delivery_mode": project_delivery_mode(project)}
+              "instruction_source_commit": None, "delivery_mode": project_delivery_mode(project),
+              "design_profile": policy.get("design_profile", "auto"), "design_guidance": policy.get("design_guidance")}
     baseline_content = _baseline_content_for_context(
         store, project["project_id"], inputs.get("baseline_ref") or project.get("baseline_ref")
     )

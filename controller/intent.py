@@ -8,10 +8,11 @@ import re
 import shlex
 import stat
 import subprocess
+import time
 from urllib.parse import quote
 import uuid
 
-from adapters.cli_harnesses import _ADAPTER_BY_HARNESS, resolve_cli_invocation
+from adapters.cli_harnesses import _ADAPTER_BY_HARNESS, _build_prompt, resolve_cli_invocation
 from . import changes, local_verification, stages
 from .candidate_gate import evaluate_candidate_in_store
 from .command_contracts import SENSITIVE_FIELD_NAMES, project_delivery_mode
@@ -38,9 +39,9 @@ _DANGLING_CREDENTIAL = re.compile(rb"""(?ix)
        [ \t]*[:=][ \t]*(?:(?:Bearer|Basic)[ \t]*)?(?=["'},;\]&#]|$)
 """)
 _RESOURCE_FALLBACK_CLASSES = frozenset(RESOURCE_FAILURES)
-URGENT_INTERVENTION_EVENTS = frozenset({"attempt.suspect", "subagent.waiting", "subagent.report_start_failure"})
+URGENT_INTERVENTION_EVENTS = frozenset({"attempt.suspect", "subagent.waiting", "subagent.report_start_failure", "lease.expired"})
 TASK_TERMINAL_EVENTS = URGENT_INTERVENTION_EVENTS | {
-    "task.submit_result", "subagent.confirm_exit", "subagent.suspect_resolved",
+    "task.submit_result", "subagent.confirm_exit", "subagent.suspect_resolved", "lease.released",
 }
 _IN_FLIGHT_ATTEMPTS = frozenset({"RESERVED", "STARTING", "RUNNING", "WAITING_INPUT", "CANCEL_REQUESTED", "QUEUED"})
 _SAME_GIT_DIFF_PATH = re.compile(r'(?:a/(.+) b/\1|"a/(.+)" "b/\2")')
@@ -96,7 +97,7 @@ def _strings(values):
     return isinstance(values, list) and all(isinstance(value, str) and value.strip() for value in values)
 
 
-def prepare_dispatch(core, scope, payload, daemon_managed, *, batch_member=False):
+def prepare_dispatch(core, scope, payload, daemon_managed, *, batch_member=False, lease=None):
     task, project = core.task(scope, payload["task_id"]), core.project(scope)
     wp = payload.get("workspace_prepare")
     if wp is not None:
@@ -170,6 +171,19 @@ def prepare_dispatch(core, scope, payload, daemon_managed, *, batch_member=False
     option = options[option_ids[0]]
     entry = option["entry"]
     invocation = payload.get("invocation")
+    if lease is not None:
+        harness = entry["harness"]
+        observed_family = core.harness_family(option) or harness
+        families = {"codex_exec": "codex", "dsh_headless": "dsh", "stdio_file": "stdio"}
+        family = families.get(observed_family, observed_family)
+        caller_harness = lease.get("caller_harness")
+        if families.get(caller_harness, caller_harness) == family and lease.get("execution_mode") != "cli_sandbox":
+            invocation = {"mode": "native", "harness_family": family, "arguments": {"task_id": task["task_id"]},
+                          "tool": "spawn_agent" if family == "codex" else "invoke_subagent"}
+        else:
+            adapter = _ADAPTER_BY_HARNESS.get(harness) or _ADAPTER_BY_HARNESS.get(family)
+            require(adapter is not None, "CAPABILITY_UNSUPPORTED", "Selected harness has no managed sandbox adapter")
+            invocation = {"mode": "cli", "adapter": adapter, "harness_family": family}
     if invocation is None:
         harness = entry["harness"]
         adapter = _ADAPTER_BY_HARNESS.get(harness)
@@ -266,7 +280,7 @@ def _check_dispatch_base(core, scope, task, workspace_prepare):
         )
 
 
-def task_dispatch(core, scope, payload, caller, prepared):
+def task_dispatch(core, scope, payload, caller, prepared, *, lease=None):
     candidate_set, option_ids, reserve, context, maximum, _, batch_member = prepared
     chain = core.subagent_plan_chain(scope, {
         "selection_reason": "task.dispatch",
@@ -279,6 +293,8 @@ def task_dispatch(core, scope, payload, caller, prepared):
     }, caller, reuse_current_chain=True)
     attempt = core.subagent_reserve(scope, {**reserve, "chain_id": chain["chain_id"]}, caller,
                                     prepared_context=context, require_admission=batch_member)
+    if lease is not None:
+        return _grant_lease(core, scope, caller, attempt, lease)
     action = None
     if attempt["state"] == "QUEUED":
         state = "QUEUED"
@@ -301,7 +317,50 @@ def _dispatch_priority(task):
     return -weight, (task["role"], task["kind"]) != ("develop", "change")
 
 
-def prepare_batch_dispatch(core, scope, payload, project):
+def lease_dispatch_priority(task):
+    return _dispatch_priority(task)[0], task["role"] != "test", task["task_id"]
+
+
+def _grant_lease(core, scope, caller, attempt, lease):
+    aid = attempt["attempt_id"]
+    native = attempt["invocation"]["mode"] == "native"
+    attempt.update(lease_id=str(uuid.uuid4()), lease_expires_at=time.time() + lease["lease_ttl_seconds"],
+                   execution_mode="native_lease" if native else "cli_sandbox", lease_owner=caller.identity)
+    if native:
+        context = json.loads(core.store.object_get(scope, attempt["context_ref"]))
+        oracle_text = None
+        if oracle_ref := context["inputs"].get("oracle_id"):
+            oracle = core.store.get(scope, "oracle", oracle_ref)
+            _, oracle_text, _, _ = _resolve_oracle_document(core.store, scope, oracle, max_chars=8000)
+        prompt = f"Work in this isolated checkout: {attempt['workspace']}\n\n" + _build_prompt(context, oracle_text)
+        for task in core.store.find(scope, "task"):
+            if task["task_id"] != attempt["task_id"] and (workspace := task.get("workspace")):
+                prompt = prompt.replace(workspace, "[isolated worktree]")
+        folder = core.store.root.resolve() / "projects" / digest(scope) / "prompts"
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        require(not any(path.is_symlink() for path in (folder, folder.parent, folder.parent.parent)),
+                "WORKSPACE_CONFLICT", "Launch prompt directory cannot use symlinks")
+        prompt_path = folder / f"{aid}.md"
+        fd = os.open(prompt_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(prompt)
+        attempt["launch_prompt_path"] = str(prompt_path)
+        tool = attempt["invocation"]["tool"]
+        isolation = {"fork_turns": "none"} if tool == "spawn_agent" else {"workspace": "share"}
+        attempt["native_launch_hint"] = {"tool": tool, **isolation, "worktree": attempt["workspace"],
+                                         "launch_prompt_path": str(prompt_path)}
+        attempt = core.save(scope, "attempt", aid, attempt)
+        attempt = core.subagent_begin(scope, launch_payload(scope, attempt, "lease-begin"), caller)
+        attempt = core.subagent_bind(scope, {"attempt_id": aid, "expected_revision": attempt["revision"],
+                                             "handle": {"native_lease": attempt["lease_id"]}}, caller)
+    else:
+        attempt = core.save(scope, "attempt", aid, attempt)
+    fields = ("attempt_id", "lease_id", "task_id", "config_group", "execution_mode", "lease_expires_at",
+              "launch_prompt_path", "native_launch_hint", "requested_model", "requested_effort")
+    return {**{key: attempt[key] for key in fields if key in attempt}, "worktree": attempt["workspace"]}
+
+
+def prepare_batch_dispatch(core, scope, payload, project, *, leasing=False):
     require(project["state"] == "EXECUTING" and project["control_status"] == "RUNNING",
             "STATE_CONFLICT", "Project is not dispatching")
     groups = payload["config_groups"]
@@ -337,17 +396,19 @@ def prepare_batch_dispatch(core, scope, payload, project):
             core.task(scope, tid)
             require(tid in ready_by_id, "STATE_CONFLICT", f"Task {tid} is not eligible for dispatch")
         eligible = [ready_by_id[tid] for tid in ids]
-    else:
+    if leasing:
+        eligible.sort(key=lease_dispatch_priority)
+    elif "task_ids" not in payload:
         eligible.sort(key=_dispatch_priority)
 
     children, skipped, branches = [], [], None
-    limit = payload.get("max_tasks", len(eligible))
+    limit = payload.get("max_grants", payload.get("max_tasks", len(eligible)))
     shared_fields = {key: payload[key] for key in ("constraints", "max_total_attempts", "max_attempts_per_candidate")
                      if key in payload}
     for task in eligible:
         tid = task["task_id"]
         if len(children) >= limit:
-            skipped.append({"task_id": tid, "reason": "max_tasks"})
+            skipped.append({"task_id": tid, "reason": "CAPACITY_LIMITED" if leasing else "max_tasks"})
             continue
         allowed_groups = resource_admission_inputs(project, task)["config_groups"]
         candidate_groups = [
@@ -355,7 +416,9 @@ def prepare_batch_dispatch(core, scope, payload, project):
             if remaining[group] > 0 and (allowed_groups is None or group in allowed_groups)
         ]
         if not candidate_groups:
-            skipped.append({"task_id": tid, "reason": "capacity_or_group_unavailable"})
+            has_allowed_group = any(allowed_groups is None or group in allowed_groups for group in groups)
+            reason = ("CAPACITY_LIMITED" if has_allowed_group else "RESOURCE_UNAVAILABLE") if leasing else "capacity_or_group_unavailable"
+            skipped.append({"task_id": tid, "reason": reason})
             continue
         candidates = core.candidates(task["role"], candidate_groups, project=project, task=task,
                                      constraints=payload.get("constraints"))["candidates"]
@@ -370,18 +433,19 @@ def prepare_batch_dispatch(core, scope, payload, project):
 
     by_id = {task["task_id"]: task for task in eligible}
     selected = [by_id[child["task_id"]] for child in children]
-    needs_ws_tasks = [task for task in selected if _needs_dispatch_workspace(task)]
+    needs_ws_tasks = [task for task in selected if _needs_dispatch_workspace(task) or leasing and not task.get("workspace")]
+    needs_ws_ids = {task["task_id"] for task in needs_ws_tasks}
     existing_bases = {
         task["worktree_base_commit"].lower()
         for task in selected
-        if not _needs_dispatch_workspace(task) and isinstance(task.get("worktree_base_commit"), str)
+        if task["task_id"] not in needs_ws_ids and isinstance(task.get("worktree_base_commit"), str)
         and task["worktree_base_commit"].strip()
     }
     workspace = project["workspace"]
     if base is None:
         frozen_bases = {
             commit.lower() for task in selected
-            if (_needs_dispatch_workspace(task) or task.get("worktree_base_commit"))
+            if (task["task_id"] in needs_ws_ids or task.get("worktree_base_commit"))
             and (commit := _frozen_oracle_test_base(task, tasks, oracles, attempts))
         }
         require(len(frozen_bases) <= 1, "DEPENDENCY_UNSATISFIED", "Batch tasks require different Oracle Test bases")
@@ -394,7 +458,7 @@ def prepare_batch_dispatch(core, scope, payload, project):
             base = _target_branch_head(workspace, project["target_branch"])
             require(base, "WORKSPACE_BASE_UNAVAILABLE", "The target branch has no local Git head")
     for child, task in zip(children, selected):
-        if not _needs_dispatch_workspace(task):
+        if task["task_id"] not in needs_ws_ids:
             existing_base = task.get("worktree_base_commit")
             if isinstance(existing_base, str) and existing_base.strip() and base is not None:
                 require(existing_base.lower() == base.lower(), "WORKSPACE_CONFLICT",
@@ -624,19 +688,24 @@ def _attempt_error_summary(attempt):
     return " ".join(cleaned.split())[:1200]
 
 
+def uses_semaphore_slot(attempt):
+    return stages.attempt_active(attempt) and not attempt.get("native_lease_expired_at")
+
+
 def _resource_summary(core):
     status = core.resource_status if isinstance(core.resource_status, dict) else {}
     snapshot = status.get("snapshot") if isinstance(status.get("snapshot"), dict) else None
     all_attempts = core.store.all("attempt")
-    active_count = sum(1 for _, a in all_attempts if stages.attempt_active(a))
+    active_count = sum(1 for _, a in all_attempts if uses_semaphore_slot(a))
     queued_count = sum(1 for _, a in all_attempts if a.get("state") == "QUEUED")
     groups = {}
     if snapshot is not None:
         for name, group in (snapshot.get("groups") or {}).items():
             g_attempts = [a for _, a in all_attempts if a.get("config_group") == name]
             reserved = sum(1 for a in g_attempts if a.get("state") == "RESERVED")
-            confirmed_active = sum(1 for a in g_attempts if a.get("state") in {"RUNNING", "WAITING_INPUT", "CANCEL_REQUESTED"})
-            unknown_active = sum(1 for a in g_attempts if a.get("state") in {"STARTING", "SUSPECT", "LOST"} and stages.attempt_active(a))
+            confirmed_active = sum(1 for a in g_attempts if a.get("state") in {"RUNNING", "WAITING_INPUT", "CANCEL_REQUESTED"}
+                                   and uses_semaphore_slot(a))
+            unknown_active = sum(1 for a in g_attempts if a.get("state") in {"STARTING", "SUSPECT", "LOST"} and uses_semaphore_slot(a))
             queued = sum(1 for a in g_attempts if a.get("state") == "QUEUED")
             max_c = group.get("maxConcurrent", 0)
             host_r = group.get("hostReserve", 0)
@@ -1039,24 +1108,15 @@ def _commit_integrated(workspace, target_head, sha):
 
 
 def _existing_materialized_dir(store_root, scope, verification_id):
-    from .local_verification import _safe_delivery_scope
-
     if not isinstance(verification_id, str) or len(verification_id) < 12:
         return None
-    safe_scope = _safe_delivery_scope(scope)
-    base = Path(store_root).resolve()
-    for rel in (
-        Path("deliveries"),
-        Path("deliveries") / safe_scope,
-        Path("deliveries") / safe_scope / verification_id[:12],
-    ):
-        try:
-            st = os.lstat(base / rel)
-        except OSError:
-            return None
-        if not stat.S_ISDIR(st.st_mode):
-            return None
-    return str((base / "deliveries" / safe_scope / verification_id[:12]).resolve())
+    target = local_verification.materialized_delivery_path(store_root, scope, verification_id)
+    legacy = local_verification.legacy_delivery_path(target.parent, scope, verification_id)
+    if target.parent.is_symlink() or not target.parent.is_dir():
+        return None
+    for candidate in (target, legacy):
+        if candidate.is_dir() and not candidate.is_symlink() and not candidate.parent.is_symlink():
+            return str(candidate)
 
 
 def _build_local_delivery_summary(store, scope, project, tasks, verifications):
@@ -2505,6 +2565,12 @@ def _project_brief(core, scope, payload):
                     "design_brief",
                     "design_decisions",
                     "verification_plan",
+                    "requirement_coverage",
+                    "author_content_ref",
+                    "amended_workpacks_ref",
+                    "amendment_reason",
+                    "amended_by",
+                    "amendment_diff_summary",
                 ),
                 "oracle_document_ref": doc_ref,
                 "oracle_preview": preview,

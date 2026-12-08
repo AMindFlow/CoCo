@@ -1,11 +1,14 @@
 """Public command input metadata and value-free validation errors."""
 from copy import deepcopy
 
+from .design_references import DESIGN_PHILOSOPHY_PROFILES
 from .errors import DeliveryError
 from .workspaces import _COMMIT
 
 CONTRACT_VERSION = "1.0"
 DEFAULT_WAVE_TIMEOUT_SECONDS = 900
+DEFAULT_LEASE_TTL_SECONDS = 1800
+LEASE_EXECUTION_MODES = ("auto", "native_lease", "cli_sandbox")
 DELIVERY_MODES = ("quality", "prototype")
 SENSITIVE_FIELD_NAMES = frozenset({
     "token", "coco_token", "github_token", "gh_token", "access_token", "api_key",
@@ -23,6 +26,17 @@ def validate_delivery_mode(value, field_path):
 
 def project_delivery_mode(project):
     return project.get("delivery_mode") or (project.get("policy") or {}).get("delivery_mode") or "quality"
+
+
+def validate_design_preferences(values, prefix=""):
+    if "design_profile" in values and values["design_profile"] not in DESIGN_PHILOSOPHY_PROFILES:
+        raise DeliveryError("INPUT_INVALID", "Use a supported design_profile",
+                            details={"field_path": f"{prefix}/design_profile"})
+    if "design_guidance" in values and (not isinstance(values["design_guidance"], str)
+                                       or not values["design_guidance"].strip()):
+        raise DeliveryError("INPUT_INVALID", "design_guidance must be a non-blank string",
+                            details={"field_path": f"{prefix}/design_guidance"})
+    return {field: values[field] for field in ("design_profile", "design_guidance") if field in values}
 
 
 def json_type_name(value):
@@ -103,6 +117,14 @@ _ORACLE_DOCUMENT_PATH_SUMMARY = (
     "Optional repository-relative POSIX path to the Oracle document. For a Git commit receipt, "
     "the path must appear in the commit's patch and selects the document shown in the project brief."
 )
+
+_LEASE_SETTINGS = {"execution_mode": "string", "caller_harness": "string", "lease_ttl_seconds": "integer",
+                   "max_grants": "integer"}
+_ASYNC_WAVE_SETTINGS = {"callback": "object", "notify_on": "string"}
+_WAVE_SETTINGS = _BATCH_DISPATCH_FIELDS | _VERIFICATION_OVERRIDES | {
+    "timeout_seconds": "number", "auto_verify": "boolean", "compact": "boolean",
+}
+_LEASE_RELEASE_FIELDS = {"releases": "array"}
 
 COMMAND_CONTRACTS.update({
     "change.propose": _contract(
@@ -243,7 +265,8 @@ COMMAND_CONTRACTS.update({
     "baseline.confirm": _contract(
         _CAS | {"baseline": "object", "raw_message": "string", "actor_id": "string"},
         _RUN | {"snapshots": "array", "spec_snapshots": "array", "snapshot_job_ids": "array",
-                "baseline_ref": "string", "approval_ref": "string", "delivery_mode": "string"},
+                "baseline_ref": "string", "approval_ref": "string", "delivery_mode": "string",
+                "design_profile": "string", "design_guidance": "string"},
         category="baseline", summary="Record the human-approved requirements baseline.",
         scope_kind="project", revision_field="baseline_revision",
         example_payload={"scope_id": "demo", "request_id": "confirm-demo", "expected_revision": 0,
@@ -300,7 +323,8 @@ COMMAND_CONTRACTS.update({
         example_payload={"scope_id": "demo", "request_id": "retry-inspect", "task_id": "inspect",
                          "expected_revision": 3, "reason": "Retry after correcting the input."}, domain_validated=True),
     "subagent.status": _contract(
-        _SCOPE | {"attempt_id": "string"}, category="subagent", summary="Read an attempt's execution state.",
+        _SCOPE, {"attempt_id": "string", "task_id": "string"},
+        category="subagent", summary="Read an attempt or the current attempt of a task.",
         scope_kind="project", example_payload={"scope_id": "demo", "attempt_id": "attempt-1"}),
     "subagent.cancel": _contract(
         _ATTEMPT_CAS, _RUN, category="subagent", summary="Cancel a pending attempt or request active cancellation.",
@@ -489,7 +513,8 @@ for _action, _summary, _revision in (
         _CAS, _RUN, category="run", summary=_summary, scope_kind="project", revision_field="control_revision",
         example_payload={"scope_id": "demo", "request_id": f"{_action}-demo", "expected_revision": _revision},
         domain_validated=True)
-_ORACLE_DESIGN_FIELDS = {"design_brief": "object", "design_decisions": "array", "verification_plan": "array"}
+_ORACLE_DESIGN_FIELDS = {"design_brief": "object", "design_decisions": "array", "verification_plan": "array",
+                         "requirement_coverage": "array"}
 VISUAL_REVIEW_VERDICTS = ("PASS", "NEEDS_POLISH")
 COMMAND_CONTRACTS["oracle.register"] = _contract(
     {name: "integer" if name == "expected_revision" else "string" for name in (
@@ -541,7 +566,8 @@ COMMAND_CONTRACTS["verification.screenshots"] = _contract(
     scope_kind="project", example_payload={"scope_id": "demo", "verification_id": _DEMO_DIGEST})
 COMMAND_CONTRACTS["review.record_visual"] = _contract(
     _WRITE | {"verification_id": "string", "verdict": "string", "summary": "string"},
-    {"findings": "array", "reviewer_id": "string"}, reject_unknown=True, category="review",
+    {"findings": "array", "reviewer_id": "string", "ergonomics_passed": "boolean", "aesthetics_passed": "boolean"},
+    reject_unknown=True, category="review",
     summary="Record a visual review bound to the active run's verification and screenshots.",
     scope_kind="project", example_payload={"scope_id": "demo", "request_id": "visual-review-demo",
                                            "verification_id": _DEMO_DIGEST, "verdict": "PASS",
@@ -580,7 +606,8 @@ COMMAND_CONTRACTS.update({
         _WRITE | {"task_id": "string", "expected_revision": "integer", "author_attempt_id": "string",
                   "oracle_id": "string", "content_ref": "string", "review_ref": "string",
                   "actor_id": "string", "raw_message": "string"},
-        {"run_id": "string", "workpacks": "object", **_ORACLE_DESIGN_FIELDS}, reject_unknown=True, category="oracle",
+        {"run_id": "string", "workpacks": "object", "amendment_reason": "string", **_ORACLE_DESIGN_FIELDS},
+        reject_unknown=True, category="oracle",
         summary="Freeze a reviewed Oracle and add its parallel workpacks in one operation.",
         scope_kind="project", revision_field="task_revision",
         example_payload={"scope_id": "demo", "request_id": "apply-workpacks", "task_id": "t-oracle",
@@ -613,12 +640,34 @@ COMMAND_CONTRACTS.update({
                                               "config_groups": ["local"]}),
     "wave.advance": _contract(
         _WRITE | {"config_groups": "array"},
-        _BATCH_DISPATCH_FIELDS | _VERIFICATION_OVERRIDES | {
-            "timeout_seconds": "number", "auto_verify": "boolean", "compact": "boolean",
-        },
+        _WAVE_SETTINGS | _LEASE_SETTINGS | _ASYNC_WAVE_SETTINGS | {"async_mode": "boolean"},
         reject_unknown=True, category="wave", summary="Dispatch, wait for, and optionally verify a project wave.",
         scope_kind="project", example_payload={"scope_id": "demo", "request_id": "advance-wave",
                                               "config_groups": ["local"]}),
+    "wave.acquire": _contract(
+        _WRITE | {"config_groups": "array"}, _BATCH_DISPATCH_FIELDS | _LEASE_SETTINGS,
+        reject_unknown=True, category="wave", scope_kind="project",
+        summary="Grant ready tasks leases up to available resource capacity."),
+    "lease.release": _contract(
+        _WRITE | _LEASE_RELEASE_FIELDS, _RUN, reject_unknown=True, category="lease", scope_kind="project",
+        summary="Release completed attempts and report capacity available for deferred tasks."),
+    "lease.renew": _contract(
+        _WRITE, _RUN | {"attempt_id": "string", "lease_id": "string", "lease_ttl_seconds": "integer"},
+        reject_unknown=True, category="lease", scope_kind="project", summary="Extend an active lease."),
+    "wave.collect_and_verify": _contract(
+        _WRITE, _RUN | _LEASE_RELEASE_FIELDS | _VERIFICATION_OVERRIDES | {
+            "attempt_ids": "array", "test_task_id": "string", "develop_task_id": "string",
+            "develop_task_ids": "array", "compact": "boolean", "wall_seconds": "number",
+        },
+        reject_unknown=True, category="wave", scope_kind="project",
+        summary="Collect completed leases and verify the combined local outputs."),
+    "wave.start": _contract(
+        _WRITE | {"config_groups": "array"}, _WAVE_SETTINGS | _LEASE_SETTINGS | _ASYNC_WAVE_SETTINGS,
+        reject_unknown=True, category="wave", scope_kind="project",
+        summary="Start a durable background wave with an optional completion callback."),
+    "wave.status": _contract(
+        _SCOPE | {"wave_job_id": "string"}, reject_unknown=True, category="wave", scope_kind="project",
+        summary="Read a background wave's dispatch, verification, and wakeup status."),
     "review.record_local": _contract(
         {**dict.fromkeys(("scope_id", "request_id", "review_id", "target_sha", "scope_label",
                           "reviewer_family", "reviewer_model", "reviewer_effort", "reviewer_session",
@@ -722,10 +771,21 @@ def validate_command_payload(command, payload):
                 _validate_verification_develop_inputs(payload)
             except DeliveryError as error:
                 raise enrich_input_invalid(error, command, payload) from error
-        if command == "wave.advance" and not 0 <= payload.get("timeout_seconds", DEFAULT_WAVE_TIMEOUT_SECONDS) <= 1800:
+        if command in {"wave.advance", "wave.start"} and not 0 <= payload.get("timeout_seconds", DEFAULT_WAVE_TIMEOUT_SECONDS) <= 1800:
             error = DeliveryError("INPUT_INVALID", "timeout_seconds must be finite and within 0..1800",
                                   details={"field_path": "/timeout_seconds"})
             raise enrich_input_invalid(error, command, payload)
+        for field, predicate in (
+            ("lease_ttl_seconds", lambda n: 30 <= n <= 7200),
+            ("max_grants", lambda n: n > 0),
+            ("execution_mode", lambda mode: mode in LEASE_EXECUTION_MODES),
+            ("notify_on", lambda mode: mode in {"wave_terminal", "any_terminal"}),
+        ):
+            if field in contract["fields"] and field in payload and not predicate(payload[field]):
+                raise DeliveryError("INPUT_INVALID", f"Invalid {field}", details={"field_path": _pointer(field)})
+        if command == "wave.advance" and not payload.get("async_mode") and payload.keys() & (_LEASE_SETTINGS | _ASYNC_WAVE_SETTINGS).keys():
+            raise DeliveryError("INPUT_INVALID", "Lease and callback settings require async_mode=true",
+                                details={"field_path": "/async_mode"})
         return
     if legacy:
         path, message = legacy[0]["field_path"], "Replace legacy input fields with their current names"

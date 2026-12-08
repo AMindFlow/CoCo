@@ -2,6 +2,7 @@
 
 import ast
 from concurrent.futures import ThreadPoolExecutor
+from errno import ELOOP, ENOTDIR
 import fcntl
 from hashlib import sha256
 from http.client import HTTPConnection, HTTPException
@@ -919,7 +920,40 @@ def _safe_delivery_scope(scope):
 
 
 def materialized_delivery_path(store_root, scope, verification_id):
-    return Path(store_root).resolve() / "deliveries" / _safe_delivery_scope(scope) / verification_id[:12]
+    return Path(store_root).resolve() / "deliveries" / f"{_safe_delivery_scope(scope)}-{verification_id[:12]}"
+
+
+def legacy_delivery_path(deliveries_root, scope, verification_id):
+    return deliveries_root / _safe_delivery_scope(scope) / verification_id[:12]
+
+
+def _publish_legacy_delivery_alias(deliveries_root, scope, verification_id, output_dir):
+    legacy = legacy_delivery_path(deliveries_root, scope, verification_id)
+    name = legacy.parent.name
+    if name == ".targets" or re.search(r"-[0-9a-f]{12}$", name):
+        return  # This name can identify another delivery or an internal directory.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    root_fd = os.open(deliveries_root, flags)
+    try:
+        try:
+            os.mkdir(name, mode=0o700, dir_fd=root_fd)
+        except FileExistsError:
+            pass
+        try:
+            scope_fd = os.open(name, flags, dir_fd=root_fd)
+        except OSError as error:
+            if error.errno in {ELOOP, ENOTDIR}:
+                return  # Leave occupied aliases and user-owned symlinks intact.
+            raise
+        try:
+            try:
+                os.symlink(f"../{output_dir.name}", legacy.name, target_is_directory=True, dir_fd=scope_fd)
+            except FileExistsError:
+                pass
+        finally:
+            os.close(scope_fd)
+    finally:
+        os.close(root_fd)
 
 
 def _normalize_platform_root_symlinks(path):
@@ -953,6 +987,7 @@ def prepare_materialize_local(core, scope, p, caller):
     coco_home = core.store.root.resolve()
     deliveries_root = coco_home / "deliveries"
     targets_root = deliveries_root / ".targets"
+    default_output = materialized_delivery_path(coco_home, scope, record["verification_id"])
     explicit_output = "output_dir" in p
     if explicit_output:
         raw = p["output_dir"]
@@ -962,8 +997,12 @@ def prepare_materialize_local(core, scope, p, caller):
         require(expanded.is_absolute() and ".." not in expanded.parts,
                 "INPUT_INVALID", "output_dir must be an absolute path without '..' segments")
         output_dir = _normalize_platform_root_symlinks(expanded)
+        legacy = legacy_delivery_path(deliveries_root, scope, record["verification_id"])
+        if (output_dir == legacy and legacy.is_symlink() and not any(parent.is_symlink() for parent in legacy.parents)
+                and os.readlink(legacy) == f"../{default_output.name}"):
+            output_dir = default_output
     else:
-        output_dir = materialized_delivery_path(coco_home, scope, record["verification_id"])
+        output_dir = default_output
     return {
         "scope": scope,
         "record": dict(record),
@@ -972,6 +1011,7 @@ def prepare_materialize_local(core, scope, p, caller):
         "deliveries_root": deliveries_root,
         "targets_root": targets_root,
         "explicit_output": explicit_output,
+        "uses_default_output": output_dir == default_output,
         "output_dir": output_dir,
         "target_branch": project.get("target_branch", "main"),
     }
@@ -985,25 +1025,37 @@ def execute_materialize_local(plan):
     deliveries_root = plan["deliveries_root"]
     targets_root = plan["targets_root"]
     explicit_output = plan["explicit_output"]
+    uses_default_output = plan["uses_default_output"]
     output_dir = plan["output_dir"]
+    binding = canonical({"output_dir": str(output_dir), "scope_id": scope, "verification_id": record["verification_id"]})
+
+    def require_default_binding(receipt):
+        require(not targets_root.is_symlink() and not receipt.is_symlink() and receipt.is_file()
+                and receipt.read_text(encoding="utf-8") == binding,
+                "WORKSPACE_CONFLICT", "Default delivery path is occupied without a matching CoCo receipt")
 
     def protect_target():
         message = "Materialization output_dir must be a non-symlink path outside the checkout and CoCo state"
-        require(not any(path.is_symlink() for path in (output_dir, *output_dir.parents)),
-                "WORKSPACE_CONFLICT", message)
+        hint = {"recoverable_action": "Omit output_dir or choose a path under COCO_HOME/deliveries/."}
+        if any(path.is_symlink() for path in (output_dir, *output_dir.parents)):
+            raise DeliveryError("WORKSPACE_CONFLICT", message, details=hint if output_dir.is_relative_to(coco_home) else None)
         resolved = output_dir.resolve()
         require(not resolved.is_relative_to(checkout_root) and not checkout_root.is_relative_to(resolved),
                 "WORKSPACE_CONFLICT", "Materialization output_dir must be outside the registered project checkout")
-        require(resolved != coco_home and not coco_home.is_relative_to(resolved),
-                "WORKSPACE_CONFLICT", "Materialization output_dir cannot overwrite or contain COCO_HOME")
+        if coco_home.is_relative_to(resolved):
+            raise DeliveryError("WORKSPACE_CONFLICT", "Materialization output_dir cannot overwrite or contain COCO_HOME",
+                                details=hint)
         if resolved.is_relative_to(coco_home):
-            require(resolved != deliveries_root and resolved.is_relative_to(deliveries_root)
-                    and not resolved.is_relative_to(targets_root),
-                    "WORKSPACE_CONFLICT", "Inside COCO_HOME, output_dir must be a subdirectory under deliveries/")
+            if (resolved == deliveries_root or not resolved.is_relative_to(deliveries_root)
+                    or resolved.is_relative_to(targets_root)):
+                raise DeliveryError("WORKSPACE_CONFLICT", "Inside COCO_HOME, output_dir must be under deliveries/",
+                                    details=hint)
         if os.path.lexists(output_dir):
             st = os.lstat(output_dir)
             require(stat.S_ISDIR(st.st_mode), "WORKSPACE_CONFLICT",
                     "Materialization output_dir cannot overwrite an existing non-directory file")
+            if uses_default_output and any(output_dir.iterdir()):
+                require_default_binding(_target_receipt_path(deliveries_root, resolved))
             if explicit_output and not resolved.is_relative_to(deliveries_root):
                 receipt = _target_receipt_path(deliveries_root, resolved)
                 is_empty = not any(output_dir.iterdir())
@@ -1045,6 +1097,18 @@ def execute_materialize_local(plan):
                         fresh.mkdir()
                         git("checkout-index", "-a", f"--prefix={fresh}/")
                         resolved_target = protect_target()
+                        if uses_default_output:
+                            require(not targets_root.is_symlink(), "WORKSPACE_CONFLICT", "Delivery receipt directory cannot use a symlink")
+                            targets_root.mkdir(exist_ok=True, mode=0o700)
+                            receipt = _target_receipt_path(deliveries_root, resolved_target)
+                            if os.path.lexists(receipt):
+                                require_default_binding(receipt)
+                            else:
+                                fd = os.open(receipt, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                                    stream.write(binding)
+                                    stream.flush()
+                                    os.fsync(stream.fileno())
                         previous = Path(staging) / "previous"
                         if os.path.lexists(output_dir):
                             output_dir.rename(previous)
@@ -1061,6 +1125,8 @@ def execute_materialize_local(plan):
                                        "verification_id": record["verification_id"]}),
                             encoding="utf-8",
                         )
+                    if not explicit_output:
+                        _publish_legacy_delivery_alias(deliveries_root, scope, record["verification_id"], output_dir)
             finally:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
     except OSError as exc:

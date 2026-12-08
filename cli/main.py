@@ -32,6 +32,7 @@ Project & Plan
 
 Resources & Execution
   resources.bootstrap_local, resources.diagnose, harness.probe, task.dispatch, project.wait
+  wave.acquire, lease.release, lease.renew, wave.collect_and_verify, wave.start, wave.status
   deliveryctl resources.bootstrap_local --payload '{"scope_id":"authority","request_id":"bootstrap-local"}'
   deliveryctl resources.diagnose --payload '{"scope_id":"authority","role":"develop"}'
 
@@ -162,6 +163,15 @@ def main():
             payload = json.loads(raw)
             if args.compact and command == "project.brief" and isinstance(payload, dict) and "compact" not in payload:
                 payload["compact"] = True
+            if isinstance(payload, dict) and command in {"wave.start", "wave.advance"}:
+                callback = payload.get("callback")
+                if isinstance(callback, dict) and callback.get("session_id") == "auto":
+                    variable = {"codex": "CODEX_THREAD_ID", "agy": "ANTIGRAVITY_CONVERSATION_ID"}.get(callback.get("harness"))
+                    if not variable or not (session_id := os.environ.get(variable)):
+                        raise DeliveryError("INPUT_INVALID", "No calling session ID is available for this wakeup harness",
+                                            details={"field_path": "/callback/session_id"})
+                    callback = {**callback, "session_id": session_id}
+                    payload["callback"] = callback
             if command == "doctor" and isinstance(payload, dict):
                 payload.setdefault("scope_id", "authority")
                 if args.request_id:

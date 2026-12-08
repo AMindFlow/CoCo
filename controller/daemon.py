@@ -16,6 +16,7 @@ import time
 import uuid
 
 from adapters.cli_harnesses import ADAPTERS
+from adapters.wakeup_harnesses import dispatch_wakeup
 from .command_contracts import (
     enrich_input_invalid, inspect_command_contract, json_type_name, list_command_contracts, validate_command_payload,
 )
@@ -106,6 +107,8 @@ class Daemon:
         self._dispatch_starts = {}
         self._batch_dispatches = {}
         self._wave_advances = {}
+        self._lease_acquisitions = {}
+        self._wave_jobs = {}
         self.samples = deque(maxlen=1024)
         self.stopping = False
         self.stop_event = None
@@ -194,8 +197,128 @@ class Daemon:
         return await asyncio.shield(task)
 
     async def wave_advance(self, payload, caller):
+        if payload.get("async_mode") is True:
+            validate_command_payload("wave.advance", payload)
+            return self.wave_start({key: value for key, value in payload.items() if key != "async_mode"}, caller)
         return await self._coalesce_request("wave.advance", self._wave_advances, self._run_wave_advance,
                                             payload, caller)
+
+    async def _acquire_wave_leases(self, payload, caller):
+        result = await self._run_thread(self.run_policy_command, "wave.acquire", payload, caller)
+        await self._notify_events()
+        return result
+
+    async def wave_acquire(self, payload, caller):
+        return await self._coalesce_request("wave.acquire", self._lease_acquisitions, self._acquire_wave_leases,
+                                            payload, caller)
+
+    def wave_start(self, payload, caller):
+        response = self.core.execute("wave.start", payload, caller)
+        self._schedule_wave_job(payload["scope_id"], response["result"]["wave_job_id"])
+        return response
+
+    def _schedule_wave_job(self, scope, job_id):
+        key = (scope, job_id)
+        if key in self._wave_jobs:
+            return
+        job = self.core.store.get(scope, "wave_job", job_id)
+        wakeup_status = (job["wakeup_receipt"] or {}).get("status")
+        if job["status"] != "RUNNING" and (job["callback"] is None or wakeup_status not in {None, "DISPATCHING"}):
+            return
+        task = asyncio.create_task(self._run_wave_job(scope, job_id))
+        self._wave_jobs[key] = task
+        self.inflight.add(task)
+        task.add_done_callback(self.inflight.discard)
+        task.add_done_callback(lambda _: self._wave_jobs.pop(key, None))
+
+    async def _run_wave_job(self, scope, job_id):
+        job = self.core.store.get(scope, "wave_job", job_id)
+        caller = Caller(**job["caller"])
+
+        def update(**fields):
+            nonlocal job
+            job = self.core.save(scope, "wave_job", job_id, {**job, **fields})
+
+        async def wake(payload):
+            if not job["callback"] or job["wakeup_receipt"] is not None:
+                return
+            assert_authority(self.core.project(scope))
+            stages.require_current_run(self.core.project(scope), job["run_id"])
+            # Claim before invoking the external adapter. An interrupted claim is
+            # observationally unknown and is never replayed after daemon restart.
+            update(wakeup_receipt={"delivered": False, "status": "DISPATCHING"})
+            verification = payload["verification_status"]
+            message = f"CoCo wave {job_id} is {payload['status']}"
+            if verification:
+                message += f" with {verification} verification"
+            if payload.get("terminal_attempt_id"):
+                message += f". Attempt {payload['terminal_attempt_id']} reached {payload['terminal_state']}"
+            try:
+                receipt = await self._run_thread(dispatch_wakeup, job["callback"], message + ".", payload=payload)
+            except Exception as error:
+                receipt = {"delivered": False, "status": "UNKNOWN", "reason": getattr(error, "code", "WAKEUP_FAILED")}
+            update(wakeup_receipt=receipt)
+
+        def event():
+            return {key: job[key] for key in ("wave_job_id", "scope_id", "status", "verification_status")}
+
+        if (job.get("wakeup_receipt") or {}).get("status") == "DISPATCHING":
+            update(wakeup_receipt={"delivered": False, "status": "UNKNOWN", "reason": "DAEMON_INTERRUPTED"})
+        try:
+            if job["status"] != "RUNNING":
+                await wake(event())
+                return
+            stages.require_current_run(self.core.project(scope), job["run_id"])
+            if not job["dispatched"]:
+                if job["acquire"] is not None:
+                    response = await self.wave_acquire(job["acquire"], caller)
+                    update(dispatch=response["result"], dispatched=True)
+                else:
+                    update(dispatch={"granted": [], "deferred": []}, dispatched=True)
+            ids = [entry["attempt_id"] for entry in job["dispatch"]["granted"]]
+            while not self.stopping:
+                async with self._event_cond:
+                    attempts = [self.core.attempt(scope, aid) for aid in ids]
+                    terminal = [a for a in attempts if not stages.attempt_open(a) or a.get("native_lease_expired_at")]
+                    wake_first = (bool(terminal) and job["notify_on"] == "any_terminal" and job["callback"]
+                                  and job["wakeup_receipt"] is None)
+                    if len(terminal) == len(ids) and not wake_first:
+                        break
+                    if not wake_first:
+                        remaining = job["deadline"] - time.time()
+                        require(remaining > 0, "WAVE_TIMEOUT", "Wave attempts are still active")
+                        try:
+                            await asyncio.wait_for(self._event_cond.wait(), remaining)
+                        except TimeoutError:
+                            pass
+                if wake_first:
+                    attempt = terminal[0]
+                    await wake({**event(), "terminal_attempt_id": attempt["attempt_id"], "terminal_state": attempt["state"]})
+            if self.stopping:
+                return
+            require(all(a["state"] == "SUCCEEDED" for a in terminal), "WAVE_ATTEMPT_FAILED", "A wave attempt failed")
+            require(all(row["reason"] == "CAPACITY_LIMITED" for row in job["dispatch"]["deferred"]),
+                    "WAVE_DISPATCH_FAILED", "A task could not be dispatched")
+            if job["auto_verify"] and not job["dispatch"]["deferred"]:
+                if "verification_action" not in job:
+                    _, action = intent._project_brief(self.core, scope, {"scope_id": scope, "compact": True})
+                    update(verification_action=action)
+                if action := job["verification_action"]:
+                    response = await self._run_thread(self.run_policy_command, "verification.local", {
+                        **action, **job["verification_overrides"], "run_id": job["run_id"],
+                        "request_id": f"wave-job:{job_id}:verify",
+                    }, caller)
+                    verification = response["result"]
+                    update(verification=verification, verification_status=verification["status"])
+            status = "FAILED" if job["verification_status"] == "FAILED" else "COMPLETED"
+            update(status=status, finished_at=time.time())
+        except (ValueError, OSError) as error:
+            update(status="FAILED", finished_at=time.time(), error=public_error(error, {}))
+        try:
+            await wake(event())
+        except DeliveryError as error:
+            update(wakeup_receipt={"delivered": False, "status": "FAILED", "reason": error.code})
+        await self._notify_events()
 
     async def _run_wave_advance(self, payload, caller):
         started = time.monotonic()
@@ -257,8 +380,8 @@ class Daemon:
                                    (canonical(started), *key))
         return started
 
-    async def _run_thread(self, fn, *args):
-        task = asyncio.create_task(asyncio.to_thread(fn, *args))
+    async def _run_thread(self, fn, *args, **kwargs):
+        task = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
         self.inflight.add(task)
         try:
             return await task
@@ -579,6 +702,10 @@ class Daemon:
                 result = await self.dispatch(payload, caller)
             elif command == "task.batch_dispatch":
                 result = await self.batch_dispatch(payload, caller)
+            elif command == "wave.acquire":
+                result = await self.wave_acquire(payload, caller)
+            elif command == "wave.start":
+                result = self.wave_start(payload, caller)
             elif command == "wave.advance":
                 result = await self.wave_advance(payload, caller)
             elif command == "subagent.start":
@@ -605,7 +732,7 @@ class Daemon:
                 from .local_verification import execute_materialize_local
                 plan = self.core.prepare_materialize_local(payload, caller)
                 result = await self._run_thread(execute_materialize_local, plan)
-            elif command in {"project.policy.apply", "verification.local"} or command == "decision.submit" and payload.get("kind") == "project_policy":
+            elif command in {"project.policy.apply", "verification.local", "wave.collect_and_verify"} or command == "decision.submit" and payload.get("kind") == "project_policy":
                 result = await self._run_thread(self.run_policy_command, command, payload, caller)
             else:
                 result = self.core.execute(command, payload, caller)
@@ -726,7 +853,9 @@ class Daemon:
             await asyncio.sleep(CONFIG_CHECK_SECONDS)
 
     def run_policy_command(self, command, payload, caller):
-        controller = Controller(self.home)
+        source = (self.core.resources.source if command in {"wave.acquire", "wave.collect_and_verify"}
+                  and self.core.resources is not None else None)
+        controller = Controller(self.home, source)
         try:
             return controller.execute(command, payload, caller)
         finally:
@@ -861,6 +990,7 @@ class Daemon:
             self.children = {attempt_id: child for attempt_id, child in self.children.items() if child.poll() is None}
             if self.core.resources is not None:
                 self.core.refresh_resources()
+            self.core.reclaim_expired_leases()
             for scope, attempt in self.core.store.all("attempt"):
                 if attempt["invocation"]["mode"] != "cli" or not stages.attempt_active(attempt):
                     continue
@@ -945,6 +1075,9 @@ class Daemon:
 
     async def reconcile_attempt(self, scope, attempt):
         folder = self.home / "spool" / attempt["attempt_id"]
+        if (not self.stopping and attempt.get("execution_mode") == "cli_sandbox" and attempt["state"] == "RESERVED"):
+            caller = Caller("controller-runner", "operator")
+            attempt = self.core.execute("subagent.start", intent.launch_payload(scope, attempt, "lease-start"), caller)["result"]
         if not self.stopping and attempt.get("delegated_start") and attempt["state"] == "STARTING" and not (folder / "receipt.json").exists():
             await self.launch_attempt(attempt)
             attempt = self.core.attempt(scope, attempt["attempt_id"])
@@ -1070,6 +1203,8 @@ class Daemon:
             socket.unlink()
         server = await asyncio.start_unix_server(self.handle, path=str(socket), limit=MAX_FRAME)
         self._server = server
+        for scope, job in self.core.store.all("wave_job"):
+            self._schedule_wave_job(scope, job["wave_job_id"])
         socket.chmod(0o600)
         stop = asyncio.Event()
         self.stop_event = stop

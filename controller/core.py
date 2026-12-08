@@ -16,9 +16,10 @@ import time
 import uuid
 
 from .command_contracts import (
-    DEFAULT_WAVE_TIMEOUT_SECONDS, VISUAL_REVIEW_VERDICTS, _BATCH_DISPATCH_FIELDS, _VERIFICATION_OVERRIDES,
+    DEFAULT_LEASE_TTL_SECONDS, DEFAULT_WAVE_TIMEOUT_SECONDS, VISUAL_REVIEW_VERDICTS,
+    _BATCH_DISPATCH_FIELDS, _LEASE_SETTINGS, _VERIFICATION_OVERRIDES,
     enrich_input_invalid, inspect_command_contract, json_type_name, list_command_contracts, project_delivery_mode,
-    validate_command_payload, validate_delivery_mode,
+    validate_command_payload, validate_delivery_mode, validate_design_preferences,
 )
 from .cli_protocol import match_terminal_protocol
 from .context import (
@@ -216,6 +217,8 @@ class Controller:
             "oracle_apply_decomposition", "candidate_freeze_local",
             "resources_observe", "resources_recheck_failure", "resources_bootstrap_local", "harness_observe", "session_bind", "session_yield",
             "change_propose", "change_apply", "feedback_record")}
+        self.handlers.update({"lease.release": self.lease_release, "lease.renew": self.lease_renew,
+                              "wave.start": self.wave_start})
         self.handlers["project.policy.apply"] = self.project_policy_apply
         self.handlers["verification.local"] = self.verification_local
         self.handlers["task.dispatch"] = self.task_dispatch
@@ -264,7 +267,7 @@ class Controller:
     def authorize(self, caller, scope, command):
         require(caller.role == "operator" or caller.role in ROLES, "PERMISSION_REQUIRED", "Unknown connection role")
         require(caller.role == "operator" or caller.project_id == scope, "PERMISSION_REQUIRED", "Connection is scoped to another project")
-        if command == "wave.advance":
+        if command.startswith(("wave.", "lease.")):
             require(scope != "authority" and not caller.delegated and caller.role in {"operator", "leader"},
                     "PERMISSION_REQUIRED", "Wave advancement requires a project leader or operator")
             stages.require_caller_run(self.project(scope), caller)
@@ -316,7 +319,8 @@ class Controller:
             stages.require_caller_run(self.project(scope), caller)
 
     def require_mutation_authority(self, scope, command):
-        if (command in self.handlers or command in {"task.batch_dispatch", "wave.advance"}) and command != "project.register" and scope != "authority":
+        if (command in self.handlers or command in {"task.batch_dispatch", "wave.advance", "wave.acquire",
+                                                    "wave.collect_and_verify"}) and command != "project.register" and scope != "authority":
             assert_authority(self.project(scope), allow_recovery=command in {"project.attach", "object.put"})
 
     def prepare_materialize_local(self, payload, caller):
@@ -349,20 +353,27 @@ class Controller:
             enrich_input_invalid(error, command, payload)
             raise
 
-    def execute(self, command, payload, caller, *, daemon_managed=False, preprobed=None, batch_member=False):
+    def execute(self, command, payload, caller, *, daemon_managed=False, preprobed=None, batch_member=False, lease=None):
         try:
             return self._execute(command, payload, caller, daemon_managed=daemon_managed, preprobed=preprobed,
-                                 batch_member=batch_member)
+                                 batch_member=batch_member, lease=lease)
         except DeliveryError as error:
             enrich_input_invalid(error, command, payload)
             raise
 
-    def _execute(self, command, payload, caller, *, daemon_managed=False, preprobed=None, batch_member=False):
+    def _execute(self, command, payload, caller, *, daemon_managed=False, preprobed=None, batch_member=False, lease=None):
         require(isinstance(payload, dict), "INPUT_INVALID", "Payload must be an object")
         if command == "task.batch_dispatch":
             return self.task_batch_dispatch(payload, caller)
         if command == "wave.advance":
+            if payload.get("async_mode") is True:
+                validate_command_payload(command, payload)
+                return self.execute("wave.start", {key: value for key, value in payload.items() if key != "async_mode"}, caller)
             return self.wave_advance(payload, caller)
+        if command == "wave.acquire":
+            return self.task_batch_dispatch(payload, caller, command=command)
+        if command == "wave.collect_and_verify":
+            return self.wave_collect_and_verify(payload, caller)
         scope = payload.get("scope_id")
         if command in {"daemon.health", "command.contract", "command.list"} and "scope_id" not in payload:
             scope = default_health_scope(caller)
@@ -394,6 +405,9 @@ class Controller:
         if command == "command.list":
             return self.query(command, payload, caller)
         validate_command_payload(command, payload)
+        if command in {"lease.release", "lease.renew", "subagent.status", "wave.status", "task.dispatch",
+                       "subagent.reserve", "subagent.begin", "subagent.start", "resources.candidates"}:
+            self.reclaim_expired_leases()
         if command == "command.contract":
             return inspect_command_contract(payload["command"])
         if command == "resources.update":
@@ -402,7 +416,7 @@ class Controller:
         if command == "credential.issue":
             require_supported_permission(self.project(scope))
         refresh = self.resources is not None and (command.startswith(("resources.", "subagent."))
-                  or command in {"session.yield", "task.dispatch", "project.brief", "daemon.health"})
+                  or command in {"session.yield", "task.dispatch", "project.brief", "daemon.health", "lease.release"})
         if command not in self.handlers:
             if refresh:
                 self.refresh_resources()
@@ -492,12 +506,15 @@ class Controller:
             intent.require_ready(task, payload)
             prepared_context = intent.prepare_context(self, project, task, payload)
         elif command == "task.dispatch":
-            prepared = intent.prepare_dispatch(self, scope, payload, daemon_managed, batch_member=batch_member)
+            prepared = intent.prepare_dispatch(self, scope, payload, daemon_managed, batch_member=batch_member, lease=lease)
             workspace_version = prepared[5]
         if command == "task.submit_result" and RESULT.is_valid(payload.get("manifest")):
             manifest = payload["manifest"]
             outputs = manifest["outputs"]
             proxy = [item for item in outputs if item["kind"] == "worktree_changes"]
+            if payload.get("execution_ended"):
+                require(self.attempt(scope, payload["attempt_id"]).get("execution_mode") != "native_lease",
+                        "STATE_CONFLICT", "Finalize native lease outputs through lease.release")
             if proxy or any(item["kind"] == "git_commit" for item in outputs):
                 attempt = self.attempt(scope, payload["attempt_id"])
                 task, project = self.task(scope, attempt["task_id"]), self.project(scope)
@@ -563,6 +580,8 @@ class Controller:
                         "STATE_CONFLICT", "Output input binding changed during Git validation")
             if command == "subagent.reserve":
                 result = self.subagent_reserve(scope, payload, caller, prepared_context=prepared_context)
+            elif command == "task.dispatch":
+                result = self.task_dispatch(scope, payload, caller, prepared=prepared, lease=lease)
             elif command == "task.submit_result":
                 result = self.task_submit_result(scope, payload, caller, resolved_outputs=resolved_outputs, output_error=output_error)
             elif command == "subagent.resume":
@@ -708,6 +727,7 @@ class Controller:
         if isinstance(policy, dict):
             if "delivery_mode" in policy:
                 validate_delivery_mode(policy["delivery_mode"], "/policy/delivery_mode")
+            validate_design_preferences(policy, "/policy")
             project_policy.validate_review_prompt_policy(policy.get("github"))
             project_policy.validate_github_delivery_policy(policy.get("github"))
             project_policy.validate_release_policy(policy.get("release"))
@@ -746,6 +766,8 @@ class Controller:
             require(bool(p.get(key)), "INPUT_INVALID", f"{key} required")
         mode = p.get("delivery_mode", (project.get("policy") or {}).get("delivery_mode") or "quality")
         project["delivery_mode"] = validate_delivery_mode(mode, "/delivery_mode")
+        if preferences := validate_design_preferences(p):
+            project["policy"] = {**(project.get("policy") or {}), **preferences}
         baseline_ref = self.store.object_put(scope, canonical(baseline))
         message_ref = self.store.object_put(scope, p["raw_message"])
         if project["spec_profile_explicit"]:
@@ -1014,8 +1036,9 @@ class Controller:
         for group, info in result["capacity_by_group"].items():
             attempts = [a for _, a in all_attempts if a["config_group"] == group]
             counts = {"reserved": sum(a["state"] == "RESERVED" for a in attempts),
-                      "confirmed_active": sum(a["state"] in {"RUNNING", "WAITING_INPUT", "CANCEL_REQUESTED"} for a in attempts),
-                      "unknown_active": sum(a["state"] in {"STARTING", "SUSPECT", "LOST"} and stages.attempt_active(a) for a in attempts),
+                      "confirmed_active": sum(a["state"] in {"RUNNING", "WAITING_INPUT", "CANCEL_REQUESTED"}
+                                              and intent.uses_semaphore_slot(a) for a in attempts),
+                      "unknown_active": sum(a["state"] in {"STARTING", "SUSPECT", "LOST"} and intent.uses_semaphore_slot(a) for a in attempts),
                       "queued": sum(a["state"] == "QUEUED" for a in attempts)}
             info.update(counts)
             info["available_for_admission"] = max(0, info.get("effective_cap", info["maxConcurrent"]) - sum(counts[k] for k in ("reserved", "confirmed_active", "unknown_active")))
@@ -1213,7 +1236,7 @@ class Controller:
             return waiters, set()
         group_info = self.resource_status["snapshot"]["groups"][group]
         limit = group_info.get("effective_cap", group_info["maxConcurrent"])
-        active = sum(a["config_group"] == group and a["state"] != "RESERVED" and stages.attempt_active(a)
+        active = sum(a["config_group"] == group and a["state"] != "RESERVED" and intent.uses_semaphore_slot(a)
                      for _, a in self.store.all("attempt"))
         return waiters, {a["attempt_id"] for _, a in waiters[:max(0, limit - active)]}
 
@@ -1270,6 +1293,8 @@ class Controller:
     def subagent_bind(self, scope, p, caller):
         attempt = self.attempt(scope, p["attempt_id"])
         self.current(attempt, p)
+        if attempt.get("execution_mode") == "native_lease":
+            require(attempt["lease_expires_at"] > time.time(), "STATE_CONFLICT", "Native lease has expired")
         require(attempt["state"] in {"STARTING", "SUSPECT"}, "STATE_CONFLICT", "Attempt is not awaiting binding")
         require(attempt["invocation"]["mode"] != "cli" or caller.identity == "controller-runner", "PERMISSION_REQUIRED", "CLI binding requires a Runner receipt")
         require(bool(p.get("handle")), "INPUT_INVALID", "Actual execution handle required")
@@ -1418,6 +1443,8 @@ class Controller:
     def subagent_confirm_exit(self, scope, p, caller):
         attempt = self.attempt(scope, p["attempt_id"])
         self.current(attempt, p)
+        require(attempt.get("execution_mode") != "native_lease", "STATE_CONFLICT",
+                "Finalize native leases through lease.release")
         require(stages.attempt_active(attempt), "STATE_CONFLICT", "Attempt is not active")
         require(attempt["invocation"]["mode"] != "cli" or caller.identity == "controller-runner", "PERMISSION_REQUIRED", "CLI termination is confirmed by the Runner receipt")
         require(bool(p.get("evidence_ref")), "INPUT_INVALID", "Termination evidence required")
@@ -1487,6 +1514,8 @@ class Controller:
     def _require_result_attempt(self, scope, p, caller, task, attempt):
         require((not caller.delegated and caller.role in {"operator", "leader"}) or caller.task_id == task["task_id"], "PERMISSION_REQUIRED", "Worker is bound to another task")
         require(p.get("expected_revision") == task["task_revision"], "STATE_CONFLICT", "Task input changed")
+        if attempt.get("execution_mode") == "native_lease":
+            require(attempt["lease_expires_at"] > time.time(), "STATE_CONFLICT", "Native lease has expired")
         require(attempt["state"] in {"RUNNING", "WAITING_INPUT"} or (attempt["state"] == "SUSPECT" and caller.identity == "controller-runner" and not attempt.get("cancel_requested")), "STATE_CONFLICT", "Attempt is not accepting output")
         require(attempt["invocation"]["mode"] != "cli" or not p.get("execution_ended") or caller.identity == "controller-runner",
                 "PERMISSION_REQUIRED", "CLI termination is confirmed by the Runner receipt")
@@ -1552,27 +1581,42 @@ class Controller:
     def task_retry(self, scope, p, caller):
         flags = ("reopen_completed_local", "escalate_effort")
         _require_command_fields(p, **{flag: "boolean" for flag in flags if flag in p})
-        reopen = p.get("reopen_completed_local", False)
         task = self.task(scope, p["task_id"])
         self.current(task, p)
+        local_develop = (task["role"] == "develop" and task["kind"] == "change"
+                         and task.get("deliver_to") == "local")
+        require(bool(task.get("current_attempt_id")), "STATE_CONFLICT", "No previous attempt to retry")
+        attempt = self.attempt(scope, task["current_attempt_id"])
+        attempt_id = attempt["attempt_id"]
+        successful_output = task["state"] == "OUTPUT_READY" and attempt["state"] == "SUCCEEDED"
+        receipts = [row for row in self.store.find(scope, local_verification.KIND)
+                    if row.get("test_attempt_id") == attempt_id
+                    or attempt_id in (row.get("develop_attempt_ids") or [row.get("develop_attempt_id")])]
+        failed_verification = (receipts[-1]["verification_id"]
+                               if successful_output and receipts and all(row["status"] == "FAILED" for row in receipts)
+                               else None)
+        prior_pass = None
+        if local_develop and task["state"] == "DONE" and task.get("completion_tier") == "local":
+            current_run = stages.run_id(self.project(scope))
+            prior_pass = local_verification.latest_passed_verification(
+                row for row in receipts if stages.run_id(row) == current_run)
+        reopen = p.get("reopen_completed_local", False)
+        if reopen and local_develop and failed_verification:
+            reopen = False
+        elif "reopen_completed_local" not in p and prior_pass:
+            review = local_verification.latest_matching_visual_review(prior_pass, self.store.find(scope, "visual_review"))
+            reopen = review is not None and review["verdict"] == "NEEDS_POLISH"
         if reopen:
-            require(task["role"] == "develop" and task["kind"] == "change" and task.get("deliver_to") == "local"
-                    and task["state"] == "DONE" and task.get("completion_tier") == "local"
+            require(local_develop and task["state"] == "DONE" and task.get("completion_tier") == "local"
                     and not task.get("pending_change_id") and not task.get("policy_revalidation")
                     and not any(a["task_id"] == task["task_id"] and stages.attempt_open(a)
                                 for a in self.store.find(scope, "attempt")),
                     "STATE_CONFLICT", "Reopening requires a completed local Develop change with no open attempt or pending change")
-        require(bool(task.get("current_attempt_id")), "STATE_CONFLICT", "No previous attempt to retry")
-        attempt = self.attempt(scope, task["current_attempt_id"])
         require(attempt.get("terminal_confirmed") is True, "STATE_CONFLICT" if reopen else "OPERATION_UNKNOWN",
                 "Previous execution remains unresolved")
-        successful_output = task["state"] == "OUTPUT_READY" and attempt["state"] == "SUCCEEDED"
-        failed_verification = None
-        if successful_output:
-            receipts = [row for row in self.store.find(scope, local_verification.KIND)
-                        if attempt["attempt_id"] in (row.get("develop_attempt_ids") or [row.get("develop_attempt_id")])]
-            if receipts and all(row["status"] == "FAILED" for row in receipts):
-                failed_verification = receipts[-1]["verification_id"]
+        unfrozen_analysis = (successful_output and task["kind"] == "analysis"
+                             and not any(row["author_attempt_id"] == attempt_id and intent.oracle_bindable(row)
+                                         for row in self.store.find(scope, "oracle")))
         missing_git_output = (successful_output and task["kind"] in {"change", "verification"}
                               and bool(task.get("worktree_base_commit")) and not task.get("verified_git_commits"))
         reason = p.get("reason")
@@ -1583,23 +1627,18 @@ class Controller:
             })
         retry_verification_id = failed_verification
         if reopen:
-            current_run = stages.run_id(self.project(scope))
-            prior = local_verification.latest_passed_verification(
-                row for row in self.store.find(scope, local_verification.KIND)
-                if stages.run_id(row) == current_run
-                and attempt["attempt_id"] in (row.get("develop_attempt_ids") or [row.get("develop_attempt_id")])
-            )
-            retry_verification_id = prior["verification_id"] if prior else task.get("local_verification_id")
+            retry_verification_id = prior_pass["verification_id"] if prior_pass else task.get("local_verification_id")
             for field in ("completion_tier", "delivery_outcome", "verified_output_ref", "completion_review_ref",
                           "local_verification_id", "local_verification_ref", "verified_combined_tree"):
                 task.pop(field, None)
         else:
-            require(attempt["state"] in {"FAILED", "CANCELLED", "LOST"} or failed_verification or missing_git_output,
+            output_retry = failed_verification or missing_git_output or unfrozen_analysis
+            require(attempt["state"] in {"FAILED", "CANCELLED", "LOST"} or output_retry,
                     "STATE_CONFLICT", "Previous attempt has no retryable outcome")
             require((task["state"] == "BLOCKED" or (task["state"] == "READY" and attempt["state"] == "CANCELLED")
-                     or failed_verification or missing_git_output),
+                     or output_retry),
                     "STATE_CONFLICT", "Retry requires a retryable task and disposition")
-            require(failed_verification or missing_git_output
+            require(output_retry
                     or attempt.get("failure_class") in {"RESULT_INVALID", "EXECUTION_FAILED", "EXECUTION_TIMEOUT", "PERMISSION_BLOCKED"}
                     or attempt["state"] in {"CANCELLED", "LOST"}
                     or attempt.get("suspect_resolution", {}).get("resolution") == "confirmed_not_started",
@@ -1890,6 +1929,7 @@ class Controller:
         raw_bytes = self.store.object_get(scope, p["content_ref"])
         design_brief = p.get("design_brief")
         workpacks = p.get("workpacks")
+        embedded = None
         if workpacks is None:
             try:
                 raw_text = raw_bytes.decode("utf-8")
@@ -1907,12 +1947,13 @@ class Controller:
                     embedded = extract_and_validate_workpacks(raw_text, fallback_design_brief=design_brief)
                 except DeliveryError:
                     embedded = None
-                if embedded is not None and embedded != workpacks:
-                    raise DeliveryError(
-                        "INPUT_INVALID",
-                        "Explicit workpacks must match the coco-workpacks block embedded in content_ref",
-                        details={"field_path": "/workpacks"},
-                    )
+            if embedded != workpacks and "amendment_reason" not in p:
+                raise DeliveryError(
+                    "INPUT_INVALID",
+                    "Explicit workpacks differ from content_ref. Supply amendment_reason to freeze a revision.",
+                    details={"field_path": "/workpacks"},
+                )
+        amended = "workpacks" in p and embedded != workpacks
         additions = workpacks["tasks"]
         require(all(new.get("effective_specs_digest", project["effective_specs_digest"])
                     == project["effective_specs_digest"] for new in additions),
@@ -1925,8 +1966,29 @@ class Controller:
         key = p["oracle_id"]
         oracle_fields = {field: workpacks[field] for field in (
             "intent_decisions", "acceptance_checks", "design_brief", "design_decisions", "verification_plan",
+            "requirement_coverage",
         ) if field in workpacks}
-        oracle = self.oracle_register(scope, oracle_fields | p, caller)
+        oracle = self.oracle_register(scope, p | oracle_fields, caller)
+        if amended:
+            original = embedded or {}
+            before = {row["task_id"]: row for row in original.get("tasks", [])}
+            after = {row["task_id"]: row for row in additions}
+            summary = {
+                "changed_fields": sorted(field for field in original.keys() | workpacks.keys()
+                                         if original.get(field) != workpacks.get(field)),
+                "added_task_ids": sorted(after.keys() - before.keys()),
+                "removed_task_ids": sorted(before.keys() - after.keys()),
+                "changed_task_ids": sorted(tid for tid in before.keys() & after.keys() if before[tid] != after[tid]),
+            }
+            amended_ref = self.store.object_put(scope, f"```coco-workpacks\n{canonical(workpacks)}\n```\n")
+            oracle.update(author_content_ref=p["content_ref"], amended_workpacks_ref=amended_ref,
+                          amendment_reason=p["amendment_reason"], amended_by=caller.identity,
+                          amendment_diff_summary=summary, oracle_content_ref=amended_ref, oracle_content_sha256=amended_ref)
+            oracle = self.save(scope, "oracle", key, oracle)
+            self.store.event(scope, "oracle.amended", {field: oracle[field] for field in (
+                "oracle_id", "author_content_ref", "amended_workpacks_ref", "amendment_reason", "amended_by",
+                "amendment_diff_summary",
+            )})
         self.task_complete(scope, {"task_id": task["task_id"], "review_ref": p["review_ref"],
                                    "expected_revision": self.task(scope, task["task_id"])["revision"]},
                            caller, completed_local=True)
@@ -2182,13 +2244,174 @@ class Controller:
         return self.store.put(scope, "checkpoint", key, {"checkpoint_id": key, "manifest": snapshot,
             "portable_manifest_digest": digest(snapshot)}, None)
 
-    def task_dispatch(self, scope, p, caller, *, prepared):
-        return intent.task_dispatch(self, scope, p, caller, prepared)
+    def task_dispatch(self, scope, p, caller, *, prepared, lease=None):
+        return intent.task_dispatch(self, scope, p, caller, prepared, lease=lease)
 
-    def prepare_task_batch_dispatch(self, payload, caller):
+    def reclaim_expired_leases(self):
         from .recovery import _transaction
 
-        command = "task.batch_dispatch"
+        now = time.time()
+
+        def expired(attempt):
+            return ("lease_id" in attempt and "native_lease_expired_at" not in attempt
+                    and not attempt.get("cancel_requested") and intent.uses_semaphore_slot(attempt)
+                    and attempt["lease_expires_at"] <= now)
+
+        stale = [(scope, a["attempt_id"]) for scope, a in self.store.all("attempt") if expired(a)]
+        if not stale:
+            return
+        with _transaction(self.store.db, write=True):
+            for scope, aid in stale:
+                attempt = self.attempt(scope, aid)
+                project = self.project(scope)
+                if (not expired(attempt) or stages.run_id(attempt) != stages.run_id(project)
+                        or project.get("authority_status") in {"RELINQUISHED", "RECOVERY_READ_ONLY"}
+                        or project.get("control_status") == "RECOVERY_READ_ONLY"):
+                    continue
+                if attempt["execution_mode"] == "native_lease":
+                    # Revoke admission and adoption immediately. Keep this worktree quarantined
+                    # until the coordinator attests that the host worker has stopped.
+                    attempt.update(state="SUSPECT", native_lease_expired_at=now, terminal_confirmed=False,
+                                   suspect_diagnostics={"outcome_class": "NATIVE_LEASE_EXPIRED",
+                                                        "remediation_action": "Confirm the host worker stopped and release the lease."})
+                    self.save(scope, "attempt", aid, attempt)
+                elif attempt["state"] != "SUSPECT":
+                    self.subagent_cancel(scope, {"attempt_id": aid, "expected_revision": attempt["revision"]}, None)
+                else:
+                    continue
+                self.store.event(scope, "lease.expired", {"attempt_id": aid, "task_id": attempt["task_id"]})
+
+    def lease_slots(self, groups):
+        summary = intent._resource_summary(self)["groups"]
+        return sum(intent._batch_admission_capacity(self, group, summary[group])
+                   for group in set(groups) if group in summary)
+
+    def _lease_attempt(self, scope, p, caller):
+        require(p.get("attempt_id") or p.get("lease_id"), "INPUT_INVALID", "Supply attempt_id or lease_id")
+        if "attempt_id" in p:
+            attempt = self.attempt(scope, p["attempt_id"])
+        else:
+            attempt = next((a for a in self.store.find(scope, "attempt") if a.get("lease_id") == p["lease_id"]), None)
+        require(attempt and attempt.get("lease_id") and p.get("lease_id", attempt["lease_id"]) == attempt["lease_id"],
+                "NOT_FOUND", "Lease not found for this attempt")
+        require(caller.role == "operator" or caller.identity == attempt["lease_owner"],
+                "PERMISSION_REQUIRED", "Lease is owned by another coordinator")
+        stages.require_current_run(self.project(scope), stages.run_id(attempt))
+        return attempt
+
+    def lease_renew(self, scope, p, caller):
+        attempt = self._lease_attempt(scope, p, caller)
+        now = time.time()
+        require(intent.uses_semaphore_slot(attempt) and not attempt.get("cancel_requested")
+                and attempt["lease_expires_at"] > now, "STATE_CONFLICT", "Lease is no longer renewable")
+        ttl = p.get("lease_ttl_seconds", DEFAULT_LEASE_TTL_SECONDS)
+        attempt["lease_expires_at"] = min(attempt["lease_expires_at"] + ttl, now + 7200)
+        saved = self.save(scope, "attempt", attempt["attempt_id"], attempt)
+        return {key: saved[key] for key in ("lease_id", "attempt_id", "lease_expires_at")}
+
+    def lease_release(self, scope, p, caller):
+        releases = p["releases"]
+        require(releases, "INPUT_INVALID", "Provide at least one lease release")
+        entries = []
+        for item in releases:
+            require(isinstance(item, dict) and item.keys() <= {"attempt_id", "outcome", "summary", "auto_commit_worktree"},
+                    "INPUT_INVALID", "Release entries require attempt_id and outcome with optional summary and auto_commit_worktree")
+            _require_command_fields(item, attempt_id="string", outcome="string",
+                                    **{k: t for k, t in {"summary": "string", "auto_commit_worktree": "boolean"}.items() if k in item})
+            require(item["outcome"] in {"SUCCEEDED", "FAILED", "CANCELLED"}, "INPUT_INVALID", "Invalid release outcome")
+            entries.append((self._lease_attempt(scope, item, caller), item))
+        require(len({a["attempt_id"] for a, _ in entries}) == len(entries), "INPUT_INVALID", "Release attempts must be distinct")
+        released, pending = [], []
+        for attempt, item in entries:
+            aid, outcome = attempt["attempt_id"], item["outcome"]
+            requested_outcome = attempt.get("lease_release_requested_outcome")
+            if attempt.get("terminal_confirmed") is True and not stages.attempt_open(attempt):
+                require(attempt["state"] == outcome or requested_outcome == outcome and attempt["state"] == "CANCELLED",
+                        "STATE_CONFLICT", "Release outcome differs from recorded terminal state")
+            elif attempt["execution_mode"] == "cli_sandbox" and attempt["state"] not in {"RESERVED", "QUEUED"}:
+                require(outcome != "SUCCEEDED", "OPERATION_UNKNOWN", "Sandbox success requires a confirmed Runner result")
+                require(attempt["state"] != "SUSPECT", "OPERATION_UNKNOWN", "Reconcile the sandbox before releasing it")
+                if not attempt.get("cancel_requested"):
+                    attempt = self.subagent_cancel(scope, {"attempt_id": aid, "expected_revision": attempt["revision"]}, caller)
+                    self.save(scope, "attempt", aid, {**attempt, "lease_release_requested_outcome": outcome})
+                pending.append({"attempt_id": aid, "reason": "RUNNER_EXIT_PENDING"})
+                continue
+            elif outcome == "SUCCEEDED":
+                require(attempt["execution_mode"] == "native_lease", "OPERATION_UNKNOWN",
+                        "Sandbox success requires a confirmed Runner result")
+                self._release_native_output(scope, p, caller, attempt, item)
+            else:
+                task = self.task(scope, attempt["task_id"])
+                if task.get("current_attempt_id") == aid and task["state"] in {"ACTIVE", "OUTPUT_READY"}:
+                    for field in ("output_manifest_ref", "required_object_refs", "verified_git_commits", "rules_snapshot_ref"):
+                        task.pop(field, None)
+                    self.save(scope, "task", task["task_id"], {**task, "state": "BLOCKED"})
+                attempt.update(state=outcome, terminal_confirmed=True, ended_at=time.time(),
+                               failure_class="CANCELLED" if outcome == "CANCELLED" else "EXECUTION_FAILED")
+                attempt.pop("suspect_diagnostics", None)
+                self.save(scope, "attempt", aid, attempt)
+            latest = self.attempt(scope, aid)
+            if "lease_released_at" not in latest:
+                latest.update(lease_released_at=time.time(), lease_release_summary=item.get("summary"))
+                self.save(scope, "attempt", aid, latest)
+                self.store.db.execute("UPDATE outbox SET status='CONFIRMED' WHERE id=?", (aid,))
+                self.store.event(scope, "lease.released", {"attempt_id": aid, "task_id": attempt["task_id"], "outcome": outcome})
+            released.append({"attempt_id": aid, "lease_id": attempt["lease_id"], "outcome": outcome})
+        self._finish_cancel(scope)
+        slots = self.lease_slots(a["config_group"] for a, _ in entries)
+        project = self.project(scope)
+        ready, _ = intent._ready_dispatch_tasks(self.store, project, self.store.find(scope, "task"),
+                                                self.store.find(scope, "oracle"), self.store.find(scope, "attempt"))
+        deferred = {row["task_id"] for admission in self.store.find(scope, "wave_admission")
+                    if stages.run_id(admission) == stages.run_id(project)
+                    for row in admission["deferred"] if row["reason"] == "CAPACITY_LIMITED"}
+        ready.sort(key=intent.lease_dispatch_priority)
+        return {"released": released, "pending": pending, "available_slots": slots,
+                "next_deferred_task_ids": [t["task_id"] for t in ready if t["task_id"] in deferred][:slots]}
+
+    def _release_native_output(self, scope, p, caller, attempt, item):
+        from .outputs import _worktree_changes, _worktree_status, commit_worktree_output, resolve_git_output
+        from .path_scope import changed_paths
+        from .workspaces import validate_workspace
+
+        project = self.project(scope)
+        task = self.task(scope, attempt["task_id"])
+        require(attempt["lease_expires_at"] > time.time(), "STATE_CONFLICT", "Expired lease cannot adopt output")
+        require(not _worktree_status(project["workspace"]), "WORKSPACE_CONFLICT", "Registered checkout must be clean")
+        aid = attempt["attempt_id"]
+        submitted = {"attempt_id": aid, "expected_revision": task["task_revision"], "execution_ended": True, "exit_code": 0}
+        self._require_result_attempt(scope, submitted, caller, task, attempt)
+        binding = validate_workspace(project, task, allow_advanced=True)
+        status = _worktree_status(binding["workspace"])
+        files, _ = _worktree_changes(status)
+        changed_paths(task["owned_paths"], files, len(files))
+        if not status and task["state"] == "OUTPUT_READY" and attempt.get("result_ref"):
+            manifest = json.loads(self.store.object_get(scope, attempt["result_ref"]))
+            adopted = json.loads(self.store.object_get(scope, task["output_manifest_ref"]))["outputs"]
+            if task["kind"] in {"change", "verification"} or binding["head"] != binding["base_commit"]:
+                require(task.get("verified_git_commits") == [binding["head"]], "RESULT_GIT_INVALID",
+                        "Submitted Git output must match the current worktree HEAD")
+                resolve_git_output(self.store, project, task, binding["head"])
+        else:
+            if item.get("auto_commit_worktree", True):
+                output = commit_worktree_output(self.store, project, task, attempt)
+            else:
+                require(not status and binding["head"] != binding["base_commit"], "RESULT_GIT_INVALID",
+                        "Disabling controlled commit requires a clean worktree with a committed output")
+                output = resolve_git_output(self.store, project, task, binding["head"])
+            adopted = [output]
+            manifest = {"schema_version": 1, "project_id": scope, "task_id": task["task_id"],
+                        "task_revision": task["task_revision"], "task_brief_digest": task["brief_digest"],
+                        "attempt_id": aid, "authority_epoch": project["epoch"], "outcome": "OUTPUT_READY",
+                        "outputs": [{"kind": "git_commit", "ref": output["commit"]}], "summary": item.get("summary", "")}
+        require(not _worktree_status(project["workspace"]) and not _worktree_status(binding["workspace"]),
+                "WORKSPACE_CONFLICT", "Checkouts must stay clean during result adoption")
+        final = self.task_submit_result(scope, {**submitted, "manifest": manifest}, caller, resolved_outputs=adopted)
+        require(final["state"] == "OUTPUT_READY", "RESULT_INVALID", "Lease result did not pass adoption")
+
+    def prepare_task_batch_dispatch(self, payload, caller, *, command="task.batch_dispatch"):
+        from .recovery import _transaction
+
         validate_command_payload(command, payload)
         scope, request = payload["scope_id"], payload["request_id"]
         self.authorize(caller, scope, command)
@@ -2197,6 +2420,7 @@ class Controller:
         fingerprint = digest({"command": command, "payload": payload})
         if self.resources is not None:
             self.refresh_resources()
+        self.reclaim_expired_leases()
         db = self.store.db
         with _transaction(db, write=True):
             self.require_mutation_authority(scope, command)
@@ -2211,7 +2435,7 @@ class Controller:
             project = self.project(scope)
             stages.require_current_run(project, payload.get("run_id"))
             try:
-                plan = intent.prepare_batch_dispatch(self, scope, payload, project)
+                plan = intent.prepare_batch_dispatch(self, scope, payload, project, leasing=command == "wave.acquire")
             except DeliveryError as error:
                 raise enrich_input_invalid(error, command, payload) from error
             for child in plan["children"]:
@@ -2223,7 +2447,7 @@ class Controller:
             db.execute("INSERT INTO commands VALUES(?,?,?,?)", (caller.identity, request, fingerprint, canonical(entry)))
             return entry
 
-    def finish_task_batch_dispatch(self, payload, caller, plan, outcomes):
+    def finish_task_batch_dispatch(self, payload, caller, plan, outcomes, *, command="task.batch_dispatch"):
         from .recovery import _transaction
 
         dispatched, skipped = [], list(plan["skipped"])
@@ -2231,7 +2455,10 @@ class Controller:
             if isinstance(outcome, (DeliveryError, ResourceError)) and outcome.code not in {
                 "PERMISSION_REQUIRED", "AUTHORITY_LOST",
             }:
-                skipped.append({"task_id": child["task_id"], "reason": outcome.code})
+                reason = outcome.code
+                if command == "wave.acquire" and reason == "RESOURCE_CAPACITY_FULL":
+                    reason = "CAPACITY_LIMITED"
+                skipped.append({"task_id": child["task_id"], "reason": reason})
             elif isinstance(outcome, BaseException):
                 raise outcome
             else:
@@ -2244,14 +2471,20 @@ class Controller:
             entry = json.loads(row["response"])
             if "batch_plan" not in entry:
                 return entry
-            self.require_mutation_authority(scope, "task.batch_dispatch")
+            self.require_mutation_authority(scope, command)
             stages.require_current_run(self.project(scope), plan["run_id"])
-            cursor = self.store.event(scope, "task.batch_dispatch", {
+            cursor = self.store.event(scope, command, {
                 "request_id": identifier(request), "caller": identifier(caller.identity),
                 "dispatched_count": len(dispatched), "run_id": plan["run_id"],
             })
             result = {"scope_id": scope, "dispatched": dispatched, "skipped": skipped,
                       "dispatched_count": len(dispatched), "latest_cursor": cursor}
+            if command == "wave.acquire":
+                result = {"scope_id": scope, "granted": dispatched, "deferred": skipped,
+                          "quota": {"requested": len(dispatched) + len(skipped), "granted": len(dispatched),
+                                    "deferred": len(skipped), "remaining_slots": self.lease_slots(payload["config_groups"])}}
+                self.store.put(scope, "wave_admission", digest([caller.identity, request]),
+                               {"run_id": plan["run_id"], "deferred": skipped}, None)
             response = {"accepted": True, "result": result, "events_cursor": cursor}
             db.execute("UPDATE commands SET response=? WHERE caller=? AND request_id=?",
                        (canonical(response), caller.identity, request))
@@ -2282,20 +2515,145 @@ class Controller:
                 if entry[1] <= 0 and self._request_locks.get(key) is entry:
                     self._request_locks.pop(key, None)
 
-    def task_batch_dispatch(self, payload, caller):
+    def task_batch_dispatch(self, payload, caller, *, command="task.batch_dispatch"):
         lock_key, lock_entry = self._acquire_request_lock(caller, payload)
         try:
-            entry = self.prepare_task_batch_dispatch(payload, caller)
+            entry = self.prepare_task_batch_dispatch(payload, caller, command=command)
             if "batch_plan" not in entry:
                 return entry
             plan = entry["batch_plan"]
             outcomes = []
+            lease = None if command != "wave.acquire" else {
+                "lease_ttl_seconds": DEFAULT_LEASE_TTL_SECONDS,
+                **{field: payload[field] for field in _LEASE_SETTINGS if field in payload},
+            }
             for child in plan["children"]:
                 try:
-                    outcomes.append(self.execute("task.dispatch", child, caller, batch_member=True))
+                    outcomes.append(self.execute("task.dispatch", child, caller, batch_member=True, lease=lease))
                 except (DeliveryError, ResourceError) as error:
                     outcomes.append(error)
-            return self.finish_task_batch_dispatch(payload, caller, plan, outcomes)
+            return self.finish_task_batch_dispatch(payload, caller, plan, outcomes, command=command)
+        finally:
+            self._release_request_lock(lock_key, lock_entry)
+
+    def wave_start(self, scope, p, caller):
+        from adapters.wakeup_harnesses import validate_wakeup
+
+        project = self.project(scope)
+        require(project["state"] == "EXECUTING" and project["control_status"] == "RUNNING",
+                "STATE_CONFLICT", "Project is not dispatching")
+        groups = p["config_groups"]
+        require(intent._strings(groups) and groups, "INPUT_INVALID", "Provide nonempty configuration groups")
+        resource_selection(project, None, None, groups, p.get("constraints"))
+        local_verification._settings(p)
+        callback = validate_wakeup(p["callback"]) if "callback" in p else None
+        if callback and callback["harness"] == "file_signal":
+            signal_path = Path(callback["signal_path"]).resolve()
+            require(not signal_path.is_relative_to(self.store.root.resolve()), "INPUT_INVALID",
+                    "signal_path must be outside Controller state")
+        ready, _ = intent._ready_dispatch_tasks(self.store, project, self.store.find(scope, "task"),
+                                                self.store.find(scope, "oracle"), self.store.find(scope, "attempt"))
+        task_ids = p.get("task_ids")
+        if task_ids is not None:
+            require(intent._strings(task_ids) and task_ids and len(set(task_ids)) == len(task_ids),
+                    "INPUT_INVALID", "task_ids must contain distinct non-blank IDs")
+            ready_ids = {t["task_id"] for t in ready}
+            require(all(tid in ready_ids for tid in task_ids), "STATE_CONFLICT", "Requested task is not ready for dispatch")
+        else:
+            task_ids = [t["task_id"] for t in ready]
+        job_id = digest([scope, caller.identity, p["request_id"]])
+        now = time.time()
+        dispatch = {"pending_task_ids": task_ids, "granted": [], "deferred": []}
+        stage = stages.run_id(project)
+        acquire = {key: p[key] for key in _BATCH_DISPATCH_FIELDS | _LEASE_SETTINGS if key in p}
+        acquire.update(scope_id=scope, request_id=f"wave-job:{job_id}:acquire", run_id=stage, config_groups=groups)
+        if task_ids:
+            acquire["task_ids"] = task_ids
+        job = self.store.put(scope, "wave_job", job_id, {
+            "wave_job_id": job_id, "scope_id": scope, "run_id": stage, "status": "RUNNING",
+            "created_at": now, "deadline": now + p.get("timeout_seconds", DEFAULT_WAVE_TIMEOUT_SECONDS),
+            "caller": vars(caller), "acquire": acquire if task_ids else None, "dispatch": dispatch, "dispatched": False,
+            "verification_status": None, "wakeup_receipt": None, "callback": callback,
+            "notify_on": p.get("notify_on", "wave_terminal"), "auto_verify": p.get("auto_verify", True),
+            "verification_overrides": {key: p[key] for key in _VERIFICATION_OVERRIDES if key in p},
+        }, None)
+        return self.wave_job_view(job)
+
+    @staticmethod
+    def wave_job_view(job):
+        fields = ("wave_job_id", "scope_id", "run_id", "status", "dispatch", "verification_status", "verification",
+                  "wakeup_receipt", "error", "created_at", "finished_at")
+        view = {**{key: job[key] for key in fields if key in job}, "granted": job["dispatch"]["granted"],
+                "deferred": job["dispatch"]["deferred"], "callback_registered": job.get("callback") is not None}
+        if view["callback_registered"] and (view["wakeup_receipt"] or {}).get("status") in {None, "DISPATCHING"}:
+            view["status"] = "RUNNING"
+        return view
+
+    def wave_collect_and_verify(self, payload, caller):
+        from .recovery import _transaction
+
+        command = "wave.collect_and_verify"
+        validate_command_payload(command, payload)
+        scope, request = payload["scope_id"], payload["request_id"]
+        self.authorize(caller, scope, command)
+        self.require_mutation_authority(scope, command)
+        local_verification._settings(payload)
+        explicit = {key: payload[key] for key in ("test_task_id", "develop_task_id", "develop_task_ids") if key in payload}
+        if explicit:
+            validate_command_payload("verification.local", {"scope_id": scope, "request_id": request, **explicit})
+        lock_key, lock_entry = self._acquire_request_lock(caller, payload)
+        try:
+            db = self.store.db
+            fingerprint = digest({"command": command, "payload": payload})
+            with _transaction(db, write=True):
+                row = db.execute("SELECT digest,response FROM commands WHERE caller=? AND request_id=?", lock_key).fetchone()
+                if row:
+                    require(row["digest"] == fingerprint, "STATE_CONFLICT", "request_id was used for different input")
+                    prior = json.loads(row["response"])
+                    if "collect_plan" not in prior:
+                        return prior
+                    stage = prior["collect_plan"]["run_id"]
+                else:
+                    project = self.project(scope)
+                    stage = stages.run_id(project)
+                    stages.require_current_run(project, payload.get("run_id"))
+                    prior = {"collect_plan": {"run_id": stage}}
+                    db.execute("INSERT INTO commands VALUES(?,?,?,?)", (*lock_key, fingerprint, canonical(prior)))
+            stages.require_current_run(self.project(scope), stage)
+            attempt_ids = payload.get("attempt_ids", [])
+            require(intent._strings(attempt_ids), "INPUT_INVALID", "attempt_ids must contain non-blank strings")
+            self.reclaim_expired_leases()
+            releases = payload.get("releases", []) + [{"attempt_id": aid, "outcome": "SUCCEEDED"} for aid in attempt_ids]
+            released = None
+            if releases:
+                released = self.execute("lease.release", {"scope_id": scope, "run_id": stage,
+                                        "request_id": f"{request}:release", "releases": releases}, caller)["result"]
+            plan = prior["collect_plan"]
+            if "verification_action" not in plan:
+                _, action = intent._project_brief(self, scope, {"scope_id": scope, "compact": True}) if not explicit else (None, explicit)
+                if not action:
+                    verification = local_verification.latest_passed_verification(
+                        row for row in self.store.find(scope, local_verification.KIND) if stages.run_id(row) == stage)
+                    active = [t for t in self.store.find(scope, "task") if t["state"] not in {"SUPERSEDED", "CANCELLED"}]
+                    require(verification and local_verification.verification_covers_active_tasks(verification, self.project(scope), active)[0],
+                            "DEPENDENCY_UNSATISFIED", "No current independent Test and Develop outputs are ready to verify")
+                    plan["verification"] = verification
+                plan["verification_action"] = action
+                db.execute("UPDATE commands SET response=? WHERE caller=? AND request_id=?", (canonical(prior), *lock_key))
+            verification = plan.get("verification")
+            if action := plan["verification_action"]:
+                overrides = {key: payload[key] for key in (*_VERIFICATION_OVERRIDES, "wall_seconds") if key in payload}
+                verification = self.execute("verification.local", {**action, **overrides,
+                                            "scope_id": scope, "run_id": stage, "request_id": f"{request}:verify"}, caller)["result"]
+            brief = self.execute("project.brief", {"scope_id": scope, "compact": payload.get("compact", True)}, caller)
+            with _transaction(db, write=True):
+                self.require_mutation_authority(scope, command)
+                stages.require_current_run(self.project(scope), stage)
+                cursor = self.store.event(scope, command, {"verification_id": verification["verification_id"], "run_id": stage})
+                response = {"accepted": True, "result": {"verification": verification, "brief": brief, "release": released},
+                            "events_cursor": cursor}
+                db.execute("UPDATE commands SET response=? WHERE caller=? AND request_id=?", (canonical(response), *lock_key))
+                return response
         finally:
             self._release_request_lock(lock_key, lock_entry)
 
@@ -2440,6 +2798,11 @@ class Controller:
         verdict = p["verdict"]
         if verdict not in VISUAL_REVIEW_VERDICTS:
             raise DeliveryError("INPUT_INVALID", "Use PASS or NEEDS_POLISH", details={"field_path": "/verdict"})
+        axes = {key: p[key] for key in ("ergonomics_passed", "aesthetics_passed") if key in p}
+        for key, passed in axes.items():
+            if verdict == "PASS" and passed is False:
+                raise DeliveryError("INPUT_INVALID", "Visual PASS requires every reported axis to pass",
+                                    details={"field_path": f"/{key}"})
         findings = p.get("findings", [])
         if "findings" in p and not (findings and intent._strings(findings)):
             raise DeliveryError("INPUT_INVALID", "findings must contain non-blank strings",
@@ -2454,7 +2817,7 @@ class Controller:
         record = self.store.put(scope, "visual_review", review_id, {
             **local_verification.visual_review_binding(verification),
             "review_id": review_id, "verdict": verdict, "summary": p["summary"],
-            "findings": findings, "reviewer_id": p.get("reviewer_id"), "recorded_at": time.time(),
+            "findings": findings, "reviewer_id": p.get("reviewer_id"), "recorded_at": time.time(), **axes,
         }, None)
         self.store.event(scope, "review.visual_recorded", {
             "review_id": review_id, "verification_id": p["verification_id"], "run_id": active_run,
@@ -2467,6 +2830,8 @@ class Controller:
             validate_command_payload("command.list", p)
             return list_command_contracts(p.get("category"), names_only=p.get("names_only", False))
         scope = p["scope_id"]
+        if command == "wave.status":
+            return self.wave_job_view(self.store.get(scope, "wave_job", p["wave_job_id"]))
         if command == "project.wait":
             result = intent.project_wait(self, scope, p, caller)
             if p.get("include_brief"):
@@ -2526,7 +2891,15 @@ class Controller:
             require((not caller.delegated and caller.role in {"operator", "leader"}) or caller.task_id == p["task_id"], "PERMISSION_REQUIRED", "Task is outside connection scope")
             return self.task(scope, p["task_id"])
         if command == "subagent.status":
-            attempt = self.attempt(scope, p["attempt_id"])
+            attempt_id = p.get("attempt_id")
+            if attempt_id is None:
+                require("task_id" in p, "INPUT_INVALID", "Supply attempt_id or task_id")
+                task = self.query("task.get", p, caller)
+                attempt_id = task.get("current_attempt_id")
+                require(attempt_id, "NOT_FOUND", "Task has no current attempt")
+            attempt = self.attempt(scope, attempt_id)
+            require("task_id" not in p or p["task_id"] == attempt["task_id"],
+                    "INPUT_INVALID", "attempt_id does not belong to task_id")
             require((not caller.delegated and caller.role in {"operator", "leader"}) or caller.task_id == attempt["task_id"], "PERMISSION_REQUIRED", "Attempt is outside connection scope")
             return _attempt_view(attempt, store_root=self.store.root)
         if command in {"resources.candidates", "resources.diagnose"}:

@@ -19,6 +19,7 @@ deliveryd = "controller.daemon:main"
 delivery-mcp = "mcp_facade:main"
 coco-console = "controller.console_server:main"
 coco-ui-probe = "controller.ui_probe:main"
+coco-ui-mock-preview = "controller.ui_mock_preview:main"
 coco-architect = "controller.architect:main"
 
 [tool.setuptools]
