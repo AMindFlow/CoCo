@@ -1,5 +1,7 @@
 """Named references for choosing and adapting a layout to the user's workflow."""
 
+from .errors import DeliveryError
+
 DESIGN_CATALOGUE_VERSION = 1
 DESIGN_PHILOSOPHY_VERSION = 1
 DESIGN_PHILOSOPHY_PROFILES = ("auto", "tactile_glass", "editorial_craft", "neutral_utility", "none")
@@ -90,10 +92,23 @@ DESIGN_REFERENCE_CATALOGUE = {
 }
 
 
+def validate_design_preferences(values, prefix=""):
+    if "design_profile" in values and values["design_profile"] not in DESIGN_PHILOSOPHY_PROFILES:
+        raise DeliveryError("INPUT_INVALID", "Use a supported design_profile",
+                            details={"field_path": f"{prefix}/design_profile"})
+    if "design_guidance" in values and (not isinstance(values["design_guidance"], str)
+                                       or not values["design_guidance"].strip()):
+        raise DeliveryError("INPUT_INVALID", "design_guidance must be a non-blank string",
+                            details={"field_path": f"{prefix}/design_guidance"})
+    return {field: values[field] for field in ("design_profile", "design_guidance") if field in values}
+
+
 def render_design_catalogue_summary(design_profile: str = "auto", design_guidance: str | None = None) -> str:
     """Render the catalogue for prompts without duplicating its guidance."""
-    if design_profile not in DESIGN_PHILOSOPHY_PROFILES:
-        raise ValueError(f"Unknown design profile {design_profile!r}")
+    preferences = {"design_profile": design_profile}
+    if design_guidance is not None:
+        preferences["design_guidance"] = design_guidance
+    validate_design_preferences(preferences)
     lines = [f"Design reference catalogue v{DESIGN_CATALOGUE_VERSION}"]
     for archetype in LAYOUT_ARCHETYPES:
         entry = DESIGN_REFERENCE_CATALOGUE[archetype]

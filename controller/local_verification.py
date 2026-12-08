@@ -1027,12 +1027,19 @@ def execute_materialize_local(plan):
     explicit_output = plan["explicit_output"]
     uses_default_output = plan["uses_default_output"]
     output_dir = plan["output_dir"]
-    binding = canonical({"output_dir": str(output_dir), "scope_id": scope, "verification_id": record["verification_id"]})
 
-    def require_default_binding(receipt):
-        require(not targets_root.is_symlink() and not receipt.is_symlink() and receipt.is_file()
-                and receipt.read_text(encoding="utf-8") == binding,
-                "WORKSPACE_CONFLICT", "Default delivery path is occupied without a matching CoCo receipt")
+    def require_binding(receipt, resolved):
+        message = "Delivery path is occupied without a matching CoCo receipt"
+        require(not targets_root.is_symlink() and not receipt.is_symlink() and receipt.is_file(),
+                "WORKSPACE_CONFLICT", message)
+        try:
+            owner = json.loads(receipt.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:  # ValueError includes UnicodeDecodeError.
+            raise DeliveryError("WORKSPACE_CONFLICT", message) from exc
+        require(isinstance(owner, dict) and owner.get("scope_id") == scope
+                and owner.get("output_dir") == str(resolved)
+                and (not uses_default_output or owner.get("verification_id") == record["verification_id"]),
+                "WORKSPACE_CONFLICT", message)
 
     def protect_target():
         message = "Materialization output_dir must be a non-symlink path outside the checkout and CoCo state"
@@ -1054,12 +1061,11 @@ def execute_materialize_local(plan):
             st = os.lstat(output_dir)
             require(stat.S_ISDIR(st.st_mode), "WORKSPACE_CONFLICT",
                     "Materialization output_dir cannot overwrite an existing non-directory file")
-            if uses_default_output and any(output_dir.iterdir()):
-                require_default_binding(_target_receipt_path(deliveries_root, resolved))
-            if explicit_output and not resolved.is_relative_to(deliveries_root):
+            if any(output_dir.iterdir()):
                 receipt = _target_receipt_path(deliveries_root, resolved)
-                is_empty = not any(output_dir.iterdir())
-                if not is_empty and not receipt.is_file():
+                if resolved.is_relative_to(deliveries_root):
+                    require_binding(receipt, resolved)
+                elif not receipt.is_file():
                     raise DeliveryError(
                         "WORKSPACE_CONFLICT",
                         "Refusing to overwrite an existing non-empty directory not materialized by CoCo; "
@@ -1097,26 +1103,34 @@ def execute_materialize_local(plan):
                         fresh.mkdir()
                         git("checkout-index", "-a", f"--prefix={fresh}/")
                         resolved_target = protect_target()
-                        if uses_default_output:
-                            require(not targets_root.is_symlink(), "WORKSPACE_CONFLICT", "Delivery receipt directory cannot use a symlink")
-                            targets_root.mkdir(exist_ok=True, mode=0o700)
-                            receipt = _target_receipt_path(deliveries_root, resolved_target)
-                            if os.path.lexists(receipt):
-                                require_default_binding(receipt)
-                            else:
-                                fd = os.open(receipt, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                                with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                                    stream.write(binding)
-                                    stream.flush()
-                                    os.fsync(stream.fileno())
+                        created_receipt = None
                         previous = Path(staging) / "previous"
-                        if os.path.lexists(output_dir):
-                            output_dir.rename(previous)
                         try:
+                            if resolved_target.is_relative_to(deliveries_root):
+                                require(not targets_root.is_symlink(), "WORKSPACE_CONFLICT",
+                                        "Delivery receipt directory cannot use a symlink")
+                                targets_root.mkdir(exist_ok=True, mode=0o700)
+                                receipt = _target_receipt_path(deliveries_root, resolved_target)
+                                if os.path.lexists(receipt):
+                                    require_binding(receipt, resolved_target)
+                                else:
+                                    fd = os.open(receipt, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                                    created_receipt = receipt
+                                    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                                        stream.write(canonical({"output_dir": str(resolved_target), "scope_id": scope,
+                                                                "verification_id": record["verification_id"]}))
+                                        stream.flush()
+                                        os.fsync(stream.fileno())
+                            if os.path.lexists(output_dir):
+                                output_dir.rename(previous)
                             fresh.rename(output_dir)
                         except OSError:
-                            if os.path.lexists(previous):
-                                previous.rename(output_dir)
+                            try:
+                                if os.path.lexists(previous):
+                                    previous.rename(output_dir)
+                            finally:
+                                if created_receipt is not None:
+                                    created_receipt.unlink()
                             raise
                     if explicit_output and not resolved_target.is_relative_to(deliveries_root):
                         targets_root.mkdir(parents=True, exist_ok=True, mode=0o700)

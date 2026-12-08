@@ -97,6 +97,36 @@ def _strings(values):
     return isinstance(values, list) and all(isinstance(value, str) and value.strip() for value in values)
 
 
+def _preferred_option_ids(core, scope, task, options):
+    if task.get("current_chain_id"):
+        try:
+            chain = core.store.get(scope, "chain", task["current_chain_id"])
+        except DeliveryError as error:
+            if error.code != "NOT_FOUND":
+                raise
+        else:
+            if (chain.get("task_revision") == task["task_revision"]
+                    and isinstance(chain.get("options"), list) and type(chain.get("cursor")) is int
+                    and 0 <= chain["cursor"] < len(chain["options"])):
+                active = chain["options"][chain["cursor"]].get("option_id")
+                if active in options:
+                    return [active, *(oid for oid in options if oid != active)]
+    return list(options)
+
+
+def _lease_family(core, option, lease):
+    harness = option["entry"]["harness"]
+    observed_family = core.harness_family(option) or harness
+    aliases = {"codex_exec": "codex", "dsh_headless": "dsh", "stdio_file": "stdio"}
+    family = aliases.get(observed_family, observed_family)
+    caller = lease.get("caller_harness")
+    same_family = aliases.get(caller, caller) == family
+    if lease.get("execution_mode") == "native_lease" and not same_family:
+        raise DeliveryError("INPUT_INVALID", "native_lease requires caller_harness to match the selected harness family",
+                            details={"field_path": "/caller_harness"})
+    return family, same_family
+
+
 def prepare_dispatch(core, scope, payload, daemon_managed, *, batch_member=False, lease=None):
     task, project = core.task(scope, payload["task_id"]), core.project(scope)
     wp = payload.get("workspace_prepare")
@@ -143,22 +173,7 @@ def prepare_dispatch(core, scope, payload, daemon_managed, *, batch_member=False
         require(_strings(option_ids) and len(option_ids) > 0 and len(set(option_ids)) == len(option_ids),
                 "INPUT_INVALID", "Unique nonempty option chain required")
     else:
-        option_ids = list(options)
-        if task.get("current_chain_id"):
-            try:
-                existing_chain = core.store.get(scope, "chain", task["current_chain_id"])
-            except DeliveryError:
-                existing_chain = None
-            if (
-                isinstance(existing_chain, dict)
-                and existing_chain.get("task_revision") == task.get("task_revision")
-                and isinstance(existing_chain.get("options"), list)
-                and type(existing_chain.get("cursor")) is int
-                and 0 <= existing_chain["cursor"] < len(existing_chain["options"])
-            ):
-                active_opt = existing_chain["options"][existing_chain["cursor"]].get("option_id")
-                if active_opt in options:
-                    option_ids = [active_opt, *[oid for oid in option_ids if oid != active_opt]]
+        option_ids = _preferred_option_ids(core, scope, task, options)
         require(option_ids, "RESOURCE_UNAVAILABLE", "No available role candidates")
     require(all(option_id in options for option_id in option_ids),
             "RESOURCE_UNAVAILABLE", "Chain must contain available role candidates")
@@ -173,17 +188,16 @@ def prepare_dispatch(core, scope, payload, daemon_managed, *, batch_member=False
     invocation = payload.get("invocation")
     if lease is not None:
         harness = entry["harness"]
-        observed_family = core.harness_family(option) or harness
-        families = {"codex_exec": "codex", "dsh_headless": "dsh", "stdio_file": "stdio"}
-        family = families.get(observed_family, observed_family)
-        caller_harness = lease.get("caller_harness")
-        if families.get(caller_harness, caller_harness) == family and lease.get("execution_mode") != "cli_sandbox":
+        family, same_family = _lease_family(core, option, lease)
+        if same_family and lease.get("execution_mode") != "cli_sandbox":
             invocation = {"mode": "native", "harness_family": family, "arguments": {"task_id": task["task_id"]},
                           "tool": "spawn_agent" if family == "codex" else "invoke_subagent"}
         else:
             adapter = _ADAPTER_BY_HARNESS.get(harness) or _ADAPTER_BY_HARNESS.get(family)
             require(adapter is not None, "CAPABILITY_UNSUPPORTED", "Selected harness has no managed sandbox adapter")
             invocation = {"mode": "cli", "adapter": adapter, "harness_family": family}
+            if adapter == "codex_exec" and "allow_nested_subagents" in entry:
+                invocation["allow_nested_subagents"] = entry["allow_nested_subagents"]
     if invocation is None:
         harness = entry["harness"]
         adapter = _ADAPTER_BY_HARNESS.get(harness)
@@ -334,12 +348,13 @@ def _grant_lease(core, scope, caller, attempt, lease):
             _, oracle_text, _, _ = _resolve_oracle_document(core.store, scope, oracle, max_chars=8000)
         prompt = f"Work in this isolated checkout: {attempt['workspace']}\n\n" + _build_prompt(context, oracle_text)
         for task in core.store.find(scope, "task"):
-            if task["task_id"] != attempt["task_id"] and (workspace := task.get("workspace")):
+            if (task["task_id"] != attempt["task_id"] and (workspace := task.get("workspace"))
+                    and workspace != attempt["workspace"]):
                 prompt = prompt.replace(workspace, "[isolated worktree]")
         folder = core.store.root.resolve() / "projects" / digest(scope) / "prompts"
-        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         require(not any(path.is_symlink() for path in (folder, folder.parent, folder.parent.parent)),
                 "WORKSPACE_CONFLICT", "Launch prompt directory cannot use symlinks")
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         prompt_path = folder / f"{aid}.md"
         fd = os.open(prompt_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
@@ -426,6 +441,10 @@ def prepare_batch_dispatch(core, scope, payload, project, *, leasing=False):
             skipped.append({"task_id": tid, "reason": "RESOURCE_UNAVAILABLE"})
             continue
         group = candidates[0]["config_group"]
+        if leasing and payload.get("execution_mode") == "native_lease":
+            options = {option["option_id"]: option for option in candidates if option["config_group"] == group}
+            selected_id = _preferred_option_ids(core, scope, task, options)[0]
+            _lease_family(core, options[selected_id], payload)
         children.append({"scope_id": scope, "run_id": stages.run_id(project), "task_id": tid,
                          "request_id": f"{payload['request_id']}:{tid}",
                          "expected_revision": task["task_revision"], "config_groups": [group], **shared_fields})

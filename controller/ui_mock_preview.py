@@ -13,9 +13,11 @@ execution.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+import errno
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import inspect
 import json
 import math
 import mimetypes
@@ -26,7 +28,7 @@ import secrets
 import stat
 import sys
 import tempfile
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 import time
 from typing import Any
 from urllib.parse import quote, unquote, urlsplit
@@ -47,11 +49,18 @@ _PNG_TEXT_CHUNKS = frozenset({b"tEXt", b"iTXt", b"zTXt"})
 _MAX_SCREENSHOT_BYTES = 10 * 1024 * 1024
 _MAX_STATIC_BYTES = 20 * 1024 * 1024
 _MAX_BRIDGE_REQ_BYTES = 1 * 1024 * 1024
-_MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024
+_MAX_BRIDGE_RESP_BYTES = 4 * 1024 * 1024
+_MAX_MOCK_ROUTES_BYTES = 1 * 1024 * 1024
+_MAX_REQ_BODY_BYTES = 1 * 1024 * 1024
 _MAX_MOCK_ROUTES = 256
+_HTTP_SOCKET_TIMEOUT_SECONDS = 5.0
 _DEFAULT_VIEWPORTS = ("1440x900", "390x844")
 _ALLOWED_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
 _REQ_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+_DIR_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+_FILE_READ_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+_FILE_CREATE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
 
 _MIME_BY_SUFFIX = {
     ".html": "text/html; charset=utf-8",
@@ -75,6 +84,142 @@ _MIME_BY_SUFFIX = {
     ".txt": "text/plain; charset=utf-8",
     ".md": "text/plain; charset=utf-8",
 }
+
+
+class _FileReadError(ValueError):
+    """Base error raised by safe descriptor-based regular-file reads."""
+
+
+class _FileTooLargeError(_FileReadError):
+    """Raised when a file exceeds its configured byte limit."""
+
+
+class _NotRegularFileError(_FileReadError):
+    """Raised when a path refers to a FIFO, socket, device, or other non-regular file."""
+
+
+class _IsDirectoryError(_FileReadError):
+    """Raised when a target path resolves to a directory."""
+
+
+def _validate_single_entry_name(name: str, *, field_name: str = "filename") -> str:
+    if (
+        not isinstance(name, str)
+        or not name
+        or name in {".", ".."}
+        or "/" in name
+        or "\\" in name
+        or "\0" in name
+    ):
+        raise ValueError(f"Invalid {field_name}: {name!r}")
+    return name
+
+
+def _open_subdir_nofollow(parent_fd: int, name: str) -> int:
+    _validate_single_entry_name(name, field_name="directory name")
+    fd = os.open(name, _DIR_OPEN_FLAGS, dir_fd=parent_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise OSError(errno.ENOTDIR, f"Not a directory: {name}")
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _mkdir_0700_dirfd(parent_fd: int, name: str) -> int:
+    _validate_single_entry_name(name, field_name="directory name")
+    try:
+        os.mkdir(name, 0o700, dir_fd=parent_fd)
+    except FileExistsError:
+        pass
+    fd = _open_subdir_nofollow(parent_fd, name)
+    try:
+        st = os.fstat(fd)
+        if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+            raise OSError(errno.EPERM, f"Directory not owned by current user: {name}")
+        os.fchmod(fd, 0o700)
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _dirfd_identity(fd: int) -> tuple[int, int]:
+    st = os.fstat(fd)
+    return (st.st_dev, st.st_ino)
+
+
+def _verify_subdir_identity(parent_fd: int, name: str, expected_fd: int) -> bool:
+    cur_fd = -1
+    try:
+        cur_fd = _open_subdir_nofollow(parent_fd, name)
+        return _dirfd_identity(cur_fd) == _dirfd_identity(expected_fd)
+    except (OSError, ValueError):
+        return False
+    finally:
+        if cur_fd >= 0:
+            try:
+                os.close(cur_fd)
+            except OSError:
+                pass
+
+
+def _write_bytes_atomic_0600_dirfd(dir_fd: int, filename: str, data: bytes) -> None:
+    _validate_single_entry_name(filename, field_name="filename")
+    tmp_name = f".{filename}.{secrets.token_hex(8)}.tmp"
+    fd = os.open(tmp_name, _FILE_CREATE_FLAGS, 0o600, dir_fd=dir_fd)
+    replaced = False
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            fd = -1
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        replaced = True
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if not replaced:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+
+
+def _write_json_atomic_0600_dirfd(dir_fd: int, filename: str, payload: dict[str, Any]) -> None:
+    data = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    _write_bytes_atomic_0600_dirfd(dir_fd, filename, data)
+
+
+def _ensure_private_dir_fd(path: Path) -> tuple[Path, int]:
+    if os.path.lexists(path):
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise DeliveryError("INPUT_INVALID", f"Directory path cannot be a symlink or non-directory: {path}")
+    try:
+        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(path, _DIR_OPEN_FLAGS)
+    except OSError as exc:
+        raise DeliveryError("INPUT_INVALID", f"Failed to open private directory {path}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise DeliveryError("INPUT_INVALID", f"Path is not a directory: {path}")
+        if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+            raise DeliveryError("INPUT_INVALID", f"Directory is not owned by current user: {path}")
+        os.fchmod(fd, 0o700)
+        resolved = path.resolve(strict=True)
+        return resolved, fd
+    except Exception:
+        os.close(fd)
+        raise
 
 
 def _validate_workspace_root(workspace_root: str | os.PathLike[str]) -> Path:
@@ -104,31 +249,46 @@ def _parse_relative_posix_path(raw: Any, *, field_name: str) -> PurePosixPath:
     rel = PurePosixPath(raw)
     if rel.is_absolute() or not rel.parts or ".." in rel.parts:
         raise DeliveryError("INPUT_INVALID", f"{field_name} must be a relative path inside workspace_root")
+    for part in rel.parts:
+        if part in {"", ".", ".."}:
+            raise DeliveryError("INPUT_INVALID", f"{field_name} contains an invalid path segment")
     return rel
 
 
-def _resolve_safe_relative_file(root: Path, raw_rel: Any, *, field_name: str) -> tuple[PurePosixPath, Path]:
-    rel = _parse_relative_posix_path(raw_rel, field_name=field_name)
-    cur = root
-    for part in rel.parts:
-        cur = cur / part
-        try:
-            st = os.lstat(cur)
-        except OSError as exc:
-            raise DeliveryError("INPUT_INVALID", f"{field_name} does not exist inside workspace_root") from exc
-        if stat.S_ISLNK(st.st_mode):
-            target = cur.resolve(strict=False)
-            if not target.is_relative_to(root):
-                raise DeliveryError("INPUT_INVALID", f"{field_name} symlink escapes workspace_root")
+def _validate_regular_file_in_dirfd(base_fd: int, rel_parts: Sequence[str], *, field_name: str) -> None:
+    if not rel_parts:
+        raise DeliveryError("INPUT_INVALID", f"{field_name} must be a non-empty relative path")
+    cur_fd = base_fd
+    owned_fd: int | None = None
     try:
-        resolved = cur.resolve(strict=True)
+        for part in rel_parts[:-1]:
+            _validate_single_entry_name(part, field_name=field_name)
+            nxt = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+            if owned_fd is not None:
+                os.close(owned_fd)
+            owned_fd = nxt
+            cur_fd = nxt
+        leaf = _validate_single_entry_name(rel_parts[-1], field_name=field_name)
+        fd = os.open(leaf, _FILE_READ_FLAGS, dir_fd=cur_fd)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise DeliveryError("INPUT_INVALID", f"{field_name} must point to a regular file inside workspace_root")
+        finally:
+            os.close(fd)
+    except DeliveryError:
+        raise
     except OSError as exc:
-        raise DeliveryError("INPUT_INVALID", f"{field_name} does not exist inside workspace_root") from exc
-    if not resolved.is_relative_to(root):
-        raise DeliveryError("INPUT_INVALID", f"{field_name} escapes workspace_root")
-    if not resolved.is_file():
-        raise DeliveryError("INPUT_INVALID", f"{field_name} must point to a regular file inside workspace_root")
-    return rel, resolved
+        if exc.errno == errno.ELOOP:
+            raise DeliveryError("INPUT_INVALID", f"{field_name} symlink is forbidden inside workspace_root") from exc
+        if exc.errno == errno.ENOENT:
+            raise DeliveryError("INPUT_INVALID", f"{field_name} does not exist inside workspace_root") from exc
+        raise DeliveryError("INPUT_INVALID", f"{field_name} cannot be opened safely inside workspace_root: {exc}") from exc
+    except ValueError as exc:
+        raise DeliveryError("INPUT_INVALID", str(exc)) from exc
+    finally:
+        if owned_fd is not None:
+            os.close(owned_fd)
 
 
 def _normalize_mock_routes(mock_routes: Any) -> dict[tuple[str, str], dict[str, Any]]:
@@ -235,6 +395,16 @@ def _normalize_viewports(viewports: str | Sequence[str]) -> list[str]:
     return [f"{w}x{h}" for w, h in parsed]
 
 
+def _bridge_client_timeout_seconds(timeout_seconds: float, viewport_count: int) -> float:
+    vp_count = max(1, int(viewport_count))
+    return max(float(timeout_seconds) * vp_count + 20.0, float(timeout_seconds) + 30.0)
+
+
+def _preview_overall_budget_seconds(timeout_seconds: float, viewport_count: int) -> float:
+    vp_count = max(1, int(viewport_count))
+    return float(timeout_seconds) * vp_count + 10.0
+
+
 def _sanitize_png(raw: bytes) -> bytes:
     if not raw.startswith(_PNG_MAGIC):
         raise ValueError("Invalid PNG signature")
@@ -262,58 +432,64 @@ def _sanitize_png(raw: bytes) -> bytes:
     raise ValueError("Missing or invalid PNG end chunk")
 
 
+def _read_regular_file_in_dirfd(base_fd: int, rel_parts: Sequence[str], *, max_bytes: int) -> bytes:
+    if not rel_parts:
+        raise ValueError("Invalid file path")
+    cur_fd = base_fd
+    owned_fd: int | None = None
+    try:
+        for part in rel_parts[:-1]:
+            _validate_single_entry_name(part, field_name="directory segment")
+            nxt = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+            if owned_fd is not None:
+                os.close(owned_fd)
+            owned_fd = nxt
+            cur_fd = nxt
+        leaf = _validate_single_entry_name(rel_parts[-1], field_name="file name")
+        fd = os.open(leaf, _FILE_READ_FLAGS, dir_fd=cur_fd)
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode):
+                raise _IsDirectoryError("Path is a directory")
+            if not stat.S_ISREG(st.st_mode):
+                raise _NotRegularFileError("File is not a regular file")
+            if st.st_size > max_bytes:
+                raise _FileTooLargeError("File exceeds size limit")
+            with os.fdopen(fd, "rb") as stream:
+                fd = -1
+                data = stream.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise _FileTooLargeError("File exceeds size limit")
+            return data
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    finally:
+        if owned_fd is not None:
+            os.close(owned_fd)
+
+
 def _read_regular_file_in_dir(base_dir: Path, raw_file: str, *, max_bytes: int) -> bytes:
-    if not isinstance(raw_file, str) or not raw_file or "\0" in raw_file:
+    if not isinstance(raw_file, str) or not raw_file or "\0" in raw_file or "\\" in raw_file:
         raise ValueError("Invalid file path")
     base_resolved = base_dir.resolve(strict=True)
     candidate = Path(raw_file)
     rel = candidate.relative_to(base_resolved) if candidate.is_absolute() else candidate
     if not rel.parts or ".." in rel.parts:
         raise ValueError("File path escapes directory")
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    dir_fd = os.open(base_resolved, dir_flags)
+    dir_fd = os.open(base_resolved, _DIR_OPEN_FLAGS)
     try:
-        for part in rel.parts[:-1]:
-            nxt = os.open(part, dir_flags, dir_fd=dir_fd)
-            os.close(dir_fd)
-            dir_fd = nxt
-        fd = os.open(rel.parts[-1], file_flags, dir_fd=dir_fd)
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
-                raise ValueError("File is not a regular file within size limit")
-            with os.fdopen(fd, "rb") as stream:
-                fd = -1
-                data = stream.read(max_bytes + 1)
-            if len(data) > max_bytes:
-                raise ValueError("File exceeds size limit")
-            return data
-        finally:
-            if fd >= 0:
-                os.close(fd)
+        return _read_regular_file_in_dirfd(dir_fd, rel.parts, max_bytes=max_bytes)
     finally:
         os.close(dir_fd)
 
 
 def _write_bytes_atomic_0600(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp_name = f".{path.name}.{secrets.token_hex(8)}.tmp"
-    tmp_path = path.parent / tmp_name
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    _, parent_fd = _ensure_private_dir_fd(path.parent)
     try:
-        with os.fdopen(fd, "wb") as stream:
-            os.fchmod(stream.fileno(), 0o600)
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(tmp_path, path)
+        _write_bytes_atomic_0600_dirfd(parent_fd, path.name, data)
     finally:
-        try:
-            if tmp_path.exists() or tmp_path.is_symlink():
-                tmp_path.unlink()
-        except OSError:
-            pass
+        os.close(parent_fd)
 
 
 def _write_json_atomic_0600(path: Path, payload: dict[str, Any]) -> None:
@@ -321,21 +497,11 @@ def _write_json_atomic_0600(path: Path, payload: dict[str, Any]) -> None:
     _write_bytes_atomic_0600(path, data)
 
 
-def _ensure_private_dir(path: Path) -> Path:
-    if os.path.lexists(path):
-        st = os.lstat(path)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            raise DeliveryError("INPUT_INVALID", f"Directory path cannot be a symlink or non-directory: {path}")
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(path, 0o700)
-    return path.resolve(strict=True)
-
-
-def _guess_mime(path: Path) -> str:
-    suffix = path.suffix.lower()
+def _guess_mime(filename: str) -> str:
+    suffix = Path(filename).suffix.lower()
     if suffix in _MIME_BY_SUFFIX:
         return _MIME_BY_SUFFIX[suffix]
-    guessed, _ = mimetypes.guess_type(str(path))
+    guessed, _ = mimetypes.guess_type(filename)
     if guessed:
         if guessed.startswith("text/") and "charset=" not in guessed:
             return f"{guessed}; charset=utf-8"
@@ -343,59 +509,61 @@ def _guess_mime(path: Path) -> str:
     return "application/octet-stream"
 
 
-def _resolve_static_http_file(root: Path, entry_dir: Path, raw_url_path: str) -> tuple[int, Path | None]:
+def _read_static_http_file(
+    root_fd: int,
+    entry_dir_parts: tuple[str, ...],
+    raw_url_path: str,
+) -> tuple[int, str | None, bytes | None]:
     decoded = unquote(raw_url_path)
     if "\0" in decoded or "\\" in decoded:
-        return 403, None
+        return 403, None, None
     rel_text = decoded.lstrip("/")
-    if not rel_text:
-        rel_text = "index.html"
-    segments = [seg for seg in rel_text.split("/") if seg]
-    if any(seg == ".." for seg in segments):
-        return 403, None
+    raw_segments = [seg for seg in rel_text.split("/") if seg]
+    if any(seg == ".." for seg in raw_segments):
+        return 403, None, None
+    segments = [seg for seg in raw_segments if seg != "."]
     if not segments:
-        return 404, None
+        segments = ["index.html"]
 
-    def _check_base(base: Path) -> tuple[int, Path | None]:
-        cur = base
-        for seg in segments:
-            cur = cur / seg
-            if not os.path.lexists(cur):
-                return 404, None
-            st = os.lstat(cur)
-            if stat.S_ISLNK(st.st_mode):
-                target = cur.resolve(strict=False)
-                if not target.is_relative_to(root):
-                    return 403, None
+    def _try_parts(parts: Sequence[str]) -> tuple[int, str | None, bytes | None]:
         try:
-            resolved = cur.resolve(strict=True)
-        except OSError:
-            return 404, None
-        if not resolved.is_relative_to(root):
-            return 403, None
-        if resolved.is_dir():
-            idx = resolved / "index.html"
-            if not os.path.lexists(idx):
-                return 404, None
-            if os.path.islink(idx) and not idx.resolve(strict=False).is_relative_to(root):
-                return 403, None
+            body = _read_regular_file_in_dirfd(root_fd, parts, max_bytes=_MAX_STATIC_BYTES)
+            return 200, parts[-1], body
+        except _IsDirectoryError:
             try:
-                idx_resolved = idx.resolve(strict=True)
-            except OSError:
-                return 404, None
-            if not idx_resolved.is_relative_to(root) or not idx_resolved.is_file():
-                return 403, None
-            return 200, idx_resolved
-        if not resolved.is_file():
-            return 403, None
-        return 200, resolved
+                idx_body = _read_regular_file_in_dirfd(
+                    root_fd,
+                    [*parts, "index.html"],
+                    max_bytes=_MAX_STATIC_BYTES,
+                )
+                return 200, "index.html", idx_body
+            except _FileTooLargeError:
+                return 413, None, None
+            except (_IsDirectoryError, _NotRegularFileError):
+                return 403, None, None
+            except OSError as exc:
+                if exc.errno == errno.ENOENT:
+                    return 404, None, None
+                return 403, None, None
+            except ValueError:
+                return 403, None, None
+        except _FileTooLargeError:
+            return 413, None, None
+        except _NotRegularFileError:
+            return 403, None, None
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+                return 404, None, None
+            return 403, None, None
+        except ValueError:
+            return 403, None, None
 
-    status, resolved = _check_base(root)
-    if status == 404 and entry_dir != root and entry_dir.is_relative_to(root):
-        fb_status, fb_resolved = _check_base(entry_dir)
+    status, filename, body = _try_parts(segments)
+    if status == 404 and entry_dir_parts:
+        fb_status, fb_name, fb_body = _try_parts([*entry_dir_parts, *segments])
         if fb_status != 404:
-            return fb_status, fb_resolved
-    return status, resolved
+            return fb_status, fb_name, fb_body
+    return status, filename, body
 
 
 class _QuietThreadingHTTPServer(ThreadingHTTPServer):
@@ -404,26 +572,89 @@ class _QuietThreadingHTTPServer(ThreadingHTTPServer):
 
 
 def _make_mock_handler(
-    root: Path,
-    entry_dir: Path,
+    root_fd: int,
+    entry_dir_parts: tuple[str, ...],
     routes: dict[tuple[str, str], dict[str, Any]],
 ) -> type[BaseHTTPRequestHandler]:
     class _MockPreviewHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = _HTTP_SOCKET_TIMEOUT_SECONDS
+
+        def setup(self) -> None:
+            super().setup()
+            self.connection.settimeout(_HTTP_SOCKET_TIMEOUT_SECONDS)
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-        def _drain_request_body(self) -> None:
+        def _drain_chunked_body(self) -> int | None:
+            total = 0
+            while True:
+                try:
+                    size_line = self.rfile.readline(256)
+                except (TimeoutError, OSError):
+                    return 408
+                if not size_line or not size_line.endswith(b"\n"):
+                    return 400
+                raw_hex = size_line.split(b";", 1)[0].strip()
+                try:
+                    chunk_size = int(raw_hex, 16)
+                except ValueError:
+                    return 400
+                if chunk_size < 0:
+                    return 400
+                if chunk_size == 0:
+                    while True:
+                        try:
+                            trailer = self.rfile.readline(256)
+                        except (TimeoutError, OSError):
+                            return 408
+                        if not trailer or trailer in (b"\r\n", b"\n"):
+                            return None
+                if total + chunk_size > _MAX_REQ_BODY_BYTES:
+                    return 413
+                remaining = chunk_size
+                while remaining > 0:
+                    try:
+                        chunk = self.rfile.read(min(remaining, 65536))
+                    except (TimeoutError, OSError):
+                        return 408
+                    if not chunk:
+                        return 400
+                    remaining -= len(chunk)
+                    total += len(chunk)
+                try:
+                    crlf = self.rfile.read(2)
+                except (TimeoutError, OSError):
+                    return 408
+                if crlf not in (b"\r\n", b"\n"):
+                    return 400
+
+        def _drain_request_body(self) -> int | None:
+            transfer_enc = (self.headers.get("Transfer-Encoding") or "").lower()
+            if "chunked" in transfer_enc:
+                return self._drain_chunked_body()
             raw_len = self.headers.get("Content-Length")
             if not raw_len:
-                return
+                return None
             try:
-                length = int(raw_len)
+                length = int(raw_len.strip())
             except ValueError:
-                return
-            if length > 0:
-                self.rfile.read(min(length, _MAX_REQUEST_BODY_BYTES))
+                return 400
+            if length < 0:
+                return 400
+            if length > _MAX_REQ_BODY_BYTES:
+                return 413
+            remaining = length
+            while remaining > 0:
+                try:
+                    chunk = self.rfile.read(min(remaining, 65536))
+                except (TimeoutError, OSError):
+                    return 408
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+            return None
 
         def _send_bytes(
             self,
@@ -436,6 +667,7 @@ def _make_mock_handler(
             has_cache_control: bool = False,
             head_only: bool = False,
         ) -> None:
+            self.close_connection = True
             self.send_response(status)
             if extra_headers:
                 for key, val in extra_headers.items():
@@ -459,7 +691,16 @@ def _make_mock_handler(
             return None
 
         def _handle(self, method: str) -> None:
-            self._drain_request_body()
+            drain_err = self._drain_request_body()
+            if drain_err is not None:
+                msg = {
+                    400: b"Bad Request",
+                    408: b"Request Timeout",
+                    413: b"Payload Too Large",
+                }.get(drain_err, b"Bad Request")
+                self._send_bytes(drain_err, msg, head_only=(method == "HEAD"))
+                return
+
             parsed = urlsplit(self.path)
             raw_path = parsed.path or "/"
             decoded_path = unquote(raw_path)
@@ -483,26 +724,20 @@ def _make_mock_handler(
                 self._send_bytes(405, b'{"error":"method_not_allowed"}', content_type="application/json; charset=utf-8")
                 return
 
-            status, file_path = _resolve_static_http_file(root, entry_dir, raw_path)
-            if status != 200 or file_path is None:
-                msg = b"Forbidden" if status == 403 else b"Not Found"
+            status, filename, body = _read_static_http_file(root_fd, entry_dir_parts, raw_path)
+            if status != 200 or filename is None or body is None:
+                msg = {
+                    403: b"Forbidden",
+                    404: b"Not Found",
+                    413: b"Payload Too Large",
+                }.get(status, b"Not Found")
                 self._send_bytes(status, msg, head_only=(method == "HEAD"))
-                return
-
-            try:
-                st = file_path.stat()
-                if st.st_size > _MAX_STATIC_BYTES:
-                    self._send_bytes(413, b"Payload Too Large", head_only=(method == "HEAD"))
-                    return
-                body = file_path.read_bytes()
-            except OSError:
-                self._send_bytes(404, b"Not Found", head_only=(method == "HEAD"))
                 return
 
             self._send_bytes(
                 200,
                 body,
-                content_type=_guess_mime(file_path),
+                content_type=_guess_mime(filename),
                 head_only=(method == "HEAD"),
             )
 
@@ -530,6 +765,24 @@ def _make_mock_handler(
     return _MockPreviewHandler
 
 
+def _invoke_ui_probe(
+    probe_argv: list[str],
+    *,
+    cancel_event: Event | None,
+    deadline: float | None,
+) -> tuple[int, dict[str, Any]]:
+    try:
+        params = inspect.signature(ui_probe.run_probe).parameters
+    except (TypeError, ValueError):
+        params = {}
+    kwargs: dict[str, Any] = {}
+    if "cancel_event" in params and cancel_event is not None:
+        kwargs["cancel_event"] = cancel_event
+    if "deadline" in params and deadline is not None:
+        kwargs["deadline"] = deadline
+    return ui_probe.run_probe(probe_argv, **kwargs)
+
+
 def run_mock_preview(
     workspace_root: str | os.PathLike[str],
     entry: str,
@@ -541,10 +794,16 @@ def run_mock_preview(
     eval_js: str | None = None,
     out_dir: str | os.PathLike[str] | None = None,
     timeout_seconds: float = 30.0,
+    out_dir_fd: int | None = None,
+    workspace_root_fd: int | None = None,
+    cancel_event: Event | None = None,
+    overall_deadline: float | None = None,
+    verify_out_dir: Callable[[], bool] | None = None,
+    on_server_shutdown_hook: Callable[[Callable[[], None] | None], None] | None = None,
 ) -> dict[str, Any]:
     """Serve `workspace_root` + declarative `mock_routes` on `127.0.0.1:0` and run real `coco-ui-probe`."""
     root = _validate_workspace_root(workspace_root)
-    rel_entry, resolved_entry = _resolve_safe_relative_file(root, entry, field_name="entry")
+    rel_entry = _parse_relative_posix_path(entry, field_name="entry")
     routes = _normalize_mock_routes(mock_routes)
     vp_labels = _normalize_viewports(viewports)
 
@@ -560,142 +819,209 @@ def run_mock_preview(
         if eval_js.lstrip().startswith("@"):
             raise DeliveryError("INPUT_INVALID", "eval_js must be inline JavaScript, not a @file path reference")
 
-    if out_dir is None:
-        target_out = Path(tempfile.mkdtemp(prefix="coco-mock-preview-"))
-        os.chmod(target_out, 0o700)
-        target_out = target_out.resolve(strict=True)
+    owned_root_fd = workspace_root_fd is None
+    if workspace_root_fd is None:
+        try:
+            root_fd = os.open(root, _DIR_OPEN_FLAGS)
+        except OSError as exc:
+            raise DeliveryError("INPUT_INVALID", f"Failed to open workspace_root securely: {exc}") from exc
     else:
-        target_out = _ensure_private_dir(Path(out_dir))
+        root_fd = workspace_root_fd
 
-    handler_cls = _make_mock_handler(root, resolved_entry.parent, routes)
-    server = _QuietThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
-    server_thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
-    server_thread.start()
+    owned_out_fd = out_dir_fd is None
+    target_out_fd: int | None = out_dir_fd
     try:
-        port = server.server_address[1]
-        encoded_entry = "/".join(quote(part, safe="") for part in rel_entry.parts)
-        target_url = f"http://127.0.0.1:{port}/{encoded_entry}"
+        _validate_regular_file_in_dirfd(root_fd, rel_entry.parts, field_name="entry")
 
-        with tempfile.TemporaryDirectory(prefix="coco-mock-preview-raw-") as raw_dir_str:
-            raw_dir = Path(raw_dir_str)
-            os.chmod(raw_dir, 0o700)
+        if target_out_fd is None:
+            if out_dir is None:
+                raw_out = Path(tempfile.mkdtemp(prefix="coco-mock-preview-"))
+                os.chmod(raw_out, 0o700)
+                target_out, target_out_fd = _ensure_private_dir_fd(raw_out)
+            else:
+                target_out, target_out_fd = _ensure_private_dir_fd(Path(out_dir))
+        else:
+            if out_dir is None:
+                raise DeliveryError("INPUT_INVALID", "out_dir path is required when out_dir_fd is supplied")
+            target_out = Path(out_dir)
 
-            probe_argv = [
-                "--url",
-                target_url,
-                "--viewports",
-                ",".join(vp_labels),
-                "--out",
-                str(raw_dir),
-                "--wait-ms",
-                "400",
-                "--timeout",
-                str(float(timeout_seconds)),
-            ]
-            if audit:
-                probe_argv.append("--audit")
-            if strict_ergonomics:
-                probe_argv.append("--strict-ergonomics")
-            if eval_js is not None:
-                probe_argv.extend(["--eval-js", eval_js])
+        effective_deadline = overall_deadline
+        if effective_deadline is None:
+            effective_deadline = time.monotonic() + _preview_overall_budget_seconds(timeout_seconds, len(vp_labels))
 
-            try:
-                _, probe_payload = ui_probe.run_probe(probe_argv)
-            except ui_probe._ProbeError as exc:
-                if exc.code == "INPUT_INVALID":
-                    raise DeliveryError("INPUT_INVALID", exc.message) from exc
-                return {
-                    "passed": False,
-                    "audit_passed": False,
-                    "audit_issues": [f"{exc.code}: {exc.message}"],
-                    "ergonomics_warnings": [],
-                    "console_errors": [],
-                    "visual_telemetry": {},
-                    "eval_result": None,
-                    "screenshots": [],
-                    "error": {"code": exc.code, "message": exc.message},
-                }
+        if cancel_event is not None and cancel_event.is_set():
+            return _error_response("PROBE_CANCELLED", "Mock preview cancelled before start")
+        if time.monotonic() >= effective_deadline:
+            return _error_response("PROBE_TIMEOUT", "Mock preview overall deadline exceeded before start")
 
-            viewport_entries = probe_payload.get("viewports")
-            if not isinstance(viewport_entries, list) or not viewport_entries:
-                viewport_entries = [probe_payload]
+        entry_dir_parts = rel_entry.parts[:-1]
+        handler_cls = _make_mock_handler(root_fd, entry_dir_parts, routes)
+        server = _QuietThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        server_shutdown_lock = Lock()
+        server_closed = False
 
-            console_errors: list[str] = []
-            visual_telemetry: dict[str, Any] = {}
-            eval_by_vp: dict[str, Any] = {}
-            screenshots: list[dict[str, Any]] = []
-            screenshot_issues: list[str] = []
+        def _shutdown_server_once() -> None:
+            nonlocal server_closed
+            with server_shutdown_lock:
+                if server_closed:
+                    return
+                server_closed = True
+                try:
+                    server.shutdown()
+                except OSError:
+                    pass
+                try:
+                    server.server_close()
+                except OSError:
+                    pass
 
-            for vp_entry in viewport_entries:
-                vp_info = vp_entry.get("viewport") or {}
-                vp_label = f"{vp_info.get('width', 'unknown')}x{vp_info.get('height', 'unknown')}"
-                for err in vp_entry.get("console_errors") or []:
-                    console_errors.append(f"[{vp_label}] console_error: {err}")
-                for err in vp_entry.get("page_errors") or []:
-                    console_errors.append(f"[{vp_label}] page_error: {err}")
+        server_thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        server_thread.start()
+        if on_server_shutdown_hook is not None:
+            on_server_shutdown_hook(_shutdown_server_once)
+        try:
+            port = server.server_address[1]
+            encoded_entry = "/".join(quote(part, safe="") for part in rel_entry.parts)
+            allowed_origin = f"http://127.0.0.1:{port}"
+            target_url = f"{allowed_origin}/{encoded_entry}"
 
-                erg = (vp_entry.get("audit") or {}).get("ergonomics") or {}
-                telemetry = erg.get("visual_telemetry")
-                if isinstance(telemetry, dict):
-                    visual_telemetry[vp_label] = telemetry
+            with tempfile.TemporaryDirectory(prefix="coco-mock-preview-raw-") as raw_dir_str:
+                raw_dir = Path(raw_dir_str)
+                os.chmod(raw_dir, 0o700)
 
+                probe_argv = [
+                    "--url",
+                    target_url,
+                    "--allowed-origin",
+                    allowed_origin,
+                    "--viewports",
+                    ",".join(vp_labels),
+                    "--out",
+                    str(raw_dir),
+                    "--wait-ms",
+                    "400",
+                    "--timeout",
+                    str(float(timeout_seconds)),
+                ]
+                if audit:
+                    probe_argv.append("--audit")
+                if strict_ergonomics:
+                    probe_argv.append("--strict-ergonomics")
                 if eval_js is not None:
-                    eval_by_vp[vp_label] = vp_entry.get("eval_result")
+                    probe_argv.extend(["--eval-js", eval_js])
 
-                raw_shot = vp_entry.get("screenshot_path")
-                if raw_shot:
-                    try:
-                        raw_bytes = _read_regular_file_in_dir(raw_dir, raw_shot, max_bytes=_MAX_SCREENSHOT_BYTES)
-                        clean_bytes = _sanitize_png(raw_bytes)
-                        sha = hashlib.sha256(clean_bytes).hexdigest()
-                        dest = target_out / f"preview-{vp_label}.png"
-                        _write_bytes_atomic_0600(dest, clean_bytes)
-                        screenshots.append({
-                            "viewport": vp_label,
-                            "path": str(dest.resolve()),
-                            "sha256": sha,
-                            "bytes": len(clean_bytes),
-                        })
-                    except (OSError, ValueError) as exc:
-                        screenshot_issues.append(f"[{vp_label}] Screenshot sanitization failed: {exc}")
+                try:
+                    _, probe_payload = _invoke_ui_probe(
+                        probe_argv,
+                        cancel_event=cancel_event,
+                        deadline=effective_deadline,
+                    )
+                except ui_probe._ProbeError as exc:
+                    if exc.code == "INPUT_INVALID":
+                        raise DeliveryError("INPUT_INVALID", exc.message) from exc
+                    return _error_response(exc.code, exc.message)
 
-            if audit:
-                audit_issues = list(probe_payload.get("audit_issues") or [])
-                ergonomics_warnings = list(probe_payload.get("ergonomics_warnings") or [])
-                audit_passed = bool(probe_payload.get("ok")) and bool(probe_payload.get("audit_passed"))
-            else:
-                audit_issues = []
-                ergonomics_warnings = []
-                audit_passed = bool(probe_payload.get("ok"))
+                viewport_entries = probe_payload.get("viewports")
+                if not isinstance(viewport_entries, list) or not viewport_entries:
+                    viewport_entries = [probe_payload]
 
-            if screenshot_issues:
-                audit_issues.extend(screenshot_issues)
-                audit_passed = False
-            if audit_issues:
-                audit_passed = False
+                console_errors: list[str] = []
+                visual_telemetry: dict[str, Any] = {}
+                eval_by_vp: dict[str, Any] = {}
+                screenshots: list[dict[str, Any]] = []
+                screenshot_issues: list[str] = []
 
-            if eval_js is None:
-                eval_result: Any = None
-            elif len(viewport_entries) == 1:
-                eval_result = viewport_entries[0].get("eval_result")
-            else:
-                eval_result = eval_by_vp
+                for vp_entry in viewport_entries:
+                    vp_info = vp_entry.get("viewport") or {}
+                    vp_label = f"{vp_info.get('width', 'unknown')}x{vp_info.get('height', 'unknown')}"
+                    for err in vp_entry.get("console_errors") or []:
+                        console_errors.append(f"[{vp_label}] console_error: {err}")
+                    for err in vp_entry.get("page_errors") or []:
+                        console_errors.append(f"[{vp_label}] page_error: {err}")
 
-            passed = bool(probe_payload.get("ok")) and audit_passed and not console_errors and not audit_issues
-            return {
-                "passed": passed,
-                "audit_passed": audit_passed,
-                "audit_issues": audit_issues,
-                "ergonomics_warnings": ergonomics_warnings,
-                "console_errors": console_errors,
-                "visual_telemetry": visual_telemetry,
-                "eval_result": eval_result,
-                "screenshots": screenshots,
-            }
+                    erg = (vp_entry.get("audit") or {}).get("ergonomics") or {}
+                    telemetry = erg.get("visual_telemetry")
+                    if isinstance(telemetry, dict):
+                        visual_telemetry[vp_label] = telemetry
+
+                    if eval_js is not None:
+                        eval_by_vp[vp_label] = vp_entry.get("eval_result")
+
+                    raw_shot = vp_entry.get("screenshot_path")
+                    if raw_shot:
+                        if cancel_event is not None and cancel_event.is_set():
+                            return _error_response("PROBE_CANCELLED", "Mock preview cancelled")
+                        if verify_out_dir is not None and not verify_out_dir():
+                            return _error_response(
+                                "BRIDGE_TAMPERED",
+                                "Preview bridge output directory was replaced or tampered with",
+                            )
+                        try:
+                            raw_bytes = _read_regular_file_in_dir(raw_dir, raw_shot, max_bytes=_MAX_SCREENSHOT_BYTES)
+                            clean_bytes = _sanitize_png(raw_bytes)
+                            sha = hashlib.sha256(clean_bytes).hexdigest()
+                            shot_filename = f"preview-{vp_label}.png"
+                            assert target_out_fd is not None
+                            _write_bytes_atomic_0600_dirfd(target_out_fd, shot_filename, clean_bytes)
+                            dest = target_out / shot_filename
+                            screenshots.append({
+                                "viewport": vp_label,
+                                "path": str(dest),
+                                "sha256": sha,
+                                "bytes": len(clean_bytes),
+                            })
+                        except (OSError, ValueError) as exc:
+                            screenshot_issues.append(f"[{vp_label}] Screenshot sanitization failed: {exc}")
+
+                if audit:
+                    audit_issues = list(probe_payload.get("audit_issues") or [])
+                    ergonomics_warnings = list(probe_payload.get("ergonomics_warnings") or [])
+                    audit_passed = bool(probe_payload.get("ok")) and bool(probe_payload.get("audit_passed"))
+                else:
+                    audit_issues = []
+                    ergonomics_warnings = []
+                    audit_passed = bool(probe_payload.get("ok"))
+
+                if screenshot_issues:
+                    audit_issues.extend(screenshot_issues)
+                    audit_passed = False
+                if audit_issues:
+                    audit_passed = False
+
+                if eval_js is None:
+                    eval_result: Any = None
+                elif len(viewport_entries) == 1:
+                    eval_result = viewport_entries[0].get("eval_result")
+                else:
+                    eval_result = eval_by_vp
+
+                passed = bool(probe_payload.get("ok")) and audit_passed and not console_errors and not audit_issues
+                return {
+                    "passed": passed,
+                    "audit_passed": audit_passed,
+                    "audit_issues": audit_issues,
+                    "ergonomics_warnings": ergonomics_warnings,
+                    "console_errors": console_errors,
+                    "visual_telemetry": visual_telemetry,
+                    "eval_result": eval_result,
+                    "screenshots": screenshots,
+                }
+        finally:
+            if on_server_shutdown_hook is not None:
+                on_server_shutdown_hook(None)
+            _shutdown_server_once()
+            server_thread.join(timeout=2.0)
     finally:
-        server.shutdown()
-        server.server_close()
-        server_thread.join(timeout=2.0)
+        if owned_out_fd and target_out_fd is not None:
+            try:
+                os.close(target_out_fd)
+            except OSError:
+                pass
+        if owned_root_fd:
+            try:
+                os.close(root_fd)
+            except OSError:
+                pass
 
 
 def _error_response(code: str, message: str) -> dict[str, Any]:
@@ -712,13 +1038,20 @@ def _error_response(code: str, message: str) -> dict[str, Any]:
     }
 
 
-def _load_mock_routes_arg(root: Path, raw: str | None) -> dict[str, Any] | None:
+def _load_mock_routes_arg(
+    root: Path,
+    raw: str | None,
+    *,
+    root_fd: int | None = None,
+) -> dict[str, Any] | None:
     if raw is None:
         return None
     stripped = raw.strip()
     if not stripped:
         raise DeliveryError("INPUT_INVALID", "--mock-routes must not be empty")
     if stripped.startswith("{"):
+        if len(stripped.encode("utf-8")) > _MAX_MOCK_ROUTES_BYTES:
+            raise DeliveryError("INPUT_INVALID", "--mock-routes inline JSON exceeds maximum allowed size")
         try:
             parsed = json.loads(stripped)
         except ValueError as exc:
@@ -726,10 +1059,13 @@ def _load_mock_routes_arg(root: Path, raw: str | None) -> dict[str, Any] | None:
         if not isinstance(parsed, dict):
             raise DeliveryError("INPUT_INVALID", "--mock-routes inline JSON must be an object")
         return parsed
-    _, resolved = _resolve_safe_relative_file(root, stripped, field_name="mock_routes")
+    rel = _parse_relative_posix_path(stripped, field_name="mock_routes")
     try:
-        content = resolved.read_text(encoding="utf-8")
-        parsed = json.loads(content)
+        if root_fd is not None:
+            raw_bytes = _read_regular_file_in_dirfd(root_fd, rel.parts, max_bytes=_MAX_MOCK_ROUTES_BYTES)
+        else:
+            raw_bytes = _read_regular_file_in_dir(root, rel.as_posix(), max_bytes=_MAX_MOCK_ROUTES_BYTES)
+        parsed = json.loads(raw_bytes.decode("utf-8"))
     except (OSError, UnicodeError, ValueError) as exc:
         raise DeliveryError("INPUT_INVALID", f"Failed to read --mock-routes JSON file: {exc}") from exc
     if not isinstance(parsed, dict):
@@ -760,27 +1096,80 @@ class PreviewBridge:
         self.responses_dir = self.bridge_dir / "responses"
         self.out_dir = self.bridge_dir / "out"
         self._stop_event = Event()
+        self._lock = Lock()
+        self._active_server_shutdown: Callable[[], None] | None = None
         self._thread: Thread | None = None
         self._handled_count = 0
         self._handled_ids: set[str] = set()
+        self._workspace_fd: int | None = None
+        self._bridge_fd: int | None = None
+        self._requests_fd: int | None = None
+        self._responses_fd: int | None = None
+        self._out_fd: int | None = None
+
+    def _close_pinned_fds(self) -> None:
+        for attr in ("_out_fd", "_responses_fd", "_requests_fd", "_bridge_fd", "_workspace_fd"):
+            fd = getattr(self, attr)
+            if fd is not None:
+                setattr(self, attr, None)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def _set_active_server_shutdown(self, hook: Callable[[], None] | None) -> None:
+        with self._lock:
+            self._active_server_shutdown = hook
+
+    def _verify_responses_dir_intact(self) -> bool:
+        if self._bridge_fd is None or self._responses_fd is None:
+            return False
+        return _verify_subdir_identity(self._bridge_fd, "responses", self._responses_fd)
+
+    def _verify_out_dir_intact(self) -> bool:
+        if self._bridge_fd is None or self._out_fd is None:
+            return False
+        return _verify_subdir_identity(self._bridge_fd, "out", self._out_fd)
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
-        self.bridge_dir = _ensure_private_dir(self.bridge_dir)
-        self.requests_dir = _ensure_private_dir(self.bridge_dir / "requests")
-        self.responses_dir = _ensure_private_dir(self.bridge_dir / "responses")
-        self.out_dir = _ensure_private_dir(self.bridge_dir / "out")
+        self._close_pinned_fds()
+        try:
+            self._workspace_fd = os.open(self.workspace_root, _DIR_OPEN_FLAGS)
+            self.bridge_dir, self._bridge_fd = _ensure_private_dir_fd(self.bridge_dir)
+            self._requests_fd = _mkdir_0700_dirfd(self._bridge_fd, "requests")
+            self._responses_fd = _mkdir_0700_dirfd(self._bridge_fd, "responses")
+            self._out_fd = _mkdir_0700_dirfd(self._bridge_fd, "out")
+            self.requests_dir = self.bridge_dir / "requests"
+            self.responses_dir = self.bridge_dir / "responses"
+            self.out_dir = self.bridge_dir / "out"
+        except DeliveryError:
+            self._close_pinned_fds()
+            raise
+        except OSError as exc:
+            self._close_pinned_fds()
+            raise DeliveryError("INPUT_INVALID", f"Failed to initialize preview bridge directories: {exc}") from exc
+
         self._stop_event.clear()
         self._thread = Thread(target=self._serve_loop, name="coco-preview-bridge", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
         self._stop_event.set()
+        with self._lock:
+            shutdown_hook = self._active_server_shutdown
+        if shutdown_hook is not None:
+            try:
+                shutdown_hook()
+            except OSError:
+                pass
         thread = self._thread
         if thread is not None and thread.is_alive():
-            thread.join(timeout=5.0)
-        self._thread = None
+            thread.join(timeout=15.0)
+        if thread is None or not thread.is_alive():
+            self._thread = None
+            self._close_pinned_fds()
 
     def __enter__(self) -> PreviewBridge:
         self.start()
@@ -789,19 +1178,31 @@ class PreviewBridge:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.stop()
 
+    def _response_entry_exists(self, resp_name: str) -> bool:
+        assert self._responses_fd is not None
+        try:
+            os.lstat(resp_name, dir_fd=self._responses_fd)
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+
     def _serve_loop(self) -> None:
         while not self._stop_event.is_set():
+            requests_fd = self._requests_fd
+            if requests_fd is None:
+                break
             try:
-                entries = sorted(self.requests_dir.iterdir(), key=lambda p: p.name)
+                names = sorted(os.listdir(requests_fd))
             except OSError:
                 self._stop_event.wait(self.poll_interval)
                 continue
 
             did_work = False
-            for req_path in entries:
+            for name in names:
                 if self._stop_event.is_set():
                     break
-                name = req_path.name
                 if name.startswith(".") or not name.endswith(".json"):
                     continue
                 req_id = name[:-5]
@@ -809,46 +1210,68 @@ class PreviewBridge:
                     continue
                 if req_id in self._handled_ids:
                     continue
-                resp_path = self.responses_dir / f"{req_id}.json"
-                if resp_path.exists():
+                resp_name = f"{req_id}.json"
+                if self._response_entry_exists(resp_name):
                     self._handled_ids.add(req_id)
                     continue
                 did_work = True
-                self._process_request(req_id, req_path, resp_path)
+                self._process_request(req_id, name, resp_name)
 
             if not did_work:
                 self._stop_event.wait(self.poll_interval)
 
-    def _process_request(self, req_id: str, req_path: Path, resp_path: Path) -> None:
+    def _process_request(self, req_id: str, req_name: str, resp_name: str) -> None:
         self._handled_ids.add(req_id)
+        responses_fd = self._responses_fd
+        requests_fd = self._requests_fd
+        response: dict[str, Any] | None = None
         try:
-            if self._handled_count >= self.max_requests:
-                response = _error_response(
-                    "PREVIEW_LIMIT_EXCEEDED",
-                    f"Preview request cap ({self.max_requests}) reached for this task",
-                )
-            else:
-                self._handled_count += 1
-                response = self._execute_request(req_id, req_path)
-        except DeliveryError as exc:
-            response = _error_response(exc.code, str(exc))
-        except (ValueError, OSError) as exc:
-            response = _error_response("INPUT_INVALID", str(exc))
-        except Exception as exc:  # noqa: BLE001
-            response = _error_response("PREVIEW_FAILED", f"Preview bridge execution failed: {type(exc).__name__}")
-
-        try:
-            _write_json_atomic_0600(resp_path, response)
-        except OSError:
-            pass
-        finally:
             try:
-                req_path.unlink()
-            except OSError:
-                pass
+                if not self._verify_responses_dir_intact():
+                    return
+                if self._handled_count >= self.max_requests:
+                    response = _error_response(
+                        "PREVIEW_LIMIT_EXCEEDED",
+                        f"Preview request cap ({self.max_requests}) reached for this task",
+                    )
+                elif not self._verify_out_dir_intact():
+                    response = _error_response(
+                        "BRIDGE_TAMPERED",
+                        "Preview bridge output directory was replaced or tampered with",
+                    )
+                else:
+                    self._handled_count += 1
+                    response = self._execute_request(req_id, req_name)
+            except DeliveryError as exc:
+                response = _error_response(exc.code, str(exc))
+            except (ValueError, OSError) as exc:
+                response = _error_response("INPUT_INVALID", str(exc))
+            except Exception as exc:  # noqa: BLE001
+                response = _error_response("PREVIEW_FAILED", f"Preview bridge execution failed: {type(exc).__name__}")
 
-    def _execute_request(self, req_id: str, req_path: Path) -> dict[str, Any]:
-        raw_bytes = _read_regular_file_in_dir(self.requests_dir, req_path.name, max_bytes=_MAX_BRIDGE_REQ_BYTES)
+            if (
+                response is not None
+                and not self._stop_event.is_set()
+                and responses_fd is not None
+                and self._verify_responses_dir_intact()
+            ):
+                try:
+                    _write_json_atomic_0600_dirfd(responses_fd, resp_name, response)
+                except OSError:
+                    pass
+        finally:
+            if requests_fd is not None:
+                try:
+                    os.unlink(req_name, dir_fd=requests_fd)
+                except OSError:
+                    pass
+
+    def _execute_request(self, req_id: str, req_name: str) -> dict[str, Any]:
+        assert self._requests_fd is not None
+        assert self._out_fd is not None
+        assert self._workspace_fd is not None
+
+        raw_bytes = _read_regular_file_in_dirfd(self._requests_fd, (req_name,), max_bytes=_MAX_BRIDGE_REQ_BYTES)
         try:
             req = json.loads(raw_bytes.decode("utf-8"))
         except (UnicodeError, ValueError) as exc:
@@ -876,9 +1299,14 @@ class PreviewBridge:
             mock_routes_path = req.get("mock_routes_path")
             if not isinstance(mock_routes_path, str):
                 raise DeliveryError("INPUT_INVALID", "mock_routes_path must be a relative string path")
-            mock_routes = _load_mock_routes_arg(self.workspace_root, mock_routes_path)
+            mock_routes = _load_mock_routes_arg(
+                self.workspace_root,
+                mock_routes_path,
+                root_fd=self._workspace_fd,
+            )
 
         viewports = req.get("viewports", _DEFAULT_VIEWPORTS)
+        vp_labels = _normalize_viewports(viewports)
         audit = req.get("audit", True)
         strict_ergonomics = req.get("strict_ergonomics", True)
         eval_js = req.get("eval_js")
@@ -886,19 +1314,38 @@ class PreviewBridge:
         if type(raw_timeout) not in (int, float) or not math.isfinite(raw_timeout):
             raise DeliveryError("INPUT_INVALID", "timeout_seconds must be a finite number")
         timeout_seconds = max(1.0, min(60.0, float(raw_timeout)))
+        overall_deadline = time.monotonic() + _preview_overall_budget_seconds(timeout_seconds, len(vp_labels))
 
-        req_out_dir = _ensure_private_dir(self.out_dir / req_id)
-        return run_mock_preview(
-            self.workspace_root,
-            entry,
-            mock_routes=mock_routes,
-            viewports=viewports,
-            audit=audit,
-            strict_ergonomics=strict_ergonomics,
-            eval_js=eval_js,
-            out_dir=req_out_dir,
-            timeout_seconds=timeout_seconds,
-        )
+        if not self._verify_out_dir_intact():
+            raise DeliveryError("BRIDGE_TAMPERED", "Preview bridge output directory was replaced or tampered with")
+        try:
+            req_out_fd = _mkdir_0700_dirfd(self._out_fd, req_id)
+        except OSError as exc:
+            raise DeliveryError("BRIDGE_TAMPERED", f"Failed to create isolated preview output directory: {exc}") from exc
+
+        try:
+            return run_mock_preview(
+                self.workspace_root,
+                entry,
+                mock_routes=mock_routes,
+                viewports=vp_labels,
+                audit=audit,
+                strict_ergonomics=strict_ergonomics,
+                eval_js=eval_js,
+                out_dir=self.out_dir / req_id,
+                timeout_seconds=timeout_seconds,
+                out_dir_fd=req_out_fd,
+                workspace_root_fd=self._workspace_fd,
+                cancel_event=self._stop_event,
+                overall_deadline=overall_deadline,
+                verify_out_dir=self._verify_out_dir_intact,
+                on_server_shutdown_hook=self._set_active_server_shutdown,
+            )
+        finally:
+            try:
+                os.close(req_out_fd)
+            except OSError:
+                pass
 
 
 def _submit_via_bridge(
@@ -912,6 +1359,9 @@ def _submit_via_bridge(
     eval_js: str | None,
     timeout_seconds: float,
 ) -> dict[str, Any]:
+    if type(timeout_seconds) not in (int, float) or not math.isfinite(timeout_seconds) or not (1.0 <= timeout_seconds <= 120.0):
+        raise DeliveryError("INPUT_INVALID", "timeout_seconds must be within 1..120")
+
     requests_dir = bridge_dir / "requests"
     responses_dir = bridge_dir / "responses"
     if not requests_dir.is_dir() or not responses_dir.is_dir():
@@ -929,16 +1379,17 @@ def _submit_via_bridge(
     }
     _write_json_atomic_0600(requests_dir / f"{req_id}.json", req_payload)
 
-    resp_path = responses_dir / f"{req_id}.json"
-    deadline = time.monotonic() + max(timeout_seconds + 15.0, 20.0)
+    resp_name = f"{req_id}.json"
+    resp_path = responses_dir / resp_name
+    deadline = time.monotonic() + _bridge_client_timeout_seconds(timeout_seconds, len(viewports))
     while time.monotonic() < deadline:
         if resp_path.is_file():
             try:
-                raw = resp_path.read_text(encoding="utf-8")
-                parsed = json.loads(raw)
+                raw_bytes = _read_regular_file_in_dir(responses_dir, resp_name, max_bytes=_MAX_BRIDGE_RESP_BYTES)
+                parsed = json.loads(raw_bytes.decode("utf-8"))
                 if isinstance(parsed, dict):
                     return parsed
-            except (OSError, ValueError):
+            except (OSError, UnicodeError, ValueError):
                 pass
         time.sleep(0.05)
     raise DeliveryError("BRIDGE_TIMEOUT", f"Timed out waiting for preview bridge response ({req_id})")

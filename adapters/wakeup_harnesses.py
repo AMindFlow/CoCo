@@ -1,4 +1,5 @@
 """Validated, local wakeup targets for asynchronous wave jobs."""
+from contextlib import suppress
 from dataclasses import dataclass
 import json
 import os
@@ -91,9 +92,11 @@ class _SessionWakeup:
             if callback.get("json"):
                 argv.append("--json")
             argv.extend((callback["session_id"], "-"))
-            return self._run(argv, message, (0.2, 0.5))
-        argv = ["agy", "--resume", callback["conversation_id"], "--output-format", "json", "-p", message]
-        return self._run(argv, None, ())
+            stdin = message
+        else:
+            argv = ["agy", "--resume", callback["conversation_id"], "--output-format", "json", "-p", message]
+            stdin = None
+        return self._run(argv, stdin, (0.2, 0.5))
 
     @staticmethod
     def _run(argv, stdin, busy_delays):
@@ -109,7 +112,7 @@ class _SessionWakeup:
                 return {"delivered": False, "status": "FAILED", "reason": "WAKEUP_EXEC_FAILED"}
             if result.returncode == 0:
                 return {"delivered": True, "status": "DELIVERED"}
-            if delay is None or not _BUSY.search(result.stderr):
+            if delay is None or not (_BUSY.search(result.stderr) or _BUSY.search(result.stdout)):
                 return {"delivered": False, "status": "FAILED", "exit_code": result.returncode}
             time.sleep(delay)
 
@@ -125,18 +128,23 @@ class _FileSignal:
 
     def dispatch(self, callback, message, payload):
         path = Path(callback["signal_path"])
-        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
-            temporary = Path(stream.name)
-            try:
+        temporary = None
+        try:
+            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
+                temporary = Path(stream.name)
                 json.dump({**payload, "message": message}, stream, ensure_ascii=False)
                 stream.flush()
                 os.fsync(stream.fileno())
-                try:
-                    os.link(temporary, path)
-                except FileExistsError:
-                    return {"delivered": False, "status": "FAILED", "reason": "SIGNAL_PATH_OCCUPIED"}
-            finally:
-                temporary.unlink()
+            try:
+                os.link(temporary, path)
+            except FileExistsError:
+                return {"delivered": False, "status": "FAILED", "reason": "SIGNAL_PATH_OCCUPIED"}
+        except OSError:
+            return {"delivered": False, "status": "FAILED", "reason": "SIGNAL_WRITE_FAILED"}
+        finally:
+            if temporary is not None:
+                with suppress(OSError):
+                    temporary.unlink()
         return {"delivered": True, "status": "DELIVERED"}
 
 

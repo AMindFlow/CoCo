@@ -1,7 +1,7 @@
 """Public command input metadata and value-free validation errors."""
 from copy import deepcopy
 
-from .design_references import DESIGN_PHILOSOPHY_PROFILES
+from .design_references import DESIGN_PHILOSOPHY_PROFILES, validate_design_preferences
 from .errors import DeliveryError
 from .workspaces import _COMMIT
 
@@ -9,6 +9,7 @@ CONTRACT_VERSION = "1.0"
 DEFAULT_WAVE_TIMEOUT_SECONDS = 900
 DEFAULT_LEASE_TTL_SECONDS = 1800
 LEASE_EXECUTION_MODES = ("auto", "native_lease", "cli_sandbox")
+LEASE_RELEASE_OUTCOMES = ("SUCCEEDED", "FAILED", "CANCELLED")
 DELIVERY_MODES = ("quality", "prototype")
 SENSITIVE_FIELD_NAMES = frozenset({
     "token", "coco_token", "github_token", "gh_token", "access_token", "api_key",
@@ -26,17 +27,6 @@ def validate_delivery_mode(value, field_path):
 
 def project_delivery_mode(project):
     return project.get("delivery_mode") or (project.get("policy") or {}).get("delivery_mode") or "quality"
-
-
-def validate_design_preferences(values, prefix=""):
-    if "design_profile" in values and values["design_profile"] not in DESIGN_PHILOSOPHY_PROFILES:
-        raise DeliveryError("INPUT_INVALID", "Use a supported design_profile",
-                            details={"field_path": f"{prefix}/design_profile"})
-    if "design_guidance" in values and (not isinstance(values["design_guidance"], str)
-                                       or not values["design_guidance"].strip()):
-        raise DeliveryError("INPUT_INVALID", "design_guidance must be a non-blank string",
-                            details={"field_path": f"{prefix}/design_guidance"})
-    return {field: values[field] for field in ("design_profile", "design_guidance") if field in values}
 
 
 def json_type_name(value):
@@ -125,6 +115,17 @@ _WAVE_SETTINGS = _BATCH_DISPATCH_FIELDS | _VERIFICATION_OVERRIDES | {
     "timeout_seconds": "number", "auto_verify": "boolean", "compact": "boolean",
 }
 _LEASE_RELEASE_FIELDS = {"releases": "array"}
+_LEASE_RELEASE_ITEMS = {"releases": {
+    "type": "object",
+    "required_fields": ["attempt_id", "outcome"],
+    "optional_fields": ["summary", "auto_commit_worktree"],
+    "fields": {
+        "attempt_id": {"type": "string", "sensitive": False},
+        "outcome": {"type": "string", "sensitive": False, "enum": list(LEASE_RELEASE_OUTCOMES)},
+        "summary": {"type": "string", "sensitive": False},
+        "auto_commit_worktree": {"type": "boolean", "sensitive": False},
+    },
+}}
 
 COMMAND_CONTRACTS.update({
     "change.propose": _contract(
@@ -647,27 +648,36 @@ COMMAND_CONTRACTS.update({
     "wave.acquire": _contract(
         _WRITE | {"config_groups": "array"}, _BATCH_DISPATCH_FIELDS | _LEASE_SETTINGS,
         reject_unknown=True, category="wave", scope_kind="project",
-        summary="Grant ready tasks leases up to available resource capacity."),
+        summary="Grant ready tasks leases up to available resource capacity.",
+        example_payload={"scope_id": "demo", "request_id": "acquire-wave", "config_groups": ["local"]}),
     "lease.release": _contract(
         _WRITE | _LEASE_RELEASE_FIELDS, _RUN, reject_unknown=True, category="lease", scope_kind="project",
-        summary="Release completed attempts and report capacity available for deferred tasks."),
+        summary="Release completed attempts and report capacity available for deferred tasks.",
+        item_schemas=_LEASE_RELEASE_ITEMS,
+        example_payload={"scope_id": "demo", "request_id": "release-attempt",
+                         "releases": [{"attempt_id": "attempt-1", "outcome": "SUCCEEDED"}]}),
     "lease.renew": _contract(
         _WRITE, _RUN | {"attempt_id": "string", "lease_id": "string", "lease_ttl_seconds": "integer"},
-        reject_unknown=True, category="lease", scope_kind="project", summary="Extend an active lease."),
+        reject_unknown=True, category="lease", scope_kind="project", summary="Extend an active lease.",
+        example_payload={"scope_id": "demo", "request_id": "renew-attempt", "attempt_id": "attempt-1"}),
     "wave.collect_and_verify": _contract(
         _WRITE, _RUN | _LEASE_RELEASE_FIELDS | _VERIFICATION_OVERRIDES | {
             "attempt_ids": "array", "test_task_id": "string", "develop_task_id": "string",
             "develop_task_ids": "array", "compact": "boolean", "wall_seconds": "number",
         },
         reject_unknown=True, category="wave", scope_kind="project",
-        summary="Collect completed leases and verify the combined local outputs."),
+        summary="Collect completed leases and verify the combined local outputs.",
+        item_schemas=_LEASE_RELEASE_ITEMS,
+        example_payload={"scope_id": "demo", "request_id": "verify-wave", "attempt_ids": ["attempt-1", "attempt-2"]}),
     "wave.start": _contract(
         _WRITE | {"config_groups": "array"}, _WAVE_SETTINGS | _LEASE_SETTINGS | _ASYNC_WAVE_SETTINGS,
         reject_unknown=True, category="wave", scope_kind="project",
-        summary="Start a durable background wave with an optional completion callback."),
+        summary="Start a durable background wave with an optional completion callback.",
+        example_payload={"scope_id": "demo", "request_id": "start-wave", "config_groups": ["local"]}),
     "wave.status": _contract(
         _SCOPE | {"wave_job_id": "string"}, reject_unknown=True, category="wave", scope_kind="project",
-        summary="Read a background wave's dispatch, verification, and wakeup status."),
+        summary="Read a background wave's dispatch, verification, and wakeup status.",
+        example_payload={"scope_id": "demo", "wave_job_id": _DEMO_DIGEST}),
     "review.record_local": _contract(
         {**dict.fromkeys(("scope_id", "request_id", "review_id", "target_sha", "scope_label",
                           "reviewer_family", "reviewer_model", "reviewer_effort", "reviewer_session",
@@ -729,6 +739,19 @@ COMMAND_CONTRACTS.update({
         scope_kind="project", example_payload={"scope_id": "demo", "candidate_id": "candidate-1"}),
 })
 
+for _name, _values in (
+    ("design_profile", DESIGN_PHILOSOPHY_PROFILES),
+    ("execution_mode", LEASE_EXECUTION_MODES),
+    ("notify_on", ("wave_terminal", "any_terminal")),
+):
+    for _command in COMMAND_CONTRACTS.values():
+        if _name in _command["fields"]:
+            _command["fields"][_name]["enum"] = list(_values)
+
+for _name in ("verification.local", "wave.advance", "wave.start", "wave.collect_and_verify"):
+    for _field in ("python_executable", "node_executable"):
+        COMMAND_CONTRACTS[_name]["fields"][_field]["nullable"] = True
+
 
 def _pointer(name):
     return "/" + str(name).replace("~", "~0").replace("/", "~1")
@@ -754,8 +777,7 @@ def validate_command_payload(command, payload):
     types = []
     for name, meta in contract["fields"].items():
         if name in payload:
-            if (command == "verification.local" and name in {"python_executable", "node_executable"}
-                    and payload[name] is None):
+            if meta.get("nullable") and payload[name] is None:
                 continue
             actual = json_type_name(payload[name])
             expected = meta["type"]
@@ -778,14 +800,19 @@ def validate_command_payload(command, payload):
         for field, predicate in (
             ("lease_ttl_seconds", lambda n: 30 <= n <= 7200),
             ("max_grants", lambda n: n > 0),
-            ("execution_mode", lambda mode: mode in LEASE_EXECUTION_MODES),
-            ("notify_on", lambda mode: mode in {"wave_terminal", "any_terminal"}),
         ):
             if field in contract["fields"] and field in payload and not predicate(payload[field]):
-                raise DeliveryError("INPUT_INVALID", f"Invalid {field}", details={"field_path": _pointer(field)})
+                error = DeliveryError("INPUT_INVALID", f"Invalid {field}", details={"field_path": _pointer(field)})
+                raise enrich_input_invalid(error, command, payload)
+        if ("execution_mode" in contract["fields"] and payload.get("execution_mode") == "native_lease"
+                and not payload.get("caller_harness")):
+            error = DeliveryError("INPUT_INVALID", "native_lease requires caller_harness",
+                                  details={"field_path": "/caller_harness"})
+            raise enrich_input_invalid(error, command, payload)
         if command == "wave.advance" and not payload.get("async_mode") and payload.keys() & (_LEASE_SETTINGS | _ASYNC_WAVE_SETTINGS).keys():
-            raise DeliveryError("INPUT_INVALID", "Lease and callback settings require async_mode=true",
-                                details={"field_path": "/async_mode"})
+            error = DeliveryError("INPUT_INVALID", "Lease and callback settings require async_mode=true",
+                                  details={"field_path": "/async_mode"})
+            raise enrich_input_invalid(error, command, payload)
         return
     if legacy:
         path, message = legacy[0]["field_path"], "Replace legacy input fields with their current names"

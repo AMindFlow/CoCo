@@ -81,42 +81,46 @@ def _is_trimmed_non_blank_str(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip()) and value == value.strip()
 
 
-def _extract_fenced_workpacks_blocks(markdown: str) -> list[str]:
-    lines = markdown.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    blocks: list[str] = []
-    in_fence = False
+def _fenced_workpacks_ranges(markdown: str) -> list[tuple[int, int]]:
+    blocks = []
     fence_len = 0
-    capturing = False
-    buf: list[str] = []
-
-    for line in lines:
-        if not in_fence:
+    body_start = None
+    for span in re.finditer(r"[^\r\n]*(?:\r\n|[\r\n]|$)", markdown):
+        line = span[0].rstrip("\r\n")
+        if not fence_len:
             match = _OPEN_FENCE_RE.match(line)
             if match:
-                in_fence = True
                 fence_len = len(match.group(1))
-                lang = (match.group(2) or "").strip().lower()
-                capturing = lang == "coco-workpacks"
-                buf = []
+                if (match.group(2) or "").lower() == "coco-workpacks":
+                    body_start = span.end()
         else:
             close = _CLOSE_FENCE_RE.match(line)
             if close and len(close.group(1)) >= fence_len:
-                if capturing:
-                    blocks.append("\n".join(buf))
-                in_fence = False
+                if body_start is not None:
+                    blocks.append((body_start, span.start()))
+                    body_start = None
                 fence_len = 0
-                capturing = False
-                buf = []
-            elif capturing:
-                buf.append(line)
 
-    if in_fence and capturing:
+    if body_start is not None:
         raise DeliveryError(
             "INPUT_INVALID",
             "Unterminated ```coco-workpacks fenced code block",
             details={"field_path": "/"},
         )
     return blocks
+
+
+def amended_workpacks_document(raw_text: str | None, workpacks_json: str) -> str:
+    """Keep the author's Markdown and replace the contents of its workpacks fence."""
+    try:
+        blocks = _fenced_workpacks_ranges(raw_text) if raw_text else []
+    except DeliveryError:
+        blocks = []
+    if len(blocks) == 1:
+        start, end = blocks[0]
+        newline = "\r\n" if raw_text[start - 2:start] == "\r\n" else raw_text[start - 1]
+        return raw_text[:start] + workpacks_json + newline + raw_text[end:]
+    return f"```coco-workpacks\n{workpacks_json}\n```\n"
 
 
 def _parse_workpacks_source(raw: str | dict[str, Any]) -> dict[str, Any]:
@@ -130,7 +134,7 @@ def _parse_workpacks_source(raw: str | dict[str, Any]) -> dict[str, Any]:
                 "Workpacks input must be non-empty JSON or Markdown with a ```coco-workpacks block",
                 details={"field_path": "/"},
             )
-        blocks = _extract_fenced_workpacks_blocks(raw)
+        blocks = _fenced_workpacks_ranges(raw)
         if blocks:
             if len(blocks) > 1:
                 raise DeliveryError(
@@ -138,8 +142,9 @@ def _parse_workpacks_source(raw: str | dict[str, Any]) -> dict[str, Any]:
                     "Multiple ```coco-workpacks blocks found; expected exactly one",
                     details={"field_path": "/"},
                 )
+            start, end = blocks[0]
             try:
-                data = json.loads(blocks[0])
+                data = json.loads(raw[start:end])
             except ValueError as exc:
                 raise DeliveryError(
                     "INPUT_INVALID",
@@ -385,7 +390,8 @@ def validate_oracle_design(data: dict[str, Any]) -> dict[str, Any]:
             data, "verification_plan", ("id", "outcome"), "covers", "prunes_redundant",
             layers=("unit", "integration", "browser", "manual"),
         )
-    covered = {ref for entry in result.get("verification_plan", []) for ref in entry["covers"]}
+    verification_covers = {entry["id"]: set(entry["covers"]) for entry in result.get("verification_plan", [])}
+    covered = set().union(*verification_covers.values())
     for decision in result.get("design_decisions", []):
         if decision.get("kind", "behavior") == "craft" and "design_brief" in result:
             continue
@@ -398,11 +404,12 @@ def validate_oracle_design(data: dict[str, Any]) -> dict[str, Any]:
         references = {
             "behavior_ids": {row["id"] for row in result.get("design_decisions", [])
                              if row.get("kind", "behavior") == "behavior"},
-            "verification_ids": {row["id"] for row in result.get("verification_plan", [])},
+            "verification_ids": verification_covers,
         }
         if not isinstance(rows, list) or not rows:
             raise DeliveryError("INPUT_INVALID", "requirement_coverage must be a non-empty array",
                                 details={"field_path": "/requirement_coverage"})
+        normalized = []
         for index, row in enumerate(rows):
             path = f"/requirement_coverage/{index}"
             if not isinstance(row, dict) or row.keys() != fields:
@@ -414,10 +421,14 @@ def validate_oracle_design(data: dict[str, Any]) -> dict[str, Any]:
                                         details={"field_path": f"{path}/{field}"})
             for field, available in references.items():
                 ids = row[field]
-                if not isinstance(ids, list) or not ids or not all(isinstance(ref, str) and ref in available for ref in ids):
-                    raise DeliveryError("INPUT_INVALID", f"{field} must be a non-empty array of known IDs",
+                if (not isinstance(ids, list) or not ids
+                        or not all(isinstance(ref, str) and ref in available for ref in ids)
+                        or len(set(ids)) != len(ids)):
+                    raise DeliveryError("INPUT_INVALID", f"{field} must be a non-empty array of distinct known IDs",
                                         details={"field_path": f"{path}/{field}"})
-        result["requirement_coverage"] = deepcopy(rows)
+            normalized.append({**deepcopy(row), "requirement": row["requirement"].strip(),
+                               "entry_point": row["entry_point"].strip()})
+        result["requirement_coverage"] = normalized
     return result
 
 
@@ -720,13 +731,14 @@ def build_architect_prompt(brief_text: str, *, leaf_effort: str = "high", delive
                            design_profile: str = "auto", design_guidance: str | None = None) -> str:
     """Build a domain- and stack-agnostic Principal Systems & Software Architect prompt."""
     delivery_mode = validate_delivery_mode(delivery_mode, "/delivery_mode")
+    catalogue = render_design_catalogue_summary(design_profile, design_guidance)
     guidance = (
         "Use industry standards, established design patterns, and HCI knowledge to adopt high-value, low-cost "
         "design decisions that honor baseline constraints. Use the reference catalogue below to shape UI craft "
         "around the actual workflow. Prefer normal runnable Web service architecture "
         "with a managed `ui_probe.server` when the project calls for a service. Route complex interaction work "
         "to higher reasoning effort where warranted.\n\n"
-        f"{render_design_catalogue_summary(design_profile, design_guidance)}\n\n"
+        f"{catalogue}\n\n"
         "When the baseline includes a UI, choose the best-fitting layout_archetype and 2–3 named exemplars. "
         "Emit a top-level `design_brief` object in the workpacks with `layout_archetype`, non-blank "
         "`design_system_basis`, `exemplars` (1–4 objects with non-blank `name`, `borrow`, `adapt_or_reject`), "
@@ -988,6 +1000,8 @@ def _run_decompose(args: argparse.Namespace) -> dict[str, Any]:
     if not math.isfinite(args.timeout) or not (1.0 <= args.timeout <= 3600.0):
         raise DeliveryError("INPUT_INVALID", "--timeout must be a finite number within 1..3600 seconds")
 
+    prompt = build_architect_prompt(brief_text, leaf_effort=args.leaf_effort, delivery_mode=args.mode,
+                                    design_profile=args.design_profile, design_guidance=args.design_guidance)
     out_path = _validate_out_path(args.out)
 
     resolved_binary = shutil.which(args.binary)
@@ -1002,8 +1016,6 @@ def _run_decompose(args: argparse.Namespace) -> dict[str, Any]:
                 details={"binary": args.binary},
             )
 
-    prompt = build_architect_prompt(brief_text, leaf_effort=args.leaf_effort, delivery_mode=args.mode,
-                                    design_profile=args.design_profile, design_guidance=args.design_guidance)
     cmd = [
         resolved_binary,
         "exec",

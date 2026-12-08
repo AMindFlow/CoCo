@@ -165,13 +165,18 @@ def main():
                 payload["compact"] = True
             if isinstance(payload, dict) and command in {"wave.start", "wave.advance"}:
                 callback = payload.get("callback")
-                if isinstance(callback, dict) and callback.get("session_id") == "auto":
-                    variable = {"codex": "CODEX_THREAD_ID", "agy": "ANTIGRAVITY_CONVERSATION_ID"}.get(callback.get("harness"))
-                    if not variable or not (session_id := os.environ.get(variable)):
-                        raise DeliveryError("INPUT_INVALID", "No calling session ID is available for this wakeup harness",
-                                            details={"field_path": "/callback/session_id"})
-                    callback = {**callback, "session_id": session_id}
-                    payload["callback"] = callback
+                if isinstance(callback, dict):
+                    harness = callback.get("harness")
+                    variable = ("ANTIGRAVITY_CONVERSATION_ID" if harness == "agy" else
+                                "CODEX_THREAD_ID" if harness == "codex" else None)
+                    fields = ("session_id", "conversation_id") if harness == "agy" else ("session_id",)
+                    for field in fields:
+                        if callback.get(field) == "auto":
+                            session_id = os.environ.get(variable, "").strip() if variable else ""
+                            if not session_id:
+                                raise DeliveryError("INPUT_INVALID", "No calling session ID is available for this wakeup harness",
+                                                    details={"field_path": f"/callback/{field}"})
+                            callback[field] = session_id
             if command == "doctor" and isinstance(payload, dict):
                 payload.setdefault("scope_id", "authority")
                 if args.request_id:

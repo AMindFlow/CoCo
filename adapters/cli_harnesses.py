@@ -881,13 +881,29 @@ def _build_prompt(
                 design_guidance=design_guidance,
             )
             catalogue_section = f"\n\nDesign Reference Catalogue:\n{catalogue_summary}" if catalogue_summary else ""
+            if design_guidance:
+                aesthetic_lead = (
+                    "Honor the configured `Custom Design Guidance` verbatim without imposing conflicting built-in aesthetic prescriptions, "
+                    "while applying structural HCI ergonomics and contract fidelity to propose concrete, high-value `design_brief`, "
+                    "`design_decisions`, and `requirement_coverage` without contradicting baseline constraints. "
+                )
+            elif design_profile == "none":
+                aesthetic_lead = (
+                    "With `Design Profile` set to `none`, omit built-in aesthetic or stylistic prescriptions and focus strictly on "
+                    "structural HCI ergonomics, contract fidelity, and requirement coverage when proposing `design_brief`, "
+                    "`design_decisions`, and `requirement_coverage` without contradicting baseline constraints. "
+                )
+            else:
+                aesthetic_lead = (
+                    "Proactively apply established design systems, mature product exemplars, and HCI ergonomics to propose concrete, "
+                    "high-value `design_brief`, `design_decisions`, and `requirement_coverage` that elevate usability and visual craft without contradicting baseline constraints. "
+                    "Match visual identity, tactile materials, lighting, and surface hierarchy to the product's semantics and configured `Design Profile` "
+                    "(never force flat neutral gray or ban crafted surfaces, gradients, or brand personality unless `neutral_utility` is requested). "
+                )
             workpacks_block += (
                 "\n\nExemplar-Driven Design Craftsmanship (`quality` mode):\n"
-                "Proactively apply established design systems, mature product exemplars, and HCI ergonomics to propose concrete, "
-                "high-value `design_brief`, `design_decisions`, and `requirement_coverage` that elevate usability and visual craft without contradicting baseline constraints. "
-                "Match visual identity, tactile materials, lighting, and surface hierarchy to the product's semantics and configured `Design Profile` / `Custom Design Guidance` "
-                "(never force flat neutral gray or ban crafted surfaces, gradients, or brand personality unless `neutral_utility` is requested). "
-                "ONLY emit UI `design_brief` guidance when the confirmed baseline involves an interactive UI (omit for pure CLI/library/headless projects):\n"
+                + aesthetic_lead
+                + "ONLY emit UI `design_brief` guidance when the confirmed baseline involves an interactive UI (omit for pure CLI/library/headless projects):\n"
                 "- Ground interactive UIs in the Design Reference Catalogue: choose the best-fitting `layout_archetype`, select 2–3 named `exemplars` "
                 "(stating explicit `borrow` principles and `adapt_or_reject` trade-offs), and specify coherent `tokens`, `responsive_rule` "
                 "(preserving matching mobile DOM and visual reading order), and `anti_patterns`.\n"
@@ -930,12 +946,28 @@ def _build_prompt(
         parts.append(test_guidance)
     elif role == "develop" and kind == "change":
         if delivery_mode == "quality":
+            if design_guidance:
+                ui_guidance_lead = (
+                    "For interactive UI work, follow the `Oracle Design Brief` and the configured `Custom Design Guidance` verbatim "
+                    "without applying conflicting built-in aesthetic presets: "
+                )
+            elif design_profile == "none":
+                ui_guidance_lead = (
+                    "For interactive UI work, follow the `Oracle Design Brief` (when present) and confirmed requirements without applying "
+                    "built-in aesthetic presets, focusing strictly on structural ergonomics and contract fidelity: "
+                )
+            else:
+                ui_guidance_lead = (
+                    "For interactive UI work, embody the `Oracle Design Brief` exemplars, tokens, and configured `Design Profile` "
+                    "as a senior product designer and frontend engineer (honor requested surface craft, materials, warmth, or lighting "
+                    "rather than flattening to sterile gray): "
+                )
             parts.append(
                 "Product Craftsmanship (`quality` mode):\n"
                 "Take full ownership of product craftsmanship and usability within your owned paths. Faithfully implement all adopted design decisions, "
-                "locked intent decisions, and `Requirement Coverage Map` entry points. For interactive UI work, embody the `Oracle Design Brief` exemplars, "
-                "tokens, and configured `Design Profile` / `Custom Design Guidance` as a senior product designer and frontend engineer (honor requested surface craft, "
-                "materials, warmth, or lighting rather than flattening to sterile gray): deliver zero-friction first use with ready-to-use defaults/samples, "
+                "locked intent decisions, and `Requirement Coverage Map` entry points. "
+                + ui_guidance_lead
+                + "deliver zero-friction first use with ready-to-use defaults/samples, "
                 "balanced stretch-aligned rows/columns without dead voids, a single focal primary CTA comfortably above the desktop 900px fold at the natural end "
                 "of the input path (zero scroll-back), custom-styled controls (never render visible native radio/checkbox circles inside bordered choice chips; "
                 "keep adjacent inputs and selects uniform in height), at most 2 visible border nesting levels, monospace typography for code/data payloads paired "

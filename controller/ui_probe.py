@@ -23,6 +23,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+from threading import Event
+import time
+from typing import Any
 from urllib.parse import urlparse
 import uuid
 
@@ -1641,6 +1644,8 @@ struct ProbeConfig: Decodable {{
     let url: String?
     let html: String?
     let baseURL: String?
+    let allowedHost: String?
+    let allowedPort: Int?
     let width: Int
     let height: Int
     let waitMs: Int
@@ -1658,7 +1663,7 @@ let collectMetricsJS = \"\"\"
 {_COLLECT_METRICS_JS}
 \"\"\"
 
-final class ProbeRunner: NSObject, WebFrameLoadDelegate, WebResourceLoadDelegate {{
+final class ProbeRunner: NSObject, WebFrameLoadDelegate, WebResourceLoadDelegate, WebPolicyDelegate {{
     let config: ProbeConfig
     let window: NSWindow
     let webView: WebView
@@ -1678,6 +1683,7 @@ final class ProbeRunner: NSObject, WebFrameLoadDelegate, WebResourceLoadDelegate
         self.webView.frame = rect
         self.webView.frameLoadDelegate = self
         self.webView.resourceLoadDelegate = self
+        self.webView.policyDelegate = self
         self.webView.drawsBackground = true
         self.window.contentView = self.webView
         self.window.setFrame(rect, display: true)
@@ -1700,8 +1706,45 @@ final class ProbeRunner: NSObject, WebFrameLoadDelegate, WebResourceLoadDelegate
         }}
     }}
 
+    private func isAllowedURL(_ url: URL) -> Bool {{
+        let scheme = (url.scheme ?? "").lowercased()
+        if let allowedPort = config.allowedPort {{
+            guard let rawAllowedHost = config.allowedHost?.lowercased(), !rawAllowedHost.isEmpty else {{
+                return false
+            }}
+            if scheme == "about" {{
+                return url.absoluteString.lowercased() == "about:blank"
+            }}
+            if scheme == "data" || scheme == "blob" {{
+                return true
+            }}
+            if scheme == "http" {{
+                let host = (url.host ?? "").lowercased()
+                let normalizedHost = (host == "[::1]") ? "::1" : host
+                let normalizedAllowed = (rawAllowedHost == "[::1]") ? "::1" : rawAllowedHost
+                let effectivePort = url.port ?? 80
+                return normalizedHost == normalizedAllowed
+                    && effectivePort == allowedPort
+                    && url.user == nil
+                    && url.password == nil
+            }}
+            return false
+        }}
+        if scheme == "http" || scheme == "https" {{
+            let host = (url.host ?? "").lowercased()
+            let loopback = (host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]")
+            return scheme == "http" && loopback && url.user == nil && url.password == nil
+        }}
+        return true
+    }}
+
     func webView(_ sender: WebView!, didClearWindowObject windowObject: WebScriptObject!, for frame: WebFrame!) {{
         windowObject?.evaluateWebScript(probeShimJS)
+        if config.allowedPort != nil {{
+            windowObject?.evaluateWebScript(
+                "(function(){{try{{Object.defineProperty(window,'WebSocket',{{value:function(){{throw new Error('WebSocket blocked by allowed-origin policy');}},configurable:false,writable:false}});}}catch(e){{}}}})();"
+            )
+        }}
     }}
 
     func webView(
@@ -1711,17 +1754,50 @@ final class ProbeRunner: NSObject, WebFrameLoadDelegate, WebResourceLoadDelegate
         redirectResponse: URLResponse!,
         from dataSource: WebDataSource!
     ) -> URLRequest! {{
-        guard let req = request, let url = req.url else {{ return request }}
-        let scheme = (url.scheme ?? "").lowercased()
-        if scheme == "http" || scheme == "https" {{
-            let host = (url.host ?? "").lowercased()
-            let loopback = (host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]")
-            if scheme == "http" && loopback && url.user == nil && url.password == nil {{
-                return req
-            }}
-            return nil
+        guard let req = request, let url = req.url else {{
+            return config.allowedPort != nil ? nil : request
         }}
-        return req
+        return isAllowedURL(url) ? req : nil
+    }}
+
+    func webView(
+        _ webView: WebView!,
+        decidePolicyForNavigationAction actionInformation: [AnyHashable: Any]!,
+        request: URLRequest!,
+        frame: WebFrame!,
+        decisionListener listener: WebPolicyDecisionListener!
+    ) {{
+        guard let url = request?.url else {{
+            if config.allowedPort != nil {{
+                listener?.ignore()
+            }} else {{
+                listener?.use()
+            }}
+            return
+        }}
+        if isAllowedURL(url) {{
+            listener?.use()
+        }} else {{
+            listener?.ignore()
+        }}
+    }}
+
+    func webView(
+        _ webView: WebView!,
+        decidePolicyForNewWindowAction actionInformation: [AnyHashable: Any]!,
+        request: URLRequest!,
+        newFrameName frameName: String!,
+        decisionListener listener: WebPolicyDecisionListener!
+    ) {{
+        guard let url = request?.url else {{
+            listener?.ignore()
+            return
+        }}
+        if isAllowedURL(url) {{
+            listener?.use()
+        }} else {{
+            listener?.ignore()
+        }}
     }}
 
     func webView(_ sender: WebView!, didFailProvisionalLoadWithError error: Error!, for frame: WebFrame!) {{
@@ -1936,6 +2012,45 @@ def _has_traversal(raw: str) -> bool:
         return True
     parts = PurePosixPath(raw.replace("\\", "/")).parts
     return ".." in parts
+
+
+def _parse_allowed_origin(raw_origin: str | None) -> tuple[str, int] | None:
+    if raw_origin is None:
+        return None
+    if not isinstance(raw_origin, str) or not raw_origin.strip():
+        raise _ProbeError("INPUT_INVALID", "--allowed-origin must be a non-empty loopback http:// origin")
+    if (
+        "\x00" in raw_origin
+        or any(ch in raw_origin for ch in ("\r", "\n", "\t", " ", "?", "#"))
+        or raw_origin != raw_origin.strip()
+    ):
+        raise _ProbeError("INPUT_INVALID", "--allowed-origin contains forbidden whitespace, query, fragment, or control characters")
+    try:
+        parsed = urlparse(raw_origin)
+    except ValueError as exc:
+        raise _ProbeError("INPUT_INVALID", f"Invalid --allowed-origin: {exc}") from exc
+    if parsed.scheme.lower() != "http":
+        raise _ProbeError("INPUT_INVALID", "--allowed-origin must use the http:// scheme")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise _ProbeError("INPUT_INVALID", "--allowed-origin must not contain userinfo")
+    if parsed.path or parsed.params or parsed.query or parsed.fragment:
+        raise _ProbeError("INPUT_INVALID", "--allowed-origin must not contain a path, params, query, or fragment")
+    host = (parsed.hostname or "").lower()
+    if host not in _ALLOWED_LOOPBACK_HOSTS:
+        raise _ProbeError(
+            "INPUT_INVALID",
+            f"--allowed-origin host {host or '<empty>'!r} is forbidden; only loopback hosts (127.0.0.1, localhost, [::1]) are allowed",
+        )
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise _ProbeError("INPUT_INVALID", f"Invalid port in --allowed-origin: {exc}") from exc
+    if port is None or not (1 <= port <= 65535):
+        raise _ProbeError("INPUT_INVALID", "--allowed-origin must specify an explicit port within 1..65535")
+    expected_netloc = f"[{host}]:{port}" if host == "::1" else f"{host}:{port}"
+    if parsed.netloc.lower() != expected_netloc or raw_origin.lower() != f"http://{expected_netloc}":
+        raise _ProbeError("INPUT_INVALID", "--allowed-origin must be a canonical http://<loopback-host>:<port> origin")
+    return host, port
 
 
 def _validate_loopback_url(raw_url: str) -> str:
@@ -2330,6 +2445,11 @@ def _build_parser() -> _ProbeArgumentParser:
         description="Local zero-dependency UI render probe for CoCo verification.",
     )
     parser.add_argument("--url", default=None, help="Loopback http:// URL (127.0.0.1, localhost, [::1])")
+    parser.add_argument(
+        "--allowed-origin",
+        default=None,
+        help="Optional strict loopback origin http://<host>:<port> restricting all browser requests and navigations",
+    )
     parser.add_argument("--html", default=None, help="Path to local HTML file (no '..' traversal)")
     parser.add_argument("--viewport", default="1440x900", help="Viewport size <W>x<H> (default: 1440x900)")
     parser.add_argument(
@@ -2363,6 +2483,32 @@ def _build_parser() -> _ProbeArgumentParser:
     return parser
 
 
+def _terminate_and_reap_process(proc: subprocess.Popen[Any]) -> None:
+    if proc.poll() is not None:
+        try:
+            proc.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            pass
+        return
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=1.5)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def _execute_single_viewport(
     binary_path: Path,
     *,
@@ -2370,52 +2516,115 @@ def _execute_single_viewport(
     url_value: str | None,
     html_content: str | None,
     base_url_dir: str | None,
+    allowed_host: str | None = None,
+    allowed_port: int | None = None,
     width: int,
     height: int,
     wait_ms: int,
     out_path: Path | None,
     eval_js: str | None,
     timeout: float,
+    cancel_event: Event | None = None,
+    deadline: float | None = None,
 ) -> dict:
+    if cancel_event is not None and cancel_event.is_set():
+        raise _ProbeError("PROBE_CANCELLED", "UI probe cancelled")
+
+    effective_timeout = float(timeout)
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _ProbeError("PROBE_TIMEOUT", "UI probe overall deadline exceeded")
+        effective_timeout = min(effective_timeout, max(0.5, remaining))
+
     with tempfile.TemporaryDirectory(prefix="coco-ui-probe-run-") as run_dir:
         run_root = Path(run_dir)
         config_path = run_root / "config.json"
         result_path = run_root / "result.json"
+        stdout_path = run_root / "stdout.txt"
+        stderr_path = run_root / "stderr.txt"
         out_abs = str(out_path.resolve()) if out_path is not None else None
         config = {
             "mode": mode,
             "url": url_value,
             "html": html_content,
             "baseURL": base_url_dir,
+            "allowedHost": allowed_host,
+            "allowedPort": allowed_port,
             "width": width,
             "height": height,
             "waitMs": wait_ms,
             "outPath": out_abs,
             "evalJs": eval_js,
             "resultPath": str(result_path),
-            "timeoutSec": timeout,
+            "timeoutSec": effective_timeout,
         }
         config_path.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
 
-        try:
-            proc = subprocess.run(
-                [str(binary_path), str(config_path)],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=timeout + 5.0,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise _ProbeError("PROBE_TIMEOUT", f"UI probe process timed out after {timeout}s") from exc
-        except OSError as exc:
-            raise _ProbeError("ENGINE_UNAVAILABLE", f"Failed to launch UI probe helper: {exc}") from exc
+        cancelled = False
+        timed_out = False
+        returncode: int | None = None
+        with stdout_path.open("w+b") as out_f, stderr_path.open("w+b") as err_f:
+            try:
+                proc = subprocess.Popen(
+                    [str(binary_path), str(config_path)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=out_f,
+                    stderr=err_f,
+                )
+            except OSError as exc:
+                raise _ProbeError("ENGINE_UNAVAILABLE", f"Failed to launch UI probe helper: {exc}") from exc
+
+            proc_deadline = time.monotonic() + effective_timeout + 5.0
+            if deadline is not None:
+                proc_deadline = min(proc_deadline, deadline + 1.0)
+            try:
+                while True:
+                    rc = proc.poll()
+                    if rc is not None:
+                        returncode = rc
+                        break
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                        break
+                    now = time.monotonic()
+                    if now >= proc_deadline:
+                        timed_out = True
+                        break
+                    slice_sec = min(0.05, max(0.005, proc_deadline - now))
+                    if cancel_event is not None:
+                        if cancel_event.wait(slice_sec):
+                            cancelled = True
+                            break
+                    else:
+                        try:
+                            returncode = proc.wait(timeout=slice_sec)
+                            break
+                        except subprocess.TimeoutExpired:
+                            pass
+            finally:
+                _terminate_and_reap_process(proc)
+                if returncode is None:
+                    returncode = proc.returncode
+
+        if cancelled:
+            raise _ProbeError("PROBE_CANCELLED", "UI probe cancelled")
+        if timed_out:
+            raise _ProbeError("PROBE_TIMEOUT", f"UI probe process timed out after {effective_timeout:.1f}s")
 
         if not result_path.is_file():
-            detail = (proc.stderr or proc.stdout or "").strip()[:400]
+            err_text = ""
+            for log_file in (stderr_path, stdout_path):
+                try:
+                    raw_log = log_file.read_bytes()[:4096].decode("utf-8", errors="replace").strip()
+                except OSError:
+                    raw_log = ""
+                if raw_log:
+                    err_text = raw_log[:400]
+                    break
             raise _ProbeError(
                 "PROBE_FAILED",
-                f"UI probe helper exited {proc.returncode} without writing result: {detail}",
+                f"UI probe helper exited {returncode} without writing result: {err_text}",
             )
 
         try:
@@ -2457,7 +2666,12 @@ def _execute_single_viewport(
     }
 
 
-def run_probe(argv: list[str]) -> tuple[int, dict]:
+def run_probe(
+    argv: list[str],
+    *,
+    cancel_event: Event | None = None,
+    deadline: float | None = None,
+) -> tuple[int, dict]:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
@@ -2474,6 +2688,9 @@ def run_probe(argv: list[str]) -> tuple[int, dict]:
 
     wait_ms = _parse_wait_ms(args.wait_ms)
     timeout = _parse_timeout(args.timeout)
+    allowed_origin = _parse_allowed_origin(args.allowed_origin)
+    allowed_host = allowed_origin[0] if allowed_origin is not None else None
+    allowed_port = allowed_origin[1] if allowed_origin is not None else None
     out_path = _validate_out_path(args.out, allow_dir=multi_viewport) if args.out is not None else None
     eval_js = _load_eval_js(args.eval_js)
 
@@ -2486,6 +2703,12 @@ def run_probe(argv: list[str]) -> tuple[int, dict]:
     if has_url:
         mode = "url"
         url_value = _validate_loopback_url(args.url)
+        if allowed_origin is not None:
+            parsed_url = urlparse(url_value)
+            url_host = (parsed_url.hostname or "").lower()
+            url_port = parsed_url.port if parsed_url.port is not None else 80
+            if (url_host, url_port) != allowed_origin:
+                raise _ProbeError("INPUT_INVALID", "--url origin does not match --allowed-origin")
         target = url_value
     else:
         mode = "html"
@@ -2500,6 +2723,11 @@ def run_probe(argv: list[str]) -> tuple[int, dict]:
             raw_html = _inline_local_assets(raw_html, html_path.parent)
         html_content = _inject_probe_shim(raw_html)
 
+    if cancel_event is not None and cancel_event.is_set():
+        raise _ProbeError("PROBE_CANCELLED", "UI probe cancelled")
+    if deadline is not None and time.monotonic() >= deadline:
+        raise _ProbeError("PROBE_TIMEOUT", "UI probe overall deadline exceeded")
+
     binary_path, fallback_cache = _ensure_macos_webkit_binary()
     try:
         if not multi_viewport:
@@ -2511,12 +2739,16 @@ def run_probe(argv: list[str]) -> tuple[int, dict]:
                 url_value=url_value,
                 html_content=html_content,
                 base_url_dir=base_url_dir,
+                allowed_host=allowed_host,
+                allowed_port=allowed_port,
                 width=width,
                 height=height,
                 wait_ms=wait_ms,
                 out_path=vp_out,
                 eval_js=eval_js,
                 timeout=timeout,
+                cancel_event=cancel_event,
+                deadline=deadline,
             )
             payload: dict = {
                 "ok": True,
@@ -2548,12 +2780,16 @@ def run_probe(argv: list[str]) -> tuple[int, dict]:
                 url_value=url_value,
                 html_content=html_content,
                 base_url_dir=base_url_dir,
+                allowed_host=allowed_host,
+                allowed_port=allowed_port,
                 width=width,
                 height=height,
                 wait_ms=wait_ms,
                 out_path=vp_out,
                 eval_js=eval_js,
                 timeout=timeout,
+                cancel_event=cancel_event,
+                deadline=deadline,
             )
             engine_name = res["engine"]
             vp_label = f"{width}x{height}"

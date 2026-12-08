@@ -152,7 +152,8 @@ async def delivery_wave_collect_and_verify(project_id: str, request_id: str, run
                                           test_task_id: str | None = None, develop_task_ids: list[str] | None = None,
                                           test_runner: str | None = None, python_executable: str | None = None,
                                           node_executable: str | None = None, ui_probe: dict | None = None,
-                                          wall_seconds: float | None = None, compact: bool = True) -> dict:
+                                          wall_seconds: float | None = None, compact: bool = True,
+                                          develop_task_id: str | None = None) -> dict:
     """Collect completed attempts and run combined local verification."""
     payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
     return await delivery_command("wave.collect_and_verify", {"scope_id": project_id, **payload})
@@ -161,7 +162,8 @@ async def delivery_wave_collect_and_verify(project_id: str, request_id: str, run
 @server.tool()
 async def delivery_wave_start(project_id: str, request_id: str, config_groups: list[str],
                               run_id: str | None = None, task_ids: list[str] | None = None,
-                              caller_harness: str | None = None, execution_mode: str | None = None,
+                              caller_harness: str | None = None,
+                              execution_mode: Literal["auto", "native_lease", "cli_sandbox"] | None = None,
                               lease_ttl_seconds: int | None = None, max_grants: int | None = None,
                               auto_verify: bool = True, test_runner: str | None = None,
                               python_executable: str | None = None, node_executable: str | None = None,
