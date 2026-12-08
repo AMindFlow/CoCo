@@ -623,26 +623,60 @@ def _make_mock_handler(
         def _drain_chunked_body(self) -> int | None:
             total = 0
             req_deadline = time.monotonic() + _HTTP_SOCKET_TIMEOUT_SECONDS
+            buf = bytearray()
 
-            def _apply_remaining_timeout() -> bool:
+            def _read_more(limit: int) -> bytes | int:
                 rem = req_deadline - time.monotonic()
                 if rem <= 0:
-                    return False
+                    return 408
                 try:
                     self.connection.settimeout(rem)
-                except OSError:
-                    return False
-                return True
-
-            while True:
-                if not _apply_remaining_timeout():
-                    return 408
-                try:
-                    size_line = self.rfile.readline(256)
+                    chunk = self.rfile.read1(limit) if hasattr(self.rfile, "read1") else self.rfile.read(limit)
                 except (TimeoutError, OSError):
                     return 408
-                if not size_line or not size_line.endswith(b"\n"):
-                    return 400
+                if time.monotonic() > req_deadline and not chunk:
+                    return 408
+                return chunk
+
+            def _readline_bounded(max_len: int) -> bytes | int:
+                while True:
+                    nl = buf.find(b"\n")
+                    if nl != -1 and nl < max_len:
+                        out = bytes(buf[: nl + 1])
+                        del buf[: nl + 1]
+                        return out
+                    if len(buf) >= max_len:
+                        return 400
+                    more = _read_more(max_len - len(buf))
+                    if isinstance(more, int):
+                        return more
+                    if not more:
+                        return 400
+                    buf.extend(more)
+                    if time.monotonic() > req_deadline and b"\n" not in buf[:max_len]:
+                        return 408
+
+            def _read_exact_bounded(count: int) -> bytes | int:
+                out = bytearray()
+                if buf:
+                    take = min(len(buf), count)
+                    out.extend(buf[:take])
+                    del buf[:take]
+                while len(out) < count:
+                    more = _read_more(min(count - len(out), 65536))
+                    if isinstance(more, int):
+                        return more
+                    if not more:
+                        return 400
+                    out.extend(more)
+                    if len(out) < count and time.monotonic() > req_deadline:
+                        return 408
+                return bytes(out)
+
+            while True:
+                size_line = _readline_bounded(256)
+                if isinstance(size_line, int):
+                    return size_line
                 total += len(size_line)
                 if total > _MAX_REQ_BODY_BYTES:
                     return 413
@@ -655,14 +689,9 @@ def _make_mock_handler(
                     return 400
                 if chunk_size == 0:
                     while True:
-                        if not _apply_remaining_timeout():
-                            return 408
-                        try:
-                            trailer = self.rfile.readline(256)
-                        except (TimeoutError, OSError):
-                            return 408
-                        if not trailer:
-                            return 400
+                        trailer = _readline_bounded(256)
+                        if isinstance(trailer, int):
+                            return trailer
                         total += len(trailer)
                         if total > _MAX_REQ_BODY_BYTES:
                             return 413
@@ -670,25 +699,14 @@ def _make_mock_handler(
                             return None
                 if total + chunk_size > _MAX_REQ_BODY_BYTES:
                     return 413
-                remaining = chunk_size
-                while remaining > 0:
-                    if not _apply_remaining_timeout():
-                        return 408
-                    try:
-                        chunk = self.rfile.read(min(remaining, 65536))
-                    except (TimeoutError, OSError):
-                        return 408
-                    if not chunk:
-                        return 400
-                    remaining -= len(chunk)
-                    total += len(chunk)
-                if not _apply_remaining_timeout():
-                    return 408
-                try:
-                    crlf = self.rfile.read(2)
-                except (TimeoutError, OSError):
-                    return 408
-                if crlf not in (b"\r\n", b"\n"):
+                data = _read_exact_bounded(chunk_size)
+                if isinstance(data, int):
+                    return data
+                total += len(data)
+                crlf = _read_exact_bounded(2)
+                if isinstance(crlf, int):
+                    return crlf
+                if crlf != b"\r\n":
                     return 400
                 total += len(crlf)
                 if total > _MAX_REQ_BODY_BYTES:
@@ -710,14 +728,25 @@ def _make_mock_handler(
             if length > _MAX_REQ_BODY_BYTES:
                 return 413
             remaining = length
+            req_deadline = time.monotonic() + _HTTP_SOCKET_TIMEOUT_SECONDS
             while remaining > 0:
+                rem = req_deadline - time.monotonic()
+                if rem <= 0:
+                    return 408
                 try:
-                    chunk = self.rfile.read(min(remaining, 65536))
+                    self.connection.settimeout(rem)
+                    chunk = (
+                        self.rfile.read1(min(remaining, 65536))
+                        if hasattr(self.rfile, "read1")
+                        else self.rfile.read(min(remaining, 65536))
+                    )
                 except (TimeoutError, OSError):
                     return 408
                 if not chunk:
-                    break
+                    return 400
                 remaining -= len(chunk)
+                if remaining > 0 and time.monotonic() > req_deadline:
+                    return 408
             return None
 
         def _send_bytes(
