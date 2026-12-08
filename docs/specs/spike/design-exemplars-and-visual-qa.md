@@ -28,7 +28,7 @@ read_when:
        - 工艺决策（`kind == "craft"`）须被 `verification_plan` 覆盖 **或** 处于已声明 `design_brief` 的视觉复核门禁覆盖范围内（仅当既无 `verification_plan` 覆盖又未提供 `design_brief` 时报 `INPUT_INVALID`）。
      - `oracle.apply_decomposition` 未显式传入 `design_brief` 时自动从 `coco-workpacks` 提取并持久化到冻结 Oracle；`controller/context.py` 将其注入 `inputs["oracle_design_brief"]`；`project.brief(include_details=True)` 透传 `design_brief`。
 - **验收标准**：`controller/design_references.py` 导出完整 8 类原型与命名样例；非法 `layout_archetype`、空 `exemplars`、非法 `kind` 或无覆盖 `craft` 条目均报 `INPUT_INVALID`；合法 `design_brief` 经 `oracle.register` 与 `oracle.apply_decomposition` 持久化并注入 Worker `task.context`；历史无 `design_brief` 项目 100% 零回归。
-- **来源**：2026-12-08 用户优秀设计参考要求与 Opus/Codex 联合分析；状态 `approved / in_progress`。
+- **来源**：2026-12-08 用户优秀设计参考要求与 Opus/Codex 联合分析；状态 `approved / complete`（M15 最终代码候选 `da99b4a`，待人类试用与 `verified`）。
 
 ## COCO-BETA-R53 真实截图安全持久化、`verification.screenshots`、视觉复核门禁与重试看图闭环
 
@@ -45,7 +45,7 @@ read_when:
   4. **重试与本地重开看图上下文**：
      - `task.retry`（含失败重试与 `reopen_completed_local=True` 本地打磨重开）均保留触发前的 `retry_local_verification_id`（`reopen_completed_local` 在清除旧完成绑定前保留原通过验证 ID）；`controller/context.py` 在 `retry_context["ui_probe_feedback"]` 中注入该验证的 `audit_issues`、`ergonomics_warnings`、`visual_telemetry`、最新 `NEEDS_POLISH` 视觉评审 `findings` 与可读 `screenshots`（绝对路径+视口+摘要）。
 - **验收标准**：`verification.local` 失败与通过均持久化剥离文本块后的真实 PNG 且回执不泄露 `COCO_HOME`；`verification.screenshots` 返回存在可读 PNG；含 `design_brief` 项目未做 `review.record_visual`、`NEEDS_POLISH` 或持旧 `verification_id` 视觉复核时 `candidate.freeze_local` 均被正确拦截，仅当针对最新通过验证记录 `PASS` 后放行；失败重试与 `reopen_completed_local` 均在 `task.context` 的 `retry_context.ui_probe_feedback` 中收到真实截图路径与视觉评审意见。
-- **来源**：2026-12-08 Opus/Codex 真实渲染闭环建议；状态 `approved / in_progress`。
+- **来源**：2026-12-08 Opus/Codex 真实渲染闭环建议；状态 `approved / complete`（M15 最终代码候选 `da99b4a`，待人类试用与 `verified`）。
 
 ## COCO-BETA-R54 客观视觉布局与控件工艺遥测（`controller/ui_probe.py`）
 
@@ -60,7 +60,7 @@ read_when:
        - `V6_BORDER_NESTING`：可见带边框容器最大嵌套深度 `>= 4`。
   2. `audit["ergonomics"]["visual_telemetry"]` 结构化输出 `cta_fold_overflow_px`、`column_bottom_gap_px`、`max_border_nesting`、`distinct_font_sizes`、`mobile_visual_dom_inverted`。
 - **验收标准**：移动端 `grid-row: 1` 将空结果区挪到表单前的夹具触发 `V2_VISUAL_DOM_ORDER` 且在 `--strict-ergonomics` 下阻断；桌面端超折线 CTA、左右分栏底边悬殊、42px 裁切 `pre`、药丸内嵌原生 radio 圆框与 4 层嵌套边框分别精准命中 `V1`/`V3`/`V4`/`V5`/`V6` 告警且不误阻断干净页面；干净工作台布局全绿；`_COLLECT_METRICS_JS` 通过 ES5 语法校验且含零原始反斜杠。
-- **来源**：2026-12-08 Claude Opus 5.5 视觉盲区分析与 Codex 误报边界收敛；状态 `approved / in_progress`。
+- **来源**：2026-12-08 Claude Opus 5.5 视觉盲区分析与 Codex 误报边界收敛；状态 `approved / complete`（M15 最终代码候选 `da99b4a`，待人类试用与 `verified`）。
 
 ## COCO-BETA-R55 样例驱动工匠提示、行为/工艺解耦与外层低重入规范
 
@@ -73,4 +73,4 @@ read_when:
      - 更新 `skills/SKILL.md`、`skills/roles/{leader,test,develop,integrate}.md` 与 `README.md`：固化 **「参考样例 → 行为/工艺分层 → 托管真服务截图 → Leader 强制看图与 `review.record_visual`（必要时 1 轮有界 `reopen_completed_local` 视觉打磨）→ 冻结候选」** 闭环；明确禁止外层 1 秒微等待轮询、禁止在 `wave.advance` 已托管出图后重复手工跑 `coco-ui-probe`、禁止为常规预检额外派生多余外层子代理。
      - 100% 保留 M6–M14 既有全部契约锚点与防过拟合纪律。
 - **验收标准**：`_build_prompt` 完整渲染 `Oracle Design Brief:`、`Retry Visual Feedback:`、设计参考目录与行为/工艺解耦要求；`skills/*` 与 `README.md` 通过全量既有锚点测试与防过拟合审计，`managit check --root .` 0 错误。
-- **来源**：2026-12-08 用户参考优秀设计与样例要求及双专家诊断；状态 `approved / in_progress`。
+- **来源**：2026-12-08 用户参考优秀设计与样例要求及双专家诊断；状态 `approved / complete`（M15 最终代码候选 `da99b4a`，待人类试用与 `verified`）。
