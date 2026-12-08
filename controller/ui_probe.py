@@ -1000,19 +1000,67 @@ _COLLECT_METRICS_JS = """(function() {
         );
       }
 
-      // H3_SMALL_TARGET (WCAG 2.5.8 <24px on desktop AND mobile, honoring inline-link, enclosing-label, and UA-control exceptions)
+      // H3_SMALL_TARGET (WCAG 2.5.8 <24px on desktop AND mobile, honoring inline-link, true checkbox/radio label, and unmodified UA-control exceptions)
       var h3Labels = doc.querySelectorAll('label[for]');
-      function isUserAgentOrLabeledTarget(el, cs) {
-        var tag = String(el.tagName || '').toUpperCase();
-        var typ = tag === 'INPUT' ? String(el.type || '').toLowerCase() : '';
-        var isNativeFormWidget = (tag === 'SELECT') || (tag === 'INPUT' && (typ === 'checkbox' || typ === 'radio' || typ === 'range'));
-        if (!isNativeFormWidget) { return false; }
-        var enc = closestTag(el, 'LABEL');
-        if (enc && isVisibleWithArea(enc)) {
-          var er = getRect(enc);
-          if (er && er.width >= 24 && er.height >= 24) { return true; }
+      var hasAuthorAxisSize = function(el, axis) {
+        var props = axis === 'w' ? ['width', 'maxWidth'] : ['height', 'maxHeight'];
+        var isExplicit = function(val) {
+          var s = String(val || '').trim().toLowerCase();
+          return Boolean(s && s !== 'auto' && s !== 'none' && s !== 'initial' && s !== 'inherit' && s !== 'unset');
+        };
+        if (el.style) {
+          for (var pi = 0; pi < props.length; pi++) {
+            if (isExplicit(el.style[props[pi]])) { return true; }
+          }
+        }
+        var matchFn = el.matches || el.webkitMatchesSelector;
+        if (typeof matchFn !== 'function' || !doc.styleSheets) { return false; }
+        var scanRules = function(rules) {
+          if (!rules) { return false; }
+          for (var ri = 0; ri < rules.length; ri++) {
+            var rule = rules[ri];
+            if (!rule) { continue; }
+            if (rule.selectorText && rule.style) {
+              var matched = false;
+              try { matched = matchFn.call(el, rule.selectorText); } catch (e) { matched = false; }
+              if (matched) {
+                for (var rpi = 0; rpi < props.length; rpi++) {
+                  if (isExplicit(rule.style[props[rpi]])) { return true; }
+                }
+              }
+            } else if (rule.cssRules) {
+              if (scanRules(rule.cssRules)) { return true; }
+            }
+          }
+          return false;
+        };
+        for (var si = 0; si < doc.styleSheets.length; si++) {
+          try {
+            if (scanRules(doc.styleSheets[si].cssRules)) { return true; }
+          } catch (e) {}
+        }
+        return false;
+      };
+      var hasLargeControlLabel = function(el) {
+        if (el.labels && el.labels.length) {
+          for (var ei = 0; ei < el.labels.length; ei++) {
+            var lb = el.labels[ei];
+            if (lb && (!('control' in lb) || lb.control === el) && isVisibleWithArea(lb)) {
+              var lr0 = getRect(lb);
+              if (lr0 && lr0.width >= 24 && lr0.height >= 24) { return true; }
+            }
+          }
+          return false;
         }
         var elId = el.id ? String(el.id) : '';
+        var enc = closestTag(el, 'LABEL');
+        if (enc && isVisibleWithArea(enc)) {
+          var encFor = enc.getAttribute ? String(enc.getAttribute('for') || '').trim() : '';
+          if ((!encFor || (elId && encFor === elId)) && (!('control' in enc) || enc.control === el)) {
+            var er = getRect(enc);
+            if (er && er.width >= 24 && er.height >= 24) { return true; }
+          }
+        }
         if (elId && h3Labels) {
           for (var li = 0; li < h3Labels.length; li++) {
             var lbl = h3Labels[li];
@@ -1022,9 +1070,21 @@ _COLLECT_METRICS_JS = """(function() {
             }
           }
         }
+        return false;
+      };
+      var isUserAgentOrLabeledTarget = function(el, cs, stRect) {
+        var tag = String(el.tagName || '').toUpperCase();
+        var typ = tag === 'INPUT' ? String(el.type || '').toLowerCase() : '';
+        var isCheckOrRadio = (tag === 'INPUT' && (typ === 'checkbox' || typ === 'radio'));
+        var isUaWidget = (tag === 'SELECT') || isCheckOrRadio || (tag === 'INPUT' && typ === 'range');
+        if (!isUaWidget) { return false; }
+        if (isCheckOrRadio && hasLargeControlLabel(el)) { return true; }
         var app = String((cs && (cs.appearance || cs.webkitAppearance)) || '').toLowerCase();
-        return Boolean(app && app !== 'none');
-      }
+        if (!app || app === 'none') { return false; }
+        if (stRect.width < 24 && hasAuthorAxisSize(el, 'w')) { return false; }
+        if (stRect.height < 24 && hasAuthorAxisSize(el, 'h')) { return false; }
+        return true;
+      };
       var smallTargetEls = [];
       for (var sti = 0; sti < auditInteractive.length; sti++) {
         var ste = auditInteractive[sti];
@@ -1032,9 +1092,9 @@ _COLLECT_METRICS_JS = """(function() {
         if (!isVisibleWithArea(ste)) { continue; }
         var stCs = window.getComputedStyle(ste);
         if (isInlineTextLink(ste, stCs)) { continue; }
-        if (isUserAgentOrLabeledTarget(ste, stCs)) { continue; }
         var stRect = getRect(ste);
         if (stRect && stRect.width > 0 && stRect.height > 0 && (stRect.width < 24 || stRect.height < 24)) {
+          if (isUserAgentOrLabeledTarget(ste, stCs, stRect)) { continue; }
           smallTargetEls.push(ste);
         }
       }

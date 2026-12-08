@@ -92,8 +92,8 @@ def test_ui_probe_opacity_zero_ancestor_not_occluded_and_h5_code_exempt(tmp_path
     <label for="expr">Expression</label>
     <input id="expr" type="text" value="100 + 25" style="min-height:36px;padding:6px 10px;" />
     <label for="preset">Preset</label>
-    <select id="preset"><option>Standard</option></select>
-    <label style="display:inline-flex;align-items:center;min-height:32px;gap:6px;"><input type="checkbox" checked /> Enable preview</label>
+    <select id="preset" style="min-height:38px;width:240px;"><option>Standard</option></select>
+    <label style="display:inline-flex;align-items:center;min-height:32px;gap:6px;"><input type="checkbox" checked style="appearance:none;-webkit-appearance:none;width:14px;height:14px;border:1px solid #333;" /> Enable custom preview</label>
     <button type="submit" class="btn">Evaluate</button>
   </main>
 </body>
@@ -118,32 +118,38 @@ def test_ui_probe_opacity_zero_ancestor_not_occluded_and_h5_code_exempt(tmp_path
     assert "H3_SMALL_TARGET" not in sig_ids, sig_ids
     assert "H5_RENDER_LEAK" not in sig_ids, sig_ids
 
-    # Tiny custom button (<24px) must still trigger H3_SMALL_TARGET under --strict-ergonomics.
-    tiny_btn_html = tmp_path / "tiny-btn.html"
-    tiny_btn_html.write_text(
-        """<!doctype html>
+    # Negative H3 cases: tiny custom button, author-shrunk native select, mismatched label[for] checkbox, and custom tiny range inside large label.
+    for slug, extra_ctrl in (
+        ("tiny-btn", '<button type="button" id="tiny-act" style="width:16px;height:16px;padding:0;font-size:10px;">x</button>'),
+        ("author-select", '<label for="s-tiny">Pick</label><select id="s-tiny" style="height:16px;width:120px;"><option>A</option></select>'),
+        ("wrong-label-cb", '<label for="i1" style="display:inline-flex;min-height:32px;"><input id="cb-orphan" type="checkbox" style="appearance:none;-webkit-appearance:none;width:14px;height:14px;border:1px solid #333;" /> Misbound</label>'),
+        ("custom-range", '<label style="display:inline-flex;min-height:36px;"><input type="range" style="appearance:none;-webkit-appearance:none;width:120px;height:12px;" /> Scale</label>'),
+    ):
+        neg_html = tmp_path / f"{slug}.html"
+        neg_html.write_text(
+            f"""<!doctype html>
 <html lang="en">
-<head><meta charset="utf-8" /><title>Tiny Button</title></head>
+<head><meta charset="utf-8" /><title>{slug}</title></head>
 <body style="color:#111;background:#fff;padding:24px;font-family:sans-serif;">
   <main>
     <label for="i1">A</label><input id="i1" value="x" style="height:36px" />
     <label for="i2">B</label><input id="i2" value="y" style="height:36px" />
     <label for="i3">C</label><input id="i3" value="z" style="height:36px" />
-    <button type="button" id="tiny-act" style="width:16px;height:16px;padding:0;font-size:10px;">x</button>
+    {extra_ctrl}
     <button type="submit" style="min-height:40px;padding:8px 18px;background:#1d4ed8;color:#fff;border:0;">Submit</button>
   </main>
 </body>
 </html>
 """,
-        encoding="utf-8",
-    )
-    rc_tb, res_tb = ui_probe.run_probe([
-        "--html", str(tiny_btn_html), "--viewports", "1440x900", "--audit", "--strict-ergonomics",
-        "--out", str(tmp_path / "out-tiny-btn"),
-    ])
-    assert rc_tb == 0 and res_tb["audit_passed"] is False, res_tb
-    tb_sigs = {s["id"] for s in res_tb["viewports"][0]["audit"]["ergonomics"]["signals"]}
-    assert "H3_SMALL_TARGET" in tb_sigs, tb_sigs
+            encoding="utf-8",
+        )
+        rc_tb, res_tb = ui_probe.run_probe([
+            "--html", str(neg_html), "--viewports", "1440x900", "--audit", "--strict-ergonomics",
+            "--out", str(tmp_path / f"out-{slug}"),
+        ])
+        assert rc_tb == 0 and res_tb["audit_passed"] is False, (slug, res_tb)
+        tb_sigs = {s["id"] for s in res_tb["viewports"][0]["audit"]["ergonomics"]["signals"]}
+        assert "H3_SMALL_TARGET" in tb_sigs, (slug, tb_sigs)
 
     # Visible prose leak must still fail H5_RENDER_LEAK.
     prose_leak_html = tmp_path / "prose-leak.html"
