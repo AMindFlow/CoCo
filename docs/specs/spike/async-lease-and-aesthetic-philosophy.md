@@ -13,7 +13,7 @@ read_when:
 
 - **要求（`controller/design_references.py`、`controller/architect.py`、`controller/core.py`、`controller/command_contracts.py`、`controller/context.py`）**：
   1. **结构原型与可配置设计哲学解耦（`controller/design_references.py`）**：
-     - 升级 `DESIGN_CATALOGUE_VERSION = 2`：8 类 `LAYOUT_ARCHETYPES`（`workbench`、`master_detail`、`data_table`、`conversational`、`canvas_inspector`、`wizard_flow`、`dashboard_grid`、`settings_form`）仅描述领域与风格中立的空间结构与交互人机工学，**移除写死单一冷灰 SaaS 风格与一刀切禁止头图/渐变/材质层次的偏置**。
+     - 保留 `DESIGN_CATALOGUE_VERSION = 1`（向后兼容）并新增 `DESIGN_PHILOSOPHY_VERSION = 1`：8 类 `LAYOUT_ARCHETYPES`（`workbench`、`master_detail`、`data_table`、`conversational`、`canvas_inspector`、`wizard_flow`、`dashboard_grid`、`settings_form`）仅描述领域与风格中立的空间结构与交互人机工学，**移除 `workbench` 中写死 Linear/Vercel 单一冷灰 SaaS 风格与一刀切禁止头图/渐变/材质层次的偏置**（保留广泛跨体系结构参考如 Apple HIG / Stripe / Notion / Figma / VS Code / Raycast / Airtable / ChatGPT / Material 3 / GitHub Primer / Shopify Polaris / Refactoring UI / WCAG 2.2）。
      - 新增可选、可配置的设计哲学谱系 `DESIGN_PHILOSOPHY_PROFILES`（在 `project.register` `policy.design_profile` 或 `baseline.confirm` 配置，默认 `"auto"`，并支持自定义 `policy.design_guidance` 自由文本完全覆盖）：
        - `"auto"`：提炼跨流派通用设计哲学（实体质感与分层透光、精致材质对比与光影呼吸、清晰排版节奏与克制高雅、按产品语义自主选择调性，拒绝廉价堆砌但绝不禁用高质感品牌视觉与渐变材质）；
        - `"tactile_glass"`：以物理优雅器物与 Apple HIG / Liquid Glass 哲学为启发（通透层次、柔和边缘高光、触觉反馈、精致材质深度与留白优雅）；
@@ -64,17 +64,22 @@ read_when:
 - **验收标准**：以上 5 处真实回归场景均有独立契约测试覆盖（含未传 `amendment_reason` 负例、独立 `test` 失败原地重试并保留原 worktree、`OUTPUT_READY` 传 `reopen_completed_local=true` 与 `DONE/local` + `NEEDS_POLISH` 省参重试、`subagent.status` 仅传 `task_id`、`materialize_local` 省 `output_dir`）。
 - **来源**：2026-12-08 用户意见 #4、#5；状态 `approved / in_progress`。
 
-## COCO-BETA-R59 保留沙箱下的 Mock 数据 UI 自测工具与技能手册对齐
+## COCO-BETA-R59 保留沙箱下的受管真浏览器 Mock 数据 UI 自测与技能手册对齐
 
-- **要求（`controller/ui_mock_check.py`、`pyproject.toml`、`adapters/cli_harnesses.py`、`skills/SKILL.md`、`skills/roles/{leader,test,develop,integrate}.md`、`README.md`）**：
-  1. **保留 `cli_sandbox` 的 `--sandbox workspace-write` 隔离**，不放宽为 `danger-full-access`。
-  2. **沙箱安全 Mock 数据 UI 自测工具（`controller/ui_mock_check.py` / 入口 `coco-ui-mock-check`）**：
-     - 零 TCP Socket、零外网、零浏览器 XPC，可在 macOS Seatbelt `workspace-write` 内稳定运行（`< 1s`）：
-       - 静态 HTML/DOM 契约校验（重复 ID、`label[for]`/`aria-controls`/`aria-labelledby` 悬空引用、缺失语义 landmark/视口 meta、本地相对资源断链、非允许外部 CDN 脚本检测）；
-       - CSS 质感与一致性检查（`:root` CSS 变量定义、响应式媒体查询存在性、明文对比度/嵌套边框提醒）；
-       - 可选 `--mock-cmd <cmd>` 在当前 worktree 内以隔离环境变量运行 Worker 编写的纯内存 Mock 数据自测（如 `node --test` 验证状态机/筛选/判定/导出与 DOM 模板逻辑），返回紧凑结构化 JSON 结论。
+- **要求（`controller/ui_mock_preview.py`、`pyproject.toml`、`adapters/cli_harnesses.py`、`skills/SKILL.md`、`skills/roles/{leader,test,develop,integrate}.md`、`README.md`）**：
+  1. **保留 `cli_sandbox` 的 `--sandbox workspace-write` 隔离**，不放宽为 `danger-full-access`，绝不向 Worker 暴露真实密钥、外网或兄弟 worktree。
+  2. **受管真浏览器 Mock 数据 UI 自测通道（`controller/ui_mock_preview.py` / 入口 `coco-ui-mock-preview` + `cli_harnesses` 宿主侧文件桥）**：
+     - **核心目标**：让 UI 子代理在开发阶段即可用**真实浏览器（`coco-ui-probe` WebKit/Chromium）+ 声明式 Mock 数据**独立自测真实渲染画面、交互状态、JS 控制台报错与双视口布局，不再把 UI 缺陷延后到波次集成阶段，也彻底杜绝手写 `render.swift` 等徒劳折腾。
+     - **纯声明式隔离 Mock 服务（零任意代码执行、零外网、零凭据）**：
+       - 在 `127.0.0.1:0` 临时回环端口上托管当前 worktree 内的静态文件（校验真实路径严格位于 worktree 内且无越界符号链接，完整支持原生 ESM `type="module"` 与相对资源加载）；
+       - 通过可选 `--mock-routes <json>` 声明式映射 API 路径（如 `GET /api/models`、`POST /api/compare`、`GET /api/health` 返回自定义 JSON/状态码，按方法+路径匹配，仅允许本地回环调用），并支持可选 `--eval-js` 在真实浏览器内执行 Mock 数据导入/筛选/点击交互断言；
+       - 调用真实 `coco-ui-probe` 对 `1440x900` 与 `390x844` 渲染并执行 `--audit --strict-ergonomics`，清洗 PNG 文本块后落盘，返回结构化 JSON（`passed`、`audit_issues`、`ergonomics_warnings`、`console_errors`、`visual_telemetry` 与可读双视口 PNG 截图路径 `screenshots`），供 UI 子代理当场 `view_image` 看图自查与精修。
+     - **双运行模式无缝透明**：
+       - **直连模式（`native_lease` 或宿主本地运行）**：`coco-ui-mock-preview` 直接在本地启动临时回环 Mock 服务并跑真浏览器探针返回截图与回执；
+       - **沙箱文件桥模式（`cli_sandbox` / macOS Seatbelt `workspace-write`）**：`adapters/cli_harnesses.py` 在拉起 `codex exec --sandbox workspace-write` 时附加独立临时目录 `--add-dir <bridge_dir>` 并注入环境变量 `COCO_PREVIEW_BRIDGE_DIR=<bridge_dir>`，同时在**沙箱外的驱动进程内**启动受管预览桥监听线程；沙箱内 UI Worker 调用同一条 `coco-ui-mock-preview` 命令时自动走纯文件读写信箱（`requests/<id>.json` → 宿主侧沙箱外校验路径边界并执行真实回环 Mock 服务 + 真浏览器渲染 → 清洗 PNG 写入 `out/<id>/` 与 `responses/<id>.json`），Worker 全程零 Socket 越权却能直接看真浏览器双视口截图与 JS 报错！
+       - 桥接安全硬约束：仅接受 worktree 内相对路径、禁止跨目录/越界符号链接、禁止从请求 JSON 执行任意 shell 命令、单次有界超时与单任务最大预览次数上限（默认 12 次），退出时强制清理临时回环服务与桥接目录。
   3. **提示词与技能手册对齐**：
-     - `adapters/cli_harnesses.py` 在 `quality` UI 提示中明确引导 Worker 使用 `coco-ui-mock-check` + 纯内存 Mock 数据测试在沙箱内自验逻辑与结构，不再尝试手写 `render.swift` 或沙箱回环浏览器；同时严禁 Leader 将补充约束塞入目标仓根 `AGENTS.md`（必须走 `oracle.apply_decomposition(amendment_reason=...)` 或 `task.retry`）。
+     - `adapters/cli_harnesses.py` 在 `quality` UI 提示中明确告知 UI Worker：可直接调用 `coco-ui-mock-preview --entry <html_path> [--mock-routes <mock.json>] --viewports 1440x900,390x844 --audit --strict-ergonomics` 用**真实浏览器 + Mock 数据**自测界面与看图自修（沙箱内由受管预览桥自动代跑），无需也禁止手写 `render.swift`；同时严禁 Leader 将补充约束塞入目标仓根 `AGENTS.md`（必须走 `oracle.apply_decomposition(amendment_reason=...)` 或 `task.retry`）。
      - 同步更新 `skills/SKILL.md`、`skills/roles/{leader,test,develop,integrate}.md` 与 `README.md`，保持全部既有契约锚点与防过拟合纪律。
-- **验收标准**：`coco-ui-mock-check` 在无网无回环环境下准确拦截悬空 `for`/`aria-controls`、重复 ID、断链资源及失败 Mock 测试并放行干净夹具；`_build_prompt`、`skills/*` 与 `README.md` 完整反映 R56–R59，全量回归与防过拟合审计通过，`managit check --root .` 0 错误。
-- **来源**：2026-12-08 用户意见 #4、#6、#7；状态 `approved / in_progress`。
+- **验收标准**：`coco-ui-mock-preview` 在直连模式与受管文件桥模式（`COCO_PREVIEW_BRIDGE_DIR`）下均通过真实回环 Mock API + 真实 `coco-ui-probe` 浏览器渲染，准确拦截 Mock 页面 JS 报错/布局问题与越界路径/符号链接逃逸，并对干净 Mock 页面产出有效双视口脱敏 PNG 与 `passed=True`；`_build_prompt`、`skills/*` 与 `README.md` 完整反映 R56–R59，全量回归与防过拟合审计通过，`managit check --root .` 0 错误。
+- **来源**：2026-12-08 用户意见 #4、#6（明确允许沙箱 UI 子代理经受管桥用真实浏览器+Mock数据自测）、#7；状态 `approved / in_progress`。
