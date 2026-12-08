@@ -345,7 +345,7 @@ def test_real_git_bug_gate_failure_retry_and_fixed_commit_keep_distinct_receipts
 CAS = {"scope_id", "request_id", "expected_revision"}
 ATTEMPT = CAS | {"attempt_id"}
 OPERATIONS = [
-    ("subagent.status", {"scope_id", "attempt_id"}, set(), "project", None),
+    ("subagent.status", {"scope_id"}, {"attempt_id", "task_id"}, "project", None),
     ("subagent.cancel", ATTEMPT, {"run_id"}, "project", "revision"),
     ("subagent.confirm_exit", ATTEMPT | {"evidence_ref"}, {"exit_code", "failure_class", "not_started", "receipt_missing"}, "project", "revision"),
     ("subagent.reconcile_suspect", ATTEMPT | {"resolution", "isolation_attestation", "evidence_ref"}, set(), "project", "revision"),
@@ -402,7 +402,8 @@ def test_subagent_status_contract_example_reaches_real_attempt(contracts):
     chain = f.plan_chain("status-example", f.candidates("status-example"))
     attempt = f.reserve("status-example", chain)
     contract = _contract(f, "subagent.status")
-    assert {"scope_id", "attempt_id"} <= set(contract["required_fields"])
+    assert {"scope_id"} <= set(contract["required_fields"])
+    assert {"attempt_id", "task_id"} <= set(contract["optional_fields"])
     payload = {**contract["example_payload"], "scope_id": "status-example",
                "attempt_id": attempt["attempt_id"]}
     result = f.controller.execute("subagent.status", payload, f.operator)
