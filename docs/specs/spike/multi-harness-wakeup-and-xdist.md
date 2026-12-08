@@ -27,9 +27,10 @@ read_when:
        - 宽限内退出 `0`（如快速 mock CLI）直接返回 `{"delivered": True, "status": "DELIVERED"}`；
        - 宽限内非零退出且命中忙态模式（覆盖 `busy` / `already running` / `in progress` / `active turn`）时按 `(0.5, 1.5, 3.0, 5.0)` 退避重试，否则返回 `FAILED`；
        - 超过宽限仍在运行（真实恢复的 Turn 2 已接受提示并持续执行）时，关闭父端文件句柄、不终止子进程，立即返回 `{"delivered": True, "status": "DELIVERED", "detached": True, "pid": proc.pid}`，杜绝 30 秒误杀与 Turn 2 调用 `daemon.stop` 时的 `inflight` 死锁。
-     - `cli/main.py` 在 `wave.start` / `wave.advance` 预处理 `codex` 回调时，支持 `"remote": "auto"`（且当 `"session_id": "auto"` 自动解析 `CODEX_THREAD_ID` 且省略 `"remote"` 时亦自动探测）：优先读取 `CODEX_REMOTE`，否则检查 `$CODEX_HOME/app-server-control/app-server-control.sock`（默认 `~/.codex/...`）是否为存活 Unix socket 并自动填入 `unix://...`；保持 `adapters/wakeup_harnesses.py` 自身纯洁，不在省略 `remote` 时擅自注入 `--remote`。
-- **验收标准**：`probe_harness("agy")` 仅调 `["--version"]` 且返回 `adapter="agy_exec"`；`_run_agy_exec` 参数顺序与 JSON 产出解析、只读 `--mode plan` 与可写 `PreviewBridge` 均通过独立测试；`resources.candidates` 别名与模型族匹配通过；`_SessionWakeup` 慢速 4 秒模拟唤醒子进程不超时不被杀且不阻塞 `daemon.stop`，忙态重试与 `cli/main.py` `remote: "auto"` 均通过验证。
-- **来源**：2026-12-08 用户授权多 Harness（`agy` Hydrogen 前端 + GPT 后端）与异步唤醒实战测试；状态 `approved / in_progress`。
+     - `cli/main.py` 在 `wave.start` / `wave.advance` 预处理 `codex` 回调时，支持 `"remote": "auto"`（且当 `"session_id": "auto"` 自动解析 `CODEX_THREAD_ID` 且省略 `"remote"` 时亦自动探测）：优先读取 `CODEX_REMOTE`，否则检查 `$CODEX_HOME/app-server-control/app-server-control.sock`（默认 `~/.codex/...`；目录须非符号链接且同 UID，socket 文件允许同 UID 符号链接指向同 UID 存活 Unix socket，采用无侵入 `SOCK_DGRAM` `connect_ex` 探测）并自动填入 `unix://...`；保持 `adapters/wakeup_harnesses.py` 自身纯洁，不在省略 `remote` 时擅自注入 `--remote`。
+     - **真实宿主唤醒与混合波次挂接加固（M17.1 / `1440bc7`）**：`_SessionWakeup` 识别 Codex Desktop 持锁 `already has an active writer` 并在退避重试耗尽后自动回退一次 `codex exec fork --skip-git-repo-check`，失败回执仅返回分类 `reason` 码（`ACTIVE_WRITER_CONFLICT`/`SESSION_BUSY`/`WAKEUP_EXIT_NONZERO`/`WAKEUP_EXEC_FAILED`）且不落原始 stderr；`wave.start` 自动挂接同波次在飞 `cli_sandbox` 尝试（`watched_attempt_ids`），`session.yield` 接受 `RUNNING` `wave_job_id` 并与混合 `wave.acquire(execution_mode="auto")`（原生 `spawn_agent` + `agy_exec` 并发）闭环对齐。
+- **验收标准**：`probe_harness("agy")` 仅调 `["--version"]` 且返回 `adapter="agy_exec"`；`_run_agy_exec` 参数顺序与 JSON 产出解析、只读 `--mode plan` 与可写 `PreviewBridge` 均通过独立测试；`resources.candidates` 别名与模型族匹配通过；`_SessionWakeup` 慢速 4 秒模拟唤醒子进程不超时不被杀且不阻塞 `daemon.stop`，忙态/持锁 `fork` 回退、`cli/main.py` `remote: "auto"`（含同 UID 符号链接 socket）与 `wave.start` 挂接 `session.yield` 均通过验证。
+- **来源**：2026-12-08 用户授权多 Harness（`agy` Hydrogen 前端 + GPT 后端）与异步唤醒实战测试；状态 `approved / complete`（候选 `0439983` + `1440bc7`）。
 
 ## COCO-BETA-R61 清零 A/B #7 暴露的三处工程微摩擦
 
@@ -42,7 +43,7 @@ read_when:
      - `lease.release` 的 `releases[]` 条目新增可选互斥字段 `analysis_content`（非空字符串）与 `object_ref`（已有对象摘要），仅允许在 `task["kind"] == "analysis"` 且 `outcome == "SUCCEEDED"` 的 `native_lease` 尝试上使用（用于 `change`/`verification` 任务或非 `SUCCEEDED` 报 `INPUT_INVALID`）。
      - 传入 `analysis_content` 时在单次 `lease.release` 内自动写入对象存储、构造合规 `RESULT` manifest、采纳 `task_submit_result` 并归还槽位，在对应 `released` 回执条目返回 `output_object_ref`。
 - **验收标准**：隔离 `HOME` 下正确透传已有 Playwright 缓存目录且不回退写脏宿主 `HOME`；`ui_probe.wait_ms` 合法透传与非法值拒绝均通过；`t-oracle` 经 `wave.acquire` → 单次 `lease.release(analysis_content=...)` → `oracle.apply_decomposition` 全通，且对 `change`/`verification` 任务传 `analysis_content` 明确报错。
-- **来源**：2026-12-08 A/B #7 实测取证与用户认可优化项；状态 `approved / in_progress`。
+- **来源**：2026-12-08 A/B #7 实测取证与用户认可优化项；状态 `approved / complete`（候选 `0439983`）。
 
 ## COCO-BETA-R62 前后端提示词渐进式解耦与技能手册瘦身
 
@@ -53,7 +54,7 @@ read_when:
   2. **技能手册前缀瘦身与新能力对齐（`skills/SKILL.md`、`skills/roles/leader.md`、`README.md`）**：
      - 在完整保留 M11–M16 全部既有测试锚点与防过拟合纪律的前提下，精简 `skills/SKILL.md` 与 `skills/roles/leader.md` 冗余重复段落（目标合计缩减 ≥ 30% 字节），并补充 `agy_exec` 多 Harness 配置、`wave.start` 分离式异步唤醒（`session_id: "auto"`、`remote: "auto"`）、单步 `lease.release(..., analysis_content=...)` 及 `ui_probe.wait_ms` 说明。
 - **验收标准**：纯后端 `owned_paths=["server"]` 的 `_build_prompt` 不含 `coco-ui-mock-preview` / `390x844` 且不启动 `PreviewBridge`；UI `owned_paths=["public"]` 保持全部 M14–M16 既有提示断言通过；M11–M16 全部技能文档测试通过且 `skills/SKILL.md` + `skills/roles/leader.md` 体积明显缩减、零 Demo 过拟合词。
-- **来源**：2026-12-08 用户渐进式阅读意见与外层前缀降本分析；状态 `approved / in_progress`。
+- **来源**：2026-12-08 用户渐进式阅读意见与外层前缀降本分析；状态 `approved / complete`（候选 `0439983` + `1440bc7`）。
 
 ## COCO-BETA-R63 `pytest-xdist` 并行全量回归加速
 
@@ -61,4 +62,4 @@ read_when:
   - 在 `pyproject.toml` `[project.optional-dependencies].test` 与 `requirements.lock` 固定加入 `pytest-xdist==3.8.0`（及依赖 `execnet==2.1.2`）并安装至本地 `.venv`。
   - 修复全量 `pytest -n auto -q -p no:cacheprovider` 并行运行下暴露的任何跨进程共享临时路径、端口或缓存竞态，确保全量回归在多核下稳定 0 失败通过并显著快于单进程 23m40s 基线。
 - **验收标准**：`pyproject.toml` 与 `requirements.lock` 包含精确锁版本；`.venv/bin/python -m pytest -n auto -q -p no:cacheprovider` 全量 0 失败通过。
-- **来源**：2026-12-08 用户询问并确认全量回归提速；状态 `approved / in_progress`。
+- **来源**：2026-12-08 用户询问并确认全量回归提速；状态 `approved / complete`（候选 `0439983`，`pytest -n auto` 全量 1,170 passed 用时 2m44s，提速 8.63x）。
