@@ -1000,7 +1000,31 @@ _COLLECT_METRICS_JS = """(function() {
         );
       }
 
-      // H3_SMALL_TARGET (WCAG 2.5.8 <24px on desktop AND mobile, excluding inline links in prose)
+      // H3_SMALL_TARGET (WCAG 2.5.8 <24px on desktop AND mobile, honoring inline-link, enclosing-label, and UA-control exceptions)
+      var h3Labels = doc.querySelectorAll('label[for]');
+      function isUserAgentOrLabeledTarget(el, cs) {
+        var tag = String(el.tagName || '').toUpperCase();
+        var typ = tag === 'INPUT' ? String(el.type || '').toLowerCase() : '';
+        var isNativeFormWidget = (tag === 'SELECT') || (tag === 'INPUT' && (typ === 'checkbox' || typ === 'radio' || typ === 'range'));
+        if (!isNativeFormWidget) { return false; }
+        var enc = closestTag(el, 'LABEL');
+        if (enc && isVisibleWithArea(enc)) {
+          var er = getRect(enc);
+          if (er && er.width >= 24 && er.height >= 24) { return true; }
+        }
+        var elId = el.id ? String(el.id) : '';
+        if (elId && h3Labels) {
+          for (var li = 0; li < h3Labels.length; li++) {
+            var lbl = h3Labels[li];
+            if (lbl && lbl.getAttribute && String(lbl.getAttribute('for') || '') === elId && isVisibleWithArea(lbl)) {
+              var lr = getRect(lbl);
+              if (lr && lr.width >= 24 && lr.height >= 24) { return true; }
+            }
+          }
+        }
+        var app = String((cs && (cs.appearance || cs.webkitAppearance)) || '').toLowerCase();
+        return Boolean(app && app !== 'none');
+      }
       var smallTargetEls = [];
       for (var sti = 0; sti < auditInteractive.length; sti++) {
         var ste = auditInteractive[sti];
@@ -1008,6 +1032,7 @@ _COLLECT_METRICS_JS = """(function() {
         if (!isVisibleWithArea(ste)) { continue; }
         var stCs = window.getComputedStyle(ste);
         if (isInlineTextLink(ste, stCs)) { continue; }
+        if (isUserAgentOrLabeledTarget(ste, stCs)) { continue; }
         var stRect = getRect(ste);
         if (stRect && stRect.width > 0 && stRect.height > 0 && (stRect.width < 24 || stRect.height < 24)) {
           smallTargetEls.push(ste);
