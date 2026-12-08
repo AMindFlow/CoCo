@@ -6,11 +6,23 @@ from .workspaces import _COMMIT
 
 CONTRACT_VERSION = "1.0"
 DEFAULT_WAVE_TIMEOUT_SECONDS = 900
+DELIVERY_MODES = ("quality", "prototype")
 SENSITIVE_FIELD_NAMES = frozenset({
     "token", "coco_token", "github_token", "gh_token", "access_token", "api_key",
     "private_key", "access_key", "bearer", "authorization", "password", "passwd",
     "secret", "client_secret", "key", "raw_message", "credential",
 })
+
+
+def validate_delivery_mode(value, field_path):
+    if not isinstance(value, str) or value not in DELIVERY_MODES:
+        raise DeliveryError("INPUT_INVALID", "delivery_mode must be quality or prototype",
+                            details={"field_path": field_path})
+    return value
+
+
+def project_delivery_mode(project):
+    return project.get("delivery_mode") or project.get("policy", {}).get("delivery_mode") or "quality"
 
 
 def json_type_name(value):
@@ -231,7 +243,7 @@ COMMAND_CONTRACTS.update({
     "baseline.confirm": _contract(
         _CAS | {"baseline": "object", "raw_message": "string", "actor_id": "string"},
         _RUN | {"snapshots": "array", "spec_snapshots": "array", "snapshot_job_ids": "array",
-                "baseline_ref": "string", "approval_ref": "string"},
+                "baseline_ref": "string", "approval_ref": "string", "delivery_mode": "string"},
         category="baseline", summary="Record the human-approved requirements baseline.",
         scope_kind="project", revision_field="baseline_revision",
         example_payload={"scope_id": "demo", "request_id": "confirm-demo", "expected_revision": 0,
@@ -477,12 +489,13 @@ for _action, _summary, _revision in (
         _CAS, _RUN, category="run", summary=_summary, scope_kind="project", revision_field="control_revision",
         example_payload={"scope_id": "demo", "request_id": f"{_action}-demo", "expected_revision": _revision},
         domain_validated=True)
+_ORACLE_DESIGN_FIELDS = {"design_decisions": "array", "verification_plan": "array"}
 COMMAND_CONTRACTS["oracle.register"] = _contract(
     {name: "integer" if name == "expected_revision" else "string" for name in (
         "scope_id", "request_id", "task_id", "expected_revision", "author_attempt_id",
         "content_ref", "review_ref", "oracle_id")},
     {"run_id": "string", "target_task_ids": "array", "document_path": "string",
-     "intent_decisions": "array", "acceptance_checks": "array"}, reject_unknown=True,
+     "intent_decisions": "array", "acceptance_checks": "array", **_ORACLE_DESIGN_FIELDS}, reject_unknown=True,
     category="oracle", summary="Register an independently authored and reviewed Test Oracle.",
     scope_kind="project", revision_field="task_revision",
     field_summaries={"document_path": _ORACLE_DOCUMENT_PATH_SUMMARY},
@@ -525,7 +538,7 @@ COMMAND_CONTRACTS["oracle.draft"] = _contract(
     {"scope_id": "string", "request_id": "string", "task_id": "string", "expected_revision": "integer",
      "author_attempt_id": "string", "content_ref": "string", "oracle_id": "string"},
     {"run_id": "string", "target_task_ids": "array", "document_path": "string",
-     "intent_decisions": "array", "acceptance_checks": "array"}, reject_unknown=True,
+     "intent_decisions": "array", "acceptance_checks": "array", **_ORACLE_DESIGN_FIELDS}, reject_unknown=True,
     category="oracle", summary="Record a Test Oracle draft for independent review.",
     scope_kind="project", revision_field="task_revision",
     field_summaries={"document_path": _ORACLE_DOCUMENT_PATH_SUMMARY},
@@ -554,7 +567,7 @@ COMMAND_CONTRACTS.update({
         _WRITE | {"task_id": "string", "expected_revision": "integer", "author_attempt_id": "string",
                   "oracle_id": "string", "content_ref": "string", "review_ref": "string",
                   "actor_id": "string", "raw_message": "string"},
-        {"run_id": "string", "workpacks": "object"}, reject_unknown=True, category="oracle",
+        {"run_id": "string", "workpacks": "object", **_ORACLE_DESIGN_FIELDS}, reject_unknown=True, category="oracle",
         summary="Freeze a reviewed Oracle and add its parallel workpacks in one operation.",
         scope_kind="project", revision_field="task_revision",
         example_payload={"scope_id": "demo", "request_id": "apply-workpacks", "task_id": "t-oracle",

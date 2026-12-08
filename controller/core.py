@@ -17,7 +17,8 @@ import uuid
 
 from .command_contracts import (
     DEFAULT_WAVE_TIMEOUT_SECONDS, _BATCH_DISPATCH_FIELDS, _VERIFICATION_OVERRIDES,
-    enrich_input_invalid, inspect_command_contract, json_type_name, list_command_contracts, validate_command_payload,
+    enrich_input_invalid, inspect_command_contract, json_type_name, list_command_contracts, project_delivery_mode,
+    validate_command_payload, validate_delivery_mode,
 )
 from .cli_protocol import match_terminal_protocol
 from .context import (
@@ -49,6 +50,13 @@ _AUTHORITY_OPERATOR_COMMANDS = {
     "harness.observe", "resources.observe", "resources.probe", "harness.probe",
     "resources.update", "resources.overview", "resources.bootstrap_local",
 }
+
+
+def wave_timings(started, dispatched, waited, verified):
+    return {stage: intent.milliseconds(end - start) for stage, start, end in (
+        ("dispatch_ms", started, dispatched), ("wait_ms", dispatched, waited),
+        ("verify_ms", waited, verified), ("total_ms", started, verified),
+    )}
 
 
 def _require_command_fields(payload, **required):
@@ -605,7 +613,7 @@ class Controller:
 
     def project_view(self, project):
         return (project | permission_view(project) | project_policy.versions(self.store, project)
-                | {"run_id": stages.run_id(project)})
+                | {"run_id": stages.run_id(project), "delivery_mode": project_delivery_mode(project)})
 
     def task(self, scope, task_id):
         return self.store.get(scope, "task", task_id)
@@ -694,6 +702,8 @@ class Controller:
         require(workspace.is_dir(), "INPUT_INVALID", "workspace must be a directory")
         policy = p.get("policy", {})
         if isinstance(policy, dict):
+            if "delivery_mode" in policy:
+                validate_delivery_mode(policy["delivery_mode"], "/policy/delivery_mode")
             project_policy.validate_review_prompt_policy(policy.get("github"))
             project_policy.validate_github_delivery_policy(policy.get("github"))
             project_policy.validate_release_policy(policy.get("release"))
@@ -704,6 +714,7 @@ class Controller:
         return self.store.put(scope, "project", scope, {
             "project_id": scope, "name": p["name"], "repository_id": p["repository_id"],
             "target_branch": p["target_branch"], "workspace": str(workspace), "policy": policy, "spec_profile": profile, "spec_profile_explicit": "spec_profile" in p,
+            "delivery_mode": policy.get("delivery_mode", "quality"),
             "state": "DRAFT", "control_status": "RUNNING", "epoch": 1,
             "baseline_revision": 0, "plan_revision": 0, "control_revision": 0, "workspace_binding_revision": 0,
             **permission}, None)
@@ -729,6 +740,8 @@ class Controller:
         require(isinstance(baseline, dict) and bool(baseline), "INPUT_INVALID", "baseline must be a non-empty object")
         for key in ("raw_message", "actor_id"):
             require(bool(p.get(key)), "INPUT_INVALID", f"{key} required")
+        mode = p.get("delivery_mode", project.get("policy", {}).get("delivery_mode") or "quality")
+        project["delivery_mode"] = validate_delivery_mode(mode, "/delivery_mode")
         baseline_ref = self.store.object_put(scope, canonical(baseline))
         message_ref = self.store.object_put(scope, p["raw_message"])
         if project["spec_profile_explicit"]:
@@ -1432,6 +1445,8 @@ class Controller:
         attempt.update(state="CANCELLED" if cancelled else state, terminal_confirmed=True, exit_evidence=p["evidence_ref"])
         if p.get("not_started") is True or p.get("failure_class") == "CANCELLED_BEFORE_START":
             attempt["not_started"] = True
+        elif attempt.get("began_at"):
+            attempt["ended_at"] = time.time()
         attempt.pop("suspect_diagnostics", None)
         if not succeeded or cancelled:
             task["state"] = "BLOCKED"
@@ -1509,6 +1524,8 @@ class Controller:
         attempt["result_ref"] = self.store.object_put(scope, canonical(manifest))
         ended = self._result_execution_ended(p, caller)
         attempt.update(state=("SUCCEEDED" if valid else "FAILED") if ended else "RUNNING", terminal_confirmed=ended, exit_code=p.get("exit_code"))
+        if ended and attempt.get("began_at"):
+            attempt["ended_at"] = time.time()
         task["state"] = "OUTPUT_READY" if valid else "BLOCKED"
         task.pop("rules_snapshot_ref", None)
         if valid:
@@ -1691,7 +1708,9 @@ class Controller:
                 self.save(scope, "task", task["task_id"], task)
 
     def _new_oracle(self, scope, p):
-        locked = {}
+        from .architect import validate_oracle_design
+
+        locked = validate_oracle_design(p)
         if "intent_decisions" in p:
             normalized_decisions = []
             for idx, entry in enumerate(p["intent_decisions"]):
@@ -1870,8 +1889,10 @@ class Controller:
         local_verification.require_disjoint_owned_paths(Path(project["workspace"]), [*active, *additions],
                                                         added_ids=set(new_ids))
         key = p["oracle_id"]
-        oracle = self.oracle_register(scope, {**p, "intent_decisions": workpacks["intent_decisions"],
-                                               "acceptance_checks": workpacks["acceptance_checks"]}, caller)
+        oracle_fields = {field: workpacks[field] for field in (
+            "intent_decisions", "acceptance_checks", "design_decisions", "verification_plan",
+        ) if field in workpacks}
+        oracle = self.oracle_register(scope, oracle_fields | p, caller)
         self.task_complete(scope, {"task_id": task["task_id"], "review_ref": p["review_ref"],
                                    "expected_revision": self.task(scope, task["task_id"])["revision"]},
                            caller, completed_local=True)
@@ -2323,7 +2344,7 @@ class Controller:
         return {**action_payload, "request_id": f"{payload['request_id']}:verify",
                 **{key: payload[key] for key in _VERIFICATION_OVERRIDES if key in payload}}
 
-    def finish_wave_advance(self, payload, caller, plan, dispatch, wait, verification):
+    def finish_wave_advance(self, payload, caller, plan, dispatch, wait, verification, timings):
         from .recovery import _transaction
 
         scope, request = payload["scope_id"], payload["request_id"]
@@ -2339,8 +2360,11 @@ class Controller:
                 "request_id": identifier(request), "caller": identifier(caller.identity), "run_id": plan["run_id"],
                 "dispatched_count": dispatch["dispatched_count"],
                 "verification_status": verification["status"] if verification is not None else None,
+                "timings": timings,
             })
-            result = {"scope_id": scope, "dispatch": dispatch, "wait": wait, "verification": verification, "brief": brief}
+            brief["project_summary"]["latest_wave_timings"] = timings
+            result = {"scope_id": scope, "dispatch": dispatch, "wait": wait, "verification": verification,
+                      "brief": brief, "timings": timings}
             response = {"accepted": True, "result": result, "events_cursor": cursor}
             db.execute("UPDATE commands SET response=? WHERE caller=? AND request_id=?",
                        (canonical(response), caller.identity, request))
@@ -2349,12 +2373,14 @@ class Controller:
     def wave_advance(self, payload, caller):
         lock_key, lock_entry = self._acquire_request_lock(caller, payload)
         try:
+            started = time.monotonic()
             entry = self.prepare_wave_advance(payload, caller)
             if "wave_plan" not in entry:
                 return entry
             plan = entry["wave_plan"]
             dispatch = (self.task_batch_dispatch(plan["batch"], caller)["result"]
                         if plan["batch"] else plan["dispatch"])
+            dispatched = time.monotonic()
             wait = plan.get("wait")
             if wait is None:
                 wait_payload = plan["wait_payload"]
@@ -2365,9 +2391,11 @@ class Controller:
                     if not wait["timed_out"] or remaining <= 0:
                         break
                     time.sleep(min(remaining, 0.25))
+            waited = time.monotonic()
             verify = self.prepare_wave_verification(payload, caller, plan, wait)
             verification = self.execute("verification.local", verify, caller)["result"] if verify else None
-            return self.finish_wave_advance(payload, caller, plan, dispatch, wait, verification)
+            timings = wave_timings(started, dispatched, waited, time.monotonic())
+            return self.finish_wave_advance(payload, caller, plan, dispatch, wait, verification, timings)
         finally:
             self._release_request_lock(lock_key, lock_entry)
 

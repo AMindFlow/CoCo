@@ -543,10 +543,13 @@ def _build_prompt(
     if owned:
         parts.append("Owned paths: " + ", ".join(str(item) for item in owned))
     inputs = context.get("inputs")
+    raw_mode = inputs.get("delivery_mode") if isinstance(inputs, dict) else None
+    delivery_mode = raw_mode if isinstance(raw_mode, str) and raw_mode in {"quality", "prototype"} else "quality"
     if isinstance(inputs, dict):
         baseline_content = inputs.get("baseline_content")
         if isinstance(baseline_content, str) and baseline_content.strip():
             parts.append("Confirmed Baseline Requirements:\n" + baseline_content.strip())
+        parts.append(f"Delivery Mode: {delivery_mode}")
         intent_decisions = inputs.get("oracle_intent_decisions")
         if isinstance(intent_decisions, list) and intent_decisions:
             decision_lines: list[str] = []
@@ -568,6 +571,69 @@ def _build_prompt(
             ]
             if check_lines:
                 parts.append("Mandatory Acceptance Checks:\n" + "\n".join(check_lines))
+        design_decisions = inputs.get("oracle_design_decisions")
+        if isinstance(design_decisions, list) and design_decisions:
+            dd_lines: list[str] = []
+            for item in design_decisions:
+                if not isinstance(item, dict):
+                    continue
+                dd_id = str(item.get("id", "")).strip()
+                topic = str(item.get("topic", "")).strip()
+                decision = str(item.get("decision", "")).strip()
+                rationale = str(item.get("rationale", "")).strip()
+                constraints = [
+                    str(c).strip()
+                    for c in (item.get("satisfies_constraints") or [])
+                    if isinstance(c, str) and c.strip()
+                ]
+                ref = str(item.get("reference", "")).strip()
+                if dd_id or topic or decision:
+                    head = f"- [{dd_id}]" if dd_id else "-"
+                    if topic:
+                        head += f" ({topic})"
+                    line = f"{head} {decision}".strip()
+                    extras: list[str] = []
+                    if rationale:
+                        extras.append(f"rationale: {rationale}")
+                    if constraints:
+                        extras.append("satisfies: " + ", ".join(constraints))
+                    if ref:
+                        extras.append(f"ref: {ref}")
+                    if extras:
+                        line += " | " + "; ".join(extras)
+                    dd_lines.append(line)
+            if dd_lines:
+                parts.append("Adopted Design Decisions:\n" + "\n".join(dd_lines))
+        verification_plan = inputs.get("oracle_verification_plan")
+        if isinstance(verification_plan, list) and verification_plan:
+            vp_lines: list[str] = []
+            for item in verification_plan:
+                if not isinstance(item, dict):
+                    continue
+                vp_id = str(item.get("id", "")).strip()
+                layer = str(item.get("layer", "")).strip()
+                outcome = str(item.get("outcome", "")).strip()
+                covers = [
+                    str(c).strip()
+                    for c in (item.get("covers") or [])
+                    if isinstance(c, str) and c.strip()
+                ]
+                prunes = str(item.get("prunes_redundant", "")).strip()
+                if vp_id or outcome:
+                    head = f"- [{vp_id}]" if vp_id else "-"
+                    if layer:
+                        head += f" ({layer})"
+                    line = f"{head} {outcome}".strip()
+                    extras = []
+                    if covers:
+                        extras.append("covers: " + ", ".join(covers))
+                    if prunes:
+                        extras.append(f"prunes: {prunes}")
+                    if extras:
+                        line += " | " + "; ".join(extras)
+                    vp_lines.append(line)
+            if vp_lines:
+                parts.append("Verification Plan (Pruned & Traceable):\n" + "\n".join(vp_lines))
     if oracle_text is not None:
         parts.append("Reviewed Oracle:\n" + oracle_text)
     is_readonly_analysis = _is_readonly_analysis(context)
@@ -596,23 +662,91 @@ def _build_prompt(
                 "verify concrete behavior before finishing."
             )
     parts.append(hygiene)
-    if context.get("role") == "test" and (context.get("task_brief") or {}).get("kind") == "analysis":
-        parts.append(
+    role = context.get("role")
+    kind = (context.get("task_brief") or {}).get("kind")
+    if role == "test" and kind == "analysis":
+        workpacks_block = (
             "Architect Decomposition Contract (`coco-workpacks` v1):\n"
             "End your response with EXACTLY ONE fenced ```coco-workpacks JSON block containing:\n"
             '- `"schema_version": 1`\n'
             '- `"intent_decisions"`: non-empty array of `{"topic": "...", "decision": "...", "source": "user_explicit" | "agent_default"}`\n'
             '- `"acceptance_checks"`: non-empty array of concrete, observable pass/fail check strings\n'
+            '- `"design_decisions"` (optional array): `{"id": "...", "topic": "...", "decision": "...", "rationale": "...", '
+            '"satisfies_constraints": ["..."], "reference": "..."}` (reference optional)\n'
+            '- `"verification_plan"` (optional array): `{"id": "...", "outcome": "...", "covers": ["..."], '
+            '"layer": "unit" | "integration" | "browser" | "manual", "prunes_redundant": "..."}` (prunes_redundant optional). '
+            "Manhole-Cover rule: when both arrays are provided, every adopted `design_decisions[i].id` MUST appear in at least one "
+            "`verification_plan` entry's `covers`, while lower-level checks already implied by stronger adopted invariants should be pruned.\n"
             '- `"tasks"`: 1 independent verification test task (`role: "test"`, `kind: "verification"`, `deliver_to: "local"`) '
             'plus 1..4 adaptive parallel develop tasks (`role: "develop"`, `kind: "change"`, `deliver_to: "local"`), sized to real '
             "architectural seams without over-fragmentation. Every task must declare unique `task_id`, concise `goal`, "
             "`dependencies: []`, non-empty repository-relative pairwise-disjoint `owned_paths` (no overlaps, parent/child containment, "
-            "`..`, or leading `/`), and optional `resource_policy: {\"constraints\": {\"effort\": \"medium\" | \"high\"}}`.\n"
-            "UI Visual Contract (ONLY when the confirmed baseline includes a Web UI; omit for pure CLI/library/headless projects): "
-            "define clear first-screen visual hierarchy, explicit empty-state and populated-state structures, `:root` CSS custom properties "
-            "with verified foreground/background contrast, zero `0x0` interactive controls, and responsive desktop (`1440x900`) + mobile "
-            "(`390x844`) layouts with zero horizontal overflow."
+            "`..`, or leading `/`), and optional `resource_policy: {\"constraints\": {\"effort\": \"medium\" | \"high\" | \"ultra\"}}` "
+            "(assign `high` or `ultra` to heavy user-facing UI/craft or intricate core workpacks so UI craftsmanship is never starved)."
         )
+        if delivery_mode == "quality":
+            workpacks_block += (
+                "\n\nWorld-Knowledge Design Craftsmanship (`quality` mode):\n"
+                "Proactively apply world knowledge, HCI ergonomics, and established engineering/design standards to propose concrete, "
+                "high-value, low-cost `design_decisions` that elevate usability and reliability without contradicting baseline constraints. "
+                "Every adopted `design_decisions` item must be covered in `verification_plan` (Manhole-Cover principle).\n\n"
+                "Domain-Agnostic HCI World-Knowledge Checklist (ONLY when the confirmed baseline involves an interactive UI; omit for pure CLI/library/headless projects):\n"
+                "1. Value proposition & trust cue visible within 5 seconds above the fold.\n"
+                "2. Zero-friction first run: provide ready-to-use default values, presets, or sample inputs right at input entry (never strand users on a blank canvas).\n"
+                "3. Error prevention at the point of use with inline guidance and an explicit visible reason whenever a control is disabled.\n"
+                "4. Action proximity & no scroll-back: place the primary action at the natural end of the input/reading path or in a sticky bar — never force users to fill fields below the fold and scroll back up to submit.\n"
+                "5. Single focal primary action per view (one clear filled primary CTA; subordinate secondary actions).\n"
+                "6. Preview the output mental model before first run without starving or pushing down above-the-fold primary inputs.\n"
+                "7. Balanced first-screen density, `:root` CSS custom properties with verified foreground/background contrast, zero `0x0` interactive controls, >=24px accessible target sizes, and responsive desktop (`1440x900`) + mobile (`390x844`) layouts with zero horizontal overflow.\n"
+                "8. Recognition over recall: use visible cards, chips, or segmented controls for <=7 choices rather than hiding options behind dropdowns.\n"
+                "9. Clear 3-level typographic hierarchy with restrained, purposeful visual warmth.\n"
+                "10. Mirrored, consistent controls for parallel entities and actionable status/recovery feedback.\n"
+                "Web Runtime Architecture: prefer normal live-server Web architecture verified via managed `ui_probe.server` — "
+                "never downgrade frontend architecture to `file://` classic scripts solely to accommodate static HTML probing.\n\n"
+                "Test-Pruning Directive (Counter Over-Defensive Test Bloat):\n"
+                "Keep `verification_plan` lean and 1:1 traceable to confirmed baseline constraints and adopted `design_decisions`. "
+                "Group equivalent inputs and failure variants into table-driven / parameterized cases instead of multiplying repetitive boilerplate tests, "
+                "require a distinct failure signal per planned check, and document pruned redundant low-level checks via `prunes_redundant`."
+            )
+        else:
+            workpacks_block += (
+                "\n\nPrototype Mode Guidance (`prototype` mode):\n"
+                "Select the simplest, minimal spec-compliant design that satisfies explicit baseline requirements without adding unrequested "
+                "extra `design_decisions` or decorative complexity. Plan only the smallest focused `verification_plan` needed to prove explicit "
+                "baseline constraints via concise table-driven cases.\n"
+                "UI Visual Baseline (ONLY when the confirmed baseline includes a Web UI; omit for pure CLI/library/headless projects): "
+                "maintain clear first-screen hierarchy, `:root` CSS custom properties with verified contrast, zero `0x0` interactive controls, "
+                "responsive desktop (`1440x900`) + mobile (`390x844`) layouts with zero horizontal overflow, and normal live-server `ui_probe.server` architecture when applicable."
+            )
+        parts.append(workpacks_block)
+    elif role == "test" and kind == "verification":
+        test_guidance = (
+            "Verification & Test-Pruning Discipline:\n"
+            "Execute the frozen `verification_plan` 1:1 with clear traceability to confirmed baseline constraints and adopted design decisions. "
+            "Actively counter over-testing and defensive boilerplate bloat: consolidate equivalent inputs and failure variants into table-driven / "
+            "parameterized cases rather than writing N repetitive micro-tests, prune redundant low-level checks already guaranteed by stronger "
+            "adopted invariants, and ensure every test case provides a distinct failure signal. Rigorously preserve real security boundaries, "
+            "data integrity invariants, and core user journeys."
+        )
+        if delivery_mode == "prototype":
+            test_guidance += " In `prototype` mode, keep the suite lean and focused strictly on explicit baseline constraints."
+        parts.append(test_guidance)
+    elif role == "develop" and kind == "change":
+        if delivery_mode == "quality":
+            parts.append(
+                "Product Craftsmanship (`quality` mode):\n"
+                "Take full ownership of product craftsmanship and usability within your owned paths. Faithfully implement all adopted design decisions "
+                "and locked intent decisions. For interactive UI work, deliver zero-friction first use with ready-to-use defaults/samples, natural "
+                "action proximity without scroll-back, a single clear focal primary CTA, clean visual hierarchy with accessible labels and target sizes, "
+                "and restrained micro-interactions — keeping normal live-server Web architecture compatible with `ui_probe.server` (never downgrade to "
+                "`file://` classic scripts). Avoid unrequested defensive boilerplate without contract backing."
+            )
+        else:
+            parts.append(
+                "Prototype Delivery (`prototype` mode):\n"
+                "Deliver a clean, minimal, lean, direct, and concise spec-compliant implementation within your owned paths. "
+                "Satisfy explicit baseline requirements and locked contracts quickly without over-engineering or unrequested extras."
+            )
     retry = context.get("retry_context")
     if isinstance(retry, dict):
         if is_readonly_analysis:

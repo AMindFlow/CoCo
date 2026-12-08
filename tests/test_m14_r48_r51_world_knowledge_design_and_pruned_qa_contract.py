@@ -823,8 +823,11 @@ def test_r48_oracle_register_and_apply_decomposition_persist_and_inject_context(
 
         # 3) `oracle.apply_decomposition` path: auto-extracts from embedded `coco-workpacks`,
         #    rejects Manhole-Cover violation atomically, and injects into decomposed child tasks.
+        ctrl_decomp = tmp_path / "ctrl-decomp"
+        ctrl_decomp.mkdir()
+        harness2 = ControllerFixture(ctrl_decomp)
         p_decomp = _MultiNodeDelivery(
-            harness,
+            harness2,
             tmp_path / "repo-decomp",
             scope="m14-r48-decomp",
             tasks=[
@@ -897,6 +900,7 @@ def test_r48_oracle_register_and_apply_decomposition_persist_and_inject_context(
             child_inputs = child_ctx.get("inputs") or {}
             assert child_inputs.get("oracle_design_decisions") == decisions, (child_tid, child_inputs)
             assert child_inputs.get("oracle_verification_plan") == plan, (child_tid, child_inputs)
+        harness2.controller.close()
     finally:
         harness.controller.close()
 
@@ -1343,8 +1347,11 @@ def test_r50_ui_probe_server_live_e2e_secret_stripping_and_zero_orphan_cleanup(t
 
         # 2) Failure paths: crashing server & hanging-503 timeout both fail with
         #    `VERIFICATION_UI_PROBE_FAILED` and leave zero orphan processes.
+        ctrl_fail = tmp_path / "ctrl-fail"
+        ctrl_fail.mkdir()
+        harness2 = ControllerFixture(ctrl_fail)
         p_fail = _MultiNodeDelivery(
-            harness,
+            harness2,
             tmp_path / "repo-fail",
             scope="m14-r50-srv-fail",
             tasks=[
@@ -1411,6 +1418,7 @@ def test_r50_ui_probe_server_live_e2e_secret_stripping_and_zero_orphan_cleanup(t
         assert hang_pid_file.is_file(), "Hanging 503 server never started"
         hang_pid = int(hang_pid_file.read_text(encoding="utf-8").strip())
         _assert_process_dead(hang_pid)
+        harness2.controller.close()
     finally:
         harness.controller.close()
 
@@ -1672,16 +1680,22 @@ def test_r51_batch_dispatch_lpt_critical_path_priority_ordering(tmp_path):
                 "resource_policy": {"constraints": {"effort": "high"}},
             },
         ]
-        p_tie = _MultiNodeDelivery(
-            harness, tmp_path / "repo-tie", scope="m14-r51-tie", tasks=tie_tasks, max_concurrent=4
-        )
-        _write_five_tier_pool(harness, max_concurrent=4)
-        p_tie.produce_git("t-test", {"tests/app.test.mjs": NODE_CORE_ONLY_TEST})
-        p_tie.register_oracle("t-test", oracle_id="oracle-tie", target_task_ids=["dev-impl"])
+        ctrl_tie = tmp_path / "ctrl-tie"
+        ctrl_tie.mkdir()
+        harness2 = ControllerFixture(ctrl_tie)
+        try:
+            p_tie = _MultiNodeDelivery(
+                harness2, tmp_path / "repo-tie", scope="m14-r51-tie", tasks=tie_tasks, max_concurrent=4
+            )
+            _write_five_tier_pool(harness2, max_concurrent=4)
+            p_tie.produce_git("t-test", {"tests/app.test.mjs": NODE_CORE_ONLY_TEST})
+            p_tie.register_oracle("t-test", oracle_id="oracle-tie", target_task_ids=["dev-impl"])
 
-        tie_dispatch = p_tie.write("task.batch_dispatch", config_groups=["g"], max_tasks=1)
-        assert tie_dispatch["dispatched_count"] == 1, tie_dispatch
-        assert [item["task_id"] for item in tie_dispatch["dispatched"]] == ["dev-impl"], tie_dispatch
+            tie_dispatch = p_tie.write("task.batch_dispatch", config_groups=["g"], max_tasks=1)
+            assert tie_dispatch["dispatched_count"] == 1, tie_dispatch
+            assert [item["task_id"] for item in tie_dispatch["dispatched"]] == ["dev-impl"], tie_dispatch
+        finally:
+            harness2.controller.close()
     finally:
         harness.controller.close()
 

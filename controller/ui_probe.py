@@ -90,6 +90,9 @@ _PROBE_SHIM_JS = """(function() {
 })();"""
 
 _COLLECT_METRICS_JS = """(function() {
+  try {
+    if (typeof window.scrollTo === 'function') { window.scrollTo(0, 0); }
+  } catch (e) {}
   var doc = document;
   var de = doc.documentElement;
   var body = doc.body;
@@ -101,6 +104,75 @@ _COLLECT_METRICS_JS = """(function() {
 
   function isWsCode(c) {
     return c === 32 || c === 9 || c === 10 || c === 13;
+  }
+
+  function isWordCharCode(c) {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95;
+  }
+
+  function hasWholeWord(haystack, word) {
+    if (!haystack || !word) { return false; }
+    var pos = 0;
+    var wLen = word.length;
+    while (pos <= haystack.length - wLen) {
+      var hit = haystack.indexOf(word, pos);
+      if (hit === -1) { return false; }
+      var leftOk = (hit === 0) || !isWordCharCode(haystack.charCodeAt(hit - 1));
+      var rightIdx = hit + wLen;
+      var rightOk = (rightIdx >= haystack.length) || !isWordCharCode(haystack.charCodeAt(rightIdx));
+      if (leftOk && rightOk) { return true; }
+      pos = hit + 1;
+    }
+    return false;
+  }
+
+  function splitWs(str) {
+    var out = [];
+    var s = String(str || '');
+    var cur = '';
+    for (var i = 0; i < s.length; i++) {
+      if (isWsCode(s.charCodeAt(i))) {
+        if (cur) { out.push(cur); cur = ''; }
+      } else {
+        cur += s.charAt(i);
+      }
+    }
+    if (cur) { out.push(cur); }
+    return out;
+  }
+
+  function selectorFor(el) {
+    if (!el || !el.tagName) { return ''; }
+    var tag = String(el.tagName).toLowerCase();
+    if (el.id) { return tag + '#' + String(el.id); }
+    var cls = '';
+    if (typeof el.className === 'string' && el.className.trim()) {
+      var parts = splitWs(el.className);
+      var picked = [];
+      for (var i = 0; i < parts.length && picked.length < 2; i++) {
+        if (parts[i]) { picked.push(parts[i]); }
+      }
+      if (picked.length) { cls = '.' + picked.join('.'); }
+    }
+    return tag + cls;
+  }
+
+  function getRect(el) {
+    if (!el || typeof el.getBoundingClientRect !== 'function') { return null; }
+    try {
+      var r = el.getBoundingClientRect();
+      if (!r) { return null; }
+      return {
+        top: r.top,
+        left: r.left,
+        right: r.right,
+        bottom: r.bottom,
+        width: r.width,
+        height: r.height
+      };
+    } catch (e) {
+      return null;
+    }
   }
 
   function isElementVisible(el) {
@@ -117,6 +189,49 @@ _COLLECT_METRICS_JS = """(function() {
       cur = cur.parentElement;
     }
     return true;
+  }
+
+  function isVisibleWithArea(el) {
+    if (!isElementVisible(el)) { return false; }
+    var cs = window.getComputedStyle(el);
+    if (cs && cs.opacity !== undefined && cs.opacity !== '') {
+      var op = parseFloat(cs.opacity);
+      if (!isNaN(op) && op <= 0.01) { return false; }
+    }
+    var r = getRect(el);
+    return Boolean(r && r.width > 0 && r.height > 0);
+  }
+
+  function isStickyOrFixed(el) {
+    var cur = el;
+    while (cur && cur.nodeType === 1) {
+      var curCs = window.getComputedStyle(cur);
+      if (curCs && (curCs.position === 'sticky' || curCs.position === 'fixed')) {
+        return true;
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function closestTag(el, upperTag) {
+    var cur = el ? el.parentElement : null;
+    while (cur && cur.nodeType === 1) {
+      if (String(cur.tagName || '').toUpperCase() === upperTag) { return cur; }
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
+  function nodeContains(parent, child) {
+    if (!parent || !child) { return false; }
+    if (typeof parent.contains === 'function') { return parent.contains(child); }
+    var cur = child;
+    while (cur) {
+      if (cur === parent) { return true; }
+      cur = cur.parentElement;
+    }
+    return false;
   }
 
   var auditInteractive = doc.querySelectorAll("a[href],button,input:not([type='hidden']),select,textarea,[role='button']");
@@ -370,6 +485,559 @@ _COLLECT_METRICS_JS = """(function() {
     }
   }
 
+  function rgbChroma(c) {
+    if (!c) { return 0; }
+    var mx = Math.max(c.r, c.g, c.b);
+    var mn = Math.min(c.r, c.g, c.b);
+    return (mx - mn) / 255;
+  }
+
+  function rgbLuminance(c) {
+    function lin(v) {
+      var u = v / 255;
+      return u <= 0.03928 ? u / 12.92 : Math.pow((u + 0.055) / 1.055, 2.4);
+    }
+    return 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b);
+  }
+
+  function contrastRatio(c1, c2) {
+    var l1 = rgbLuminance(c1);
+    var l2 = rgbLuminance(c2);
+    var hi = Math.max(l1, l2);
+    var lo = Math.min(l1, l2);
+    return (hi + 0.05) / (lo + 0.05);
+  }
+
+  function isSaturatedFilledButton(el, cs) {
+    if (!cs) { return false; }
+    var hasBgImg = cs.backgroundImage && cs.backgroundImage !== 'none';
+    if (hasBgImg) { return true; }
+    var bg = parseColor(cs.backgroundColor);
+    if (!bg || bg.a < 0.25) { return false; }
+    if (rgbChroma(bg) >= 0.18) { return true; }
+    var compBg = compositeOver(bg, effBg);
+    var dist = Math.abs(compBg.r - effBg.r) + Math.abs(compBg.g - effBg.g) + Math.abs(compBg.b - effBg.b);
+    return dist >= 240 && bg.a >= 0.8;
+  }
+
+  function isFilledButton(el, cs) {
+    if (isSaturatedFilledButton(el, cs)) { return true; }
+    if (!cs) { return false; }
+    var bg = parseColor(cs.backgroundColor);
+    if (!bg || bg.a < 0.25) { return false; }
+    var compBg = compositeOver(bg, effBg);
+    var dist = Math.abs(compBg.r - effBg.r) + Math.abs(compBg.g - effBg.g) + Math.abs(compBg.b - effBg.b);
+    return dist >= 160 && bg.a >= 0.6;
+  }
+
+  function isInlineTextLink(el, cs) {
+    if (!el || String(el.tagName || '').toUpperCase() !== 'A') { return false; }
+    if (!cs || cs.display !== 'inline') { return false; }
+    var parent = el.parentElement;
+    if (!parent) { return false; }
+    var pTag = String(parent.tagName || '').toUpperCase();
+    if (pTag === 'P' || pTag === 'LI' || pTag === 'SPAN' || pTag === 'DD' || pTag === 'TD' || pTag === 'BLOCKQUOTE') {
+      return true;
+    }
+    var pText = String(parent.innerText || parent.textContent || '').trim();
+    var aText = String(el.innerText || el.textContent || '').trim();
+    return (pText.length - aText.length) >= 10;
+  }
+
+  var viewportHeight = window.innerHeight || (de ? de.clientHeight : 0) || 0;
+  var ergSignals = [];
+  var ergWarnings = [];
+  var primaryCta = {
+    found: false,
+    selector: null,
+    text: '',
+    disabled: false,
+    sticky: false,
+    occluded: false,
+    above_fold: false,
+    rect: null
+  };
+  var ergApplicable = false;
+  var ergReason = 'minimal page';
+
+  try {
+    // 1. Collect visible form controls and side-by-side regions for applicability gate.
+    var rawFormControls = doc.querySelectorAll("input,select,textarea");
+    var visibleFormControls = [];
+    for (var fci = 0; fci < rawFormControls.length; fci++) {
+      var fce = rawFormControls[fci];
+      var fTag = String(fce.tagName || '').toUpperCase();
+      if (fTag === 'INPUT') {
+        var fType = String(fce.type || (fce.getAttribute ? fce.getAttribute('type') : '') || 'text').toLowerCase();
+        if (fType === 'hidden' || fType === 'submit' || fType === 'button' || fType === 'reset' || fType === 'image') {
+          continue;
+        }
+      }
+      if (!isVisibleWithArea(fce)) { continue; }
+      var fcRect = getRect(fce);
+      if (fcRect) {
+        visibleFormControls.push({ el: fce, rect: fcRect });
+      }
+    }
+
+    var regionCandidates = [];
+    var rawRegions = doc.querySelectorAll("main,aside,section,article,[role='main'],[role='complementary'],[role='region'],main > div,body > div");
+    for (var rgi = 0; rgi < rawRegions.length; rgi++) {
+      var rge = rawRegions[rgi];
+      if (!isVisibleWithArea(rge)) { continue; }
+      var rgRect = getRect(rge);
+      if (!rgRect) { continue; }
+      if (rgRect.width < 180 || rgRect.height < 120) { continue; }
+      if (viewportWidth > 0 && rgRect.width >= viewportWidth * 0.88) { continue; }
+      var dupReg = false;
+      for (var dgi = 0; dgi < regionCandidates.length; dgi++) {
+        if (regionCandidates[dgi].el === rge) { dupReg = true; break; }
+      }
+      if (!dupReg) {
+        regionCandidates.push({ el: rge, rect: rgRect });
+      }
+    }
+    var sideBySideSet = {};
+    var sideBySideCount = 0;
+    for (var s1 = 0; s1 < regionCandidates.length; s1++) {
+      for (var s2 = s1 + 1; s2 < regionCandidates.length; s2++) {
+        var ra = regionCandidates[s1];
+        var rb = regionCandidates[s2];
+        if (nodeContains(ra.el, rb.el) || nodeContains(rb.el, ra.el)) { continue; }
+        var vOverlap = Math.min(ra.rect.bottom, rb.rect.bottom) - Math.max(ra.rect.top, rb.rect.top);
+        var hSeparated = (ra.rect.right <= rb.rect.left + 8) || (rb.rect.right <= ra.rect.left + 8);
+        if (vOverlap >= 80 && hSeparated) {
+          if (!sideBySideSet[s1]) { sideBySideSet[s1] = true; sideBySideCount += 1; }
+          if (!sideBySideSet[s2]) { sideBySideSet[s2] = true; sideBySideCount += 1; }
+        }
+      }
+    }
+
+    ergApplicable = (visibleFormControls.length >= 3) || (sideBySideCount >= 2);
+    if (ergApplicable) {
+      ergReason = 'visible_form_controls=' + visibleFormControls.length + ', side_by_side_regions=' + sideBySideCount;
+    } else {
+      ergReason = 'minimal page (visible_form_controls=' + visibleFormControls.length + ' < 3, side_by_side_regions=' + sideBySideCount + ' < 2)';
+    }
+
+    // 2. Detect primary CTA (runs on all pages for H2_OCCLUDED_CTA).
+    var rawButtons = doc.querySelectorAll("button,[role='button'],input[type='submit'],input[type='button']");
+    var visibleButtons = [];
+    var bestBtn = null;
+    var bestScore = -1e9;
+    for (var bi = 0; bi < rawButtons.length; bi++) {
+      var be = rawButtons[bi];
+      if (!isVisibleWithArea(be)) { continue; }
+      var bRect = getRect(be);
+      if (!bRect) { continue; }
+      var bCs = window.getComputedStyle(be);
+      var bText = '';
+      if (String(be.tagName || '').toUpperCase() === 'INPUT') {
+        bText = String(be.value || '').trim();
+      } else {
+        bText = String(be.innerText || be.textContent || '').trim();
+      }
+      var satFilled = isSaturatedFilledButton(be, bCs);
+      var filled = isFilledButton(be, bCs);
+      var score = 0;
+      if (be.hasAttribute && be.hasAttribute('data-coco-primary') && String(be.getAttribute('data-coco-primary')).toLowerCase() !== 'false') {
+        score += 10000;
+      }
+      if (satFilled) { score += 120; }
+      else if (filled) { score += 60; }
+      var bTag = String(be.tagName || '').toUpperCase();
+      var bType = String(be.type || (be.getAttribute ? be.getAttribute('type') : '') || '').toLowerCase();
+      if (bType === 'submit' && (bTag === 'BUTTON' || bTag === 'INPUT')) { score += 30; }
+      var area = bRect.width * bRect.height;
+      score += Math.min(40, area / 250);
+      if (bCs) {
+        var bBg = parseColor(bCs.backgroundColor);
+        var bFg = parseColor(bCs.color);
+        if (bBg && bFg && bBg.a >= 0.25) {
+          var effBtnBg = compositeOver(bBg, effBg);
+          var effBtnFg = compositeOver(bFg, effBtnBg);
+          if (contrastRatio(effBtnFg, effBtnBg) >= 4.5) { score += 20; }
+        }
+      }
+      if (bRect.width < 48 || bRect.height < 28) { score -= 15; }
+      if (!bText) { score -= 10; }
+      var entryBtn = { el: be, rect: bRect, cs: bCs, text: bText, satFilled: satFilled, score: score };
+      visibleButtons.push(entryBtn);
+      if (score > bestScore) {
+        bestScore = score;
+        bestBtn = entryBtn;
+      }
+    }
+
+    var ctaOccludingSelector = '';
+    if (bestBtn) {
+      var ctaEl = bestBtn.el;
+      var ctaRect = bestBtn.rect;
+      var ctaDisabled = Boolean(ctaEl.disabled) || (ctaEl.getAttribute && String(ctaEl.getAttribute('aria-disabled') || '').toLowerCase() === 'true');
+      var ctaSticky = isStickyOrFixed(ctaEl);
+      var ctaAboveFold = viewportHeight > 0 ? (ctaRect.top >= -1 && ctaRect.bottom <= viewportHeight + 2) : true;
+      var ctaOccluded = false;
+      if (typeof doc.elementFromPoint === 'function' && viewportWidth > 0 && viewportHeight > 0) {
+        var cx = ctaRect.left + ctaRect.width / 2;
+        var cy = ctaRect.top + ctaRect.height / 2;
+        if (cx >= 0 && cx <= viewportWidth && cy >= 0 && cy <= viewportHeight) {
+          var hitEl = doc.elementFromPoint(cx, cy);
+          if (hitEl && hitEl !== ctaEl && !nodeContains(ctaEl, hitEl) && !nodeContains(hitEl, ctaEl)) {
+            ctaOccluded = true;
+            ctaOccludingSelector = selectorFor(hitEl) || 'overlay';
+          }
+        }
+      }
+      primaryCta = {
+        found: true,
+        selector: selectorFor(ctaEl),
+        text: bestBtn.text,
+        disabled: ctaDisabled,
+        sticky: ctaSticky,
+        occluded: ctaOccluded,
+        above_fold: ctaAboveFold,
+        rect: {
+          top: Math.round(ctaRect.top * 10) / 10,
+          left: Math.round(ctaRect.left * 10) / 10,
+          right: Math.round(ctaRect.right * 10) / 10,
+          bottom: Math.round(ctaRect.bottom * 10) / 10,
+          width: Math.round(ctaRect.width * 10) / 10,
+          height: Math.round(ctaRect.height * 10) / 10
+        }
+      };
+    }
+
+    // 3. Deterministic HARD defects (run on ALL pages).
+    var leakTokens = [];
+    if (hasWholeWord(text, 'undefined')) { leakTokens.push('undefined'); }
+    if (hasWholeWord(text, 'NaN')) { leakTokens.push('NaN'); }
+    if (text.indexOf('[object Object]') !== -1) { leakTokens.push('[object Object]'); }
+    if (leakTokens.length > 0) {
+      ergSignals.push({
+        id: 'H5_RENDER_LEAK',
+        severity: 'hard',
+        message: 'Visible text contains raw JS render leak token(s): ' + leakTokens.join(', '),
+        evidence_selector: 'body'
+      });
+    }
+
+    if (primaryCta.found && primaryCta.occluded) {
+      ergSignals.push({
+        id: 'H2_OCCLUDED_CTA',
+        severity: 'hard',
+        message: 'Primary CTA (' + primaryCta.selector + ') is occluded at its center by ' + (ctaOccludingSelector || 'an obscuring element'),
+        evidence_selector: primaryCta.selector || 'body'
+      });
+    }
+
+    // 4. Advisory ergonomics signals (run ONLY when applicable=true).
+    if (ergApplicable) {
+      function addAdvisory(id, message, sel) {
+        ergSignals.push({
+          id: id,
+          severity: 'advisory',
+          message: message,
+          evidence_selector: sel || 'body'
+        });
+        ergWarnings.push(id + ': ' + message);
+      }
+
+      // A1_SCROLL_BACK
+      if (bestBtn && !primaryCta.sticky && visibleFormControls.length > 0 && viewportHeight > 0) {
+        var ctaForm = closestTag(bestBtn.el, 'FORM');
+        var scopedControls = visibleFormControls;
+        if (ctaForm) {
+          var formControls = [];
+          for (var sfi = 0; sfi < visibleFormControls.length; sfi++) {
+            if (nodeContains(ctaForm, visibleFormControls[sfi].el)) {
+              formControls.push(visibleFormControls[sfi]);
+            }
+          }
+          if (formControls.length >= 2) { scopedControls = formControls; }
+        }
+        var firstCtrlTop = scopedControls[0].rect.top;
+        var lastCtrlBottom = scopedControls[0].rect.bottom;
+        for (var sci = 1; sci < scopedControls.length; sci++) {
+          if (scopedControls[sci].rect.top < firstCtrlTop) { firstCtrlTop = scopedControls[sci].rect.top; }
+          if (scopedControls[sci].rect.bottom > lastCtrlBottom) { lastCtrlBottom = scopedControls[sci].rect.bottom; }
+        }
+        var cRect = bestBtn.rect;
+        if (cRect.top < firstCtrlTop - 1 && ((lastCtrlBottom - cRect.bottom > 0.25 * viewportHeight) || (lastCtrlBottom > viewportHeight && primaryCta.above_fold))) {
+          addAdvisory(
+            'A1_SCROLL_BACK',
+            'Primary CTA (' + primaryCta.selector + ') is positioned above form inputs while controls extend far below (top=' + Math.round(cRect.top) + ', last_control_bottom=' + Math.round(lastCtrlBottom) + ', vh=' + viewportHeight + ') without sticky positioning',
+            primaryCta.selector
+          );
+        }
+      }
+
+      // A4_FOCAL_COUNT
+      if (viewportHeight > 0) {
+        var focalCount = 0;
+        var firstFocalSel = '';
+        for (var fbi = 0; fbi < visibleButtons.length; fbi++) {
+          var vb = visibleButtons[fbi];
+          if (vb.satFilled && vb.rect.top < viewportHeight && vb.rect.bottom > 0) {
+            focalCount += 1;
+            if (!firstFocalSel) { firstFocalSel = selectorFor(vb.el); }
+          }
+        }
+        if (focalCount === 0 || focalCount > 3) {
+          addAdvisory(
+            'A4_FOCAL_COUNT',
+            'Above-fold saturated filled primary button count is ' + focalCount + ' (expected 1..3)',
+            firstFocalSel || (primaryCta.selector || 'body')
+          );
+        }
+      }
+
+      // A7_BARREN_REGIONS
+      if (viewportWidth > 0 && viewportHeight > 0) {
+        var vpArea = viewportWidth * viewportHeight;
+        var ctrlMinL = viewportWidth;
+        var ctrlMinT = viewportHeight;
+        var ctrlMaxR = 0;
+        var ctrlMaxB = 0;
+        var hasCtrlAboveFold = false;
+        for (var ci = 0; ci < visibleFormControls.length; ci++) {
+          var cr = visibleFormControls[ci].rect;
+          if (cr.top < viewportHeight && cr.bottom > 0 && cr.left < viewportWidth && cr.right > 0) {
+            hasCtrlAboveFold = true;
+            ctrlMinL = Math.min(ctrlMinL, Math.max(0, cr.left));
+            ctrlMinT = Math.min(ctrlMinT, Math.max(0, cr.top));
+            ctrlMaxR = Math.max(ctrlMaxR, Math.min(viewportWidth, cr.right));
+            ctrlMaxB = Math.max(ctrlMaxB, Math.min(viewportHeight, cr.bottom));
+          }
+        }
+        for (var cbi = 0; cbi < visibleButtons.length; cbi++) {
+          var cbr = visibleButtons[cbi].rect;
+          if (cbr.top < viewportHeight && cbr.bottom > 0 && cbr.left < viewportWidth && cbr.right > 0) {
+            hasCtrlAboveFold = true;
+            ctrlMinL = Math.min(ctrlMinL, Math.max(0, cbr.left));
+            ctrlMinT = Math.min(ctrlMinT, Math.max(0, cbr.top));
+            ctrlMaxR = Math.max(ctrlMaxR, Math.min(viewportWidth, cbr.right));
+            ctrlMaxB = Math.max(ctrlMaxB, Math.min(viewportHeight, cbr.bottom));
+          }
+        }
+        var controlRegionArea = hasCtrlAboveFold ? Math.max(0, ctrlMaxR - ctrlMinL) * Math.max(0, ctrlMaxB - ctrlMinT) : 0;
+
+        var rawBoxes = doc.querySelectorAll('div,section,aside,article,main');
+        var barrenEls = [];
+        var barrenArea = 0;
+        for (var bxi = 0; bxi < rawBoxes.length; bxi++) {
+          var bx = rawBoxes[bxi];
+          if (!isVisibleWithArea(bx)) { continue; }
+          var bxCs = window.getComputedStyle(bx);
+          if (bxCs && bxCs.position === 'fixed') { continue; }
+          var ancestorCounted = false;
+          for (var abi = 0; abi < barrenEls.length; abi++) {
+            if (nodeContains(barrenEls[abi], bx)) { ancestorCounted = true; break; }
+          }
+          if (ancestorCounted) { continue; }
+          var bxr = getRect(bx);
+          if (!bxr) { continue; }
+          var visW = Math.max(0, Math.min(viewportWidth, bxr.right) - Math.max(0, bxr.left));
+          var visH = Math.max(0, Math.min(viewportHeight, bxr.bottom) - Math.max(0, bxr.top));
+          var visArea = visW * visH;
+          if (visArea < 0.08 * vpArea) { continue; }
+          if (typeof bx.querySelector === 'function') {
+            if (bx.querySelector("a[href],button,input,select,textarea,[role='button']")) { continue; }
+            if (bx.querySelector('img,svg,canvas,video,audio,iframe,table,pre,code')) { continue; }
+          }
+          var bxText = String(bx.innerText || bx.textContent || '').trim();
+          if (bxText.length >= 40) { continue; }
+          barrenEls.push(bx);
+          barrenArea += visArea;
+        }
+        if (barrenEls.length > 0 && barrenArea > controlRegionArea) {
+          addAdvisory(
+            'A7_BARREN_REGIONS',
+            'Empty/low-information region area (' + Math.round(barrenArea) + 'px2 across ' + barrenEls.length + ' box(es)) exceeds above-fold control region area (' + Math.round(controlRegionArea) + 'px2)',
+            selectorFor(barrenEls[0])
+          );
+        }
+      }
+
+      // A8_BLANK_CANVAS
+      var textInputs = [];
+      var blankInputs = [];
+      for (var tii = 0; tii < visibleFormControls.length; tii++) {
+        var tie = visibleFormControls[tii].el;
+        var tiTag = String(tie.tagName || '').toUpperCase();
+        var isTextControl = false;
+        if (tiTag === 'TEXTAREA') {
+          isTextControl = true;
+        } else if (tiTag === 'INPUT') {
+          var tiType = String(tie.type || (tie.getAttribute ? tie.getAttribute('type') : '') || 'text').toLowerCase();
+          if (tiType === '' || tiType === 'text' || tiType === 'search' || tiType === 'url' || tiType === 'tel' || tiType === 'email' || tiType === 'number' || tiType === 'password') {
+            isTextControl = true;
+          }
+        }
+        if (!isTextControl) { continue; }
+        textInputs.push(tie);
+        var valStr = String(tie.value || '').trim();
+        var phStr = tie.getAttribute ? String(tie.getAttribute('placeholder') || '').trim() : '';
+        if (!valStr && !phStr) {
+          blankInputs.push(tie);
+        }
+      }
+      if (textInputs.length > 0 && (blankInputs.length * 2 >= textInputs.length)) {
+        addAdvisory(
+          'A8_BLANK_CANVAS',
+          blankInputs.length + ' of ' + textInputs.length + ' visible text inputs lack both default value and placeholder guidance',
+          selectorFor(blankInputs[0])
+        );
+      }
+
+      // A9_DISABLED_NO_REASON
+      if (bestBtn && primaryCta.disabled) {
+        var dCta = bestBtn.el;
+        var hasTitle = Boolean(dCta.getAttribute && String(dCta.getAttribute('title') || '').trim());
+        var hasDescribedBy = false;
+        if (dCta.getAttribute) {
+          var dbRaw = String(dCta.getAttribute('aria-describedby') || '').trim();
+          if (dbRaw) {
+            var dbIds = splitWs(dbRaw);
+            for (var dbi = 0; dbi < dbIds.length; dbi++) {
+              if (typeof doc.getElementById === 'function') {
+                var dbEl = doc.getElementById(dbIds[dbi]);
+                if (dbEl && String(dbEl.innerText || dbEl.textContent || '').trim()) {
+                  hasDescribedBy = true;
+                  break;
+                }
+              } else {
+                hasDescribedBy = true;
+                break;
+              }
+            }
+          }
+        }
+        var hasSiblingReason = false;
+        var dParent = dCta.parentElement;
+        if (dParent && dParent.childNodes) {
+          for (var sni = 0; sni < dParent.childNodes.length; sni++) {
+            var sib = dParent.childNodes[sni];
+            if (!sib || sib === dCta) { continue; }
+            if (sib.nodeType === 3) {
+              if (String(sib.nodeValue || '').trim().length >= 4) { hasSiblingReason = true; break; }
+            } else if (sib.nodeType === 1 && isElementVisible(sib)) {
+              var sTag = String(sib.tagName || '').toUpperCase();
+              if (sTag === 'BUTTON' || sTag === 'INPUT' || sTag === 'SELECT' || sTag === 'TEXTAREA') { continue; }
+              if (String(sib.innerText || sib.textContent || '').trim().length >= 4) { hasSiblingReason = true; break; }
+            }
+          }
+        }
+        if (!hasTitle && !hasDescribedBy && !hasSiblingReason) {
+          addAdvisory(
+            'A9_DISABLED_NO_REASON',
+            'Primary CTA (' + primaryCta.selector + ') is disabled without title, aria-describedby, or adjacent explanatory text',
+            primaryCta.selector
+          );
+        }
+      }
+
+      // H1_CLIPPED_LABEL
+      var labelNodes = doc.querySelectorAll("button,label,h1,h2,h3,h4,h5,h6,[role='button']");
+      var clippedEls = [];
+      for (var cli = 0; cli < labelNodes.length; cli++) {
+        var cle = labelNodes[cli];
+        if (!isVisibleWithArea(cle)) { continue; }
+        var clText = String(cle.innerText || cle.textContent || '').trim();
+        if (!clText) { continue; }
+        var clCs = window.getComputedStyle(cle);
+        if (!clCs) { continue; }
+        var ovX = clCs.overflowX || clCs.overflow || 'visible';
+        var tOv = clCs.textOverflow || 'clip';
+        if (ovX !== 'visible' && cle.clientWidth > 0 && cle.scrollWidth > cle.clientWidth + 1 && tOv !== 'ellipsis') {
+          clippedEls.push(cle);
+        }
+      }
+      if (clippedEls.length > 0) {
+        addAdvisory(
+          'H1_CLIPPED_LABEL',
+          clippedEls.length + ' visible button/label/heading element(s) clip text without ellipsis (first: ' + selectorFor(clippedEls[0]) + ')',
+          selectorFor(clippedEls[0])
+        );
+      }
+
+      // H3_SMALL_TARGET (WCAG 2.5.8 <24px on desktop AND mobile, excluding inline links in prose)
+      var smallTargetEls = [];
+      for (var sti = 0; sti < auditInteractive.length; sti++) {
+        var ste = auditInteractive[sti];
+        if (ste.tagName === 'INPUT' && String(ste.type || '').toLowerCase() === 'hidden') { continue; }
+        if (!isVisibleWithArea(ste)) { continue; }
+        var stCs = window.getComputedStyle(ste);
+        if (isInlineTextLink(ste, stCs)) { continue; }
+        var stRect = getRect(ste);
+        if (stRect && stRect.width > 0 && stRect.height > 0 && (stRect.width < 24 || stRect.height < 24)) {
+          smallTargetEls.push(ste);
+        }
+      }
+      if (smallTargetEls.length > 0) {
+        addAdvisory(
+          'H3_SMALL_TARGET',
+          smallTargetEls.length + ' visible interactive control(s) are smaller than 24x24px (WCAG 2.5.8; first: ' + selectorFor(smallTargetEls[0]) + ')',
+          selectorFor(smallTargetEls[0])
+        );
+      }
+
+      // H4_UNNAMED_CONTROL
+      var labelForMap = {};
+      var labelForEls = doc.querySelectorAll('label[for]');
+      for (var lfi = 0; lfi < labelForEls.length; lfi++) {
+        var lfEl = labelForEls[lfi];
+        var lfFor = lfEl && lfEl.getAttribute ? String(lfEl.getAttribute('for') || '').trim() : '';
+        var lfTxt = lfEl ? String(lfEl.innerText || lfEl.textContent || '').trim() : '';
+        if (lfFor && lfTxt) { labelForMap[lfFor] = true; }
+      }
+      var unnamedEls = [];
+      for (var uni = 0; uni < visibleFormControls.length; uni++) {
+        var une = visibleFormControls[uni].el;
+        var hasName = false;
+        if (une.getAttribute) {
+          if (String(une.getAttribute('aria-label') || '').trim()) { hasName = true; }
+          if (!hasName && String(une.getAttribute('title') || '').trim()) { hasName = true; }
+          if (!hasName) {
+            var lbBy = String(une.getAttribute('aria-labelledby') || '').trim();
+            if (lbBy) {
+              var lbIds = splitWs(lbBy);
+              for (var lbi = 0; lbi < lbIds.length; lbi++) {
+                if (typeof doc.getElementById === 'function') {
+                  var refEl = doc.getElementById(lbIds[lbi]);
+                  if (refEl && String(refEl.innerText || refEl.textContent || '').trim()) { hasName = true; break; }
+                } else {
+                  hasName = true;
+                  break;
+                }
+              }
+            }
+          }
+        }
+        if (!hasName && une.id && labelForMap[String(une.id)]) { hasName = true; }
+        if (!hasName && une.labels && une.labels.length > 0) {
+          for (var lni = 0; lni < une.labels.length; lni++) {
+            if (String(une.labels[lni].innerText || une.labels[lni].textContent || '').trim()) {
+              hasName = true;
+              break;
+            }
+          }
+        }
+        if (!hasName) {
+          var ancLabel = closestTag(une, 'LABEL');
+          if (ancLabel && String(ancLabel.innerText || ancLabel.textContent || '').trim()) { hasName = true; }
+        }
+        if (!hasName) { unnamedEls.push(une); }
+      }
+      if (unnamedEls.length > 0) {
+        addAdvisory(
+          'H4_UNNAMED_CONTROL',
+          unnamedEls.length + ' visible form control(s) lack an accessible label, aria-label, aria-labelledby, or title (first: ' + selectorFor(unnamedEls[0]) + ')',
+          selectorFor(unnamedEls[0])
+        );
+      }
+    }
+  } catch (e) {}
+
   return JSON.stringify({
     dom_metrics: {
       title: doc.title || "",
@@ -391,7 +1059,14 @@ _COLLECT_METRICS_JS = """(function() {
         button: doc.querySelectorAll('button').length,
         input: doc.querySelectorAll('input').length
       },
-      body_contrast_ok: bodyContrastOk
+      body_contrast_ok: bodyContrastOk,
+      ergonomics: {
+        applicable: ergApplicable,
+        reason: ergReason,
+        primary_cta: primaryCta,
+        signals: ergSignals
+      },
+      ergonomics_warnings: ergWarnings
     },
     console_errors: Array.isArray(errs.console) ? errs.console : [],
     page_errors: Array.isArray(errs.page) ? errs.page : []
@@ -790,7 +1465,18 @@ def _resolve_viewport_out_path(out_path: Path | None, width: int, height: int, *
     return out_path.parent / f"{stem}-{width}x{height}{suffix}"
 
 
-def _compute_audit_issues(entry: dict, *, prefix: str = "") -> list[str]:
+_HARD_ERGONOMICS_IDS = frozenset({"H2_OCCLUDED_CTA", "H5_RENDER_LEAK"})
+_STRICT_ERGONOMICS_IDS = frozenset({
+    "A1_SCROLL_BACK",
+    "A8_BLANK_CANVAS",
+    "A9_DISABLED_NO_REASON",
+    "H1_CLIPPED_LABEL",
+    "H3_SMALL_TARGET",
+    "H4_UNNAMED_CONTROL",
+})
+
+
+def _compute_audit_issues(entry: dict, *, prefix: str = "", strict_ergonomics: bool = False) -> list[str]:
     issues: list[str] = []
     tag = f"[{prefix}] " if prefix else ""
     if entry.get("ok") is not True:
@@ -810,6 +1496,24 @@ def _compute_audit_issues(entry: dict, *, prefix: str = "") -> list[str]:
         issues.append(f"{tag}zero_size_interactive_count={zero_count}")
     if audit.get("body_contrast_ok") is False:
         issues.append(f"{tag}body_contrast_ok=false (body text color matches effective background)")
+    erg = audit.get("ergonomics")
+    if isinstance(erg, dict):
+        for sig in erg.get("signals") or []:
+            if not isinstance(sig, dict):
+                continue
+            sig_id = str(sig.get("id") or "").strip()
+            if not sig_id:
+                continue
+            severity = str(sig.get("severity") or "").strip().lower()
+            is_hard = severity == "hard" or sig_id in _HARD_ERGONOMICS_IDS
+            is_strict_promoted = strict_ergonomics and sig_id in _STRICT_ERGONOMICS_IDS
+            if is_hard or is_strict_promoted:
+                msg = str(sig.get("message") or "").strip()
+                sel = str(sig.get("evidence_selector") or "").strip()
+                detail = f"{sig_id}: {msg}" if msg else sig_id
+                if sel:
+                    detail += f" ({sel})"
+                issues.append(f"{tag}{detail}")
     return issues
 
 
@@ -1079,6 +1783,12 @@ def _build_parser() -> _ProbeArgumentParser:
         default=False,
         help="Collect extended DOM/aesthetic audit metrics and compute audit_passed / audit_issues",
     )
+    parser.add_argument(
+        "--strict-ergonomics",
+        action="store_true",
+        default=False,
+        help="Promote core HCI ergonomics warnings into blocking audit_issues",
+    )
     parser.add_argument("--out", default=None, help="Optional output PNG screenshot path (or directory with --viewports)")
     parser.add_argument("--wait-ms", default="300", help="Post-load settle delay in ms (default: 300)")
     parser.add_argument("--eval-js", default=None, help="Optional JS expression/script or @path/to/file.js")
@@ -1259,8 +1969,8 @@ def run_probe(argv: list[str]) -> tuple[int, dict]:
                 "dom_metrics": single["dom_metrics"],
                 "eval_result": single["eval_result"],
             }
-            if args.audit:
-                issues = _compute_audit_issues(single)
+            if args.audit or args.strict_ergonomics:
+                issues = _compute_audit_issues(single, strict_ergonomics=args.strict_ergonomics)
                 payload["audit"] = single["audit"]
                 payload["audit_passed"] = bool(single["ok"]) and not issues
                 payload["audit_issues"] = issues
@@ -1268,6 +1978,7 @@ def run_probe(argv: list[str]) -> tuple[int, dict]:
 
         viewport_entries: list[dict] = []
         all_issues: list[str] = []
+        all_ergonomics_warnings: list[str] = []
         engine_name = "macos-webkit"
         for width, height in viewports:
             vp_out = _resolve_viewport_out_path(out_path, width, height, multi=True)
@@ -1286,8 +1997,11 @@ def run_probe(argv: list[str]) -> tuple[int, dict]:
             )
             engine_name = res["engine"]
             vp_label = f"{width}x{height}"
-            vp_issues = _compute_audit_issues(res)
-            all_issues.extend(_compute_audit_issues(res, prefix=vp_label))
+            vp_issues = _compute_audit_issues(res, strict_ergonomics=args.strict_ergonomics)
+            all_issues.extend(_compute_audit_issues(res, prefix=vp_label, strict_ergonomics=args.strict_ergonomics))
+            vp_warnings = (res.get("audit") or {}).get("ergonomics_warnings") or []
+            for warn in vp_warnings:
+                all_ergonomics_warnings.append(f"[{vp_label}] {warn}")
             entry: dict = {
                 "ok": res["ok"],
                 "viewport": res["viewport"],
@@ -1310,6 +2024,7 @@ def run_probe(argv: list[str]) -> tuple[int, dict]:
             "viewports": viewport_entries,
             "audit_passed": all_ok and not all_issues,
             "audit_issues": all_issues,
+            "ergonomics_warnings": all_ergonomics_warnings,
         }
         return 0, multi_payload
     finally:

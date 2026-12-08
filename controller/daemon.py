@@ -20,7 +20,7 @@ from .command_contracts import (
     enrich_input_invalid, inspect_command_contract, json_type_name, list_command_contracts, validate_command_payload,
 )
 from .cli_protocol import TERMINAL_RESOURCE_FAILURES, terminal_protocol
-from .core import Caller, Controller, default_health_scope, suspect_diagnostics
+from .core import Caller, Controller, default_health_scope, suspect_diagnostics, wave_timings
 from .errors import DeliveryError, require
 from .github_flow import CANDIDATE_REVIEW_COMMANDS, validate_candidate_review_action
 from .home_security import ensure_private_home, require_private_home
@@ -198,21 +198,25 @@ class Daemon:
                                             payload, caller)
 
     async def _run_wave_advance(self, payload, caller):
+        started = time.monotonic()
         entry = self.core.prepare_wave_advance(payload, caller)
         if "wave_plan" not in entry:
             return entry
         plan = entry["wave_plan"]
         dispatch = (await self.batch_dispatch(plan["batch"], caller))["result"] if plan["batch"] else plan["dispatch"]
+        dispatched = time.monotonic()
         wait = plan.get("wait")
         if wait is None:
             wait = await self.project_wait(plan["wait_payload"], caller)
+        waited = time.monotonic()
         if self.stopping or wait.get("stopped"):
             scope = payload["scope_id"]
             brief = self.core.execute("project.brief", {"scope_id": scope, "compact": payload.get("compact", True)}, caller)
             cursor = self.core.store.db.execute("SELECT max(seq) FROM events WHERE scope=?", (scope,)).fetchone()[0] or 0
             return {
                 "accepted": True,
-                "result": {"scope_id": scope, "dispatch": dispatch, "wait": wait, "verification": None, "brief": brief},
+                "result": {"scope_id": scope, "dispatch": dispatch, "wait": wait, "verification": None, "brief": brief,
+                           "timings": wave_timings(started, dispatched, waited, waited)},
                 "events_cursor": cursor,
             }
         verify = self.core.prepare_wave_verification(payload, caller, plan, wait)
@@ -220,7 +224,8 @@ class Daemon:
         if verify is not None:
             response = await self._run_thread(self.run_policy_command, "verification.local", verify, caller)
             verification = response["result"]
-        return self.core.finish_wave_advance(payload, caller, plan, dispatch, wait, verification)
+        timings = wave_timings(started, dispatched, waited, time.monotonic())
+        return self.core.finish_wave_advance(payload, caller, plan, dispatch, wait, verification, timings)
 
     async def dispatch(self, payload, caller, *, batch_member=False):
         response = self.core.execute("task.dispatch", payload, caller, daemon_managed=True,

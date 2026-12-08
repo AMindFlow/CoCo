@@ -1,13 +1,13 @@
 """Architect workpack validation and isolated read-only decomposition CLI (`coco-architect`).
 
-Implements COCO-BETA-R41:
+Implements COCO-BETA-R41, R48, and R49:
 - `extract_and_validate_workpacks(raw: str | dict) -> dict`:
   Parses raw JSON, a pre-parsed dict, or Markdown containing a fenced
   ```` ```coco-workpacks ... ``` ```` JSON block and strictly validates the
   `coco-workpacks` v1 contract (intent decisions, acceptance checks, 2..8 tasks
   with exact 1 verification Test task and 1..7 parallel Develop tasks,
   repository-relative pairwise-disjoint `owned_paths`, optional `dependencies`,
-  and optional tiered `resource_policy`).
+  optional tiered `resource_policy`, and optional traceable design and verification entries).
 - `coco-architect validate --file <path>`:
   Deterministic offline validation emitting structured JSON.
 - `coco-architect decompose --brief <file_or_text> --workspace <dir> ... --out <blueprint.json>`:
@@ -32,10 +32,13 @@ import sys
 import time
 from typing import Any
 
+from controller.command_contracts import DELIVERY_MODES
 from controller.errors import DeliveryError
 
 
-_ALLOWED_TOP_KEYS = frozenset({"schema_version", "intent_decisions", "acceptance_checks", "tasks"})
+_ALLOWED_TOP_KEYS = frozenset({
+    "schema_version", "intent_decisions", "acceptance_checks", "tasks", "design_decisions", "verification_plan",
+})
 _ALLOWED_INTENT_KEYS = frozenset({"topic", "decision", "source"})
 _ALLOWED_INTENT_SOURCES = frozenset({"user_explicit", "agent_default"})
 _ALLOWED_TASK_KEYS = frozenset({
@@ -285,6 +288,59 @@ def _validate_resource_policy(policy: Any, *, role: str, field_path: str) -> dic
                 )
         normalized["constraints"] = norm_c
     return normalized
+
+
+def _validate_traceability_entries(data, field, required_strings, references, optional_string, *, layers=()):
+    entries = data[field]
+    path = f"/{field}"
+    if not isinstance(entries, list):
+        raise DeliveryError("INPUT_INVALID", f"{field} must be an array", details={"field_path": path})
+    allowed = {*required_strings, references, optional_string}
+    if layers:
+        allowed.add("layer")
+    ids = set()
+    for idx, entry in enumerate(entries):
+        entry_path = f"{path}/{idx}"
+        if not isinstance(entry, dict) or entry.keys() - allowed:
+            raise DeliveryError("INPUT_INVALID", f"Invalid {field} entry or unsupported fields",
+                                details={"field_path": entry_path})
+        for key in required_strings + ((optional_string,) if optional_string in entry else ()):
+            if not _is_non_blank_str(entry.get(key)):
+                raise DeliveryError("INPUT_INVALID", f"{key} must be a non-blank string",
+                                    details={"field_path": f"{entry_path}/{key}"})
+        values = entry.get(references)
+        if not isinstance(values, list) or not values or not all(map(_is_non_blank_str, values)):
+            raise DeliveryError("INPUT_INVALID", f"{references} must be a non-empty array of non-blank strings",
+                                details={"field_path": f"{entry_path}/{references}"})
+        if layers and entry.get("layer") not in layers:
+            raise DeliveryError("INPUT_INVALID", f"layer must be one of {', '.join(layers)}",
+                                details={"field_path": f"{entry_path}/layer"})
+        if entry["id"] in ids:
+            raise DeliveryError("INPUT_INVALID", f"{field} IDs must be unique",
+                                details={"field_path": f"{entry_path}/id"})
+        ids.add(entry["id"])
+    return entries
+
+
+def validate_oracle_design(data: dict[str, Any]) -> dict[str, Any]:
+    """Validate optional adopted design and verification fields at both Oracle entry points."""
+    result = {}
+    if "design_decisions" in data:
+        result["design_decisions"] = _validate_traceability_entries(
+            data, "design_decisions", ("id", "topic", "decision", "rationale"), "satisfies_constraints", "reference",
+        )
+    if "verification_plan" in data:
+        plan = _validate_traceability_entries(
+            data, "verification_plan", ("id", "outcome"), "covers", "prunes_redundant",
+            layers=("unit", "integration", "browser", "manual"),
+        )
+        covered = {ref for entry in plan for ref in entry["covers"]}
+        for decision in result.get("design_decisions", []):
+            if decision["id"] not in covered:
+                raise DeliveryError("INPUT_INVALID", f"Verification plan does not cover design decision {decision['id']!r}",
+                                    details={"field_path": "/verification_plan"})
+        result["verification_plan"] = plan
+    return result
 
 
 def extract_and_validate_workpacks(raw: str | dict[str, Any]) -> dict[str, Any]:
@@ -570,20 +626,40 @@ def extract_and_validate_workpacks(raw: str | dict[str, Any]) -> dict[str, Any]:
         "intent_decisions": normalized_decisions,
         "acceptance_checks": normalized_checks,
         "tasks": normalized_tasks,
+        **validate_oracle_design(data),
     }
     if "schema_version" in data:
         result["schema_version"] = 1
     return result
 
 
-def build_architect_prompt(brief_text: str, *, leaf_effort: str = "high") -> str:
+def build_architect_prompt(brief_text: str, *, leaf_effort: str = "high", delivery_mode: str = "quality") -> str:
     """Build a domain- and stack-agnostic Principal Systems & Software Architect prompt."""
+    guidance = (
+        "Use industry standards, established design patterns, and HCI knowledge to adopt high-value, low-cost "
+        "design decisions that honor baseline constraints. For interactive UIs, communicate value and trust at a "
+        "glance, offer editable defaults or examples, and prevent errors at the input. Place the primary action at "
+        "the end of the input path or keep it in view to avoid scroll-back. Use one visual primary action per view, "
+        "preview results in the empty state, and keep core inputs and the primary action balanced in the first "
+        "viewport. Make short choice sets visible, use a restrained three-level type hierarchy, and give peer "
+        "entities symmetric controls and actionable recovery cues. Prefer normal runnable Web service architecture "
+        "with a managed `ui_probe.server` when the project calls for a service. Route complex interaction work "
+        "to higher reasoning effort where warranted."
+        if delivery_mode == "quality" else
+        "Use the simplest viable implementation of the explicit baseline constraints. Omit additional design "
+        "decisions and plan only the minimum verification needed to cover those constraints."
+    )
     return (
         "You are a Principal Systems & Software Architect operating in strict READ-ONLY mode.\n"
         "Inspect the target repository and project brief, derive architecture and invariants strictly "
         "from the project's actual stack and domain, and decompose the work into a parallel delivery "
         "wave of cleanly decoupled, disjoint CoCo workpacks.\n"
         "Do NOT edit, create, or delete any files in the workspace.\n\n"
+        f"Delivery Mode: {delivery_mode} (`delivery_mode`)\n{guidance}\n"
+        "Map verification outcomes to baseline constraints and adopted design decisions. Give each check an "
+        "independent failure signal at the strongest meaningful layer. Combine equivalent input and failure "
+        "variants with table-driven or parameterized checks. Prune low-level checks implied by stronger design "
+        "invariants while preserving coverage of real security boundaries, data integrity, and core user paths.\n\n"
         "Decomposition Sizing Guidance (adaptive, avoid over-fragmentation):\n"
         "- Choose 1..4 parallel `develop` workpacks based strictly on real architectural seams and write-scope "
         "decoupling (plus exactly 1 independent `test` verification workpack):\n"
@@ -616,6 +692,11 @@ def build_architect_prompt(brief_text: str, *, leaf_effort: str = "high") -> str
         "   - Emit EXACTLY ONE fenced ```` ```coco-workpacks ```` JSON block with keys:\n"
         "     - `intent_decisions`: non-empty array of `{\"topic\": \"...\", \"decision\": \"...\", \"source\": \"user_explicit\" | \"agent_default\"}`\n"
         "     - `acceptance_checks`: non-empty array of concrete, observable pass/fail check strings\n"
+        "     - Optional `design_decisions`: array with unique `id`, `topic`, `decision`, `rationale`, a non-empty "
+        "string array `satisfies_constraints`, and optional `reference` for an established principle or standard.\n"
+        "     - Optional `verification_plan`: array with unique `id`, observable `outcome`, a non-empty string "
+        "array `covers`, `layer` (`unit`, `integration`, `browser`, or `manual`), and optional `prunes_redundant`. "
+        "Use non-blank strings for text fields. Include a plan covering every adopted design decision ID.\n"
         "     - `tasks`: array of 2..8 tasks (typically 2..5: exact 1 independent verification `test` task + "
         "1..4 adaptive parallel `develop` tasks). The `test` task MUST have `role: \"test\"`, "
         "`kind: \"verification\"`, `deliver_to: \"local\"`; each `develop` task MUST have `role: \"develop\"`, "
@@ -825,7 +906,7 @@ def _run_decompose(args: argparse.Namespace) -> dict[str, Any]:
                 details={"binary": args.binary},
             )
 
-    prompt = build_architect_prompt(brief_text, leaf_effort=args.leaf_effort)
+    prompt = build_architect_prompt(brief_text, leaf_effort=args.leaf_effort, delivery_mode=args.mode)
     cmd = [
         resolved_binary,
         "exec",
@@ -922,6 +1003,7 @@ def _build_parser() -> _ArchitectArgumentParser:
     p_dec.add_argument("--model", default="gpt-6.2-sol", help="Architect model (default: gpt-6.2-sol)")
     p_dec.add_argument("--effort", default="ultra", help="Architect reasoning effort (default: ultra)")
     p_dec.add_argument("--leaf-effort", default="high", help="Default effort hint for leaf tasks (default: high)")
+    p_dec.add_argument("--mode", choices=DELIVERY_MODES, default="quality", help="Delivery mode (default: quality)")
     p_dec.add_argument("--binary", default="codex", help="Codex CLI binary name or path (default: codex)")
     p_dec.add_argument("--out", required=True, help="Output path for validated blueprint.json")
     p_dec.add_argument("--timeout", type=float, default=600.0, help="Subagent timeout in seconds (default: 600)")

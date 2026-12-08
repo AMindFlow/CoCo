@@ -1,19 +1,26 @@
 """Combine independently adopted Git outputs and record local test evidence."""
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 from hashlib import sha256
+from http.client import HTTPConnection, HTTPException
 from itertools import combinations
 import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
+import selectors
 import shutil
+import signal
+import socket
 import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory, gettempdir
-from urllib.parse import unquote
+from threading import Event
+import time
+from urllib.parse import quote, unquote
 from xml.etree import ElementTree
 
 from .command_contracts import SENSITIVE_FIELD_NAMES
@@ -30,6 +37,11 @@ from .workspaces import _COMMIT, _git, _repo, registered_checkout_digest
 KIND = "local_verification"
 RETRY_MARKERS = ("reopen_completed_local", "retry_escalated_from", "retry_escalated_to")
 _NODE_SUFFIXES = {".mjs", ".js", ".cjs"}
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_SENSITIVE_ENV_MARKERS = ("TOKEN", "SECRET", "PASSWORD", "API_KEY")
+_SERVER_LOG_LIMIT = 16 * 1024
+_UI_OWNED_DIRECTORIES = {"client", "frontend", "public", "templates", "ui", "views", "web"}
+_UI_OWNED_SUFFIXES = {".css", ".html", ".jsx", ".svelte", ".tsx", ".vue"}
 _JS_ESCAPE_RE = re.compile(
     r"""\\(?:\r\n|\n|\r|u\{([0-9a-fA-F]+)\}|u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|(.))""",
     re.DOTALL,
@@ -465,26 +477,76 @@ def verification_covers_active_tasks(verification, project, active_tasks):
     return True, ""
 
 
+def _ui_probe_server_settings(server):
+    root = "/ui_probe/server"
+    defaults = {"ready_path": "/", "path": "/", "startup_timeout_seconds": 15,
+                "port_env": "PORT", "host_env": "HOST", "env": {}}
+    if not isinstance(server, dict):
+        raise DeliveryError("INPUT_INVALID", "ui_probe.server must be an object", details={"field_path": root})
+    if unknown := sorted(server.keys() - (defaults.keys() | {"argv"})):
+        paths = [root + "/" + key.replace("~", "~0").replace("/", "~1") for key in unknown]
+        raise DeliveryError("INPUT_INVALID", "Remove unsupported ui_probe.server fields",
+                            details={"field_path": paths[0], "unknown_fields": paths})
+    settings = defaults | server
+    argv = settings.get("argv")
+    if (not isinstance(argv, list) or not argv
+            or not all(isinstance(arg, str) and arg and "\0" not in arg for arg in argv)
+            or not argv[0].strip()):
+        raise DeliveryError("INPUT_INVALID", "ui_probe.server.argv must contain non-empty strings and an executable",
+                            details={"field_path": root + "/argv"})
+    for field in ("ready_path", "path"):
+        value = settings[field]
+        if (not isinstance(value, str) or not value.startswith("/") or any(ch in value for ch in "\r\n\0")
+                or ".." in unquote(re.split(r"[?#]", value, maxsplit=1)[0]).split("/")):
+            raise DeliveryError("INPUT_INVALID", f"ui_probe.server.{field} must be an absolute URL path without traversal",
+                                details={"field_path": f"{root}/{field}"})
+    timeout = settings["startup_timeout_seconds"]
+    if type(timeout) not in (int, float) or not 1 <= timeout <= 60:
+        raise DeliveryError("INPUT_INVALID", "ui_probe.server.startup_timeout_seconds must be within 1..60",
+                            details={"field_path": root + "/startup_timeout_seconds"})
+    for field in ("port_env", "host_env"):
+        name = settings[field]
+        if not isinstance(name, str) or not _ENV_NAME.fullmatch(name):
+            raise DeliveryError("INPUT_INVALID", f"ui_probe.server.{field} must be an environment variable name",
+                                details={"field_path": f"{root}/{field}"})
+    env = settings["env"]
+    if not isinstance(env, dict):
+        raise DeliveryError("INPUT_INVALID", "ui_probe.server.env must be an object", details={"field_path": root + "/env"})
+    for name, value in env.items():
+        if (not isinstance(name, str) or not _ENV_NAME.fullmatch(name)
+                or any(marker in name.upper() for marker in _SENSITIVE_ENV_MARKERS)
+                or not isinstance(value, str) or "\0" in value):
+            raise DeliveryError("INPUT_INVALID", "ui_probe.server.env requires non-sensitive names and string values without NUL",
+                                details={"field_path": root + "/env"})
+    return settings
+
+
 def _ui_probe_settings(probe):
     from .ui_probe import _ProbeError, _parse_viewports
 
-    defaults = {"inline_assets": True, "viewports": ["1440x900", "390x844"], "audit": True, "eval_js": None}
+    defaults = {"inline_assets": True, "viewports": ["1440x900", "390x844"], "audit": True,
+                "strict_ergonomics": False, "eval_js": None}
     if not isinstance(probe, dict):
         raise DeliveryError("INPUT_INVALID", "ui_probe must be an object", details={"field_path": "/ui_probe"})
-    if unknown := sorted(probe.keys() - (defaults.keys() | {"html"})):
+    if unknown := sorted(probe.keys() - (defaults.keys() | {"html", "server"})):
         paths = ["/ui_probe/" + key.replace("~", "~0").replace("/", "~1") for key in unknown]
         raise DeliveryError("INPUT_INVALID", "Remove unsupported ui_probe fields",
                             details={"field_path": paths[0], "unknown_fields": paths})
-    html = probe.get("html")
-    clean = isinstance(html, str) and html.strip() and "\\" not in html and "\0" not in html
-    path = PurePosixPath(html) if clean else None
-    if (path is None or path.is_absolute() or PureWindowsPath(html).drive or not path.parts
-            or ".." in path.parts or path.as_posix() != html):
-        raise DeliveryError("INPUT_INVALID", "ui_probe.html must be a clean repository-relative POSIX path",
-                            details={"field_path": "/ui_probe/html",
-                                     "missing_fields": [] if "html" in probe else ["/ui_probe/html"]})
+    if ("html" in probe) == ("server" in probe):
+        raise DeliveryError("INPUT_INVALID", "Specify exactly one of ui_probe.html and ui_probe.server",
+                            details={"field_path": "/ui_probe"})
     settings = {**defaults, **probe}
-    for option in ("inline_assets", "audit"):
+    if "server" in probe:
+        settings["server"] = _ui_probe_server_settings(probe["server"])
+    else:
+        html = probe["html"]
+        clean = isinstance(html, str) and html.strip() and "\\" not in html and "\0" not in html
+        path = PurePosixPath(html) if clean else None
+        if (path is None or path.is_absolute() or PureWindowsPath(html).drive or not path.parts
+                or ".." in path.parts or path.as_posix() != html):
+            raise DeliveryError("INPUT_INVALID", "ui_probe.html must be a clean repository-relative POSIX path",
+                                details={"field_path": "/ui_probe/html"})
+    for option in ("inline_assets", "audit", "strict_ergonomics"):
         if type(settings[option]) is not bool:
             raise DeliveryError("INPUT_INVALID", f"ui_probe.{option} must be a boolean",
                                 details={"field_path": f"/ui_probe/{option}"})
@@ -1001,25 +1063,45 @@ def materialize_local(core, scope, p, caller):
     return execute_materialize_local(prepare_materialize_local(core, scope, p, caller))
 
 
+def _probe_diagnostic_strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _probe_diagnostic_strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _probe_diagnostic_strings(item)
+
+
 def _suspect_develops(evidence, develops, repo, probe_settings):
     if evidence["status"] == "PASSED":
         return []
     probe = evidence.get("ui_probe_result")
-    if probe and evidence["failure_class"] == "VERIFICATION_UI_PROBE_FAILED":
+    probe_failed = probe and evidence["failure_class"] == "VERIFICATION_UI_PROBE_FAILED"
+    if probe_failed and "html" in probe_settings:
         html = PurePosixPath(probe_settings["html"])
         owners = [task["task_id"] for task in develops
                   if any(html.is_relative_to(path) for path in task["owned_paths"])]
         if owners:
             return owners
-    diagnostic = "\n".join((evidence["stdout"], evidence["stderr"], *evidence["failed_cases"],
-                            canonical(probe) if probe else ""))
+    diagnostic = "\n".join(_probe_diagnostic_strings(probe) if probe_failed else
+                           (evidence["stdout"], evidence["stderr"], *evidence["failed_cases"]))
     diagnostic = unquote(diagnostic).replace(f"file://{repo}/", "").replace(f"{repo}/", "")
-    return [
+    owners = [
         task["task_id"] for task in develops
         if any(re.search(r"(?<![\w./\\%+-])(?:\./)?" + re.escape(str(PurePosixPath(path)))
                          + r"(?=/|$|[\s:'\"\x60),>\]?#])", diagnostic)
                for path in task["owned_paths"])
     ]
+    if not owners and probe_failed and probe.get("audit_passed") is False and probe.get("audit_issues"):
+        ui_owners = [task["task_id"] for task in develops if any(
+            _UI_OWNED_DIRECTORIES.intersection(PurePosixPath(path.lower()).parts)
+            or PurePosixPath(path.lower()).suffix in _UI_OWNED_SUFFIXES for path in task["owned_paths"]
+        )]
+        if len(ui_owners) == 1:
+            return ui_owners
+    return owners
 
 
 def _probe_receipt(value, repo):
@@ -1030,38 +1112,167 @@ def _probe_receipt(value, repo):
     if isinstance(value, list):
         return [_probe_receipt(item, repo) for item in value]
     if isinstance(value, str):
-        value = value.replace(f"file://{repo}/", "").replace(f"{repo}/", "")
-        return redact_text(value.replace(str(repo.parent), "<verification>"), request_secrets.get())
+        for root, checkout in ((str(repo.parent), str(repo)), (quote(str(repo.parent)), quote(str(repo)))):
+            value = value.replace(f"file://{checkout}/", "").replace(f"{checkout}/", "")
+            value = value.replace(root, "<verification>")
+        return redact_text(value, request_secrets.get())
     return value
 
 
-def _run_ui_probe(repo, settings):
+def _capture_server_logs(proc, stdout, stderr, stopped):
+    # Keep draining both streams after their log files reach the byte limit.
+    with selectors.DefaultSelector() as selector:
+        selector.register(proc.stdout, selectors.EVENT_READ, stdout)
+        selector.register(proc.stderr, selectors.EVENT_READ, stderr)
+        while selector.get_map():
+            for key, _ in selector.select(timeout=0.1):
+                chunk = os.read(key.fd, _SERVER_LOG_LIMIT)
+                if chunk:
+                    log = key.data
+                    log.write(chunk[:_SERVER_LOG_LIMIT - log.tell()])
+                else:
+                    selector.unregister(key.fileobj)
+            if stopped.is_set():
+                break
+
+
+def _wait_for_probe_server(proc, host, port, settings):
+    from .ui_probe import _ProbeError
+
+    deadline = time.monotonic() + settings["startup_timeout_seconds"]
+    while (remaining := deadline - time.monotonic()) > 0:
+        if proc.poll() is not None:
+            raise _ProbeError("UI_PROBE_SERVER_START_FAILED", f"UI probe server exited with status {proc.returncode}")
+        conn = HTTPConnection(host, port, timeout=min(0.25, remaining))
+        try:
+            ready_path = settings["ready_path"].split("#", 1)[0]
+            conn.request("GET", ready_path)
+            with conn.getresponse() as response:
+                if response.status < 500:
+                    return
+        except (OSError, HTTPException):
+            pass
+        finally:
+            conn.close()
+        time.sleep(max(0, min(0.05, deadline - time.monotonic())))
+    raise _ProbeError("UI_PROBE_SERVER_START_TIMEOUT", "UI probe server did not become ready before its startup timeout")
+
+
+def _stop_probe_server(proc):
+    from .ui_probe import _ProbeError
+
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        pass
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        proc.poll()
+        try:
+            os.killpg(proc.pid, 0)
+        except ProcessLookupError:
+            proc.wait()
+            return
+        except PermissionError:
+            break
+        time.sleep(0.05)
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError as error:
+        raise _ProbeError("UI_PROBE_SERVER_STOP_FAILED", "Cannot terminate the UI probe server process group") from error
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired as error:
+        raise _ProbeError("UI_PROBE_SERVER_STOP_FAILED", "UI probe server did not exit after cleanup") from error
+
+
+def _run_managed_probe(repo, settings, args, scratch, env):
+    from .ui_probe import _ProbeError, run_probe
+
+    host = "127.0.0.1"
+    with socket.socket() as sock:
+        sock.bind((host, 0))
+        port = sock.getsockname()[1]
+    server_env = env | settings["env"]
+    for key in ("HOME", "TMPDIR", "PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX"):
+        server_env[key] = env[key]
+    server_env.update({settings["host_env"]: host, settings["port_env"]: str(port)})
+    url = f"http://{host}:{port}{settings['path']}"
+    stopped = Event()
+    with ((scratch / "ui-server.stdout.log").open("w+b") as stdout,
+          (scratch / "ui-server.stderr.log").open("w+b") as stderr,
+          ThreadPoolExecutor(max_workers=1) as executor):
+        proc = subprocess.Popen(settings["argv"], cwd=repo, env=server_env, start_new_session=True,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        capture = None
+        try:
+            capture = executor.submit(_capture_server_logs, proc, stdout, stderr, stopped)
+            _wait_for_probe_server(proc, host, port, settings)
+            code, result = run_probe(["--url", url, *args])
+        except (_ProbeError, OSError, UnicodeError) as error:
+            code = 1
+            result = (error.as_payload() if isinstance(error, _ProbeError) else
+                      _ProbeError("UI_PROBE_SERVER_FAILED", str(error)).as_payload())
+        finally:
+            try:
+                _stop_probe_server(proc)
+            finally:
+                stopped.set()
+                try:
+                    if capture is not None:
+                        capture.result()
+                finally:
+                    proc.stdout.close()
+                    proc.stderr.close()
+        if code or result.get("ok") is not True:
+            for stream, name in ((stdout, "server_stdout"), (stderr, "server_stderr")):
+                stream.seek(0)
+                if output := stream.read().decode("utf-8", errors="replace"):
+                    result[name] = output
+    return code, result
+
+
+def _run_ui_probe(repo, settings, scratch, env):
     from .ui_probe import _ProbeError, run_probe
 
     repo = Path(repo).resolve()
-    html = settings["html"]
+    html = settings.get("html")
     try:
-        try:
-            target = (repo / html).resolve(strict=True)
-        except (OSError, RuntimeError) as error:
-            raise _ProbeError("INPUT_INVALID", "UI probe HTML could not be resolved in the combined tree") from error
-        if not target.is_relative_to(repo) or target.is_relative_to(repo / ".git") or not target.is_file():
-            raise _ProbeError("INPUT_INVALID", "UI probe HTML must be a file inside the combined tree")
-        with TemporaryDirectory(prefix="ui-probe-", dir=repo.parent) as out:
-            args = ["--html", str(target), "--viewports", ",".join(settings["viewports"]), "--out", out]
-            if settings["inline_assets"]:
+        with TemporaryDirectory(prefix="ui-probe-", dir=scratch) as out:
+            args = ["--viewports", ",".join(settings["viewports"]), "--out", out]
+            if html is not None and settings["inline_assets"]:
                 args.append("--inline-assets")
             if settings["audit"]:
                 args.append("--audit")
+            if settings["strict_ergonomics"]:
+                args.append("--strict-ergonomics")
             if settings["eval_js"] is not None:
                 # The probe CLI interprets @ as a file input. Give it only a file we own.
                 script = Path(out) / "eval.js"
                 script.write_text(settings["eval_js"], encoding="utf-8")
                 args.extend(("--eval-js", f"@{script}"))
-            _, result = run_probe(args)
-    except _ProbeError as error:
-        result = error.as_payload()
-    return _probe_receipt({**result, "target": html}, repo)
+            if html is None:
+                code, result = _run_managed_probe(repo, settings["server"], args, scratch, env)
+                result.setdefault("target", settings["server"]["path"])
+            else:
+                try:
+                    target = (repo / html).resolve(strict=True)
+                except (OSError, RuntimeError) as error:
+                    raise _ProbeError("INPUT_INVALID", "UI probe HTML could not be resolved in the combined tree") from error
+                if not target.is_relative_to(repo) or target.is_relative_to(repo / ".git") or not target.is_file():
+                    raise _ProbeError("INPUT_INVALID", "UI probe HTML must be a file inside the combined tree")
+                code, result = run_probe(["--html", str(target), *args])
+    except (_ProbeError, OSError) as error:
+        code = 1
+        result = (error.as_payload() if isinstance(error, _ProbeError) else
+                  _ProbeError("UI_PROBE_FAILED", str(error)).as_payload())
+    if code or result.get("ok") is not True:
+        result.update(ok=False, audit_passed=False)
+    if html is not None:
+        result["target"] = html
+    return _probe_receipt(result, repo)
 
 
 def _run(workspace, inputs, settings, runner, executable, changed, develops, *, home=None):
@@ -1154,9 +1365,12 @@ def _run_in_directory(workspace, common, inputs, settings, runner, executable, c
         timed_out = True
     evidence.update(stdout=(result.stdout or b"").decode("utf-8", errors="replace"),
                     stderr=(result.stderr or b"").decode("utf-8", errors="replace"))
-    post_tree = git("rev-parse", "HEAD^{tree}", check=False)
-    status = git("status", "--porcelain=v1", "-z", "--untracked-files=all", check=False)
-    mutated = bool(post_tree.returncode or post_tree.stdout != tree or status.returncode or status.stdout)
+    def tree_mutated():
+        post_tree = git("rev-parse", "HEAD^{tree}", check=False)
+        status = git("status", "--porcelain=v1", "-z", "--untracked-files=all", check=False)
+        return bool(post_tree.returncode or post_tree.stdout != tree or status.returncode or status.stdout)
+
+    mutated = tree_mutated()
     passed_suites, skipped_suites = [], []
     try:
         if runner == "node_test":
@@ -1192,10 +1406,13 @@ def _run_in_directory(workspace, common, inputs, settings, runner, executable, c
     else:
         failure = None
     if failure is None and (probe_settings := settings.get("ui_probe")) is not None:
-        probe = _run_ui_probe(repo, probe_settings)
+        probe = _run_ui_probe(repo, probe_settings, scratch, env)
         evidence["ui_probe_result"] = probe
+        mutated = tree_mutated()
         if probe.get("ok") is not True or (probe_settings["audit"] and probe.get("audit_passed") is not True):
             failure = "VERIFICATION_UI_PROBE_FAILED"
+        elif mutated:
+            failure = "VERIFICATION_TREE_MUTATED"
     return {**evidence, "status": "FAILED" if failure else "PASSED", "failure_class": failure,
             "tree_mutated": mutated, "missing_required_cases": missing,
             "passed_cases": passed, "failed_cases": failed, "skipped_cases": skipped}

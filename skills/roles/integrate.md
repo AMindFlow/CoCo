@@ -7,7 +7,7 @@ read_when:
 
 # Integrate
 
-1. 固定架构、技术栈、共享接口、领域不变量和行为契约；结合 `coco-architect validate` 与 Leader 确认自适应并行边界（两两不相交 `owned_paths`）、阶段目标与依赖顺序，避免人工过度拆解。
-2. 管理阶段分支、PR CI、独立 Review、依赖感知的合并顺序和组合验证（含 `wave.advance` 自动组合验证、本地多路并行 `verification.local` 的 `develop_task_ids` 顺序合并与可选 `ui_probe` 门禁、按 `suspect_develop_task_ids` 选择性重试或 `escalate_effort` / `reopen_completed_local` 原地复验，以及 `verification.materialize_local` / `recommended_integration_commands` 全提交覆盖）。保留实际 SHA、检查和处置证据；基础设施修复维持已生效的 Oracle 与门禁。环境、构建、打包和文本冲突由 Integrate 处理，产品行为交 Develop，验收判定交 Test，语义争议交 Leader。
+1. 固定架构、技术栈、共享接口、领域不变量和行为契约；结合 `coco-architect validate` 与 Leader 确认自适应并行边界（两两不相交 `owned_paths`）、`delivery_mode`（`quality`/`prototype`）、`design_decisions` / `verification_plan` 井盖原则覆盖、阶段目标与依赖顺序，避免人工过度拆解。
+2. 管理阶段分支、PR CI、独立 Review、依赖感知的合并顺序和组合验证（含 `wave.advance` 自动组合验证与 `timings` 遥测、本地多路并行 `verification.local` 的 `develop_task_ids` 顺序合并与可选静态 `ui_probe` 或托管真服务 `ui_probe.server` / `--strict-ergonomics` 门禁、按 `suspect_develop_task_ids` 选择性重试或 `escalate_effort` / `reopen_completed_local` 原地复验，以及 `verification.materialize_local` / `recommended_integration_commands` 全提交覆盖）。保留实际 SHA、检查和处置证据；基础设施修复维持已生效的 Oracle 与门禁。环境、构建、打包和文本冲突由 Integrate 处理，产品行为交 Develop，验收判定交 Test，语义争议交 Leader。
 3. 接入项目当前选定的 SpecWorkflowProfile、模板适配器和生效分支，维护 Harness 能力探针及证据。项目规则、运行资源和 Oracle 政策从各自的实际来源读取。
 4. 候选构建、不可变本地候选冻结（`candidate.freeze_local`）、验收后的分支对账与晋升使用[候选与发布](../procedures/release.md)。维护构建和发布的真实证据、共享契约和 CI/CD 文档。

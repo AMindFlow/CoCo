@@ -14,7 +14,7 @@ import uuid
 from adapters.cli_harnesses import _ADAPTER_BY_HARNESS, resolve_cli_invocation
 from . import changes, local_verification, stages
 from .candidate_gate import evaluate_candidate_in_store
-from .command_contracts import SENSITIVE_FIELD_NAMES
+from .command_contracts import SENSITIVE_FIELD_NAMES, project_delivery_mode
 from .context import PLACEHOLDER, dependency_satisfied, task_context, task_profile
 from .errors import DeliveryError, require
 from .home_security import require_private_home
@@ -47,6 +47,11 @@ _SAME_GIT_DIFF_PATH = re.compile(r'(?:a/(.+) b/\1|"a/(.+)" "b/\2")')
 _GIT_PATH_ESCAPE = re.compile(rb'\\(?:[0-3][0-7]{2}|[abfnrtv"\\])')
 _MARKDOWN_SUFFIXES = (".md", ".markdown")
 _GENERIC_ORACLE_TOKENS = {"oracle", "test", "doc", "docs", "spec", "readme", "round", "md", "markdown"}
+_EFFORT_WEIGHTS = {"ultra": 4, "xhigh": 3, "high": 2, "medium": 1, "low": 0}
+
+
+def milliseconds(seconds):
+    return max(0, int(round(seconds * 1000)))
 
 
 def require_ready(task, payload):
@@ -290,6 +295,12 @@ def task_dispatch(core, scope, payload, caller, prepared):
             "workspace": attempt["workspace"], "host_action": action}
 
 
+def _dispatch_priority(task):
+    efforts = resource_admission_inputs(None, task)["constraints"].get("effort", [])
+    weight = max((_EFFORT_WEIGHTS.get(effort, 1.5) for effort in efforts), default=1.5)
+    return -weight, (task["role"], task["kind"]) != ("develop", "change")
+
+
 def prepare_batch_dispatch(core, scope, payload, project):
     require(project["state"] == "EXECUTING" and project["control_status"] == "RUNNING",
             "STATE_CONFLICT", "Project is not dispatching")
@@ -326,6 +337,8 @@ def prepare_batch_dispatch(core, scope, payload, project):
             core.task(scope, tid)
             require(tid in ready_by_id, "STATE_CONFLICT", f"Task {tid} is not eligible for dispatch")
         eligible = [ready_by_id[tid] for tid in ids]
+    else:
+        eligible.sort(key=_dispatch_priority)
 
     children, skipped, branches = [], [], None
     limit = payload.get("max_tasks", len(eligible))
@@ -1649,10 +1662,26 @@ def _project_brief(core, scope, payload):
         approvals = {record.get("authority_ref"): record for record in store.find(scope, "approval")}
         unknown = list(store.db.execute("SELECT id, kind FROM outbox WHERE scope=? AND status='UNKNOWN'", (scope,)))
         latest_cursor = store.db.execute("SELECT max(seq) FROM events WHERE scope=?", (scope,)).fetchone()[0] or 0
+        latest_wave = store.db.execute(
+            "SELECT data FROM events WHERE scope=? AND kind='wave.advance' ORDER BY seq DESC LIMIT 1", (scope,),
+        ).fetchone()
     summary = _fields(project, "project_id", "name", "state", "control_status", "target_branch", "baseline_ref")
     summary.setdefault("name", scope)
     summary.setdefault("state", project.get("control_status", "UNKNOWN"))
-    summary.update(run_id=stages.run_id(project), latest_cursor=latest_cursor)
+    summary.update(run_id=stages.run_id(project), latest_cursor=latest_cursor,
+                   delivery_mode=project_delivery_mode(project))
+    if latest_wave:
+        wave = json.loads(latest_wave["data"])
+        if wave.get("run_id") == summary["run_id"] and "timings" in wave:
+            summary["latest_wave_timings"] = wave["timings"]
+    latest_attempt = max((attempt for attempt in attempts if "ended_at" in attempt
+                          and attempt.get("began_at") and stages.run_id(attempt) == summary["run_id"]),
+                         default=None, key=lambda attempt: attempt["ended_at"])
+    if latest_attempt:
+        summary["latest_attempt_timing"] = {
+            "attempt_id": latest_attempt["attempt_id"], "task_id": latest_attempt["task_id"],
+            "elapsed_ms": milliseconds(latest_attempt["ended_at"] - latest_attempt["began_at"]),
+        }
     gaps, decisions = [], []
     if summary["state"] == "DRAFT":
         decisions.append({"code": "BASELINE_CONFIRMATION_REQUIRED"})
@@ -2426,6 +2455,8 @@ def _project_brief(core, scope, payload):
                     "blocking_reasons",
                     "intent_decisions",
                     "acceptance_checks",
+                    "design_decisions",
+                    "verification_plan",
                 ),
                 "oracle_document_ref": doc_ref,
                 "oracle_preview": preview,

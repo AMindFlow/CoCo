@@ -119,7 +119,7 @@ def oracle_context_inputs(store, scope, task):
                 and oracle.get("effective_specs_digest") == task["effective_specs_digest"]):
             inputs = {"oracle_object_ref": oracle["oracle_content_ref"], "oracle_id": oracle["oracle_id"],
                       "oracle_revision": oracle["revision"]}
-            for field in ("intent_decisions", "acceptance_checks"):
+            for field in ("intent_decisions", "acceptance_checks", "design_decisions", "verification_plan"):
                 if oracle.get(field):
                     inputs[f"oracle_{field}"] = oracle[field]
             return inputs
@@ -299,7 +299,7 @@ def task_context(store, project, task, attempt):
     snapshot = store.get(project["project_id"], "spec_snapshot", task["effective_specs_digest"])
     inputs = {"effective_specs_digest": task["effective_specs_digest"], "spec_object_ref": snapshot["content_ref"],
               "baseline_ref": task["baseline_ref"], "spec_profile_revision": task["spec_workflow_profile"]["revision"],
-              "instruction_source_commit": None}
+              "instruction_source_commit": None, "delivery_mode": project.get("delivery_mode", "quality")}
     baseline_content = _baseline_content_for_context(
         store, project["project_id"], inputs.get("baseline_ref") or project.get("baseline_ref")
     )
