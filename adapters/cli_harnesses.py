@@ -951,16 +951,23 @@ def _build_prompt(
                     "For interactive UI work, follow the `Oracle Design Brief` and the configured `Custom Design Guidance` verbatim "
                     "without applying conflicting built-in aesthetic presets: "
                 )
+                ui_style_clause = ""
             elif design_profile == "none":
                 ui_guidance_lead = (
                     "For interactive UI work, follow the `Oracle Design Brief` (when present) and confirmed requirements without applying "
                     "built-in aesthetic presets, focusing strictly on structural ergonomics and contract fidelity: "
                 )
+                ui_style_clause = ""
             else:
                 ui_guidance_lead = (
                     "For interactive UI work, embody the `Oracle Design Brief` exemplars, tokens, and configured `Design Profile` "
                     "as a senior product designer and frontend engineer (honor requested surface craft, materials, warmth, or lighting "
                     "rather than flattening to sterile gray): "
+                )
+                ui_style_clause = (
+                    "custom-styled controls (never render visible native radio/checkbox circles inside bordered choice chips; "
+                    "keep adjacent inputs and selects uniform in height), at most 2 visible border nesting levels, monospace typography "
+                    "for code/data payloads paired with proportional typography for prose, "
                 )
             parts.append(
                 "Product Craftsmanship (`quality` mode):\n"
@@ -969,9 +976,9 @@ def _build_prompt(
                 + ui_guidance_lead
                 + "deliver zero-friction first use with ready-to-use defaults/samples, "
                 "balanced stretch-aligned rows/columns without dead voids, a single focal primary CTA comfortably above the desktop 900px fold at the natural end "
-                "of the input path (zero scroll-back), custom-styled controls (never render visible native radio/checkbox circles inside bordered choice chips; "
-                "keep adjacent inputs and selects uniform in height), at most 2 visible border nesting levels, monospace typography for code/data payloads paired "
-                "with proportional typography for prose, and matching DOM and visual reading order on mobile viewports (`390x844`, never hoisting an empty preview "
+                "of the input path (zero scroll-back), "
+                + ui_style_clause
+                + "and matching DOM and visual reading order on mobile viewports (`390x844`, never hoisting an empty preview "
                 "above primary inputs). Keep normal live-server Web architecture compatible with managed `ui_probe.server` (never downgrade to `file://` classic scripts). "
                 "For interactive Web UI self-testing, do NOT fight raw sandbox loopback Playwright or Chromium or write ad-hoc `render.swift` scripts; instead run "
                 "`coco-ui-mock-preview --entry <html_path> [--mock-routes <mock.json>] --viewports 1440x900,390x844 --audit --strict-ergonomics` "

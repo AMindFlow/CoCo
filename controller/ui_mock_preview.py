@@ -25,6 +25,7 @@ import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import secrets
+import socket
 import stat
 import sys
 import tempfile
@@ -570,6 +571,38 @@ class _QuietThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
+    def __init__(self, server_address: Any, RequestHandlerClass: Any) -> None:
+        self._active_sockets_lock = Lock()
+        self._active_sockets: set[Any] = set()
+        super().__init__(server_address, RequestHandlerClass)
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        with self._active_sockets_lock:
+            self._active_sockets.add(request)
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self._active_sockets_lock:
+                self._active_sockets.discard(request)
+
+    def close_active_connections(self) -> None:
+        with self._active_sockets_lock:
+            sockets = list(self._active_sockets)
+        for sock in sockets:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def shutdown(self) -> None:
+        self.close_active_connections()
+        super().shutdown()
+        self.close_active_connections()
+
 
 def _make_mock_handler(
     root_fd: int,
@@ -589,13 +622,19 @@ def _make_mock_handler(
 
         def _drain_chunked_body(self) -> int | None:
             total = 0
+            req_deadline = time.monotonic() + _HTTP_SOCKET_TIMEOUT_SECONDS
             while True:
+                if time.monotonic() > req_deadline:
+                    return 408
                 try:
                     size_line = self.rfile.readline(256)
                 except (TimeoutError, OSError):
                     return 408
                 if not size_line or not size_line.endswith(b"\n"):
                     return 400
+                total += len(size_line)
+                if total > _MAX_REQ_BODY_BYTES:
+                    return 413
                 raw_hex = size_line.split(b";", 1)[0].strip()
                 try:
                     chunk_size = int(raw_hex, 16)
@@ -605,16 +644,23 @@ def _make_mock_handler(
                     return 400
                 if chunk_size == 0:
                     while True:
+                        if time.monotonic() > req_deadline:
+                            return 408
                         try:
                             trailer = self.rfile.readline(256)
                         except (TimeoutError, OSError):
                             return 408
                         if not trailer or trailer in (b"\r\n", b"\n"):
                             return None
+                        total += len(trailer)
+                        if total > _MAX_REQ_BODY_BYTES:
+                            return 413
                 if total + chunk_size > _MAX_REQ_BODY_BYTES:
                     return 413
                 remaining = chunk_size
                 while remaining > 0:
+                    if time.monotonic() > req_deadline:
+                        return 408
                     try:
                         chunk = self.rfile.read(min(remaining, 65536))
                     except (TimeoutError, OSError):
@@ -629,6 +675,9 @@ def _make_mock_handler(
                     return 408
                 if crlf not in (b"\r\n", b"\n"):
                     return 400
+                total += len(crlf)
+                if total > _MAX_REQ_BODY_BYTES:
+                    return 413
 
         def _drain_request_body(self) -> int | None:
             transfer_enc = (self.headers.get("Transfer-Encoding") or "").lower()

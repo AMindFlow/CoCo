@@ -814,7 +814,11 @@ class Daemon:
 
     def _cancel_open_attempts(self, caller):
         for attempt_scope, attempt in self.core.store.all("attempt"):
-            if not stages.attempt_open(attempt) or attempt.get("state") == "SUSPECT":
+            if (
+                not stages.attempt_open(attempt)
+                or attempt.get("state") == "SUSPECT"
+                or attempt.get("execution_mode") == "native_lease"
+            ):
                 continue
             project = self.core.project(attempt_scope)
             if (

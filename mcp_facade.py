@@ -109,9 +109,10 @@ async def delivery_wave_advance(project_id: str, request_id: str, config_groups:
                                 python_executable: str | None = None, node_executable: str | None = None,
                                 ui_probe: dict | None = None, compact: bool = True,
                                 async_mode: bool = False, callback: dict | None = None,
-                                caller_harness: str | None = None, execution_mode: str | None = None,
+                                caller_harness: str | None = None,
+                                execution_mode: Literal["auto", "native_lease", "cli_sandbox"] | None = None,
                                 lease_ttl_seconds: int | None = None, max_grants: int | None = None,
-                                notify_on: str | None = None) -> dict:
+                                notify_on: Literal["wave_terminal", "any_terminal"] | None = None) -> dict:
     """Dispatch ready tasks, wait for the wave, and optionally run local verification."""
     payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
     return await delivery_command("wave.advance", {"scope_id": project_id, **payload})

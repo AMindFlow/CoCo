@@ -2344,13 +2344,28 @@ def _is_safe_executable(path: Path, uid: int) -> bool:
     )
 
 
-def _compile_macos_webkit_binary(swiftc: str, target_dir: Path, binary_path: Path) -> Path:
+def _compile_macos_webkit_binary(
+    swiftc: str,
+    target_dir: Path,
+    binary_path: Path,
+    *,
+    cancel_event: Event | None = None,
+    deadline: float | None = None,
+) -> Path:
     token = f"{os.getpid()}-{uuid.uuid4().hex[:10]}"
     tmp_swift = target_dir / f".webkit-probe-{token}.swift"
     tmp_bin = target_dir / f".webkit-probe-{token}.bin"
+    proc: subprocess.Popen[str] | None = None
     try:
+        if cancel_event is not None and cancel_event.is_set():
+            raise _ProbeError("PROBE_CANCELLED", "UI probe compilation cancelled")
+        compile_deadline = time.monotonic() + 60.0
+        if deadline is not None:
+            compile_deadline = min(compile_deadline, deadline)
+        if time.monotonic() >= compile_deadline:
+            raise _ProbeError("PROBE_TIMEOUT", "UI probe overall deadline exceeded before compilation")
         tmp_swift.write_text(_SWIFT_SOURCE, encoding="utf-8")
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             [
                 swiftc,
                 "-Onone",
@@ -2364,13 +2379,30 @@ def _compile_macos_webkit_binary(swiftc: str, target_dir: Path, binary_path: Pat
                 "WebKit",
             ],
             stdin=subprocess.DEVNULL,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=60.0,
-            check=False,
         )
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                _terminate_and_reap_process(proc)
+                raise _ProbeError("PROBE_CANCELLED", "UI probe compilation cancelled")
+            if proc.poll() is not None:
+                break
+            remaining = compile_deadline - time.monotonic()
+            if remaining <= 0:
+                _terminate_and_reap_process(proc)
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise _ProbeError("PROBE_TIMEOUT", "UI probe overall deadline exceeded during compilation")
+                raise _ProbeError("ENGINE_UNAVAILABLE", "Compiling macOS WebKit probe helper timed out")
+            step = min(remaining, 0.05)
+            if cancel_event is not None:
+                cancel_event.wait(step)
+            else:
+                time.sleep(step)
+        stdout_text, stderr_text = proc.communicate(timeout=2.0)
         if proc.returncode != 0 or not tmp_bin.is_file():
-            detail = (proc.stderr or proc.stdout or "").strip()[:400]
+            detail = (stderr_text or stdout_text or "").strip()[:400]
             raise _ProbeError(
                 "ENGINE_UNAVAILABLE",
                 f"Failed to compile macOS WebKit probe helper: {detail or f'exit {proc.returncode}'}",
@@ -2378,11 +2410,19 @@ def _compile_macos_webkit_binary(swiftc: str, target_dir: Path, binary_path: Pat
         os.chmod(tmp_bin, 0o700)
         os.replace(tmp_bin, binary_path)
         return binary_path
+    except _ProbeError:
+        raise
     except subprocess.TimeoutExpired as exc:
+        if proc is not None:
+            _terminate_and_reap_process(proc)
         raise _ProbeError("ENGINE_UNAVAILABLE", "Compiling macOS WebKit probe helper timed out") from exc
     except OSError as exc:
+        if proc is not None:
+            _terminate_and_reap_process(proc)
         raise _ProbeError("ENGINE_UNAVAILABLE", f"Failed to prepare macOS WebKit probe cache: {exc}") from exc
     finally:
+        if proc is not None and proc.poll() is None:
+            _terminate_and_reap_process(proc)
         for leftover in (tmp_swift, tmp_bin):
             try:
                 if leftover.exists() or leftover.is_symlink():
@@ -2391,7 +2431,11 @@ def _compile_macos_webkit_binary(swiftc: str, target_dir: Path, binary_path: Pat
                 pass
 
 
-def _ensure_macos_webkit_binary() -> tuple[Path, tempfile.TemporaryDirectory[str] | None]:
+def _ensure_macos_webkit_binary(
+    *,
+    cancel_event: Event | None = None,
+    deadline: float | None = None,
+) -> tuple[Path, tempfile.TemporaryDirectory[str] | None]:
     if sys.platform != "darwin":
         raise _ProbeError(
             "ENGINE_UNAVAILABLE",
@@ -2420,7 +2464,13 @@ def _ensure_macos_webkit_binary() -> tuple[Path, tempfile.TemporaryDirectory[str
             if _is_safe_executable(binary_path, uid):
                 return binary_path, None
         else:
-            compiled = _compile_macos_webkit_binary(swiftc, cache_dir, binary_path)
+            compiled = _compile_macos_webkit_binary(
+                swiftc,
+                cache_dir,
+                binary_path,
+                cancel_event=cancel_event,
+                deadline=deadline,
+            )
             if _is_safe_executable(compiled, uid):
                 return compiled, None
 
@@ -2431,7 +2481,11 @@ def _ensure_macos_webkit_binary() -> tuple[Path, tempfile.TemporaryDirectory[str
         fallback_dir = Path(fallback.name)
         os.chmod(fallback_dir, 0o700)
         compiled = _compile_macos_webkit_binary(
-            swiftc, fallback_dir, fallback_dir / f"webkit-probe-{source_hash}"
+            swiftc,
+            fallback_dir,
+            fallback_dir / f"webkit-probe-{source_hash}",
+            cancel_event=cancel_event,
+            deadline=deadline,
         )
         return compiled, fallback
     except Exception:
@@ -2728,7 +2782,10 @@ def run_probe(
     if deadline is not None and time.monotonic() >= deadline:
         raise _ProbeError("PROBE_TIMEOUT", "UI probe overall deadline exceeded")
 
-    binary_path, fallback_cache = _ensure_macos_webkit_binary()
+    binary_path, fallback_cache = _ensure_macos_webkit_binary(
+        cancel_event=cancel_event,
+        deadline=deadline,
+    )
     try:
         if not multi_viewport:
             width, height = viewports[0]

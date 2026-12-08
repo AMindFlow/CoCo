@@ -586,7 +586,7 @@ def test_m16_hardening_prompts_and_develop_skill_respect_design_opt_out(tmp_path
         }
 
     forbidden_builtin_aesthetic_re = re.compile(
-        r"(?i)(tactile\s+materials|translucen|liquid\s+glass|warmth,\s+or\s+lighting|sterile\s+gray|surface\s+craft,\s+materials)"
+        r"(?i)(tactile\s+materials|translucen|liquid\s+glass|warmth,\s+or\s+lighting|sterile\s+gray|surface\s+craft,\s+materials|custom-styled\s+controls|2\s+visible\s+border|monospace\s+typography)"
     )
 
     # 1) `design_profile="none"` omits built-in aesthetic/materiality prose in BOTH `t-oracle` and `develop`.
@@ -902,3 +902,108 @@ def test_m16_hardening_track_a_design_guidance_blank_rejected_and_cross_project_
         assert (target_a / "src" / "core" / "calc.mjs").is_file()
     finally:
         harness.controller.close()
+
+
+def test_m16_hardening_rereview_p2_fixes_chunked_trailers_compile_cancel_and_daemon_stop_native_lease(tmp_path):
+    import asyncio
+    import socket
+    from controller.core import Caller
+    from controller.daemon import Daemon
+    from test_m16_r56_r59_async_lease_and_aesthetic_philosophy_contract import _setup_four_ready_local_tasks
+
+    # 1) Chunked trailers exceeding 1 MiB must be rejected with HTTP 413 (not drained unboundedly).
+    ws = tmp_path / "ws-trailer"
+    (ws / "public").mkdir(parents=True)
+    (ws / "public" / "index.html").write_text("<!doctype html><html><body>ok</body></html>\n", encoding="utf-8")
+    root_fd = os.open(ws.resolve(), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    routes = ui_mock_preview._normalize_mock_routes({"POST /api/upload": {"status": 200, "body": {"ok": True}}})
+    handler_cls = ui_mock_preview._make_mock_handler(root_fd, ("public",), routes)
+    srv = ui_mock_preview._QuietThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    srv_thread = Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    srv_thread.start()
+    try:
+        port = srv.server_address[1]
+        with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+            sock.settimeout(5.0)
+            sock.sendall(b"POST /api/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n")
+            trailer_line = b"X-Pad: " + (b"a" * 200) + b"\r\n"
+            for _ in range(5600):  # ~1.16 MiB > 1 MiB limit
+                try:
+                    sock.sendall(trailer_line)
+                except OSError:
+                    break
+            try:
+                sock.sendall(b"\r\n")
+            except OSError:
+                pass
+            resp_head = sock.recv(512)
+        assert b"413" in resp_head, resp_head
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        srv_thread.join(timeout=2.0)
+        os.close(root_fd)
+
+    # 2) Cold-cache compilation honors `cancel_event` and reaps `swiftc` immediately.
+    fake_swiftc = tmp_path / "fake-swiftc.sh"
+    pid_file = tmp_path / "swiftc.pid"
+    fake_swiftc.write_text(f"#!/bin/sh\necho $$ > {pid_file}\nexec sleep 30\n", encoding="utf-8")
+    os.chmod(fake_swiftc, 0o700)
+    cancel_ev = Event()
+
+    def _cancel_compile() -> None:
+        end = time.monotonic() + 2.0
+        while time.monotonic() < end and not pid_file.is_file():
+            time.sleep(0.01)
+        time.sleep(0.05)
+        cancel_ev.set()
+
+    t_cancel = Thread(target=_cancel_compile, daemon=True)
+    t_cancel.start()
+    t0 = time.monotonic()
+    with pytest.raises(ui_probe._ProbeError) as comp_err:
+        ui_probe._compile_macos_webkit_binary(
+            str(fake_swiftc),
+            tmp_path,
+            tmp_path / "out.bin",
+            cancel_event=cancel_ev,
+        )
+    t_cancel.join(timeout=1.0)
+    assert comp_err.value.code == "PROBE_CANCELLED"
+    assert time.monotonic() - t0 < 3.0
+    if pid_file.is_file():
+        cpid = int(pid_file.read_text(encoding="utf-8").strip())
+        with pytest.raises(ProcessLookupError):
+            os.kill(cpid, 0)
+
+    # 3) `daemon.stop(cancel_running=True)` succeeds cleanly when a `native_lease` attempt is open.
+    harness, p = _setup_four_ready_local_tasks(
+        tmp_path / "dstop", scope="m16-dstop-native", max_concurrent=3, harness_name="codex"
+    )
+    try:
+        acq = p.write(
+            "wave.acquire",
+            config_groups=["local"],
+            task_ids=["dev-core"],
+            caller_harness="codex",
+            execution_mode="native_lease",
+        )
+        assert acq["granted"][0]["execution_mode"] == "native_lease"
+        home = harness.state_dir
+        harness.controller.close()
+
+        d = Daemon(home)
+        try:
+            d._cancel_open_attempts(Caller("operator", "operator"))
+            # Native lease stays intact (host-managed), and no STATE_CONFLICT aborts daemon.stop.
+            still_open = d.core.store.get("m16-dstop-native", "attempt", acq["granted"][0]["attempt_id"])
+            assert still_open["execution_mode"] == "native_lease"
+            assert still_open["state"] == "RUNNING"
+        finally:
+            d.core.close()
+            d.lock.close()
+    finally:
+        try:
+            harness.controller.close()
+        except Exception:
+            pass
