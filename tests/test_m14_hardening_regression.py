@@ -29,8 +29,13 @@ commit `11325550b1344ad59b70a1211dee46535f6b2450`:
 """
 
 from copy import deepcopy
+import io
+import os
 import shutil
+import subprocess
 import sys
+from threading import Event, Thread
+import time
 
 import pytest
 
@@ -81,6 +86,7 @@ def test_ui_probe_opacity_zero_ancestor_not_occluded_and_h5_code_exempt(tmp_path
   <main class="card" style="margin-top: 72px;">
     <h1>Formula Reference</h1>
     <p>Missing values serialize as <code>undefined</code> or <pre>NaN</pre> in JS docs.</p>
+    <p>Inline identifiers like undefined<span>Value</span> and un<code>x</code>defined are valid.</p>
     <p data-coco-allow-literal-tokens>Literal preview token: [object Object] / undefined</p>
     <div style="opacity: 0;">Hidden leak token: undefined NaN [object Object]</div>
     <label for="expr">Expression</label>
@@ -134,6 +140,25 @@ def test_ui_probe_opacity_zero_ancestor_not_occluded_and_h5_code_exempt(tmp_path
     assert res2["ok"] is True and res2["audit_passed"] is False, res2
     sig_ids2 = {s["id"] for s in res2["viewports"][0]["audit"]["ergonomics"]["signals"]}
     assert "H5_RENDER_LEAK" in sig_ids2, sig_ids2
+
+    # Split inline leaks (`un<span>defined</span>` and `[object <span>Object]</span>`) must still be caught.
+    for slug, snippet in (
+        ("inline-undef", "<p>Total: un<span>defined</span></p>"),
+        ("inline-obj", "<p>Payload: [object <span>Object]</span></p>"),
+    ):
+        split_html = tmp_path / f"{slug}.html"
+        split_html.write_text(
+            f'<!doctype html><html lang="en"><head><meta charset="utf-8" /><title>{slug}</title></head>'
+            f'<body style="color:#111;background:#fff;padding:24px;font-family:sans-serif;"><main>{snippet}</main></body></html>',
+            encoding="utf-8",
+        )
+        rc_s, res_s = ui_probe.run_probe([
+            "--html", str(split_html), "--viewports", "1440x900", "--audit", "--out", str(tmp_path / f"out-{slug}"),
+        ])
+        assert rc_s == 0, res_s
+        assert res_s["ok"] is True and res_s["audit_passed"] is False, (slug, res_s)
+        sigs = {s["id"] for s in res_s["viewports"][0]["audit"]["ergonomics"]["signals"]}
+        assert "H5_RENDER_LEAK" in sigs, (slug, sigs)
 
 
 # ---------------------------------------------------------------------------
@@ -210,11 +235,14 @@ def test_ui_probe_server_settings_rejects_reserved_colliding_env_and_bad_paths(s
     assert exc_info.value.code == "INPUT_INVALID"
 
 
-def test_suspect_develops_strips_loopback_url_and_matches_server_argv(tmp_path):
+def test_suspect_develops_strips_loopback_url_and_separates_server_vs_ui_owners(tmp_path):
     develops = [
         {"task_id": "dev-core", "owned_paths": ["src/core"]},
+        {"task_id": "dev-server", "owned_paths": ["server"]},
         {"task_id": "dev-ui", "owned_paths": ["public"]},
     ]
+    srv_cfg = {"server": {"argv": [sys.executable, "./server/app.py"]}}
+
     evidence_url = {
         "status": "FAILED",
         "failure_class": "VERIFICATION_UI_PROBE_FAILED",
@@ -227,10 +255,24 @@ def test_suspect_develops_strips_loopback_url_and_matches_server_argv(tmp_path):
             "audit_issues": ["runtime error in http://127.0.0.1:43123/public/app.js:12"],
         },
     }
-    assert local_verification._suspect_develops(
-        evidence_url, develops, tmp_path, {"server": {"argv": ["node", "server.js"]}}
-    ) == ["dev-ui"]
+    assert local_verification._suspect_develops(evidence_url, develops, tmp_path, srv_cfg) == ["dev-ui"]
 
+    # Rendered page failing UI audit (e.g. H5_RENDER_LEAK) must attribute to dev-ui, NOT dev-server.
+    evidence_h5 = {
+        "status": "FAILED",
+        "failure_class": "VERIFICATION_UI_PROBE_FAILED",
+        "stdout": "",
+        "stderr": "",
+        "failed_cases": [],
+        "ui_probe_result": {
+            "ok": True,
+            "audit_passed": False,
+            "audit_issues": ["[1440x900] H5_RENDER_LEAK: Visible text contains raw JS render leak token(s): undefined"],
+        },
+    }
+    assert local_verification._suspect_develops(evidence_h5, develops, tmp_path, srv_cfg) == ["dev-ui"]
+
+    # Server startup crash attributes to dev-server via server.argv.
     evidence_crash = {
         "status": "FAILED",
         "failure_class": "VERIFICATION_UI_PROBE_FAILED",
@@ -243,9 +285,93 @@ def test_suspect_develops_strips_loopback_url_and_matches_server_argv(tmp_path):
             "error": {"code": "UI_PROBE_SERVER_START_FAILED", "message": "server exited with status 1"},
         },
     }
-    assert local_verification._suspect_develops(
-        evidence_crash, develops, tmp_path, {"server": {"argv": [sys.executable, "./public/crash_server.py"]}}
-    ) == ["dev-ui"]
+    assert local_verification._suspect_develops(evidence_crash, develops, tmp_path, srv_cfg) == ["dev-server"]
+
+
+def test_probe_server_log_drain_ready_exit_race_and_sigkill_process_group_cleanup(tmp_path):
+    # 1) _capture_server_logs drains buffered bytes even when `stopped` is already set.
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdout.write('hello-out'); sys.stderr.write('hello-err')"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    proc.wait(timeout=5)
+    stopped = Event()
+    stopped.set()
+    out_buf = io.BytesIO()
+    err_buf = io.BytesIO()
+    local_verification._capture_server_logs(proc, out_buf, err_buf, stopped)
+    proc.stdout.close()
+    proc.stderr.close()
+    assert out_buf.getvalue() == b"hello-out"
+    assert err_buf.getvalue() == b"hello-err"
+
+    # 2) _wait_for_probe_server rejects a server that exits right as /health replies 200.
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    exited = {"rc": None}
+
+    class _FakeProc:
+        def poll(self):
+            return exited["rc"]
+
+        @property
+        def returncode(self):
+            return exited["rc"]
+
+    class _OneShotHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            exited["rc"] = 1
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, format, *args):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), _OneShotHandler)
+    srv_thread = Thread(target=srv.handle_request, daemon=True)
+    srv_thread.start()
+    try:
+        with pytest.raises(ui_probe._ProbeError) as race_exc:
+            local_verification._wait_for_probe_server(
+                _FakeProc(),
+                "127.0.0.1",
+                srv.server_address[1],
+                {"ready_path": "/health", "startup_timeout_seconds": 3},
+            )
+        assert race_exc.value.code == "UI_PROBE_SERVER_START_FAILED"
+    finally:
+        srv_thread.join(timeout=2)
+        srv.server_close()
+
+    # 3) _stop_probe_server SIGKILLs a SIGTERM-ignoring process group + child with zero survivors.
+    child_pid_file = tmp_path / "stubborn-child.pid"
+    stubborn = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import signal, subprocess, sys, time; "
+                "from pathlib import Path; "
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                "c = subprocess.Popen([sys.executable, '-c', "
+                "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)']); "
+                f"Path({str(child_pid_file)!r}).write_text(str(c.pid), encoding='utf-8'); "
+                "time.sleep(60)"
+            ),
+        ],
+        start_new_session=True,
+    )
+    deadline = time.monotonic() + 3
+    while not child_pid_file.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert child_pid_file.exists(), "stubborn process never wrote child pid"
+    child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+    local_verification._stop_probe_server(stubborn)
+    for pid in (stubborn.pid, child_pid):
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
 
 
 def test_run_ui_probe_normalizes_target_even_on_spawn_oserror(tmp_path):
@@ -311,17 +437,17 @@ def test_delivery_mode_legacy_policy_null_safety_and_brief_null_ended_at(tmp_pat
         ctx = p.read("task.context", task_id="t-test", attempt_id=att["attempt_id"])
         assert ctx["inputs"]["delivery_mode"] == "prototype"
 
-        # Inject a corrupted/legacy attempt timestamp (`ended_at: None`) and verify `project.brief` never crashes.
-        stored_att = harness.controller.store.get("m14-hard-legacy", "attempt", att["attempt_id"])
-        stored_att["began_at"] = 100.0
-        stored_att["ended_at"] = None
-        harness.controller.store.put(
-            "m14-hard-legacy", "attempt", att["attempt_id"], stored_att, stored_att["revision"]
-        )
-
-        brief = p.read("project.brief")
-        assert brief["project_summary"]["delivery_mode"] == "prototype"
-        assert "latest_attempt_timing" not in brief["project_summary"]
+        # Inject corrupted/legacy attempt timestamps (`ended_at: None` and boolean timestamps) and verify `project.brief` never crashes.
+        for bad_began, bad_ended in ((100.0, None), (True, True)):
+            stored_att = harness.controller.store.get("m14-hard-legacy", "attempt", att["attempt_id"])
+            stored_att["began_at"] = bad_began
+            stored_att["ended_at"] = bad_ended
+            harness.controller.store.put(
+                "m14-hard-legacy", "attempt", att["attempt_id"], stored_att, stored_att["revision"]
+            )
+            brief = p.read("project.brief")
+            assert brief["project_summary"]["delivery_mode"] == "prototype"
+            assert "latest_attempt_timing" not in brief["project_summary"]
 
         # Also verify `baseline.confirm` survives a DRAFT project whose `policy` is `None`.
         draft_repo = tmp_path / "repo-draft"

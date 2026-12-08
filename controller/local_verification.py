@@ -1102,7 +1102,21 @@ def _suspect_develops(evidence, develops, repo, probe_settings):
                          + r"(?=/|$|[\s:'\"\x60),>\]?#])", diagnostic)
                for path in task["owned_paths"])
     ]
-    if not owners and probe_failed and "server" in probe_settings:
+    probe_error_code = (
+        probe.get("error", {}).get("code")
+        if isinstance(probe, dict) and isinstance(probe.get("error"), dict)
+        else None
+    )
+    server_lifecycle_failed = (
+        isinstance(probe, dict)
+        and probe.get("ok") is False
+        and probe_error_code in {
+            "UI_PROBE_SERVER_START_FAILED",
+            "UI_PROBE_SERVER_START_TIMEOUT",
+            "UI_PROBE_SERVER_STOP_FAILED",
+        }
+    )
+    if not owners and probe_failed and server_lifecycle_failed and "server" in probe_settings:
         argv_paths = []
         for arg in probe_settings["server"].get("argv", ())[1:]:
             if isinstance(arg, str) and arg and not arg.startswith("-") and "\\" not in arg and "\0" not in arg:

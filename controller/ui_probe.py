@@ -722,25 +722,30 @@ _COLLECT_METRICS_JS = """(function() {
       if (node.nodeType === 3) { return String(node.nodeValue || ''); }
       if (node.nodeType !== 1) { return ''; }
       var tag = String(node.tagName || '').toUpperCase();
+      if (tag === 'BR' || tag === 'HR') { return ' '; }
       if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE'
           || tag === 'CODE' || tag === 'PRE' || tag === 'KBD' || tag === 'SAMP') {
-        return '';
+        return ' ';
       }
       if (node.hasAttribute && node.hasAttribute('data-coco-allow-literal-tokens')) {
-        return '';
+        return ' ';
       }
       if (tag !== 'BODY' && (!isElementVisible(node) || hasZeroOpacityAncestor(node))) {
-        return '';
+        return ' ';
       }
+      var cs = window.getComputedStyle(node);
+      var disp = cs && cs.display ? String(cs.display).toLowerCase() : '';
+      var isInline = (disp.indexOf('inline') === 0 || disp === 'contents');
       var kids = node.childNodes;
-      if (!kids || !kids.length) {
-        return String(node.innerText || node.textContent || '');
-      }
       var out = '';
-      for (var ci = 0; ci < kids.length; ci++) {
-        out += ' ' + collectLeakScanText(kids[ci]);
+      if (!kids || !kids.length) {
+        out = String(node.innerText || node.textContent || '');
+      } else {
+        for (var ci = 0; ci < kids.length; ci++) {
+          out += collectLeakScanText(kids[ci]);
+        }
       }
-      return out;
+      return isInline ? out : (' ' + out + ' ');
     }
     var leakScanText = (body && body.childNodes && body.childNodes.length) ? collectLeakScanText(body) : text;
     var leakTokens = [];
