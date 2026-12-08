@@ -26,7 +26,7 @@ read_when:
        - `oracle.apply_decomposition` 若未在 payload 中显式覆盖 `design_decisions` / `verification_plan`，自动从 `coco-workpacks` JSON 块提取并透传至 `oracle.register` 持久化。
      - 已冻结 Oracle 将 `design_decisions` 与 `verification_plan` 持久化并经 `controller/context.py` 注入 `inputs["oracle_design_decisions"]` 与 `inputs["oracle_verification_plan"]`（省略时零变化，完全兼容既有 `intent_decisions` 与 `acceptance_checks`）。
 - **验收标准**：新建项目默认 `delivery_mode == "quality"`；`baseline.confirm(..., delivery_mode="prototype")` 可显式切为原型模式并透传至 `project.status`、`project.brief` 与 `task.context`；非法 `delivery_mode` 报 `INPUT_INVALID`；带完整 `design_decisions` + `verification_plan` 的 `oracle.register` / `oracle.apply_decomposition` 持久化并透传至 Worker `task.context`，而存在未覆盖 `design_decision.id` 时明确报 `INPUT_INVALID`。
-- **来源**：2026-12-08 用户双模式与井盖原则要求；状态 `approved / in_progress`。
+- **来源**：2026-12-08 用户双模式与井盖原则要求；状态 `approved / complete`（M14 最终代码候选 `17be0cd`，待人类试用与 `verified`）。
 
 ## COCO-BETA-R49 世界知识工匠提示、角色差异化渲染与反过度防御测试剪枝
 
@@ -41,7 +41,7 @@ read_when:
      - `controller/architect.py` 的离线 `coco-architect decompose` 提示词同步支持 `delivery_mode`（`--mode quality|prototype`，默认 `quality`）并与上述 `coco-workpacks` v1 扩展字段及 HCI / 测试剪枝准则共享同一契约。
   2. **技能手册与角色页对齐**：更新 `skills/SKILL.md`、`skills/roles/{leader,test,develop,integrate}.md` 与 `README.md`，完整说明 `quality`（默认）/ `prototype` 双模式、井盖原则、主动 HCI/规范参考、反过度测试剪枝与托管真服务 `ui_probe.server`，同时 100% 保留 M6–M13 全部契约锚点且零项目特异性过拟合词。
 - **验收标准**：`_build_prompt` 在 `quality` 模式下渲染 `Delivery Mode: quality`、`Adopted Design Decisions:`、`Verification Plan`、HCI 准则与反过度测试剪枝指引；在 `prototype` 模式下渲染 `Delivery Mode: prototype` 与最小显性约束指引；`skills/*` 通过全部既有 M6/M7/M10/M11/M12/M13 锚点与防过拟合检测，`managit check --root .` 0 错误。
-- **来源**：2026-12-08 用户世界知识与反过度测试反馈及 Codex/Opus 根因分析；状态 `approved / in_progress`。
+- **来源**：2026-12-08 用户世界知识与反过度测试反馈及 Codex/Opus 根因分析；状态 `approved / complete`（M14 最终代码候选 `17be0cd`，待人类试用与 `verified`）。
 
 ## COCO-BETA-R50 托管真服务 `ui_probe` 与领域无关 HCI 人体工学审计
 
@@ -66,7 +66,7 @@ read_when:
          - `A9_DISABLED_NO_REASON`（主 CTA 禁用但无 `aria-describedby`/`title` 或同行说明文本）；
          - `H1_CLIPPED_LABEL`（标签/按钮文本被非 ellipsis 裁切）、`H3_SMALL_TARGET`（任意视口非行内链接的可见交互控件 `<24px` WCAG 2.5.8）、`H4_UNNAMED_CONTROL`（无标签/无 `aria-label`/`title` 表单控件）。
 - **验收标准**：托管 `ui_probe.server` 在隔离合并树上拉起真实本地 HTTP 服务、通过双视口 WebKit 渲染审计并在退出后确认子进程已完全终止（0 残留）；含 `undefined` 泄露页面被 `H5_RENDER_LEAK` 硬阻断；含“顶栏主按钮 + 底部表单”的往返滚屏页面与空白无引导表单页面在 `audit.ergonomics.signals` 中分别命中 `A1_SCROLL_BACK` 与 `A8_BLANK_CANVAS`，且在 `strict_ergonomics=true` 下阻断 `audit_passed=false`；干净页面全通过且既有全部测试零回归。
-- **来源**：2026-12-08 Claude Opus 5.5 视觉诊断与 Codex 托管探针建议；状态 `approved / in_progress`。
+- **来源**：2026-12-08 Claude Opus 5.5 视觉诊断与 Codex 托管探针建议；状态 `approved / complete`（M14 最终代码候选 `17be0cd`，待人类试用与 `verified`）。
 
 ## COCO-BETA-R51 关键路径优先调度与波次阶段耗时遥测
 
@@ -75,4 +75,4 @@ read_when:
   2. **结构化阶段耗时遥测**：`wave.advance` 回执新增 `result["timings"] = {"dispatch_ms": int, "wait_ms": int, "verify_ms": int, "total_ms": int}`（非负整数毫秒），并在 `project.brief` 的 `project_summary` 中透传轻量 `delivery_mode` 与已完成波次/尝试耗时概览，无需翻查原始日志即可定位真实瓶颈。
   3. **向后兼容**：严格保持 M12/M13 的 `wave.advance`、`task.batch_dispatch`、`project.wait` 与 `oracle.apply_decomposition` 全部契约行为与既有测试零回归。
 - **验收标准**：`task.batch_dispatch` 在 `max_tasks=2` 且同时存在 `medium` 与 `ultra`/`high` 就绪任务时，优先派发更高推理档位的重任务；`wave.advance` 返回完整非负 `timings` 四字段且幂等重放保持一致；全量回归 0 失败。
-- **来源**：2026-12-08 A/B #4 关键路径耗时归因；状态 `approved / in_progress`。
+- **来源**：2026-12-08 A/B #4 关键路径耗时归因；状态 `approved / complete`（M14 最终代码候选 `17be0cd`，待人类试用与 `verified`）。

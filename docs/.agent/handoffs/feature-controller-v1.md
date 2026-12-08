@@ -1,8 +1,8 @@
 ---
-summary: 保存 feature/controller-v1 在 M12/M13（Beta 9/10，候选 05e7e4a）技术完成及跨领域 A/B #3/#4 对照实测后的交接状态。
+summary: 保存 feature/controller-v1 在 M14（Beta 11，候选 17be0cd）技术完成与全量 1,117 passed 后、进入 Beta 11 打包及 A/B #5 实测前的交接状态。
 read_when:
-  - 在 feature/controller-v1 分支检视 Beta 9/10 交付成果、A/B #3/#4 对照数据或规划下一轮优化（如压缩壁钟耗时）
-  - 核对 M13 候选 05e7e4a 的 20 项契约与加固测试、全量 1,089 passed 实测、双向异家只读复核与 A/B #4 实证
+  - 在 feature/controller-v1 分支检视 M14（Beta 11）交付成果、双向异家审查与全量回归基线
+  - 核对 Beta 11 洁净室打包与 A/B #5 PromptLab Arena 对照实测入口
 ---
 
 # 跨会话交接文档
@@ -12,24 +12,22 @@ read_when:
 ## 基线信息
 
 - **当前分支**：`feature/controller-v1`
-- **关联工作提交**：M13 代码候选 `05e7e4a`（规格 `664d70b` → 独立 Oracle `9dc6f2f` → 双轨集成 `adf9947` → 审查加固 `0ce4a00` / `05e7e4a` → 文档 `ae4b2d8`）；M12 基线 `05d5eb5`
-- **关联 Issue / PR / 规格**：[PR #1](https://github.com/AMindFlow/CoCo/pull/1)、[autonomous-wave-and-aesthetic-gate.md](../../specs/spike/autonomous-wave-and-aesthetic-gate.md)、[parallel-decomposition-and-composition.md](../../specs/spike/parallel-decomposition-and-composition.md)、[controller.md](../../specs/spike/controller.md)
-- **Checkpoint 来源**：手工提炼（M12/M13 两轮优化与 A/B #3/#4 对照闭环交付）
-- **更新时间**：`2026-12-08 04:27`
+- **关联工作提交**：M14 代码候选 `17be0cd`（规格 `772a1d8` → 独立 Oracle `b6a0feb` → 双轨集成 `1132555` → 审查加固 `75f53fa` / `17be0cd`）；M13 基线 `05e7e4a`
+- **关联 Issue / PR / 规格**：[PR #1](https://github.com/AMindFlow/CoCo/pull/1)、[world-knowledge-design-and-pruned-qa.md](../../specs/spike/world-knowledge-design-and-pruned-qa.md)、[autonomous-wave-and-aesthetic-gate.md](../../specs/spike/autonomous-wave-and-aesthetic-gate.md)、[controller.md](../../specs/spike/controller.md)
+- **Checkpoint 来源**：手工提炼（M14 Beta 11 代码与全量回归完成）
+- **更新时间**：`2026-12-08 11:00`
 
 ## 即时接手
 
-- **已完成进展（G0～M13 `COCO-BETA-R1`～`R47` 全部达成 `approved / complete`）**：
-  - **M13 / Beta 10（`05e7e4a`）**：11 项独立契约 + 9 项加固回归 + 全量 **`1089 passed, 13 skipped, 52 subtests passed in 1087.27s`**（0 失败）；双向异家只读审查（`gemini-4-neon-high` + `gpt-6-astra medium`）与全量防过拟合审计一致签发 **`PASS`**；`/tmp/coco-trial-bundle-v10` 非编辑 wheel 洁净室自检全通过。
-  - **跨领域 A/B #3（`Reconcile Lite`，Beta 9）与 A/B #4（`PromptLab Arena`，Beta 10）实测结果**：
-    - **A/B #3（Beta 9）**：CoCo `23.25M`（`4,543.0K` 加权，`37m46s`，58 测试；Worker 仅 `2.08M`）vs `managit` `11.26M`（`2,388.1K` 加权，`9m58s`，9+7 测试），暴露外层 3 项通用瓶颈导入 M13。
-    - **A/B #4（Beta 10，跨领域全栈 oMLX）**：CoCo **`11.41M` Token**（8 会话、167 API、加权算力 **`2,719.2K`**、`33m48s`、37/37 零依赖测试、双视口 `ui_probe` PASS、首轮 `t-oracle` 一次直出、单调用 `wave.advance` 合并验证一次全绿、69s `reopen_completed_local` 原地修复线上 `502`）vs `managit` **`20.48M` Token**（6 会话、270 API、加权算力 **`3,896.6K`**、`16m52s`、19+4 测试、双视口 PASS）；**CoCo 总 Token 低于 `managit` 44.3%、加权算力低 30.2%、API 调用少 38.1%**，两仓及 Git 历史均通过零密钥泄露扫描，4 个 OpenAI Sites 私有站点匿名访问均 `401`，零残留后台进程。
-- **下一步待人类决策**：
-  1. 人类远程体验 A/B #3 与 A/B #4 共 4 个私有 OpenAI Sites 站点，评估交互细节与视觉体验；
-  2. 决定是否针对剩余壁钟耗时（`t-oracle` 5m 串行 + 重 Worker 12.7m + 35 次 PTY `wait` 重入）与原子拆解任务名对齐摩擦继续推进 M14，或对 `feature/controller-v1`（`05e7e4a`）进行人工 `verified` 与晋升审阅。
+- **已完成进展（G0～M14 `COCO-BETA-R1`～`R51` 全部达成 `approved / complete`）**：
+  - **M14 / Beta 11（`17be0cd`）**：11 项独立契约 + 17 项加固回归 + 全量 **`1117 passed, 13 skipped, 52 subtests passed in 1435.79s`**（0 失败）；双向异家只读审查（`gemini-4-neon-high` 双切片 + `gpt-6-astra medium` 初审与 `17be0cd` 复审）及全量防过拟合审计一致签发 **`PASS`**（0 P0–P2）。
+  - **核心能力（100% 领域/技术栈无关）**：`quality`（默认）/`prototype` 双交付模式、井盖原则 `design_decisions`/`verification_plan` 覆盖校验与透传、模式与角色感知的 HCI 工匠提示与反过度防御测试剪枝、托管真服务 `ui_probe.server`（进程组隔离清理+宿主密钥剥离）与客观人体工学审计（`H2`/`H5` 硬门禁 + `A1`/`A4`/`A7`/`A8`/`A9`/`H1`/`H3`/`H4` 信号）、LPT 关键路径调度与 `wave.advance` 阶段耗时遥测。
+- **当前直接下一步**：
+  1. 从 `git archive 17be0cd` 构建 `/tmp/coco-trial-bundle-v11` 非编辑 wheel 试用包并执行洁净室自检；
+  2. 通过远端 Codex CLI（`gpt-6.2-sol ultra`）并行执行 A/B #5（`PromptLab Arena` v2：`ab5-arena-coco` vs `ab5-arena-managit`），完成实时服务双视口人体工学审计、截图视觉核查、成本/测试分析与纵向汇报。
 - **验证入口**：
   - 文档治理检查：`managit check --root .`（0 错误，5 历史长基线软告警）
-  - 全量测试套件：`.venv/bin/python -m pytest -q -p no:cacheprovider`（`1089 passed, 13 skipped, 52 subtests passed`，0 失败）
+  - 全量测试套件：`.venv/bin/python -m pytest -q -p no:cacheprovider`（`1117 passed, 13 skipped, 52 subtests passed`，0 失败）
 
 ## 未决风险与阻塞
 
