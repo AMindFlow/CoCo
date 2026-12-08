@@ -26,7 +26,7 @@ if not __package__:
 from controller.errors import require
 
 
-ADAPTERS = frozenset({"codex_exec", "dsh_headless", "stdio_file"})
+ADAPTERS = frozenset({"codex_exec", "dsh_headless", "agy_exec", "stdio_file"})
 ADAPTER_FAILURE_CLASSES = frozenset({
     "RESOURCE_AUTH",
     "RESOURCE_TRANSIENT",
@@ -68,6 +68,8 @@ _ADAPTER_BY_HARNESS = {
     "codex_exec": "codex_exec",
     "dsh": "dsh_headless",
     "dsh_headless": "dsh_headless",
+    "agy": "agy_exec",
+    "agy_exec": "agy_exec",
     "stdio": "stdio_file",
     "stdio_file": "stdio_file",
 }
@@ -75,13 +77,53 @@ _ADAPTER_BY_HARNESS = {
 _DEFAULT_FAMILY_BY_ADAPTER = {
     "codex_exec": "codex",
     "dsh_headless": "dsh",
+    "agy_exec": "agy",
     "stdio_file": "stdio",
 }
 
 _DEFAULT_BINARY_BY_ADAPTER = {
     "codex_exec": "codex",
     "dsh_headless": "dsh",
+    "agy_exec": "agy",
 }
+
+_AGY_MODEL_ALIASES = {
+    "hydrogen": "gemini-4-hydrogen",
+    "agy-hydrogen": "gemini-4-hydrogen",
+}
+_AGY_VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+
+_UI_PATH_SEGMENTS = frozenset({
+    "public",
+    "web",
+    "frontend",
+    "ui",
+    "client",
+    "views",
+    "templates",
+    "static",
+    "styles",
+    "components",
+    "pages",
+    "dist",
+})
+_UI_FILE_SUFFIXES = frozenset({".html", ".css", ".jsx", ".tsx", ".vue", ".svelte"})
+_BACKEND_PATH_SEGMENTS = frozenset({
+    "server",
+    "backend",
+    "api",
+    "db",
+    "database",
+    "migrations",
+    "cli",
+    "scripts",
+    "lib",
+    "core",
+    "engine",
+    "models",
+    "services",
+    "storage",
+})
 
 
 def _safe_env() -> dict[str, str]:
@@ -204,9 +246,9 @@ def probe_harness(harness: str, *, binary: str | None = None, family: str | None
             "allowed_deliver_to": ["local", "pr", "release"],
         }
 
-    if harness == "agy" or (harness not in _ADAPTER_BY_HARNESS and family == "agy"):
+    if harness in {"agy", "agy_exec"} or (harness not in _ADAPTER_BY_HARNESS and family == "agy"):
         resolved_family = family or "agy"
-        executable = _resolve_executable("agy", None, binary)
+        executable = _resolve_executable("agy", "agy_exec", binary)
         if executable is None:
             return {
                 "harness": harness,
@@ -216,7 +258,7 @@ def probe_harness(harness: str, *, binary: str | None = None, family: str | None
                 "found": False,
                 "installed": False,
                 "version": None,
-                "adapter": None,
+                "adapter": "agy_exec",
                 "version_status": "missing",
                 "capabilities": [],
                 "observed_capabilities": [],
@@ -235,14 +277,22 @@ def probe_harness(harness: str, *, binary: str | None = None, family: str | None
                 "found": True,
                 "installed": False,
                 "version": None,
-                "adapter": None,
-                "version_status": "unverified_version",
+                "version_exit_code": code,
+                "adapter": "agy_exec",
+                "version_status": "version_failed" if code != 0 else "unverified_version",
                 "capabilities": [],
                 "observed_capabilities": [],
                 "missing_receipts": ["version_unavailable"],
                 "allowed_deliver_to": [],
             }
-        agy_caps = ["local_cli_version"]
+        verified = version.startswith("1.5.")
+        agy_caps = [
+            "local_cli_version",
+            "json_output",
+            "model_selection",
+            "workspace_sandbox",
+            "directory_grant",
+        ]
         return {
             "harness": harness,
             "family": resolved_family,
@@ -251,12 +301,13 @@ def probe_harness(harness: str, *, binary: str | None = None, family: str | None
             "found": True,
             "installed": True,
             "version": version,
-            "adapter": None,
-            "version_status": "unverified_version",
+            "version_exit_code": code,
+            "adapter": "agy_exec",
+            "version_status": "verified" if verified else "unverified_version",
             "capabilities": list(agy_caps),
             "observed_capabilities": list(agy_caps),
-            "missing_receipts": ["verified_terminal_event_schema"],
-            "allowed_deliver_to": ["local"],
+            "missing_receipts": [] if verified else ["verified_terminal_event_schema"],
+            "allowed_deliver_to": ["local", "pr", "release"] if verified else ["local"],
         }
 
     adapter = _ADAPTER_BY_HARNESS.get(harness) or _ADAPTER_BY_HARNESS.get(family or "")
@@ -416,6 +467,12 @@ def resolve_cli_invocation(
         argv = [sys.executable, driver, "run", "--adapter", "dsh_headless", "--binary", binary]
         if model:
             argv.extend(["--model", model])
+    elif adapter == "agy_exec":
+        binary = (invocation.get("binary") or "agy").strip()
+        argv = [sys.executable, driver, "run", "--adapter", "agy_exec", "--binary", binary]
+        if model:
+            argv.extend(["--model", model])
+        argv.extend(["--effort", effort])
     else:
         command = invocation.get("command")
         require(
@@ -532,6 +589,58 @@ def _is_readonly_analysis(context: dict) -> bool:
     kind = (context.get("task_brief") or {}).get("kind")
     owned = context.get("owned_paths") or []
     return kind == "analysis" and not owned
+
+
+def _is_pure_backend_develop_task(context: dict) -> bool:
+    if not isinstance(context, dict):
+        return False
+    if context.get("role") != "develop":
+        return False
+    if (context.get("task_brief") or {}).get("kind") != "change":
+        return False
+    owned_paths = context.get("owned_paths") or []
+    if not isinstance(owned_paths, list) or not owned_paths:
+        return False
+    retry_ctx = context.get("retry_context")
+    if isinstance(retry_ctx, dict) and retry_ctx.get("ui_probe_feedback"):
+        return False
+    for raw_path in owned_paths:
+        if not isinstance(raw_path, str):
+            return False
+        normalized = raw_path.strip().replace("\\", "/")
+        while normalized.startswith("./"):
+            normalized = normalized[2:]
+        normalized = normalized.strip("/")
+        if not normalized:
+            return False
+        segments = [seg.lower() for seg in normalized.split("/") if seg]
+        if not segments:
+            return False
+        if any(seg in _UI_PATH_SEGMENTS for seg in segments):
+            return False
+        last = segments[-1]
+        if any(last.endswith(suffix) for suffix in _UI_FILE_SUFFIXES):
+            return False
+        anchor = segments[1] if segments[0] == "src" and len(segments) > 1 else segments[0]
+        if anchor not in _BACKEND_PATH_SEGMENTS:
+            return False
+    return True
+
+
+def _normalize_agy_model(model: str) -> str:
+    cleaned = model.strip() if isinstance(model, str) else ""
+    if not cleaned:
+        return ""
+    return _AGY_MODEL_ALIASES.get(cleaned.lower(), cleaned)
+
+
+def _normalize_agy_effort(effort: str) -> str:
+    cleaned = effort.strip().lower() if isinstance(effort, str) else ""
+    if cleaned == "ultra":
+        return "xhigh"
+    if cleaned in _AGY_VALID_EFFORTS:
+        return cleaned
+    return "high"
 
 
 def _design_catalogue_summary(
@@ -914,7 +1023,9 @@ def _build_prompt(
                 'use `"craft"` for visual hierarchy, spatial balance, typography, and control polish.\n'
                 '- Explicit Anti-Handcuff Boundary: NEVER freeze or lock brittle visual layout micro-placements (such as sidebar geometry, rigid side-by-side arrangement guesses, or forced control styling) as `"behavior"` test contracts — freeze behavioral outcomes, shared API/data contracts, accessibility/reachability invariants, and a high-level `design_brief` so UI implementers can refine spacing and craft from real rendered screenshots.\n'
                 "- Web Runtime Architecture: prefer normal live-server Web architecture verified via managed `ui_probe.server` — "
-                "never downgrade frontend architecture to `file://` classic scripts solely to accommodate static HTML probing."
+                "never downgrade frontend architecture to `file://` classic scripts solely to accommodate static HTML probing; "
+                "read `docs/.agent/conventions/frontend.md` when present in the target repository and scope `viewports` to the confirmed baseline "
+                "(e.g. desktop-only `1440x900` when mobile adaptation is out of scope, `1440x900,390x844` when responsive/mobile is in scope)."
                 + catalogue_section
                 + "\n\nTest-Pruning Directive (Counter Over-Defensive Test Bloat):\n"
                 "Keep `verification_plan` lean and 1:1 traceable to confirmed baseline constraints and adopted `design_decisions`. "
@@ -946,48 +1057,61 @@ def _build_prompt(
         parts.append(test_guidance)
     elif role == "develop" and kind == "change":
         if delivery_mode == "quality":
-            if design_guidance:
-                ui_guidance_lead = (
-                    "For interactive UI work, follow the `Oracle Design Brief` and the configured `Custom Design Guidance` verbatim "
-                    "without applying conflicting built-in aesthetic presets: "
+            if _is_pure_backend_develop_task(context):
+                parts.append(
+                    "Backend & Service Craftsmanship (`quality` mode):\n"
+                    "- Enforce server-side invariants, input validation, and strict API/data contract fidelity across your owned paths.\n"
+                    "- Maintain data persistence integrity, deterministic state transitions, and concurrency consistency without race conditions.\n"
+                    "- Surface explicit, structured errors without silent fallbacks or unrequested over-engineering.\n"
+                    "- No frontend or Web UI files are in scope for this workpack; focus exclusively on backend/service verification."
                 )
-                ui_style_clause = ""
-            elif design_profile == "none":
-                ui_guidance_lead = (
-                    "For interactive UI work, follow the `Oracle Design Brief` (when present) and confirmed requirements without applying "
-                    "built-in aesthetic presets, focusing strictly on structural ergonomics and contract fidelity: "
-                )
-                ui_style_clause = ""
             else:
-                ui_guidance_lead = (
-                    "For interactive UI work, embody the `Oracle Design Brief` exemplars, tokens, and configured `Design Profile` "
-                    "as a senior product designer and frontend engineer (honor requested surface craft, materials, warmth, or lighting "
-                    "rather than flattening to sterile gray): "
+                if design_guidance:
+                    ui_guidance_lead = (
+                        "For interactive UI work, follow the `Oracle Design Brief` and the configured `Custom Design Guidance` verbatim "
+                        "without applying conflicting built-in aesthetic presets: "
+                    )
+                    ui_style_clause = ""
+                elif design_profile == "none":
+                    ui_guidance_lead = (
+                        "For interactive UI work, follow the `Oracle Design Brief` (when present) and confirmed requirements without applying "
+                        "built-in aesthetic presets, focusing strictly on structural ergonomics and contract fidelity: "
+                    )
+                    ui_style_clause = ""
+                else:
+                    ui_guidance_lead = (
+                        "For interactive UI work, embody the `Oracle Design Brief` exemplars, tokens, and configured `Design Profile` "
+                        "as a senior product designer and frontend engineer (honor requested surface craft, materials, warmth, or lighting "
+                        "rather than flattening to sterile gray): "
+                    )
+                    ui_style_clause = (
+                        "custom-styled controls (never render visible native radio/checkbox circles inside bordered choice chips; "
+                        "keep adjacent inputs and selects uniform in height), at most 2 visible border nesting levels, monospace typography "
+                        "for code/data payloads paired with proportional typography for prose, "
+                    )
+                parts.append(
+                    "Product Craftsmanship (`quality` mode):\n"
+                    "Take full ownership of product craftsmanship and usability within your owned paths. Faithfully implement all adopted design decisions, "
+                    "locked intent decisions, and `Requirement Coverage Map` entry points. "
+                    + ui_guidance_lead
+                    + "deliver zero-friction first use with ready-to-use defaults/samples, "
+                    "balanced stretch-aligned rows/columns without dead voids, a single focal primary CTA comfortably above the desktop 900px fold at the natural end "
+                    "of the input path (zero scroll-back), "
+                    + ui_style_clause
+                    + "and, when mobile/responsive viewports are in scope, matching DOM and visual reading order (`390x844`, never hoisting an empty preview "
+                    "above primary inputs). Keep normal live-server Web architecture compatible with managed `ui_probe.server` (never downgrade to `file://` classic scripts). "
+                    "Read `docs/.agent/conventions/frontend.md` when present in the target repository, and scope `viewports` to the confirmed baseline "
+                    "(e.g. desktop-only `1440x900` when mobile adaptation is out of scope, `1440x900,390x844` when responsive/mobile is in scope). "
+                    "For interactive Web UI self-testing, do NOT fight raw sandbox loopback Playwright or Chromium or write ad-hoc `render.swift` scripts; instead run "
+                    "`coco-ui-mock-preview --entry <html_path> [--mock-routes <mock.json>] --viewports <baseline_viewports> --audit --strict-ergonomics` "
+                    "(e.g. `1440x900` desktop-only or `1440x900,390x844` responsive) "
+                    "to render your UI in a real browser with declarative mock-data routes (transparently routed through CoCo's managed preview bridge when sandboxed) "
+                    "and inspect the returned sanitized PNG screenshots, console errors, and ergonomics telemetry directly inside your turn. "
+                    "Deliver clean, verified code to CoCo's managed `ui_probe.server`, which persists real screenshots for the configured viewports "
+                    "(desktop `1440x900` and, when in scope, mobile `390x844`), "
+                    "and inspect `Retry Visual Feedback` directly on polish or fix retries. "
+                    "Avoid unrequested defensive boilerplate without contract backing."
                 )
-                ui_style_clause = (
-                    "custom-styled controls (never render visible native radio/checkbox circles inside bordered choice chips; "
-                    "keep adjacent inputs and selects uniform in height), at most 2 visible border nesting levels, monospace typography "
-                    "for code/data payloads paired with proportional typography for prose, "
-                )
-            parts.append(
-                "Product Craftsmanship (`quality` mode):\n"
-                "Take full ownership of product craftsmanship and usability within your owned paths. Faithfully implement all adopted design decisions, "
-                "locked intent decisions, and `Requirement Coverage Map` entry points. "
-                + ui_guidance_lead
-                + "deliver zero-friction first use with ready-to-use defaults/samples, "
-                "balanced stretch-aligned rows/columns without dead voids, a single focal primary CTA comfortably above the desktop 900px fold at the natural end "
-                "of the input path (zero scroll-back), "
-                + ui_style_clause
-                + "and matching DOM and visual reading order on mobile viewports (`390x844`, never hoisting an empty preview "
-                "above primary inputs). Keep normal live-server Web architecture compatible with managed `ui_probe.server` (never downgrade to `file://` classic scripts). "
-                "For interactive Web UI self-testing, do NOT fight raw sandbox loopback Playwright or Chromium or write ad-hoc `render.swift` scripts; instead run "
-                "`coco-ui-mock-preview --entry <html_path> [--mock-routes <mock.json>] --viewports 1440x900,390x844 --audit --strict-ergonomics` "
-                "to render your UI in a real browser with declarative mock-data routes (transparently routed through CoCo's managed preview bridge when sandboxed) "
-                "and inspect the returned sanitized PNG screenshots, console errors, and ergonomics telemetry directly inside your turn. "
-                "Deliver clean, verified code to CoCo's managed `ui_probe.server`, which persists real desktop (`1440x900`) and mobile (`390x844`) screenshots, "
-                "and inspect `Retry Visual Feedback` directly on polish or fix retries. "
-                "Avoid unrequested defensive boilerplate without contract backing."
-            )
         else:
             parts.append(
                 "Prototype Delivery (`prototype` mode):\n"
@@ -1274,6 +1398,7 @@ def _run_codex_exec(
         not is_readonly_analysis
         and context.get("role") == "develop"
         and (context.get("task_brief") or {}).get("kind") == "change"
+        and not _is_pure_backend_develop_task(context)
         and Path(workspace).is_dir()
     )
     if use_preview_bridge:
@@ -1343,6 +1468,129 @@ def _run_codex_exec(
     outputs = _detect_outputs(context, head_before=head_before, text_output=text_output)
     if not outputs:
         _write_empty_output(outcome_path, context, "codex_exec", text_output)
+        return 1
+
+    _write_result(result_path, context, outputs)
+    return 0
+
+
+def _parse_agy_json_event(stdout: str) -> dict | None:
+    stripped = stdout.strip()
+    if not stripped:
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        return parsed
+    last_dict: dict | None = None
+    for line in stdout.splitlines():
+        candidate = line.strip()
+        if not candidate:
+            continue
+        try:
+            obj = json.loads(candidate)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            last_dict = obj
+    return last_dict
+
+
+def _run_agy_exec(
+    context: dict,
+    result_path: Path,
+    outcome_path: Path,
+    *,
+    binary: str,
+    model: str,
+    effort: str,
+) -> int:
+    oracle_text = _fetch_oracle(context)
+    prompt = _build_prompt(context, oracle_text)
+    workspace = context["workspace"]
+    is_readonly_analysis = _is_readonly_analysis(context)
+    head_before = None if is_readonly_analysis else (_git_head(workspace) if _is_git_worktree(workspace) else None)
+
+    normalized_model = _normalize_agy_model(model)
+    normalized_effort = _normalize_agy_effort(effort)
+
+    cmd = [binary]
+    if normalized_model:
+        cmd.extend(["--model", normalized_model])
+    if normalized_effort:
+        cmd.extend(["--effort", normalized_effort])
+    cmd.extend(["--output-format", "json", "--disable-slash-commands"])
+    if is_readonly_analysis:
+        cmd.extend(["--mode", "plan", "--sandbox"])
+    else:
+        cmd.extend(["--dangerously-skip-permissions", "--sandbox"])
+
+    use_preview_bridge = (
+        not is_readonly_analysis
+        and context.get("role") == "develop"
+        and (context.get("task_brief") or {}).get("kind") == "change"
+        and not _is_pure_backend_develop_task(context)
+        and Path(workspace).is_dir()
+    )
+    if use_preview_bridge:
+        from controller.ui_mock_preview import PreviewBridge
+
+        with TemporaryDirectory(prefix="coco-preview-") as bridge_dir:
+            bridge_path = Path(bridge_dir)
+            os.chmod(bridge_path, 0o700)
+            cmd.extend(["--add-dir", str(bridge_path), "-p", prompt])
+            with PreviewBridge(Path(workspace), bridge_path, max_requests=12):
+                completed = _run_streamed(
+                    cmd,
+                    workspace,
+                    extra_env={"COCO_PREVIEW_BRIDGE_DIR": str(bridge_path)},
+                )
+    else:
+        cmd.extend(["-p", prompt])
+        completed = _run_streamed(cmd, workspace)
+
+    event = _parse_agy_json_event(completed.stdout)
+    classified: str | None = None
+    if event is not None and (event.get("status") != "SUCCESS" or event.get("error")):
+        code, msg = _extract_codex_error(event)
+        classified = _classify_failure(code=code, text=msg)
+
+    if completed.returncode != 0:
+        if classified is None:
+            classified = _classify_failure(text=completed.stderr + "\n" + completed.stdout)
+        _write_outcome(
+            outcome_path,
+            classified or "EXECUTION_FAILED",
+            f"agy_exec exited with status {completed.returncode}",
+        )
+        return completed.returncode if completed.returncode > 0 else 1
+
+    if event is None:
+        _write_outcome(outcome_path, "RESULT_INVALID", "agy_exec exited 0 without valid JSON result")
+        return 1
+
+    if event.get("status") != "SUCCESS" or event.get("error"):
+        if classified is None:
+            classified = _classify_failure(text=completed.stderr + "\n" + completed.stdout)
+        reason = (
+            "agy_exec reported an error payload"
+            if event.get("error")
+            else f"agy_exec reported non-SUCCESS status: {event.get('status')!r}"
+        )
+        _write_outcome(
+            outcome_path,
+            classified or ("EXECUTION_FAILED" if event.get("error") else "RESULT_INVALID"),
+            reason,
+        )
+        return 1
+
+    raw_response = event.get("response")
+    text_output = raw_response if isinstance(raw_response, str) and raw_response.strip() else None
+    outputs = _detect_outputs(context, head_before=head_before, text_output=text_output)
+    if not outputs:
+        _write_empty_output(outcome_path, context, "agy_exec", text_output)
         return 1
 
     _write_result(result_path, context, outputs)
@@ -1508,6 +1756,15 @@ def main(argv: list[str] | None = None) -> int:
                 result_path,
                 outcome_path,
                 binary=args.binary or "dsh",
+            )
+        if args.adapter == "agy_exec":
+            return _run_agy_exec(
+                context,
+                result_path,
+                outcome_path,
+                binary=args.binary or "agy",
+                model=args.model,
+                effort=args.effort,
             )
         if not passthrough:
             _write_outcome(outcome_path, "EXECUTION_FAILED", "stdio_file adapter requires a child command")

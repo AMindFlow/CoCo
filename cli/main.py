@@ -1,16 +1,20 @@
 """deliveryctl: JSON command interface to the one local authority."""
 import argparse
 import asyncio
+import errno
 import fcntl
 import json
 import os
 from pathlib import Path
 from shlex import quote
+import socket
+import stat
 import subprocess
 import sys
 import time
 import uuid
 
+from adapters.wakeup_harnesses import _local_remote
 from controller.command_contracts import enrich_input_invalid
 from controller.daemon import default_home
 from controller.errors import DeliveryError
@@ -80,6 +84,63 @@ def _validate_stop_payload(payload):
             raise DeliveryError("PERMISSION_REQUIRED", "Stopping the daemon requires authority scope")
     if "cancel_running" in payload and type(payload["cancel_running"]) is not bool:
         raise DeliveryError("INPUT_INVALID", "cancel_running must be a boolean")
+
+
+def _codex_remote():
+    if remote := os.environ.get("CODEX_REMOTE", "").strip():
+        return remote if _local_remote(remote) else None
+    raw_home = os.environ.get("CODEX_HOME", "").strip()
+    try:
+        if raw_home:
+            if "\0" in raw_home:
+                return None
+            raw_path = Path(raw_home).expanduser()
+            if ".." in raw_path.parts:
+                return None
+            home = raw_path.resolve()
+        else:
+            home = (Path.home() / ".codex").resolve()
+        sock_dir = home / "app-server-control"
+        sock = sock_dir / "app-server-control.sock"
+        if not stat.S_ISDIR(os.lstat(sock_dir).st_mode):
+            return None
+        if not stat.S_ISSOCK(os.lstat(sock).st_mode):
+            return None
+        resolved_sock = sock.resolve()
+        if not resolved_sock.is_relative_to(home):
+            return None
+        candidate = f"unix://{resolved_sock}"
+        if not _local_remote(candidate):
+            return None
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as probe:
+            if probe.connect_ex(str(resolved_sock)) not in {0, errno.EPROTOTYPE}:
+                return None
+        return candidate
+    except (OSError, ValueError):
+        return None
+
+
+def _resolve_wakeup_callback(callback):
+    harness = callback.get("harness")
+    session_auto = callback.get("session_id") == "auto"
+    variable = ("ANTIGRAVITY_CONVERSATION_ID" if harness == "agy" else
+                "CODEX_THREAD_ID" if harness == "codex" else None)
+    fields = ("session_id", "conversation_id") if harness == "agy" else ("session_id",)
+    for field in fields:
+        if callback.get(field) == "auto":
+            session_id = os.environ.get(variable, "").strip() if variable else ""
+            if not session_id:
+                raise DeliveryError("INPUT_INVALID", "No calling session ID is available for this wakeup harness",
+                                    details={"field_path": f"/callback/{field}"})
+            callback[field] = session_id
+    if harness == "codex":
+        remote_auto = callback.get("remote") == "auto"
+        if remote_auto or (session_auto and "remote" not in callback):
+            if remote := _codex_remote():
+                callback["remote"] = remote
+            elif remote_auto:
+                raise DeliveryError("INPUT_INVALID", "No Codex control endpoint is available",
+                                    details={"field_path": "/callback/remote"})
 
 
 def main():
@@ -166,17 +227,7 @@ def main():
             if isinstance(payload, dict) and command in {"wave.start", "wave.advance"}:
                 callback = payload.get("callback")
                 if isinstance(callback, dict):
-                    harness = callback.get("harness")
-                    variable = ("ANTIGRAVITY_CONVERSATION_ID" if harness == "agy" else
-                                "CODEX_THREAD_ID" if harness == "codex" else None)
-                    fields = ("session_id", "conversation_id") if harness == "agy" else ("session_id",)
-                    for field in fields:
-                        if callback.get(field) == "auto":
-                            session_id = os.environ.get(variable, "").strip() if variable else ""
-                            if not session_id:
-                                raise DeliveryError("INPUT_INVALID", "No calling session ID is available for this wakeup harness",
-                                                    details={"field_path": f"/callback/{field}"})
-                            callback[field] = session_id
+                    _resolve_wakeup_callback(callback)
             if command == "doctor" and isinstance(payload, dict):
                 payload.setdefault("scope_id", "authority")
                 if args.request_id:

@@ -1,12 +1,13 @@
 """Validated, local wakeup targets for asynchronous wave jobs."""
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryFile
+from threading import Thread
 import time
 from typing import Protocol
 
@@ -22,7 +23,12 @@ class WakeupAdapter(Protocol):
 _ADAPTERS: dict[str, WakeupAdapter] = {}
 _SESSION_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}\Z")
 _LOOPBACK_WS = re.compile(r"ws://(?:127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?/?\Z")
-_BUSY = re.compile(r"\b(?:thread|session|conversation) (?:is )?(?:busy|already (?:running|active))\b", re.I)
+_WAKEUP_OUTPUT_READ_CAP = 65536
+_BUSY = re.compile(
+    r"\b(?:thread|session|conversation|turn)\b[^\n]{0,40}\b(?:busy|already\s+(?:running|active)|in\s+progress)\b"
+    r"|\bactive\s+turn\b",
+    re.I,
+)
 
 
 def register_wakeup_adapter(name: str, adapter: WakeupAdapter) -> None:
@@ -96,24 +102,56 @@ class _SessionWakeup:
         else:
             argv = ["agy", "--resume", callback["conversation_id"], "--output-format", "json", "-p", message]
             stdin = None
-        return self._run(argv, stdin, (0.2, 0.5))
+        return self._run(argv, stdin)
 
     @staticmethod
-    def _run(argv, stdin, busy_delays):
+    def _run(argv, stdin):
         env = {key: value for key, value in os.environ.items()
                if key in {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT", "CODEX_HOME"}}
-        for delay in (*busy_delays, None):
+        for delay in (0.5, 1.5, 3.0, 5.0, None):
+            proc = None
             try:
-                result = subprocess.run(argv, input=stdin, capture_output=True, text=True, errors="replace",
-                                        env=env, timeout=30, check=False)
-            except subprocess.TimeoutExpired:
-                return {"delivered": False, "status": "UNKNOWN", "reason": "WAKEUP_TIMEOUT"}
+                # Keep child stdin/output valid after the parent closes its handles.
+                with ExitStack() as stack:
+                    out_file = stack.enter_context(TemporaryFile(mode="w+b"))
+                    err_file = stack.enter_context(TemporaryFile(mode="w+b"))
+                    if stdin is not None:
+                        in_file = stack.enter_context(TemporaryFile(mode="w+b"))
+                        in_file.write(stdin.encode("utf-8"))
+                        in_file.flush()
+                        in_file.seek(0)
+                        stdin_target = in_file
+                    else:
+                        stdin_target = subprocess.DEVNULL
+                    proc = subprocess.Popen(
+                        argv, stdin=stdin_target,
+                        stdout=out_file, stderr=err_file, env=env, start_new_session=True,
+                    )
+                    try:
+                        proc.wait(timeout=2.5)
+                    except subprocess.TimeoutExpired:
+                        Thread(target=proc.wait, daemon=True).start()
+                        return {"delivered": True, "status": "DELIVERED", "detached": True, "pid": proc.pid}
+                    if proc.returncode == 0:
+                        return {"delivered": True, "status": "DELIVERED"}
+                    err_file.seek(0)
+                    out_file.seek(0)
+                    combined = b"\n".join((
+                        err_file.read(_WAKEUP_OUTPUT_READ_CAP),
+                        out_file.read(_WAKEUP_OUTPUT_READ_CAP),
+                    )).decode("utf-8", errors="replace")
             except OSError:
+                if proc is not None and proc.poll() is None:
+                    with suppress(OSError):
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=1.0)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait()
                 return {"delivered": False, "status": "FAILED", "reason": "WAKEUP_EXEC_FAILED"}
-            if result.returncode == 0:
-                return {"delivered": True, "status": "DELIVERED"}
-            if delay is None or not (_BUSY.search(result.stderr) or _BUSY.search(result.stdout)):
-                return {"delivered": False, "status": "FAILED", "exit_code": result.returncode}
+            if delay is None or not _BUSY.search(combined):
+                return {"delivered": False, "status": "FAILED", "exit_code": proc.returncode}
             time.sleep(delay)
 
 

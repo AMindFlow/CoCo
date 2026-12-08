@@ -21,7 +21,7 @@ from .errors import DeliveryError, require
 from .home_security import require_private_home
 from .observability import request_secrets
 from .recovery import _SECRET_TEXT, _transaction
-from .resources import RESOURCE_FAILURES, ResourceError, resource_admission_inputs, resource_selection
+from .resources import HARNESS_FAMILY_ALIASES, RESOURCE_FAILURES, ResourceError, resource_admission_inputs, resource_selection
 from .runner import _NAMED_CREDENTIAL, redact_text
 from .schemas import task_attempt_limit
 from .storage import canonical, digest
@@ -117,10 +117,9 @@ def _preferred_option_ids(core, scope, task, options):
 def _lease_family(core, option, lease):
     harness = option["entry"]["harness"]
     observed_family = core.harness_family(option) or harness
-    aliases = {"codex_exec": "codex", "dsh_headless": "dsh", "stdio_file": "stdio"}
-    family = aliases.get(observed_family, observed_family)
+    family = HARNESS_FAMILY_ALIASES.get(observed_family, observed_family)
     caller = lease.get("caller_harness")
-    same_family = aliases.get(caller, caller) == family
+    same_family = HARNESS_FAMILY_ALIASES.get(caller, caller) == family
     if lease.get("execution_mode") == "native_lease" and not same_family:
         raise DeliveryError("INPUT_INVALID", "native_lease requires caller_harness to match the selected harness family",
                             details={"field_path": "/caller_harness"})

@@ -115,15 +115,17 @@ _WAVE_SETTINGS = _BATCH_DISPATCH_FIELDS | _VERIFICATION_OVERRIDES | {
     "timeout_seconds": "number", "auto_verify": "boolean", "compact": "boolean",
 }
 _LEASE_RELEASE_FIELDS = {"releases": "array"}
+LEASE_RELEASE_OPTIONAL_FIELDS = {
+    "summary": "string", "auto_commit_worktree": "boolean", "analysis_content": "string", "object_ref": "string",
+}
 _LEASE_RELEASE_ITEMS = {"releases": {
     "type": "object",
     "required_fields": ["attempt_id", "outcome"],
-    "optional_fields": ["summary", "auto_commit_worktree"],
+    "optional_fields": list(LEASE_RELEASE_OPTIONAL_FIELDS),
     "fields": {
         "attempt_id": {"type": "string", "sensitive": False},
         "outcome": {"type": "string", "sensitive": False, "enum": list(LEASE_RELEASE_OUTCOMES)},
-        "summary": {"type": "string", "sensitive": False},
-        "auto_commit_worktree": {"type": "boolean", "sensitive": False},
+        **{name: {"type": kind, "sensitive": False} for name, kind in LEASE_RELEASE_OPTIONAL_FIELDS.items()},
     },
 }}
 
@@ -652,7 +654,7 @@ COMMAND_CONTRACTS.update({
         example_payload={"scope_id": "demo", "request_id": "acquire-wave", "config_groups": ["local"]}),
     "lease.release": _contract(
         _WRITE | _LEASE_RELEASE_FIELDS, _RUN, reject_unknown=True, category="lease", scope_kind="project",
-        summary="Release completed attempts and report capacity available for deferred tasks.",
+        summary="Release completed attempts, optionally adopt native analysis output, and report available capacity.",
         item_schemas=_LEASE_RELEASE_ITEMS,
         example_payload={"scope_id": "demo", "request_id": "release-attempt",
                          "releases": [{"attempt_id": "attempt-1", "outcome": "SUCCEEDED"}]}),

@@ -5,6 +5,7 @@ import json
 import os
 import plistlib
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -66,37 +67,73 @@ main()
 
 @pytest.fixture(scope="session")
 def packaged_runtime(tmp_path_factory):
+    import fcntl
+
     project_root = Path(__file__).resolve().parents[1]
-    runtime = tmp_path_factory.mktemp("coco-macos-wheel")
-    wheelhouse = runtime / "wheelhouse"
-    wheelhouse.mkdir()
-    base_python = Path(sys.base_prefix) / "bin" / f"python{sys.version_info.major}.{sys.version_info.minor}"
-    pip_python = next((candidate for candidate in (Path(sys.executable), base_python)
-                       if subprocess.run([str(candidate), "-m", "pip", "--version"],
-                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                         check=False).returncode == 0), None)
-    assert pip_python is not None, "An installed Python pip is required to build the packaged daemon fixture"
-    subprocess.run([str(pip_python), "-m", "pip", "wheel", "--no-deps", "--wheel-dir",
-                    str(wheelhouse), str(project_root)], cwd=project_root, check=True)
-    wheel, = wheelhouse.glob("*.whl")
-    environment = runtime / "venv"
-    subprocess.run([str(pip_python), "-m", "venv", str(environment)], check=True)
-    python = environment / "bin" / "python"
-    subprocess.run([str(python), "-m", "pip", "install", "--no-deps", str(wheel)], check=True)
-    package_site = subprocess.run([str(python), "-c",
-                                   "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
-                                  capture_output=True, text=True, check=True).stdout.strip()
-    dependency_site = subprocess.run([sys.executable, "-c",
-                                      "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
-                                     capture_output=True, text=True, check=True).stdout.strip()
-    child_env = os.environ.copy()
-    child_env["PYTHONPATH"] = os.pathsep.join((package_site, dependency_site))
-    packaged_module = subprocess.run(
-        [str(python), "-c", "import controller.daemon; print(controller.daemon.__file__)"],
-        cwd=runtime, env=child_env, capture_output=True, text=True, check=True,
-    ).stdout.strip()
-    assert Path(packaged_module).is_relative_to(Path(package_site)), packaged_module
-    return {"python": python, "env": child_env}
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        shared_parent = tmp_path_factory.getbasetemp().parent
+        runtime = shared_parent / "coco-macos-wheel-shared"
+        lock_path = shared_parent / "coco-macos-wheel-shared.lock"
+    else:
+        runtime = tmp_path_factory.mktemp("coco-macos-wheel")
+        lock_path = runtime / ".build.lock"
+    runtime.mkdir(parents=True, exist_ok=True)
+    ready_file = runtime / "ready.json"
+    with lock_path.open("a+") as lock_handle:
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+        try:
+            if ready_file.is_file():
+                cached = json.loads(ready_file.read_text(encoding="utf-8"))
+                child_env = os.environ.copy()
+                child_env["PYTHONPATH"] = cached["pythonpath"]
+                return {"python": Path(cached["python"]), "env": child_env}
+            wheelhouse = runtime / "wheelhouse"
+            wheelhouse.mkdir(exist_ok=True)
+            base_python = Path(sys.base_prefix) / "bin" / f"python{sys.version_info.major}.{sys.version_info.minor}"
+            pip_python = next((candidate for candidate in (Path(sys.executable), base_python)
+                               if subprocess.run([str(candidate), "-m", "pip", "--version"],
+                                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                                 check=False).returncode == 0), None)
+            assert pip_python is not None, "An installed Python pip is required to build the packaged daemon fixture"
+            src_dir = runtime / "src"
+            if src_dir.exists():
+                shutil.rmtree(src_dir)
+            src_dir.mkdir()
+            for name in ("pyproject.toml", "README.md", "mcp_facade.py"):
+                shutil.copy2(project_root / name, src_dir / name)
+            for name in ("controller", "cli", "adapters", "skills"):
+                shutil.copytree(
+                    project_root / name,
+                    src_dir / name,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+                )
+            subprocess.run([str(pip_python), "-m", "pip", "wheel", "--no-deps", "--wheel-dir",
+                            str(wheelhouse), str(src_dir)], cwd=src_dir, check=True)
+            wheel, = wheelhouse.glob("*.whl")
+            environment = runtime / "venv"
+            subprocess.run([str(pip_python), "-m", "venv", str(environment)], check=True)
+            python = environment / "bin" / "python"
+            subprocess.run([str(python), "-m", "pip", "install", "--no-deps", str(wheel)], check=True)
+            package_site = subprocess.run([str(python), "-c",
+                                           "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
+                                          capture_output=True, text=True, check=True).stdout.strip()
+            dependency_site = subprocess.run([sys.executable, "-c",
+                                              "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
+                                             capture_output=True, text=True, check=True).stdout.strip()
+            pythonpath = os.pathsep.join((package_site, dependency_site))
+            child_env = os.environ.copy()
+            child_env["PYTHONPATH"] = pythonpath
+            packaged_module = subprocess.run(
+                [str(python), "-c", "import controller.daemon; print(controller.daemon.__file__)"],
+                cwd=runtime, env=child_env, capture_output=True, text=True, check=True,
+            ).stdout.strip()
+            assert Path(packaged_module).is_relative_to(Path(package_site)), packaged_module
+            tmp_ready = runtime / f".ready.{os.getpid()}.json"
+            tmp_ready.write_text(json.dumps({"python": str(python), "pythonpath": pythonpath}), encoding="utf-8")
+            tmp_ready.replace(ready_file)
+            return {"python": python, "env": child_env}
+        finally:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
 
 
 class PackagedLocalDelivery(LocalDelivery):

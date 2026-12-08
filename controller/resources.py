@@ -21,6 +21,9 @@ RESOURCE_FAILURES = (
 )
 TRANSIENT_FAILURE_COOLDOWN = timedelta(seconds=60)
 ENTRY_KEYS = ("model", "effort", "harness")
+HARNESS_FAMILY_ALIASES = {"codex_exec": "codex", "agy_exec": "agy", "dsh_headless": "dsh", "stdio_file": "stdio"}
+_AGY_MODEL_ALIASES = {"hydrogen": "gemini-4-hydrogen", "agy-hydrogen": "gemini-4-hydrogen"}
+_AGY_MODEL_EFFORTS = {"low", "medium", "high", "xhigh", "max"}
 
 
 class ResourceError(ValueError):
@@ -512,7 +515,7 @@ class ResourceManager:
                         item["availability"] = "UNAVAILABLE"
                         item["basis"] = "GROUP_DISABLED"
                         item["exclusion_reason"] = "GROUP_DISABLED"
-                    elif any(values[key] not in allowed for key, allowed in constraints.items()):
+                    elif any(not _constraint_matches(key, values[key], allowed) for key, allowed in constraints.items()):
                         item["exclusion_reason"] = "TASK_CONSTRAINT"
                     elif item["availability"] == "EXPECTED_AVAILABLE":
                         results.append(item)
@@ -565,6 +568,30 @@ class ResourceManager:
         return self.candidates(role, config_groups, include_unavailable=True, **kwargs)
 
 
+def _agy_model_base(model):
+    base, _, effort = model.rpartition("-")
+    return base if base.startswith("gemini-4-") and effort in _AGY_MODEL_EFFORTS else model
+
+
+def _constraint_matches(key, actual, allowed):
+    if actual in allowed:
+        return True
+    if key == "harness":
+        family = HARNESS_FAMILY_ALIASES.get(actual, actual)
+        return any(HARNESS_FAMILY_ALIASES.get(value, value) == family for value in allowed)
+    if key == "model":
+        actual = _AGY_MODEL_ALIASES.get(actual, actual)
+        actual_base = _agy_model_base(actual)
+        for value in allowed:
+            model = _AGY_MODEL_ALIASES.get(value, value)
+            model_base = _agy_model_base(model)
+            if model == actual or (
+                model_base == actual_base and (model == model_base or actual == actual_base)
+            ):
+                return True
+    return False
+
+
 def _selection_constraints(constraints):
     if constraints is None:
         return {}
@@ -608,9 +635,45 @@ def _selection_policy(project, task):
     return selection_policy
 
 
+def _intersect_constraint_values(field, left, right):
+    if field == "harness":
+        out = set()
+        for a in left:
+            fa = HARNESS_FAMILY_ALIASES.get(a, a)
+            for b in right:
+                if a == b:
+                    out.add(a)
+                elif fa == HARNESS_FAMILY_ALIASES.get(b, b):
+                    out.add(fa)
+        return sorted(out)
+    if field == "model":
+        out = set()
+        for a in left:
+            na = _AGY_MODEL_ALIASES.get(a, a)
+            ba = _agy_model_base(na)
+            for b in right:
+                if a == b:
+                    out.add(a)
+                    continue
+                nb = _AGY_MODEL_ALIASES.get(b, b)
+                bb = _agy_model_base(nb)
+                if na == nb:
+                    out.add(na)
+                elif ba == bb:
+                    if na == ba:
+                        out.add(nb)
+                    elif nb == bb:
+                        out.add(na)
+        return sorted(out)
+    return sorted(set(left) & set(right))
+
+
 def _intersection(effective, constraints):
-    return {**effective, **{field: sorted(set(values) & set(effective.get(field, values)))
-                          for field, values in constraints.items()}}
+    merged = dict(effective)
+    for field, values in constraints.items():
+        merged[field] = (_intersect_constraint_values(field, effective[field], values)
+                         if field in effective else sorted(set(values)))
+    return merged
 
 
 def resource_admission_inputs(project, task=None):

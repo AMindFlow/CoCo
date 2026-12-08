@@ -456,7 +456,7 @@ def test_complete_review_binds_real_final_checkout_and_preserves_promotion_autho
                 await succeeded(client, "candidate.review.request", **args)
                 assert len(wire.comment_posts) == 1
                 # The captured Codex completion carries no trigger backlink.
-                assert "805" not in wire.summary["body"]
+                assert "805" not in wire.summary["body"].replace(fixtures.T, "")
                 candidate = await succeeded(client, "candidate.freeze", **freeze_args(current))
                 assert candidate["candidate_id"] == CANDIDATE
                 assert (candidate["main_base_sha"], candidate["source_commit"]) == (fixtures.B, fixtures.T)

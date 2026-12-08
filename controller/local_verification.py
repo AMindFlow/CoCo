@@ -539,7 +539,7 @@ def _ui_probe_settings(probe):
     from .ui_probe import _ProbeError, _parse_viewports
 
     defaults = {"inline_assets": True, "viewports": ["1440x900", "390x844"], "audit": True,
-                "strict_ergonomics": False, "eval_js": None}
+                "strict_ergonomics": False, "eval_js": None, "wait_ms": None}
     if not isinstance(probe, dict):
         raise DeliveryError("INPUT_INVALID", "ui_probe must be an object", details={"field_path": "/ui_probe"})
     if unknown := sorted(probe.keys() - (defaults.keys() | {"html", "server"})):
@@ -567,6 +567,10 @@ def _ui_probe_settings(probe):
     if settings["eval_js"] is not None and not isinstance(settings["eval_js"], str):
         raise DeliveryError("INPUT_INVALID", "ui_probe.eval_js must be a string or null",
                             details={"field_path": "/ui_probe/eval_js"})
+    wait_ms = settings["wait_ms"]
+    if wait_ms is not None and (type(wait_ms) is not int or not 0 <= wait_ms <= 15000):
+        raise DeliveryError("INPUT_INVALID", "ui_probe.wait_ms must be an integer within 0..15000",
+                            details={"field_path": "/ui_probe/wait_ms"})
     viewports = settings["viewports"]
     viewport_error = DeliveryError("INPUT_INVALID", "ui_probe.viewports must contain 1..16 WxH sizes within 1..8192",
                                    details={"field_path": "/ui_probe/viewports"})
@@ -1611,16 +1615,21 @@ def _run_ui_probe(repo, settings, scratch, env, *, home=None, scope=None):
     screenshots = []
     try:
         with TemporaryDirectory(prefix="ui-probe-", dir=scratch) as out:
-            args = ["--viewports", ",".join(settings["viewports"]), "--out", out]
+            out_dir = Path(out).resolve()
+            viewports = settings["viewports"]
+            screenshot_out = str(out_dir / "probe.png") if len(viewports) == 1 else str(out_dir)
+            args = ["--viewports", ",".join(viewports), "--out", screenshot_out]
             if html is not None and settings["inline_assets"]:
                 args.append("--inline-assets")
             if settings["audit"]:
                 args.append("--audit")
             if settings["strict_ergonomics"]:
                 args.append("--strict-ergonomics")
+            if (wait_ms := settings.get("wait_ms")) is not None:
+                args.extend(("--wait-ms", str(wait_ms)))
             if settings["eval_js"] is not None:
                 # The probe CLI interprets @ as a file input. Give it only a file we own.
-                script = Path(out) / "eval.js"
+                script = out_dir / "eval.js"
                 script.write_text(settings["eval_js"], encoding="utf-8")
                 args.extend(("--eval-js", f"@{script}"))
             if html is None:
@@ -1634,7 +1643,7 @@ def _run_ui_probe(repo, settings, scratch, env, *, home=None, scope=None):
                     raise _ProbeError("INPUT_INVALID", "UI probe HTML must be a file inside the combined tree")
                 code, result = run_probe(["--html", str(target), *args])
             if home is not None:
-                screenshots = _persist_probe_screenshots(result, Path(out).resolve(), home, scope)
+                screenshots = _persist_probe_screenshots(result, out_dir, home, scope)
     except (_ProbeError, OSError) as error:
         code = 1
         result = (error.as_payload() if isinstance(error, _ProbeError) else
@@ -1670,6 +1679,46 @@ def _run(workspace, inputs, settings, runner, executable, changed, develops, *, 
     return evidence
 
 
+def _valid_playwright_cache(candidate):
+    try:
+        raw = os.fspath(candidate)
+        if not raw or "\0" in raw:
+            return None
+        path = Path(raw)
+        if not path.is_absolute() or ".." in path.parts:
+            return None
+        if not stat.S_ISDIR(os.lstat(path).st_mode):
+            return None
+        return path.resolve()
+    except (OSError, ValueError):
+        return None
+
+
+def _playwright_cache_dir():
+    configured = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()
+    if configured:
+        return _valid_playwright_cache(configured)
+    raw_home = os.environ.get("HOME", "").strip()
+    try:
+        if raw_home:
+            if "\0" in raw_home:
+                return None
+            host_home = Path(raw_home)
+            if not host_home.is_absolute() or ".." in host_home.parts:
+                return None
+        else:
+            host_home = Path.home()
+    except (OSError, ValueError):
+        return None
+    mac_cache = host_home / "Library" / "Caches" / "ms-playwright"
+    linux_cache = host_home / ".cache" / "ms-playwright"
+    caches = (mac_cache, linux_cache) if sys.platform == "darwin" else (linux_cache, mac_cache)
+    for cache in caches:
+        if (valid := _valid_playwright_cache(cache)) is not None:
+            return valid
+    return None
+
+
 def _run_in_directory(workspace, common, inputs, settings, runner, executable, changed,
                       home, scope, directory, isolation):
     repo = Path(directory) / "repo"
@@ -1681,6 +1730,8 @@ def _run_in_directory(workspace, common, inputs, settings, runner, executable, c
     env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ}
     env.update(HOME=str(scratch), TMPDIR=str(scratch), PYTHONDONTWRITEBYTECODE="1",
                PYTHONPYCACHEPREFIX=str(scratch / "pycache"))
+    if (cache_dir := _playwright_cache_dir()) is not None:
+        env["PLAYWRIGHT_BROWSERS_PATH"] = str(cache_dir)
     if runner == "node_test":
         executable, node_version = _select_node(scratch, executable, env)
         versions = {"node": node_version}
