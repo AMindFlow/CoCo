@@ -2365,44 +2365,46 @@ def _compile_macos_webkit_binary(
         if time.monotonic() >= compile_deadline:
             raise _ProbeError("PROBE_TIMEOUT", "UI probe overall deadline exceeded before compilation")
         tmp_swift.write_text(_SWIFT_SOURCE, encoding="utf-8")
-        proc = subprocess.Popen(
-            [
-                swiftc,
-                "-Onone",
-                "-suppress-warnings",
-                str(tmp_swift),
-                "-o",
-                str(tmp_bin),
-                "-framework",
-                "AppKit",
-                "-framework",
-                "WebKit",
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        while True:
-            if cancel_event is not None and cancel_event.is_set():
-                _terminate_and_reap_process(proc)
-                raise _ProbeError("PROBE_CANCELLED", "UI probe compilation cancelled")
-            if proc.poll() is not None:
-                break
-            remaining = compile_deadline - time.monotonic()
-            if remaining <= 0:
-                _terminate_and_reap_process(proc)
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise _ProbeError("PROBE_TIMEOUT", "UI probe overall deadline exceeded during compilation")
-                raise _ProbeError("ENGINE_UNAVAILABLE", "Compiling macOS WebKit probe helper timed out")
-            step = min(remaining, 0.05)
-            if cancel_event is not None:
-                cancel_event.wait(step)
-            else:
-                time.sleep(step)
-        stdout_text, stderr_text = proc.communicate(timeout=2.0)
+        with tempfile.TemporaryFile(mode="w+b") as log_file:
+            proc = subprocess.Popen(
+                [
+                    swiftc,
+                    "-Onone",
+                    "-suppress-warnings",
+                    str(tmp_swift),
+                    "-o",
+                    str(tmp_bin),
+                    "-framework",
+                    "AppKit",
+                    "-framework",
+                    "WebKit",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+            )
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    _terminate_and_reap_process(proc)
+                    raise _ProbeError("PROBE_CANCELLED", "UI probe compilation cancelled")
+                if proc.poll() is not None:
+                    break
+                remaining = compile_deadline - time.monotonic()
+                if remaining <= 0:
+                    _terminate_and_reap_process(proc)
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise _ProbeError("PROBE_TIMEOUT", "UI probe overall deadline exceeded during compilation")
+                    raise _ProbeError("ENGINE_UNAVAILABLE", "Compiling macOS WebKit probe helper timed out")
+                step = min(remaining, 0.05)
+                if cancel_event is not None:
+                    cancel_event.wait(step)
+                else:
+                    time.sleep(step)
+            proc.wait(timeout=2.0)
+            log_file.seek(0)
+            log_text = log_file.read(8192).decode("utf-8", errors="replace")
         if proc.returncode != 0 or not tmp_bin.is_file():
-            detail = (stderr_text or stdout_text or "").strip()[:400]
+            detail = log_text.strip()[:400]
             raise _ProbeError(
                 "ENGINE_UNAVAILABLE",
                 f"Failed to compile macOS WebKit probe helper: {detail or f'exit {proc.returncode}'}",

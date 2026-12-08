@@ -623,8 +623,19 @@ def _make_mock_handler(
         def _drain_chunked_body(self) -> int | None:
             total = 0
             req_deadline = time.monotonic() + _HTTP_SOCKET_TIMEOUT_SECONDS
+
+            def _apply_remaining_timeout() -> bool:
+                rem = req_deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                try:
+                    self.connection.settimeout(rem)
+                except OSError:
+                    return False
+                return True
+
             while True:
-                if time.monotonic() > req_deadline:
+                if not _apply_remaining_timeout():
                     return 408
                 try:
                     size_line = self.rfile.readline(256)
@@ -644,22 +655,24 @@ def _make_mock_handler(
                     return 400
                 if chunk_size == 0:
                     while True:
-                        if time.monotonic() > req_deadline:
+                        if not _apply_remaining_timeout():
                             return 408
                         try:
                             trailer = self.rfile.readline(256)
                         except (TimeoutError, OSError):
                             return 408
-                        if not trailer or trailer in (b"\r\n", b"\n"):
-                            return None
+                        if not trailer:
+                            return 400
                         total += len(trailer)
                         if total > _MAX_REQ_BODY_BYTES:
                             return 413
+                        if trailer in (b"\r\n", b"\n"):
+                            return None
                 if total + chunk_size > _MAX_REQ_BODY_BYTES:
                     return 413
                 remaining = chunk_size
                 while remaining > 0:
-                    if time.monotonic() > req_deadline:
+                    if not _apply_remaining_timeout():
                         return 408
                     try:
                         chunk = self.rfile.read(min(remaining, 65536))
@@ -669,6 +682,8 @@ def _make_mock_handler(
                         return 400
                     remaining -= len(chunk)
                     total += len(chunk)
+                if not _apply_remaining_timeout():
+                    return 408
                 try:
                     crlf = self.rfile.read(2)
                 except (TimeoutError, OSError):
