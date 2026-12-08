@@ -1268,7 +1268,11 @@ def _read_probe_screenshot_in_dir(out, raw_screenshot):
             nxt = os.open(part, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
             os.close(dir_fd)
             dir_fd = nxt
-        file_fd = os.open(rel.parts[-1], os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
+        file_fd = os.open(
+            rel.parts[-1],
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+            dir_fd=dir_fd,
+        )
         try:
             st = os.fstat(file_fd)
             if not stat.S_ISREG(st.st_mode):

@@ -271,6 +271,16 @@ def test_persist_probe_screenshots_rejects_intermediate_symlink_and_non_string(t
     assert shots_bad == []
     assert res_bad["ok"] is False
 
+    fifo_path = out / "named-pipe.png"
+    os.mkfifo(fifo_path)
+    res_fifo = {
+        "ok": True,
+        "viewports": [{"viewport": {"width": 1440, "height": 900}, "screenshot_path": str(fifo_path)}],
+    }
+    shots_fifo = local_verification._persist_probe_screenshots(res_fifo, out, home, "scope-fifo")
+    assert shots_fifo == []
+    assert res_fifo["ok"] is False
+
 
 # ---------------------------------------------------------------------------
 # 6. ui_probe.py V2..V5 edge-case precision on live macOS WebKit
