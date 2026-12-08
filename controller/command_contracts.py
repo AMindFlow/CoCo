@@ -489,7 +489,8 @@ for _action, _summary, _revision in (
         _CAS, _RUN, category="run", summary=_summary, scope_kind="project", revision_field="control_revision",
         example_payload={"scope_id": "demo", "request_id": f"{_action}-demo", "expected_revision": _revision},
         domain_validated=True)
-_ORACLE_DESIGN_FIELDS = {"design_decisions": "array", "verification_plan": "array"}
+_ORACLE_DESIGN_FIELDS = {"design_brief": "object", "design_decisions": "array", "verification_plan": "array"}
+VISUAL_REVIEW_VERDICTS = ("PASS", "NEEDS_POLISH")
 COMMAND_CONTRACTS["oracle.register"] = _contract(
     {name: "integer" if name == "expected_revision" else "string" for name in (
         "scope_id", "request_id", "task_id", "expected_revision", "author_attempt_id",
@@ -534,6 +535,18 @@ COMMAND_CONTRACTS["verification.materialize_local"] = _contract(
     category="verification",
     summary="Materialize a verified local combined tree into an isolated runnable directory without modifying the user checkout.",
     scope_kind="project", example_payload={"scope_id": "demo", "verification_id": _DEMO_DIGEST})
+COMMAND_CONTRACTS["verification.screenshots"] = _contract(
+    _SCOPE, {"verification_id": "string"}, reject_unknown=True, category="verification",
+    summary="Read verified screenshot paths from a local verification in the active run.",
+    scope_kind="project", example_payload={"scope_id": "demo", "verification_id": _DEMO_DIGEST})
+COMMAND_CONTRACTS["review.record_visual"] = _contract(
+    _WRITE | {"verification_id": "string", "verdict": "string", "summary": "string"},
+    {"findings": "array", "reviewer_id": "string"}, reject_unknown=True, category="review",
+    summary="Record a visual review bound to the active run's verification and screenshots.",
+    scope_kind="project", example_payload={"scope_id": "demo", "request_id": "visual-review-demo",
+                                           "verification_id": _DEMO_DIGEST, "verdict": "PASS",
+                                           "summary": "Reviewed desktop and mobile screenshots."})
+COMMAND_CONTRACTS["review.record_visual"]["fields"]["verdict"]["enum"] = list(VISUAL_REVIEW_VERDICTS)
 COMMAND_CONTRACTS["oracle.draft"] = _contract(
     {"scope_id": "string", "request_id": "string", "task_id": "string", "expected_revision": "integer",
      "author_attempt_id": "string", "content_ref": "string", "oracle_id": "string"},

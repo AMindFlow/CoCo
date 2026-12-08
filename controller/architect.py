@@ -1,13 +1,13 @@
 """Architect workpack validation and isolated read-only decomposition CLI (`coco-architect`).
 
-Implements COCO-BETA-R41, R48, and R49:
+Implements COCO-BETA-R41, R48, R49, and R52:
 - `extract_and_validate_workpacks(raw: str | dict) -> dict`:
   Parses raw JSON, a pre-parsed dict, or Markdown containing a fenced
   ```` ```coco-workpacks ... ``` ```` JSON block and strictly validates the
   `coco-workpacks` v1 contract (intent decisions, acceptance checks, 2..8 tasks
   with exact 1 verification Test task and 1..7 parallel Develop tasks,
   repository-relative pairwise-disjoint `owned_paths`, optional `dependencies`,
-  optional tiered `resource_policy`, and optional traceable design and verification entries).
+  optional tiered `resource_policy`, design brief, and traceable design and verification entries).
 - `coco-architect validate --file <path>`:
   Deterministic offline validation emitting structured JSON.
 - `coco-architect decompose --brief <file_or_text> --workspace <dir> ... --out <blueprint.json>`:
@@ -33,12 +33,17 @@ import time
 from typing import Any
 
 from controller.command_contracts import DELIVERY_MODES, validate_delivery_mode
+from controller.design_references import LAYOUT_ARCHETYPES, render_design_catalogue_summary
 from controller.errors import DeliveryError
 
 
 _ALLOWED_TOP_KEYS = frozenset({
-    "schema_version", "intent_decisions", "acceptance_checks", "tasks", "design_decisions", "verification_plan",
+    "schema_version", "intent_decisions", "acceptance_checks", "tasks", "design_brief",
+    "design_decisions", "verification_plan",
 })
+_DESIGN_BRIEF_FIELDS = {"layout_archetype", "design_system_basis", "exemplars", "responsive_rule", "anti_patterns"}
+_EXEMPLAR_FIELDS = {"name", "borrow", "adapt_or_reject"}
+_DESIGN_TOKEN_FIELDS = {"spacing_grid", "type_scale", "control_height", "palette_roles", "border_depth", "radius_scale"}
 _ALLOWED_INTENT_KEYS = frozenset({"topic", "decision", "source"})
 _ALLOWED_INTENT_SOURCES = frozenset({"user_explicit", "agent_default"})
 _ALLOWED_TASK_KEYS = frozenset({
@@ -290,6 +295,39 @@ def _validate_resource_policy(policy: Any, *, role: str, field_path: str) -> dic
     return normalized
 
 
+def validate_design_brief(value, field_path="/design_brief") -> dict:
+    """Validate the frozen brief schema and return an independent copy."""
+    def invalid(message, suffix=""):
+        raise DeliveryError("INPUT_INVALID", message, details={"field_path": field_path + suffix})
+
+    if not isinstance(value, dict) or value.keys() - (_DESIGN_BRIEF_FIELDS | {"tokens"}):
+        invalid("design_brief must be an object with supported fields")
+    if value.get("layout_archetype") not in LAYOUT_ARCHETYPES:
+        invalid("layout_archetype must be a supported layout archetype", "/layout_archetype")
+    for key in ("design_system_basis", "responsive_rule"):
+        if not _is_non_blank_str(value.get(key)):
+            invalid(f"{key} must be a non-blank string", f"/{key}")
+    exemplars = value.get("exemplars")
+    if not isinstance(exemplars, list) or not 1 <= len(exemplars) <= 4:
+        invalid("exemplars must contain 1 to 4 named references", "/exemplars")
+    for idx, exemplar in enumerate(exemplars):
+        if (not isinstance(exemplar, dict) or exemplar.keys() != _EXEMPLAR_FIELDS
+                or not all(map(_is_non_blank_str, exemplar.values()))):
+            invalid("Exemplars require non-blank name, borrow and adapt_or_reject fields", f"/exemplars/{idx}")
+    anti_patterns = value.get("anti_patterns")
+    if (not isinstance(anti_patterns, list) or not 1 <= len(anti_patterns) <= 8
+            or not all(map(_is_non_blank_str, anti_patterns))):
+        invalid("anti_patterns must contain 1 to 8 non-blank strings", "/anti_patterns")
+    if "tokens" in value:
+        tokens = value["tokens"]
+        if not isinstance(tokens, dict) or tokens.keys() - _DESIGN_TOKEN_FIELDS:
+            invalid("tokens must be an object with supported token keys", "/tokens")
+        for key, token in tokens.items():
+            if not _is_non_blank_str(token):
+                invalid(f"{key} must be a non-blank string", f"/tokens/{key}")
+    return deepcopy(value)
+
+
 def _validate_traceability_entries(data, field, required_strings, references, optional_string, *, layers=()):
     entries = data[field]
     path = f"/{field}"
@@ -298,6 +336,8 @@ def _validate_traceability_entries(data, field, required_strings, references, op
     allowed = {*required_strings, references, optional_string}
     if layers:
         allowed.add("layer")
+    else:
+        allowed.add("kind")
     ids = set()
     normalized = []
     for idx, entry in enumerate(entries):
@@ -319,6 +359,9 @@ def _validate_traceability_entries(data, field, required_strings, references, op
         if layers and entry.get("layer") not in layers:
             raise DeliveryError("INPUT_INVALID", f"layer must be one of {', '.join(layers)}",
                                 details={"field_path": f"{entry_path}/layer"})
+        if not layers and entry.get("kind", "behavior") not in ("behavior", "craft"):
+            raise DeliveryError("INPUT_INVALID", "kind must be behavior or craft",
+                                details={"field_path": f"{entry_path}/kind"})
         if entry["id"] in ids:
             raise DeliveryError("INPUT_INVALID", f"{field} IDs must be unique",
                                 details={"field_path": f"{entry_path}/id"})
@@ -331,25 +374,30 @@ def _validate_traceability_entries(data, field, required_strings, references, op
 def validate_oracle_design(data: dict[str, Any]) -> dict[str, Any]:
     """Validate optional adopted design and verification fields at both Oracle entry points."""
     result = {}
+    if "design_brief" in data:
+        result["design_brief"] = validate_design_brief(data["design_brief"])
     if "design_decisions" in data:
         result["design_decisions"] = _validate_traceability_entries(
             data, "design_decisions", ("id", "topic", "decision", "rationale"), "satisfies_constraints", "reference",
         )
     if "verification_plan" in data:
-        plan = _validate_traceability_entries(
+        result["verification_plan"] = _validate_traceability_entries(
             data, "verification_plan", ("id", "outcome"), "covers", "prunes_redundant",
             layers=("unit", "integration", "browser", "manual"),
         )
-        covered = {ref for entry in plan for ref in entry["covers"]}
-        for decision in result.get("design_decisions", []):
-            if decision["id"] not in covered:
-                raise DeliveryError("INPUT_INVALID", f"Verification plan does not cover design decision {decision['id']!r}",
-                                    details={"field_path": "/verification_plan"})
-        result["verification_plan"] = plan
+    covered = {ref for entry in result.get("verification_plan", []) for ref in entry["covers"]}
+    for decision in result.get("design_decisions", []):
+        if decision.get("kind", "behavior") == "craft" and "design_brief" in result:
+            continue
+        if decision["id"] not in covered:
+            raise DeliveryError("INPUT_INVALID", f"Verification plan does not cover design decision {decision['id']!r}",
+                                details={"field_path": "/verification_plan"})
     return result
 
 
-def extract_and_validate_workpacks(raw: str | dict[str, Any]) -> dict[str, Any]:
+def extract_and_validate_workpacks(
+    raw: str | dict[str, Any], *, fallback_design_brief: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Extract and strictly validate a `coco-workpacks` v1 payload."""
     data = _parse_workpacks_source(raw)
 
@@ -628,6 +676,9 @@ def extract_and_validate_workpacks(raw: str | dict[str, Any]) -> dict[str, Any]:
                             },
                         )
 
+    # Decomposition may supply the brief at the command boundary instead of in the blueprint.
+    if fallback_design_brief is not None and "design_brief" not in data:
+        data = {**data, "design_brief": fallback_design_brief}
     result: dict[str, Any] = {
         "intent_decisions": normalized_decisions,
         "acceptance_checks": normalized_checks,
@@ -644,14 +695,20 @@ def build_architect_prompt(brief_text: str, *, leaf_effort: str = "high", delive
     delivery_mode = validate_delivery_mode(delivery_mode, "/delivery_mode")
     guidance = (
         "Use industry standards, established design patterns, and HCI knowledge to adopt high-value, low-cost "
-        "design decisions that honor baseline constraints. For interactive UIs, communicate value and trust at a "
-        "glance, offer editable defaults or examples, and prevent errors at the input. Place the primary action at "
-        "the end of the input path or keep it in view to avoid scroll-back. Use one visual primary action per view, "
-        "preview results in the empty state, and keep core inputs and the primary action balanced in the first "
-        "viewport. Make short choice sets visible, use a restrained three-level type hierarchy, and give peer "
-        "entities symmetric controls and actionable recovery cues. Prefer normal runnable Web service architecture "
+        "design decisions that honor baseline constraints. Use the reference catalogue below to shape UI craft "
+        "around the actual workflow. Prefer normal runnable Web service architecture "
         "with a managed `ui_probe.server` when the project calls for a service. Route complex interaction work "
-        "to higher reasoning effort where warranted."
+        "to higher reasoning effort where warranted.\n\n"
+        f"{render_design_catalogue_summary()}\n\n"
+        "When the baseline includes a UI, choose the best-fitting layout_archetype and 2–3 named exemplars. "
+        "Emit a top-level `design_brief` object in the workpacks with `layout_archetype`, non-blank "
+        "`design_system_basis`, `exemplars` (1–4 objects with non-blank `name`, `borrow`, `adapt_or_reject`), "
+        "a non-blank `responsive_rule` for narrow-screen reading/DOM order and collapse, and `anti_patterns` "
+        "(1–8 non-blank strings). Optional `tokens` uses non-blank strings for "
+        f"{', '.join(sorted(_DESIGN_TOKEN_FIELDS))}.\n"
+        "Tag visual craft decisions as `kind: \"craft\"` for screenshot review under the design brief or explicit "
+        "verification. Do not lock brittle visual micro-placements or specific control styling as rigid behavior "
+        "contracts. Freeze behavioral outcomes, interface and data contracts, and accessibility invariants."
         if delivery_mode == "quality" else
         "Use the simplest viable implementation of the explicit baseline constraints. Omit additional design "
         "decisions and plan only the minimum verification needed to cover those constraints."
@@ -700,10 +757,12 @@ def build_architect_prompt(brief_text: str, *, leaf_effort: str = "high", delive
         "     - `intent_decisions`: non-empty array of `{\"topic\": \"...\", \"decision\": \"...\", \"source\": \"user_explicit\" | \"agent_default\"}`\n"
         "     - `acceptance_checks`: non-empty array of concrete, observable pass/fail check strings\n"
         "     - Optional `design_decisions`: array with unique `id`, `topic`, `decision`, `rationale`, a non-empty "
-        "string array `satisfies_constraints`, and optional `reference` for an established principle or standard.\n"
+        "string array `satisfies_constraints`, optional `kind` (`behavior` by default or `craft`), and optional "
+        "`reference` for an established principle or standard.\n"
         "     - Optional `verification_plan`: array with unique `id`, observable `outcome`, a non-empty string "
         "array `covers`, `layer` (`unit`, `integration`, `browser`, or `manual`), and optional `prunes_redundant`. "
-        "Use non-blank strings for text fields. Include a plan covering every adopted design decision ID.\n"
+        "Use non-blank strings for text fields. Cover every behavior decision ID and every craft decision "
+        "without a design brief.\n"
         "     - `tasks`: array of 2..8 tasks (typically 2..5: exact 1 independent verification `test` task + "
         "1..4 adaptive parallel `develop` tasks). The `test` task MUST have `role: \"test\"`, "
         "`kind: \"verification\"`, `deliver_to: \"local\"`; each `develop` task MUST have `role: \"develop\"`, "

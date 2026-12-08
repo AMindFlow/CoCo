@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
+import secrets
 import selectors
 import shutil
 import signal
@@ -22,6 +23,7 @@ from threading import Event
 import time
 from urllib.parse import quote, unquote
 from xml.etree import ElementTree
+import zlib
 
 from .command_contracts import SENSITIVE_FIELD_NAMES
 from .context import task_profile, unlock_ready_tasks
@@ -40,6 +42,10 @@ _NODE_SUFFIXES = {".mjs", ".js", ".cjs"}
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _SENSITIVE_ENV_MARKERS = ("TOKEN", "SECRET", "PASSWORD", "API_KEY")
 _SERVER_LOG_LIMIT = 16 * 1024
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_PNG_TEXT_CHUNKS = {b"tEXt", b"iTXt", b"zTXt"}
+_SCREENSHOT_LIMIT = 10 * 1024 * 1024
+_SCREENSHOT_DIR = PurePosixPath("artifacts/ui-probe")
 _UI_OWNED_DIRECTORIES = {"client", "frontend", "public", "templates", "ui", "views", "web"}
 _UI_OWNED_SUFFIXES = {".css", ".html", ".jsx", ".svelte", ".tsx", ".vue"}
 _JS_ESCAPE_RE = re.compile(
@@ -709,7 +715,8 @@ def prepare_and_execute(core, scope, payload, caller):
     require(any(dev["state"] == "OUTPUT_READY" for dev in develops),
             "DEPENDENCY_UNSATISFIED", "At least one Develop output must be awaiting verification")
     inputs.update(ordered_inputs)
-    evidence = _run(workspace, inputs, resolved_settings, runner, executable, changed, develops, home=store.root)
+    evidence = _run(workspace, inputs, resolved_settings, runner, executable, changed, develops,
+                    home=store.root, scope=scope)
     return verification_id, checkout, tasks, attempts, oracle, {**inputs, **evidence, "verification_id": verification_id}
 
 
@@ -1138,19 +1145,212 @@ def _suspect_develops(evidence, develops, repo, probe_settings):
     return owners
 
 
-def _probe_receipt(value, repo):
+def _probe_receipt(value, repo, private_roots):
     if isinstance(value, dict):
-        return {_probe_receipt(key, repo): _probe_receipt(item, repo) for key, item in value.items()
+        return {_probe_receipt(key, repo, private_roots): _probe_receipt(item, repo, private_roots)
+                for key, item in value.items()
                 if key != "screenshot_path" and key.lower().replace("-", "_") not in SENSITIVE_FIELD_NAMES
                 and not key.lower().endswith(("_token", "_api_key", "_secret", "_password"))}
     if isinstance(value, list):
-        return [_probe_receipt(item, repo) for item in value]
+        return [_probe_receipt(item, repo, private_roots) for item in value]
     if isinstance(value, str):
-        for root, checkout in ((str(repo.parent), str(repo)), (quote(str(repo.parent)), quote(str(repo)))):
+        for checkout in (str(repo), quote(str(repo))):
             value = value.replace(f"file://{checkout}/", "").replace(f"{checkout}/", "")
+        for root in private_roots:
             value = value.replace(root, "<verification>")
         return redact_text(value, request_secrets.get())
     return value
+
+
+def _read_screenshot(path, *, dir_fd=None):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open(path, flags, dir_fd=dir_fd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _SCREENSHOT_LIMIT:
+            raise ValueError("Screenshot must be a regular file no larger than 10 MiB")
+        with os.fdopen(fd, "rb", closefd=False) as file:
+            raw = file.read(_SCREENSHOT_LIMIT + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > _SCREENSHOT_LIMIT:
+        raise ValueError("Screenshot exceeds 10 MiB")
+    return raw
+
+
+def _sanitize_png(raw):
+    if not raw.startswith(_PNG_MAGIC):
+        raise ValueError("Invalid PNG signature")
+    pos = len(_PNG_MAGIC)
+    chunks = [_PNG_MAGIC]
+    saw_data = False
+    while pos + 12 <= len(raw):
+        size = int.from_bytes(raw[pos:pos + 4], "big")
+        chunk_type = raw[pos + 4:pos + 8]
+        end = pos + 12 + size
+        if end > len(raw) or zlib.crc32(raw[pos + 4:end - 4]) != int.from_bytes(raw[end - 4:end], "big"):
+            raise ValueError("Invalid PNG chunk length or CRC")
+        first = pos == len(_PNG_MAGIC)
+        if (first and (chunk_type != b"IHDR" or size != 13)) or (not first and chunk_type == b"IHDR"):
+            raise ValueError("Invalid PNG header chunk")
+        if chunk_type not in _PNG_TEXT_CHUNKS:
+            chunks.append(raw[pos:end])
+        if chunk_type == b"IDAT":
+            saw_data = True
+        if chunk_type == b"IEND" and size == 0 and end == len(raw) and saw_data:
+            return b"".join(chunks)
+        if chunk_type == b"IEND":
+            break
+        pos = end
+    raise ValueError("Missing or invalid PNG end chunk")
+
+
+def _open_screenshot_dir(home, scope, *, create=False):
+    # Open every component below CoCo Home without following symlinks.
+    home = Path(home).resolve()
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(home, flags)
+    path = home
+    try:
+        for name in ("projects", digest(scope), *_SCREENSHOT_DIR.parts):
+            if create:
+                try:
+                    os.mkdir(name, mode=0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            child = os.open(name, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            path /= name
+            if create and name in _SCREENSHOT_DIR.parts:
+                os.fchmod(fd, 0o700)
+        return fd, path
+    except OSError:
+        os.close(fd)
+        raise
+
+
+def _write_screenshot(dir_fd, filename, raw):
+    temp = f".{secrets.token_hex(16)}.png"
+    with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dir_fd), "wb") as file:
+        try:
+            os.fchmod(file.fileno(), 0o600)
+            file.write(raw)
+            file.flush()
+            os.fsync(file.fileno())
+            os.replace(temp, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        finally:
+            try:
+                os.unlink(temp, dir_fd=dir_fd)
+            except FileNotFoundError:
+                pass
+
+
+def _viewport_label(entry):
+    viewport = entry["viewport"]
+    return f"{viewport['width']}x{viewport['height']}"
+
+
+def _persist_probe_screenshots(result, out, home, scope):
+    screenshots = []
+    for entry in result.get("viewports", [result]):
+        if not (screenshot := entry.get("screenshot_path")):
+            continue
+        viewport = _viewport_label(entry)
+        try:
+            path = out / screenshot
+            if not path.resolve(strict=True).is_relative_to(out):
+                raise ValueError("Screenshot is outside the probe output directory")
+            clean = _sanitize_png(_read_screenshot(path))
+            sha = sha256(clean).hexdigest()
+            filename = f"{sha}.png"
+            fd, _ = _open_screenshot_dir(home, scope, create=True)
+            try:
+                _write_screenshot(fd, filename, clean)
+            finally:
+                os.close(fd)
+        except (OSError, ValueError, RuntimeError):
+            result["ok"] = False
+            result.setdefault("audit_issues", []).append(f"[{viewport}] Screenshot could not be safely persisted")
+            continue
+        screenshots.append({"viewport": viewport, "rel_path": (_SCREENSHOT_DIR / filename).as_posix(),
+                            "sha256": sha, "bytes": len(clean)})
+    return screenshots
+
+
+def screenshot_receipts(verification):
+    probe = (verification or {}).get("ui_probe_result") or {}
+    return probe.get("artifacts", {}).get("screenshots", [])
+
+
+def resolve_screenshots(store, scope, verification):
+    receipts = screenshot_receipts(verification)
+    if not receipts:
+        return []
+    screenshots = []
+    try:
+        fd, directory = _open_screenshot_dir(store.root, scope)
+        try:
+            for receipt in receipts:
+                sha = receipt["sha256"]
+                require(re.fullmatch(r"[0-9a-f]{64}", sha), "EVIDENCE_STALE", "Invalid screenshot digest")
+                filename = f"{sha}.png"
+                require(receipt["rel_path"] == (_SCREENSHOT_DIR / filename).as_posix(),
+                        "EVIDENCE_STALE", "Invalid screenshot evidence path")
+                raw = _read_screenshot(filename, dir_fd=fd)
+                require(len(raw) == receipt["bytes"] and sha256(raw).hexdigest() == sha,
+                        "EVIDENCE_STALE", "Persisted screenshot does not match its verification receipt")
+                screenshots.append({**receipt, "path": str(directory / filename)})
+        finally:
+            os.close(fd)
+    except (OSError, ValueError) as error:
+        raise DeliveryError("EVIDENCE_STALE", "Persisted screenshot is missing or unreadable") from error
+    return screenshots
+
+
+def ui_probe_summary(probe):
+    entries = probe.get("viewports", [probe])
+    telemetry = {}
+    for entry in entries:
+        audit = entry.get("audit") or {}
+        metrics = (audit.get("ergonomics") or {}).get("visual_telemetry")
+        if metrics is not None:
+            telemetry[_viewport_label(entry)] = metrics
+    audit = probe.get("audit") or {}
+    return {
+        "audit_passed": probe.get("audit_passed"),
+        "audit_issues": probe.get("audit_issues", []),
+        "ergonomics_warnings": probe.get("ergonomics_warnings", audit.get("ergonomics_warnings", [])),
+        "visual_telemetry": probe.get("visual_telemetry", telemetry),
+    }
+
+
+def active_probe_verification(store, scope, active_run, verification_id=None):
+    if verification_id is not None:
+        verification = store.get(scope, KIND, verification_id)
+        require(run_id(verification) == active_run, "EVIDENCE_STALE", "Verification belongs to a different run")
+        require(verification.get("ui_probe_result"), "NOT_FOUND", "Verification has no UI probe result")
+        return verification
+    verification = next((row for row in reversed(store.find(scope, KIND))
+                         if run_id(row) == active_run and screenshot_receipts(row)), None)
+    require(verification is not None, "NOT_FOUND", "No verification has persisted screenshots in the active run")
+    return verification
+
+
+def visual_review_binding(verification):
+    return {
+        "verification_id": verification["verification_id"],
+        "combined_tree": verification["combined_tree"],
+        "screenshot_digests": [receipt["sha256"] for receipt in screenshot_receipts(verification)],
+        "run_id": run_id(verification),
+    }
+
+
+def latest_matching_visual_review(verification, reviews, *, verdict=None):
+    binding = visual_review_binding(verification)
+    return next((review for review in reversed(reviews)
+                 if (verdict is None or review["verdict"] == verdict)
+                 and all(review[key] == value for key, value in binding.items())), None)
 
 
 def _capture_server_logs(proc, stdout, stderr, stopped):
@@ -1284,11 +1484,12 @@ def _run_managed_probe(repo, settings, args, scratch, env):
     return code, result
 
 
-def _run_ui_probe(repo, settings, scratch, env):
+def _run_ui_probe(repo, settings, scratch, env, *, home=None, scope=None):
     from .ui_probe import _ProbeError, run_probe
 
     repo = Path(repo).resolve()
     html = settings.get("html")
+    screenshots = []
     try:
         with TemporaryDirectory(prefix="ui-probe-", dir=scratch) as out:
             args = ["--viewports", ",".join(settings["viewports"]), "--out", out]
@@ -1313,6 +1514,8 @@ def _run_ui_probe(repo, settings, scratch, env):
                 if not target.is_relative_to(repo) or target.is_relative_to(repo / ".git") or not target.is_file():
                     raise _ProbeError("INPUT_INVALID", "UI probe HTML must be a file inside the combined tree")
                 code, result = run_probe(["--html", str(target), *args])
+            if home is not None:
+                screenshots = _persist_probe_screenshots(result, Path(out).resolve(), home, scope)
     except (_ProbeError, OSError) as error:
         code = 1
         result = (error.as_payload() if isinstance(error, _ProbeError) else
@@ -1320,24 +1523,36 @@ def _run_ui_probe(repo, settings, scratch, env):
     if code or result.get("ok") is not True:
         result.update(ok=False, audit_passed=False)
     result["target"] = html if html is not None else settings["server"]["path"]
-    return _probe_receipt(result, repo)
+    result.pop("artifacts", None)
+    tmp = Path(gettempdir())
+    roots = {str(repo.parent), str(Path(scratch).absolute()), str(Path(scratch).resolve()),
+             str(tmp / "coco-ui-probe-"), str(tmp.resolve() / "coco-ui-probe-")}
+    if home is not None:
+        roots.update((str(Path(home).absolute()), str(Path(home).resolve())))
+    private_roots = sorted({path for root in roots for path in (root, quote(root), quote(root, safe=""))},
+                           key=len, reverse=True)
+    receipt = _probe_receipt(result, repo, private_roots)
+    if home is not None:
+        receipt["artifacts"] = {"screenshots": screenshots}
+    return receipt
 
 
-def _run(workspace, inputs, settings, runner, executable, changed, develops, *, home=None):
+def _run(workspace, inputs, settings, runner, executable, changed, develops, *, home, scope):
     root, common = _repo(str(workspace))
     temp_parent = _verification_tmp_parent(home, root)
     isolation = {}
     with TemporaryDirectory(prefix="coco-local-verify-", dir=temp_parent) as directory:
         directory = Path(directory).resolve()
         evidence = _run_in_directory(workspace, common, inputs, settings, runner, executable, changed,
-                                     home, directory, isolation)
+                                     home, scope, directory, isolation)
         evidence["suspect_develop_task_ids"] = _suspect_develops(
             evidence, develops, directory / "repo", settings.get("ui_probe"))
     isolation["cleaned_up"] = True
     return evidence
 
 
-def _run_in_directory(workspace, common, inputs, settings, runner, executable, changed, home, directory, isolation):
+def _run_in_directory(workspace, common, inputs, settings, runner, executable, changed,
+                      home, scope, directory, isolation):
     repo = Path(directory) / "repo"
     scratch = Path(directory) / "scratch"
     evidence_dir = Path(directory) / "evidence"
@@ -1454,7 +1669,7 @@ def _run_in_directory(workspace, common, inputs, settings, runner, executable, c
     else:
         failure = None
     if failure is None and (probe_settings := settings.get("ui_probe")) is not None:
-        probe = _run_ui_probe(repo, probe_settings, scratch, env)
+        probe = _run_ui_probe(repo, probe_settings, scratch, env, home=home, scope=scope)
         evidence["ui_probe_result"] = probe
         mutated = tree_mutated()
         if (probe.get("ok") is not True

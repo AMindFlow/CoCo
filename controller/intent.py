@@ -730,6 +730,20 @@ def _is_frozen_oracle(oracle):
     )
 
 
+def visual_review_required(verification, project, active_tasks, oracles):
+    if not local_verification.screenshot_receipts(verification):
+        return False
+    bound_refs = {task.get("oracle_ref") for task in active_tasks}
+    for oracle in oracles:
+        if oracle["oracle_id"] == verification.get("oracle_id") and _is_frozen_oracle(oracle):
+            return bool(oracle.get("design_brief"))
+    return any(
+        oracle["oracle_id"] in bound_refs and _is_frozen_oracle(oracle)
+        and oracle.get("effective_specs_digest") == project.get("effective_specs_digest")
+        and oracle.get("design_brief") for oracle in oracles
+    )
+
+
 def oracle_bindable(oracle):
     return (oracle.get("state") == "frozen" and not oracle.get("blocking_reasons")
             and (oracle.get("review") or {}).get("outcome") == "accepted")
@@ -1657,6 +1671,7 @@ def _project_brief(core, scope, payload):
         verifications = store.find(scope, "local_verification")
         local_candidates = store.find(scope, "local_candidate")
         reviews = store.find(scope, "local_review")
+        visual_reviews = [row for row in store.find(scope, "visual_review") if row["run_id"] == stages.run_id(project)]
         candidates = store.find(scope, "candidate")
         controls = {record["candidate_id"]: record for record in store.find(scope, "candidate_control")}
         approvals = {record.get("authority_ref"): record for record in store.find(scope, "approval")}
@@ -2391,8 +2406,34 @@ def _project_brief(core, scope, payload):
             })
 
     latest_passed = local_verification.latest_passed_verification(verifications)
+    active_passed = local_verification.latest_passed_verification(
+        row for row in verifications if stages.run_id(row) == run_id
+    )
+    visual_required = visual_review_required(active_passed, project, active_tasks, oracles)
+    matching_visual = (local_verification.latest_matching_visual_review(active_passed, visual_reviews)
+                       if active_passed else None)
+    visual_approved = bool(matching_visual and matching_visual["verdict"] == "PASS")
+    visual_review_summary = {
+        "required": visual_required,
+        "verification_id": active_passed["verification_id"] if active_passed else None,
+        "latest_review": visual_reviews[-1] if visual_reviews else None,
+        "current_verification_approved": visual_approved,
+    }
+    needs_visual_review = (local_delivery_complete and visual_required and not visual_approved
+                           and local_verification.verification_covers_active_tasks(active_passed, project, active_tasks)[0])
+    if needs_visual_review:
+        next_actions.append({
+            "code": "RECORD_VISUAL_REVIEW",
+            "summary": "查看当前验证截图后执行 review.record_visual",
+            "verification_id": active_passed["verification_id"],
+            "command": _cli_command("verification.screenshots", {
+                "scope_id": scope, "verification_id": active_passed["verification_id"],
+            }),
+        })
     if (local_delivery_complete and latest_passed
             and local_verification.verification_covers_active_tasks(latest_passed, project, active_tasks)[0]
+            and (not visual_review_required(latest_passed, project, active_tasks, oracles)
+                 or latest_passed == active_passed and visual_approved)
             and not any(candidate["verification_id"] == latest_passed["verification_id"]
                         for candidate in local_candidates)):
         verification_id = latest_passed["verification_id"]
@@ -2461,6 +2502,7 @@ def _project_brief(core, scope, payload):
                     "blocking_reasons",
                     "intent_decisions",
                     "acceptance_checks",
+                    "design_brief",
                     "design_decisions",
                     "verification_plan",
                 ),
@@ -2520,5 +2562,6 @@ def _project_brief(core, scope, payload):
             "resource_summary": resource_summary,
             "candidate_evaluations": candidate_evaluations,
             "cross_review_summary": cross_review,
+            "visual_review_summary": visual_review_summary,
             "local_delivery_summary": local_delivery_summary, "local_candidates": local_candidates,
             "details": details, "markdown": markdown}), verification_payload

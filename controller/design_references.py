@@ -1,0 +1,78 @@
+"""Named references for choosing and adapting a layout to the user's workflow."""
+
+DESIGN_CATALOGUE_VERSION = 1
+LAYOUT_ARCHETYPES = (
+    "workbench", "master_detail", "data_table", "conversational", "canvas_inspector",
+    "wizard_flow", "dashboard_grid", "settings_form",
+)
+
+DESIGN_REFERENCE_CATALOGUE = {
+    "workbench": {
+        "spatial_balance": "Align peer inputs and keep the primary action near them. Give growing output room below.",
+        "exemplars": {
+            "Linear": {"borrow": "Restrained accent and compact action groups", "adapt_or_reject": "Omit deep navigation on focused tasks"},
+            "Vercel": {"borrow": "Distinct text and structured output surfaces", "adapt_or_reject": "Omit marketing-scale padding"},
+            "Refactoring UI": {"borrow": "Group with spacing and contrast", "adapt_or_reject": "Avoid outlines on every nested group"},
+        },
+    },
+    "master_detail": {
+        "spatial_balance": "Size the index for scanning and reserve reading width for detail. On narrow screens, preserve selection on return.",
+        "exemplars": {
+            "Apple HIG": {"borrow": "Selection continuity across split and stacked views", "adapt_or_reject": "Avoid a squeezed permanent split"},
+            "Notion": {"borrow": "Readable detail with editing tools in context", "adapt_or_reject": "Omit workspace layers unrelated to the current item"},
+        },
+    },
+    "data_table": {
+        "spatial_balance": "Align headers and cells, prioritize identifying columns and keep filter state visible near the rows.",
+        "exemplars": {
+            "Airtable": {"borrow": "Clear active views, column types and row selection", "adapt_or_reject": "Avoid exposing every editing tool at once"},
+            "GitHub Primer": {"borrow": "Compact toolbar and clear bulk-action state", "adapt_or_reject": "Keep essential actions visible outside overflow menus"},
+        },
+    },
+    "conversational": {
+        "spatial_balance": "Give the chronological exchange a readable measure and reserve space for the input without covering content.",
+        "exemplars": {
+            "ChatGPT": {"borrow": "A clear composer and legible status near the relevant turn", "adapt_or_reject": "Omit history navigation when the flow has a single thread"},
+            "WCAG 2.2": {"borrow": "Logical focus order and accessible status", "adapt_or_reject": "Avoid moving focus on each incoming update"},
+        },
+    },
+    "canvas_inspector": {
+        "spatial_balance": "Give the canvas the flexible area, pin a narrow inspector to selection and collapse inactive tools first.",
+        "exemplars": {
+            "Figma": {"borrow": "Selection-driven property groups", "adapt_or_reject": "Omit empty inspector groups until relevant"},
+            "VS Code": {"borrow": "Independent, collapsible working regions", "adapt_or_reject": "Expose essential commands without relying on shortcuts"},
+        },
+    },
+    "wizard_flow": {
+        "spatial_balance": "Use one readable column, one decision per step and a consistent back and continue area.",
+        "exemplars": {
+            "Material 3": {"borrow": "Consistent navigation and prominent current state", "adapt_or_reject": "Avoid ornamental step chrome on short flows"},
+            "Shopify Polaris": {"borrow": "Actionable inline validation and progress feedback", "adapt_or_reject": "Avoid splitting tightly coupled fields across steps"},
+        },
+    },
+    "dashboard_grid": {
+        "spatial_balance": "Size modules by decision priority and align comparable metrics on shared baselines.",
+        "exemplars": {
+            "Stripe Dashboard": {"borrow": "A consistent metric grid and aligned date ranges", "adapt_or_reject": "Avoid charts without a decision or comparison"},
+            "Refactoring UI": {"borrow": "Use type weight and whitespace for hierarchy", "adapt_or_reject": "Avoid identical emphasis on every tile"},
+        },
+    },
+    "settings_form": {
+        "spatial_balance": "Group controls by user intent and keep labels, help, validation and the save state close to the affected fields.",
+        "exemplars": {
+            "Raycast": {"borrow": "Scannable categories and consistent control alignment", "adapt_or_reject": "Avoid dense shortcut rows for infrequent settings"},
+            "Apple HIG": {"borrow": "Familiar controls for persistent preferences", "adapt_or_reject": "Avoid switches for one-time operations"},
+        },
+    },
+}
+
+
+def render_design_catalogue_summary() -> str:
+    """Render the catalogue for prompts without duplicating its guidance."""
+    lines = [f"Design reference catalogue v{DESIGN_CATALOGUE_VERSION}"]
+    for archetype in LAYOUT_ARCHETYPES:
+        entry = DESIGN_REFERENCE_CATALOGUE[archetype]
+        lines.append(f"- {archetype} — {entry['spatial_balance']}")
+        for name, exemplar in entry["exemplars"].items():
+            lines.append(f"  {name} — Borrow {exemplar['borrow']}. {exemplar['adapt_or_reject']}.")
+    return "\n".join(lines)

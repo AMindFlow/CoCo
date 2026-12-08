@@ -16,7 +16,7 @@ import time
 import uuid
 
 from .command_contracts import (
-    DEFAULT_WAVE_TIMEOUT_SECONDS, _BATCH_DISPATCH_FIELDS, _VERIFICATION_OVERRIDES,
+    DEFAULT_WAVE_TIMEOUT_SECONDS, VISUAL_REVIEW_VERDICTS, _BATCH_DISPATCH_FIELDS, _VERIFICATION_OVERRIDES,
     enrich_input_invalid, inspect_command_contract, json_type_name, list_command_contracts, project_delivery_mode,
     validate_command_payload, validate_delivery_mode,
 )
@@ -220,6 +220,7 @@ class Controller:
         self.handlers["verification.local"] = self.verification_local
         self.handlers["task.dispatch"] = self.task_dispatch
         self.handlers["review.record_local"] = self.review_record_local
+        self.handlers["review.record_visual"] = self.review_record_visual
 
     @staticmethod
     def restore_resource_observations(store, resources):
@@ -382,8 +383,9 @@ class Controller:
                 },
             )
         self.authorize(caller, scope, command)
-        if command in {"task.dispatch", "review.record_local", "review.evaluate_local", "project.brief",
-                       "candidate.evaluate", "candidate.freeze_local", "verification.materialize_local",
+        if command in {"task.dispatch", "review.record_local", "review.record_visual", "review.evaluate_local",
+                       "project.brief", "candidate.evaluate", "candidate.freeze_local",
+                       "verification.materialize_local", "verification.screenshots",
                        "oracle.bind", "oracle.apply_decomposition"}:
             require(scope != "authority", "PERMISSION_REQUIRED", "Command requires project scope")
         self.require_mutation_authority(scope, command)
@@ -441,8 +443,10 @@ class Controller:
         selected_run = None
         if scope != "authority" and command != "project.register":
             project = self.project(scope)
-            stages.require_current_run(project, payload.get("run_id"))
             selected_run = stages.run_id(project)
+            # A visual review selects its run through the required verification receipt.
+            if command != "review.record_visual":
+                stages.require_current_run(project, payload.get("run_id"))
         if refresh:
             self.refresh_resources()
         host_event = None
@@ -1577,7 +1581,15 @@ class Controller:
                 "field_path": "/reason",
                 "recoverable_action": "Supply a nonempty string reason explaining why the task is being retried.",
             })
+        retry_verification_id = failed_verification
         if reopen:
+            current_run = stages.run_id(self.project(scope))
+            prior = local_verification.latest_passed_verification(
+                row for row in self.store.find(scope, local_verification.KIND)
+                if stages.run_id(row) == current_run
+                and attempt["attempt_id"] in (row.get("develop_attempt_ids") or [row.get("develop_attempt_id")])
+            )
+            retry_verification_id = prior["verification_id"] if prior else task.get("local_verification_id")
             for field in ("completion_tier", "delivery_outcome", "verified_output_ref", "completion_review_ref",
                           "local_verification_id", "local_verification_ref", "verified_combined_tree"):
                 task.pop(field, None)
@@ -1599,8 +1611,8 @@ class Controller:
         for field in ("output_manifest_ref", "required_object_refs", "verified_git_commits", "rules_snapshot_ref",
                       *local_verification.RETRY_MARKERS):
             task.pop(field, None)
-        if failed_verification:
-            task["retry_local_verification_id"] = failed_verification
+        if retry_verification_id:
+            task["retry_local_verification_id"] = retry_verification_id
             task["retry_from_attempt_id"] = attempt["attempt_id"]
         elif not reopen and attempt.get("not_started") is True and task.get("retry_local_verification_id"):
             task["retry_from_attempt_id"] = attempt["attempt_id"]  # Preserve failed verification while aligning attempt id.
@@ -1674,6 +1686,27 @@ class Controller:
                 "CANDIDATE_PHASE_INCOMPLETE", "A passed local verification and local completion of all active tasks are required")
         covered, reason = local_verification.verification_covers_active_tasks(verification, project, tasks)
         require(covered, "CANDIDATE_PHASE_INCOMPLETE", reason)
+        if intent.visual_review_required(verification, project, tasks, self.store.find(scope, "oracle")):
+            active_run = stages.run_id(project)
+            require(stages.run_id(verification) == active_run, "EVIDENCE_STALE",
+                    "Visual evidence must belong to the active run")
+            reviews = [row for row in self.store.find(scope, "visual_review") if row["run_id"] == active_run]
+            latest = local_verification.latest_matching_visual_review(verification, reviews)
+            if latest is None:
+                binding = local_verification.visual_review_binding(verification)
+                older_ids = set()
+                for row in self.store.find(scope, local_verification.KIND):
+                    if row["verification_id"] == binding["verification_id"]:
+                        break
+                    older_ids.add(row["verification_id"])
+                require(not any(row["verdict"] == "PASS" and (
+                    row["verification_id"] in older_ids
+                    or row["combined_tree"] != binding["combined_tree"]
+                    or row["screenshot_digests"] != binding["screenshot_digests"]
+                ) for row in reviews), "EVIDENCE_STALE", "Visual approval belongs to other verification evidence")
+            require(latest and latest["verdict"] == "PASS", "CANDIDATE_PHASE_INCOMPLETE",
+                    "Record a passing visual review for this verification before freezing")
+            local_verification.resolve_screenshots(self.store, scope, verification)
         result = self.store.put(scope, "local_candidate", key, {
             "candidate_id": key, "run_id": stages.run_id(project),
             "verification_id": verification["verification_id"], "combined_tree": verification["combined_tree"],
@@ -1855,22 +1888,23 @@ class Controller:
         from .architect import extract_and_validate_workpacks
 
         raw_bytes = self.store.object_get(scope, p["content_ref"])
+        design_brief = p.get("design_brief")
         workpacks = p.get("workpacks")
         if workpacks is None:
             try:
                 raw_text = raw_bytes.decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise DeliveryError("INPUT_INVALID", "Oracle workpacks must be UTF-8 text") from exc
-            workpacks = extract_and_validate_workpacks(raw_text)
+            workpacks = extract_and_validate_workpacks(raw_text, fallback_design_brief=design_brief)
         else:
-            workpacks = extract_and_validate_workpacks(workpacks)
+            workpacks = extract_and_validate_workpacks(workpacks, fallback_design_brief=design_brief)
             try:
                 raw_text = raw_bytes.decode("utf-8")
             except UnicodeDecodeError:
                 raw_text = None
             if raw_text is not None:
                 try:
-                    embedded = extract_and_validate_workpacks(raw_text)
+                    embedded = extract_and_validate_workpacks(raw_text, fallback_design_brief=design_brief)
                 except DeliveryError:
                     embedded = None
                 if embedded is not None and embedded != workpacks:
@@ -1890,7 +1924,7 @@ class Controller:
                                                         added_ids=set(new_ids))
         key = p["oracle_id"]
         oracle_fields = {field: workpacks[field] for field in (
-            "intent_decisions", "acceptance_checks", "design_decisions", "verification_plan",
+            "intent_decisions", "acceptance_checks", "design_brief", "design_decisions", "verification_plan",
         ) if field in workpacks}
         oracle = self.oracle_register(scope, oracle_fields | p, caller)
         self.task_complete(scope, {"task_id": task["task_id"], "review_ref": p["review_ref"],
@@ -2402,6 +2436,30 @@ class Controller:
     def review_record_local(self, scope, p, caller):
         return intent.record_local_review(self, scope, p)
 
+    def review_record_visual(self, scope, p, caller):
+        verdict = p["verdict"]
+        if verdict not in VISUAL_REVIEW_VERDICTS:
+            raise DeliveryError("INPUT_INVALID", "Use PASS or NEEDS_POLISH", details={"field_path": "/verdict"})
+        findings = p.get("findings", [])
+        if "findings" in p and not (findings and intent._strings(findings)):
+            raise DeliveryError("INPUT_INVALID", "findings must contain non-blank strings",
+                                details={"field_path": "/findings"})
+        active_run = stages.run_id(self.project(scope))
+        verification = local_verification.active_probe_verification(self.store, scope, active_run, p["verification_id"])
+        require(local_verification.resolve_screenshots(self.store, scope, verification),
+                "CANDIDATE_PHASE_INCOMPLETE", "Visual review requires persisted screenshots")
+        review_id = digest([caller.identity, p["request_id"]])
+        record = self.store.put(scope, "visual_review", review_id, {
+            **local_verification.visual_review_binding(verification),
+            "review_id": review_id, "verdict": verdict, "summary": p["summary"],
+            "findings": findings, "reviewer_id": p.get("reviewer_id"), "recorded_at": time.time(),
+        }, None)
+        self.store.event(scope, "review.visual_recorded", {
+            "review_id": review_id, "verification_id": p["verification_id"], "run_id": active_run,
+            "verdict": verdict,
+        })
+        return record
+
     def query(self, command, p, caller):
         if command == "command.list":
             validate_command_payload("command.list", p)
@@ -2418,6 +2476,16 @@ class Controller:
             return intent.project_brief(self, scope, p)
         if command == "verification.materialize_local":
             return local_verification.materialize_local(self, scope, p, caller)
+        if command == "verification.screenshots":
+            active_run = stages.run_id(self.project(scope))
+            verification = local_verification.active_probe_verification(
+                self.store, scope, active_run, p.get("verification_id"))
+            return {
+                "verification_id": verification["verification_id"],
+                "combined_tree": verification["combined_tree"], "status": verification["status"],
+                "screenshots": local_verification.resolve_screenshots(self.store, scope, verification),
+                "ui_probe_summary": local_verification.ui_probe_summary(verification["ui_probe_result"]),
+            }
         if command == "candidate.evaluate":
             return candidate_gate.evaluate_candidate(self, scope, p, caller)
         if command in {"stage.get", "stage.list"}:

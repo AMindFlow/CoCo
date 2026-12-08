@@ -135,10 +135,29 @@ async def delivery_project_brief(project_id: str, include_details: bool = False,
 async def delivery_oracle_apply_decomposition(project_id: str, request_id: str, task_id: str, expected_revision: int,
                                               author_attempt_id: str, oracle_id: str, content_ref: str,
                                               review_ref: str, actor_id: str, raw_message: str,
-                                              run_id: str | None = None, workpacks: dict | None = None) -> dict:
+                                              run_id: str | None = None, workpacks: dict | None = None,
+                                              design_brief: dict | None = None) -> dict:
     """Freeze a reviewed analysis Oracle and append its bound workpacks atomically."""
     payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
     return await delivery_command("oracle.apply_decomposition", {"scope_id": project_id, **payload})
+
+
+@server.tool()
+async def delivery_verification_screenshots(project_id: str, verification_id: str | None = None) -> dict:
+    """Read the local screenshot paths and audit summary for an active-run verification."""
+    payload = {"scope_id": project_id}
+    if verification_id is not None:
+        payload["verification_id"] = verification_id
+    return await delivery_command("verification.screenshots", payload)
+
+
+@server.tool()
+async def delivery_review_record_visual(project_id: str, request_id: str, verification_id: str,
+                                        verdict: str, summary: str, findings: list[str] | None = None,
+                                        reviewer_id: str | None = None) -> dict:
+    """Record a PASS or NEEDS_POLISH review of the verification's persisted screenshots."""
+    payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
+    return await delivery_command("review.record_visual", {"scope_id": project_id, **payload})
 
 
 @server.tool()

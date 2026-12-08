@@ -120,7 +120,7 @@ def oracle_context_inputs(store, scope, task):
                 and oracle.get("effective_specs_digest") == task["effective_specs_digest"]):
             inputs = {"oracle_object_ref": oracle["oracle_content_ref"], "oracle_id": oracle["oracle_id"],
                       "oracle_revision": oracle["revision"]}
-            for field in ("intent_decisions", "acceptance_checks", "design_decisions", "verification_plan"):
+            for field in ("intent_decisions", "acceptance_checks", "design_brief", "design_decisions", "verification_plan"):
                 if oracle.get(field):
                     inputs[f"oracle_{field}"] = oracle[field]
             return inputs
@@ -197,7 +197,7 @@ def _baseline_content_for_context(store, scope, baseline_ref):
 
 
 def _retry_context(store, scope, task):
-    from .local_verification import KIND, _find
+    from .local_verification import KIND, _find, latest_matching_visual_review, resolve_screenshots, ui_probe_summary
 
     reason, prior_id = task.get("retry_reason"), task.get("retry_from_attempt_id")
     safe_reason = _retry_text(str(reason))[:1200].rstrip() if reason else reason
@@ -224,7 +224,16 @@ def _retry_context(store, scope, task):
             retry["worktree_head"] = None
 
     verification_id = task.get("retry_local_verification_id")
-    if verification_id and (rec := _find(store, scope, KIND, verification_id)) is not None and rec["status"] == "FAILED":
+    if not verification_id or (rec := _find(store, scope, KIND, verification_id)) is None:
+        return retry
+    if probe := rec.get("ui_probe_result"):
+        polish = latest_matching_visual_review(rec, store.find(scope, "visual_review"), verdict="NEEDS_POLISH")
+        retry["ui_probe_feedback"] = {
+            "verification_id": verification_id, **ui_probe_summary(probe),
+            "findings": [_retry_text(finding) for finding in polish["findings"]] if polish else [],
+            "screenshots": resolve_screenshots(store, scope, rec),
+        }
+    if rec["status"] == "FAILED":
         failure = {key: rec[key] for key in ("verification_id", "evidence_ref", "status", "failure_class",
                                            "test_task_id", "develop_task_id", "develop_commit", "test_commit")}
         for category in ("passed", "failed", "skipped"):

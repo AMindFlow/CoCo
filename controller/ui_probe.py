@@ -553,9 +553,70 @@ _COLLECT_METRICS_JS = """(function() {
     return (pText.length - aText.length) >= 10;
   }
 
+  function hasVisibleBorder(cs) {
+    if (!cs) { return false; }
+    var bw = parseFloat(cs.borderTopWidth);
+    if (isNaN(bw) || bw <= 0) { return false; }
+    var bs = String(cs.borderTopStyle || '').toLowerCase();
+    if (!bs || bs === 'none' || bs === 'hidden') { return false; }
+    var bc = parseColor(cs.borderTopColor);
+    if (bc && bc.a <= 0.01) { return false; }
+    return true;
+  }
+
+  function hasExplicitNumericGridRow(cs) {
+    if (!cs) { return false; }
+    var grs = String(cs.gridRowStart || '').trim().toLowerCase();
+    if (grs && grs !== 'auto' && grs !== 'normal') {
+      var parsedStart = parseInt(grs, 10);
+      if (!isNaN(parsedStart)) { return true; }
+    }
+    var gr = String(cs.gridRow || '').trim().toLowerCase();
+    if (gr && gr !== 'auto' && gr !== 'auto / auto' && gr !== 'normal') {
+      var slashIdx = gr.indexOf('/');
+      var head = (slashIdx !== -1 ? gr.slice(0, slashIdx) : gr).trim();
+      var parsedRow = parseInt(head, 10);
+      if (!isNaN(parsedRow)) { return true; }
+    }
+    return false;
+  }
+
+  function hasExplicitReorderBetween(elA, elB) {
+    if (!elA || !elB) { return false; }
+    var checkChain = function(startEl, otherEl) {
+      var cur = startEl;
+      var steps = 0;
+      while (cur && cur.nodeType === 1 && steps < 8) {
+        if (nodeContains(cur, otherEl)) { break; }
+        var cCs = window.getComputedStyle(cur);
+        if (cCs) {
+          var ord = parseInt(cCs.order, 10);
+          if (!isNaN(ord) && ord !== 0) { return true; }
+          if (hasExplicitNumericGridRow(cCs)) { return true; }
+        }
+        var par = cur.parentElement;
+        if (par) {
+          var pCs = window.getComputedStyle(par);
+          if (pCs && String(pCs.flexDirection || '').toLowerCase() === 'column-reverse') {
+            return true;
+          }
+        }
+        cur = par;
+        steps += 1;
+      }
+      return false;
+    };
+    return checkChain(elA, elB) || checkChain(elB, elA);
+  }
+
   var viewportHeight = window.innerHeight || (de ? de.clientHeight : 0) || 0;
   var ergSignals = [];
   var ergWarnings = [];
+  var ctaFoldOverflowPx = 0;
+  var columnBottomGapPx = 0;
+  var maxBorderNesting = 0;
+  var distinctFontSizes = 0;
+  var mobileVisualDomInverted = false;
   var primaryCta = {
     found: false,
     selector: null,
@@ -1185,6 +1246,316 @@ _COLLECT_METRICS_JS = """(function() {
           selectorFor(unnamedEls[0])
         );
       }
+
+      // V1_CTA_BELOW_FOLD (desktop advisory)
+      if (viewportWidth >= 1024 && viewportHeight > 0 && bestBtn && !primaryCta.sticky) {
+        if (bestBtn.rect.bottom > viewportHeight + 4) {
+          ctaFoldOverflowPx = Math.round(bestBtn.rect.bottom - viewportHeight);
+          addAdvisory(
+            'V1_CTA_BELOW_FOLD',
+            'Primary CTA (' + primaryCta.selector + ') extends ' + ctaFoldOverflowPx + 'px below desktop fold (bottom=' + Math.round(bestBtn.rect.bottom) + ', vh=' + viewportHeight + ')',
+            primaryCta.selector
+          );
+        }
+      }
+
+      // V2_VISUAL_DOM_ORDER (mobile visual vs DOM inversion; strict-ergonomics blocking)
+      if (viewportWidth > 0 && viewportWidth <= 640 && visibleFormControls.length > 0) {
+        var primaryInputEl = null;
+        var formEls = doc.querySelectorAll('form');
+        var bestFormCount = 0;
+        for (var fi = 0; fi < formEls.length; fi++) {
+          var fe = formEls[fi];
+          if (!isVisibleWithArea(fe)) { continue; }
+          var fCnt = 0;
+          for (var fci2 = 0; fci2 < visibleFormControls.length; fci2++) {
+            if (nodeContains(fe, visibleFormControls[fci2].el)) { fCnt += 1; }
+          }
+          if (fCnt > bestFormCount) {
+            bestFormCount = fCnt;
+            primaryInputEl = fe;
+          }
+        }
+        if (!primaryInputEl) {
+          var fallbackUp = visibleFormControls[0].el.parentElement;
+          while (fallbackUp && fallbackUp !== body && fallbackUp !== de) {
+            var fbTag = String(fallbackUp.tagName || '').toUpperCase();
+            if (fbTag === 'SECTION' || fbTag === 'ARTICLE' || fbTag === 'DIV') {
+              primaryInputEl = fallbackUp;
+              break;
+            }
+            fallbackUp = fallbackUp.parentElement;
+          }
+        }
+        if (primaryInputEl) {
+          var inputRefEl = primaryInputEl;
+          var curUp = primaryInputEl;
+          while (curUp && curUp.parentElement && curUp.parentElement !== de) {
+            var upPar = curUp.parentElement;
+            var upParCs = window.getComputedStyle(upPar);
+            var upDisp = upParCs ? String(upParCs.display || '').toLowerCase() : '';
+            if (upDisp.indexOf('grid') !== -1 || upDisp.indexOf('flex') !== -1) {
+              inputRefEl = curUp;
+              break;
+            }
+            if (upPar === body) { break; }
+            curUp = upPar;
+          }
+          var v2Cands = doc.querySelectorAll('section,aside,article,div');
+          var v2InvertedEl = null;
+          var v2AnchorEl = null;
+          for (var v2i = 0; v2i < v2Cands.length; v2i++) {
+            var v2c = v2Cands[v2i];
+            if (!isVisibleWithArea(v2c)) { continue; }
+            var v2Cs = window.getComputedStyle(v2c);
+            if (v2Cs && (v2Cs.position === 'fixed' || v2Cs.position === 'sticky')) { continue; }
+            var v2r = getRect(v2c);
+            if (!v2r || v2r.width < 40 || v2r.height < 20) { continue; }
+            if (typeof v2c.querySelector === 'function') {
+              if (v2c.querySelector("input:not([type='hidden']):not([type='button']):not([type='submit']):not([type='reset']),select,textarea")) {
+                continue;
+              }
+            }
+            var anchorEl = inputRefEl;
+            if (nodeContains(anchorEl, v2c) || nodeContains(v2c, anchorEl)) {
+              anchorEl = null;
+              var walkCtrl = visibleFormControls[0].el;
+              while (walkCtrl && walkCtrl.parentElement && walkCtrl.parentElement !== body && walkCtrl.parentElement !== de) {
+                if (!nodeContains(walkCtrl.parentElement, v2c)) {
+                  walkCtrl = walkCtrl.parentElement;
+                } else {
+                  break;
+                }
+              }
+              if (walkCtrl && !nodeContains(walkCtrl, v2c) && !nodeContains(v2c, walkCtrl)) {
+                anchorEl = walkCtrl;
+              }
+            }
+            if (!anchorEl || typeof anchorEl.compareDocumentPosition !== 'function') { continue; }
+            if ((anchorEl.compareDocumentPosition(v2c) & 4) === 0) { continue; }
+            var aRect = getRect(anchorEl);
+            if (!aRect) { continue; }
+            if (v2r.bottom <= aRect.top + 8 || v2r.top < aRect.top - 24) {
+              if (hasExplicitReorderBetween(anchorEl, v2c)) {
+                v2InvertedEl = v2c;
+                v2AnchorEl = anchorEl;
+                break;
+              }
+            }
+          }
+          if (v2InvertedEl) {
+            mobileVisualDomInverted = true;
+            addAdvisory(
+              'V2_VISUAL_DOM_ORDER',
+              'Non-form container (' + selectorFor(v2InvertedEl) + ') follows primary input (' + selectorFor(v2AnchorEl) + ') in DOM order but is visually hoisted above it on narrow viewport via CSS reordering',
+              selectorFor(v2InvertedEl)
+            );
+          }
+        }
+      }
+
+      // V3_COLUMN_IMBALANCE (desktop advisory)
+      if (viewportWidth >= 1024 && viewportHeight > 0) {
+        var allLayoutEls = doc.querySelectorAll('body,div,main,section,article,aside,form');
+        var imbalancedColEl = null;
+        for (var li3 = 0; li3 < allLayoutEls.length; li3++) {
+          var lEl = allLayoutEls[li3];
+          if (!isVisibleWithArea(lEl)) { continue; }
+          var lCs = window.getComputedStyle(lEl);
+          var lDisp = lCs ? String(lCs.display || '').toLowerCase() : '';
+          if (lDisp !== 'grid' && lDisp !== 'inline-grid' && lDisp !== 'flex' && lDisp !== 'inline-flex') {
+            continue;
+          }
+          var lKids = lEl.children || [];
+          var visCols = [];
+          for (var ki = 0; ki < lKids.length; ki++) {
+            var kEl = lKids[ki];
+            if (!isVisibleWithArea(kEl)) { continue; }
+            var kCs = window.getComputedStyle(kEl);
+            if (kCs && (kCs.position === 'fixed' || kCs.position === 'absolute')) { continue; }
+            var kRect = getRect(kEl);
+            if (!kRect || kRect.width < 200 || kRect.height < 40) { continue; }
+            visCols.push({ el: kEl, rect: kRect });
+          }
+          for (var ca = 0; ca < visCols.length; ca++) {
+            for (var cb = ca + 1; cb < visCols.length; cb++) {
+              var colA = visCols[ca];
+              var colB = visCols[cb];
+              var hSep = (colA.rect.right <= colB.rect.left + 8) || (colB.rect.right <= colA.rect.left + 8);
+              if (!hSep) { continue; }
+              var vOv = Math.min(colA.rect.bottom, colB.rect.bottom) - Math.max(colA.rect.top, colB.rect.top);
+              var topAligned = Math.abs(colA.rect.top - colB.rect.top) <= 48;
+              if (vOv < 20 && !topAligned) { continue; }
+              var gapPx = Math.round(Math.abs(colA.rect.bottom - colB.rect.bottom));
+              if (gapPx > columnBottomGapPx) {
+                columnBottomGapPx = gapPx;
+                imbalancedColEl = (colA.rect.bottom < colB.rect.bottom) ? colA.el : colB.el;
+              }
+            }
+          }
+        }
+        if (columnBottomGapPx > 0.35 * viewportHeight && imbalancedColEl) {
+          addAdvisory(
+            'V3_COLUMN_IMBALANCE',
+            'Side-by-side desktop columns have ' + columnBottomGapPx + 'px bottom gap (exceeds 35% of viewport height ' + viewportHeight + 'px)',
+            selectorFor(imbalancedColEl)
+          );
+        }
+      }
+
+      // V4_CRAMPED_SCROLL_CLIP (advisory)
+      var scrollCandEls = doc.querySelectorAll('textarea,pre,code,div,section,aside,article');
+      var crampedEls = [];
+      for (var v4i = 0; v4i < scrollCandEls.length; v4i++) {
+        var v4e = scrollCandEls[v4i];
+        if (!isVisibleWithArea(v4e)) { continue; }
+        var v4Tag = String(v4e.tagName || '').toUpperCase();
+        var v4Cs = window.getComputedStyle(v4e);
+        if (!v4Cs) { continue; }
+        var v4OvY = String(v4Cs.overflowY || v4Cs.overflow || 'visible').toLowerCase();
+        var isCodeOrText = (v4Tag === 'TEXTAREA' || v4Tag === 'PRE' || v4Tag === 'CODE');
+        if (isCodeOrText) {
+          if (v4Tag !== 'TEXTAREA' && v4OvY !== 'auto' && v4OvY !== 'scroll' && v4OvY !== 'hidden' && v4OvY !== 'clip') {
+            continue;
+          }
+        } else {
+          if (v4OvY !== 'auto' && v4OvY !== 'scroll') { continue; }
+          if (!String(v4e.innerText || v4e.textContent || '').trim()) { continue; }
+        }
+        if (v4e.clientHeight > 0 && v4e.scrollHeight > v4e.clientHeight + 4) {
+          var v4Fs = parseFloat(v4Cs.fontSize);
+          if (isNaN(v4Fs) || v4Fs <= 0) { v4Fs = 14; }
+          var v4Lh = parseFloat(v4Cs.lineHeight);
+          if (isNaN(v4Lh) || v4Lh <= 0) { v4Lh = v4Fs * 1.4; }
+          var v4PadV = (parseFloat(v4Cs.paddingTop) || 0) + (parseFloat(v4Cs.paddingBottom) || 0);
+          var v4InnerH = Math.max(0, v4e.clientHeight - v4PadV);
+          if (v4InnerH < 1.8 * v4Lh || v4e.clientHeight < 1.8 * v4Lh) {
+            crampedEls.push(v4e);
+          }
+        }
+      }
+      if (crampedEls.length > 0) {
+        addAdvisory(
+          'V4_CRAMPED_SCROLL_CLIP',
+          crampedEls.length + ' scrollable text/code container(s) clip overflowing content at under 1.8 visible lines (first: ' + selectorFor(crampedEls[0]) + ')',
+          selectorFor(crampedEls[0])
+        );
+      }
+
+      // V5_REDUNDANT_CHOICE_AFFORDANCE (advisory)
+      var v5HitEl = null;
+      var v5Reason = '';
+      var choiceInputs = doc.querySelectorAll("input[type='radio'],input[type='checkbox']");
+      for (var v5i = 0; v5i < choiceInputs.length; v5i++) {
+        var cInp = choiceInputs[v5i];
+        if (!isVisibleWithArea(cInp)) { continue; }
+        var cRect5 = getRect(cInp);
+        if (!cRect5 || cRect5.width <= 2 || cRect5.height <= 2) { continue; }
+        var cLbl = closestTag(cInp, 'LABEL');
+        if (!cLbl || !isVisibleWithArea(cLbl)) { continue; }
+        var cLblCs = window.getComputedStyle(cLbl);
+        if (!hasVisibleBorder(cLblCs)) { continue; }
+        var cPadH = (parseFloat(cLblCs.paddingLeft) || 0) + (parseFloat(cLblCs.paddingRight) || 0);
+        var cRad = parseFloat(cLblCs.borderTopLeftRadius) || parseFloat(cLblCs.borderRadius) || 0;
+        if (cPadH >= 12 || cRad >= 6) {
+          v5HitEl = cLbl;
+          v5Reason = 'Bordered pill/card label (' + selectorFor(cLbl) + ') renders a redundant visible native ' + String(cInp.type || 'choice').toLowerCase() + ' control inside it';
+          break;
+        }
+      }
+      if (!v5HitEl) {
+        var selectEls = [];
+        var textInputRects = [];
+        for (var v5j = 0; v5j < visibleFormControls.length; v5j++) {
+          var v5Item = visibleFormControls[v5j];
+          var v5Tag = String(v5Item.el.tagName || '').toUpperCase();
+          if (v5Tag === 'SELECT') {
+            selectEls.push(v5Item);
+          } else if (v5Tag === 'INPUT') {
+            var v5Type = String(v5Item.el.type || (v5Item.el.getAttribute ? v5Item.el.getAttribute('type') : '') || 'text').toLowerCase();
+            if (v5Type !== 'radio' && v5Type !== 'checkbox' && v5Type !== 'range' && v5Type !== 'file' && v5Type !== 'color') {
+              textInputRects.push(v5Item);
+            }
+          }
+        }
+        for (var si5 = 0; si5 < selectEls.length && !v5HitEl; si5++) {
+          var sItem = selectEls[si5];
+          var sCs5 = window.getComputedStyle(sItem.el);
+          var sAppStd = String((sCs5 && sCs5.appearance) || '').toLowerCase();
+          var sAppWk = String((sCs5 && sCs5.webkitAppearance) || '').toLowerCase();
+          if (sAppStd === 'none' || sAppWk === 'none') { continue; }
+          for (var ti5 = 0; ti5 < textInputRects.length; ti5++) {
+            var tItem = textInputRects[ti5];
+            var sameRowTop = Math.abs(sItem.rect.top - tItem.rect.top) < 12;
+            var sameRowMid = Math.abs((sItem.rect.top + sItem.rect.height / 2) - (tItem.rect.top + tItem.rect.height / 2)) < 12;
+            var rowAdjacent = (sItem.rect.right <= tItem.rect.left + 8) || (tItem.rect.right <= sItem.rect.left + 8);
+            if ((sameRowTop || sameRowMid) && rowAdjacent && (tItem.rect.height - sItem.rect.height) > 6) {
+              v5HitEl = sItem.el;
+              v5Reason = 'Unstyled native select (' + selectorFor(sItem.el) + ', h=' + Math.round(sItem.rect.height) + 'px) is >6px shorter than adjacent input (' + selectorFor(tItem.el) + ', h=' + Math.round(tItem.rect.height) + 'px) in the same row';
+              break;
+            }
+          }
+        }
+      }
+      if (v5HitEl) {
+        addAdvisory('V5_REDUNDANT_CHOICE_AFFORDANCE', v5Reason, selectorFor(v5HitEl));
+      }
+
+      // V6_BORDER_NESTING (advisory) & visual telemetry counts
+      var borderTags = {
+        DIV: 1, SECTION: 1, ARTICLE: 1, ASIDE: 1, MAIN: 1,
+        FORM: 1, FIELDSET: 1, PRE: 1, NAV: 1, HEADER: 1, FOOTER: 1
+      };
+      var borderContainers = doc.querySelectorAll('div,section,article,aside,main,form,fieldset,pre,nav,header,footer');
+      var deepestBorderEl = null;
+      for (var bi6 = 0; bi6 < borderContainers.length; bi6++) {
+        var bEl6 = borderContainers[bi6];
+        if (!isVisibleWithArea(bEl6)) { continue; }
+        var bCs6 = window.getComputedStyle(bEl6);
+        if (!hasVisibleBorder(bCs6)) { continue; }
+        var depth6 = 1;
+        var curB6 = bEl6.parentElement;
+        while (curB6 && curB6.nodeType === 1) {
+          var curBTag = String(curB6.tagName || '').toUpperCase();
+          if (borderTags[curBTag] && isVisibleWithArea(curB6)) {
+            if (hasVisibleBorder(window.getComputedStyle(curB6))) {
+              depth6 += 1;
+            }
+          }
+          curB6 = curB6.parentElement;
+        }
+        if (depth6 > maxBorderNesting) {
+          maxBorderNesting = depth6;
+          deepestBorderEl = bEl6;
+        }
+      }
+      if (maxBorderNesting >= 4 && deepestBorderEl) {
+        addAdvisory(
+          'V6_BORDER_NESTING',
+          'Visible bordered container nesting depth reaches ' + maxBorderNesting + ' levels (max recommended: 2..3; deepest: ' + selectorFor(deepestBorderEl) + ')',
+          selectorFor(deepestBorderEl)
+        );
+      }
+
+      var fontSizeSet = {};
+      var fontNodes = doc.querySelectorAll('h1,h2,h3,h4,h5,h6,p,label,button,input,textarea,select,pre,small,span');
+      for (var fsi = 0; fsi < fontNodes.length; fsi++) {
+        var fse = fontNodes[fsi];
+        if (!isVisibleWithArea(fse)) { continue; }
+        var fsTag = String(fse.tagName || '').toUpperCase();
+        if (fsTag === 'INPUT' && String(fse.type || '').toLowerCase() === 'hidden') { continue; }
+        var hasTxt = (fsTag === 'INPUT' || fsTag === 'TEXTAREA' || fsTag === 'SELECT')
+          || (String(fse.innerText || fse.textContent || '').trim().length > 0);
+        if (!hasTxt) { continue; }
+        var fsCs = window.getComputedStyle(fse);
+        if (fsCs && fsCs.fontSize) {
+          var fsVal = parseFloat(fsCs.fontSize);
+          if (!isNaN(fsVal) && fsVal > 0) {
+            fontSizeSet[String(Math.round(fsVal))] = true;
+          }
+        }
+      }
+      distinctFontSizes = Object.keys(fontSizeSet).length;
     }
   } catch (e) {}
 
@@ -1214,7 +1585,14 @@ _COLLECT_METRICS_JS = """(function() {
         applicable: ergApplicable,
         reason: ergReason,
         primary_cta: primaryCta,
-        signals: ergSignals
+        signals: ergSignals,
+        visual_telemetry: {
+          cta_fold_overflow_px: ctaFoldOverflowPx,
+          column_bottom_gap_px: columnBottomGapPx,
+          max_border_nesting: maxBorderNesting,
+          distinct_font_sizes: distinctFontSizes,
+          mobile_visual_dom_inverted: mobileVisualDomInverted
+        }
       },
       ergonomics_warnings: ergWarnings
     },
@@ -1623,6 +2001,7 @@ _STRICT_ERGONOMICS_IDS = frozenset({
     "H1_CLIPPED_LABEL",
     "H3_SMALL_TARGET",
     "H4_UNNAMED_CONTROL",
+    "V2_VISUAL_DOM_ORDER",
 })
 
 

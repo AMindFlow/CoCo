@@ -532,6 +532,123 @@ def _is_readonly_analysis(context: dict) -> bool:
     return kind == "analysis" and not owned
 
 
+def _design_catalogue_summary() -> str:
+    try:
+        from controller.design_references import render_design_catalogue_summary
+    except ModuleNotFoundError:
+        return ""
+    summary = render_design_catalogue_summary()
+    return summary.strip() if isinstance(summary, str) else ""
+
+
+def _render_design_brief(brief: dict) -> str:
+    lines: list[str] = []
+    archetype = str(brief.get("layout_archetype", "")).strip()
+    basis = str(brief.get("design_system_basis", "")).strip()
+    if archetype:
+        lines.append(f"- Layout Archetype: {archetype}")
+    if basis:
+        lines.append(f"- Design System Basis: {basis}")
+    exemplars = brief.get("exemplars")
+    if isinstance(exemplars, list) and exemplars:
+        ex_lines: list[str] = []
+        for ex in exemplars:
+            if not isinstance(ex, dict):
+                continue
+            name = str(ex.get("name", "")).strip()
+            borrow = str(ex.get("borrow", "")).strip()
+            adapt = str(ex.get("adapt_or_reject", "")).strip()
+            if name or borrow or adapt:
+                details: list[str] = []
+                if borrow:
+                    details.append(f"borrow: {borrow}")
+                if adapt:
+                    details.append(f"adapt/reject: {adapt}")
+                label = name or "Exemplar"
+                ex_lines.append(f"  - {label}: " + "; ".join(details) if details else f"  - {label}")
+        if ex_lines:
+            lines.append("- Exemplars:\n" + "\n".join(ex_lines))
+    tokens = brief.get("tokens")
+    if isinstance(tokens, dict) and tokens:
+        tok_lines = [
+            f"  - {str(k).strip()}: {str(v).strip()}"
+            for k, v in tokens.items()
+            if str(k).strip() and isinstance(v, str) and v.strip()
+        ]
+        if tok_lines:
+            lines.append("- Design Tokens:\n" + "\n".join(tok_lines))
+    responsive = str(brief.get("responsive_rule", "")).strip()
+    if responsive:
+        lines.append(f"- Responsive Rule: {responsive}")
+    anti_patterns = brief.get("anti_patterns")
+    if isinstance(anti_patterns, list) and anti_patterns:
+        ap_lines = [
+            f"  - {item.strip()}"
+            for item in anti_patterns
+            if isinstance(item, str) and item.strip()
+        ]
+        if ap_lines:
+            lines.append("- Anti-Patterns to Avoid:\n" + "\n".join(ap_lines))
+    if not lines:
+        return ""
+    return "Oracle Design Brief:\n" + "\n".join(lines)
+
+
+def _render_retry_visual_feedback(feedback: dict) -> str:
+    lines: list[str] = []
+    ver_id = str(feedback.get("verification_id", "")).strip()
+    if ver_id:
+        lines.append(f"- Verification ID: {ver_id}")
+    if isinstance(feedback.get("audit_passed"), bool):
+        lines.append(f"- UI Probe Audit Passed: {str(feedback['audit_passed']).lower()}")
+    screenshots = feedback.get("screenshots")
+    if isinstance(screenshots, list) and screenshots:
+        shot_lines: list[str] = []
+        for shot in screenshots:
+            if not isinstance(shot, dict):
+                continue
+            vp = str(shot.get("viewport", "")).strip() or "unknown"
+            path = str(shot.get("path") or shot.get("rel_path") or "").strip()
+            if path:
+                shot_lines.append(f"  - [{vp}] {path}")
+        if shot_lines:
+            lines.append("- Persisted Rendered Screenshots (inspect directly before editing):\n" + "\n".join(shot_lines))
+    findings_raw = feedback.get("findings")
+    if not isinstance(findings_raw, list):
+        vr = feedback.get("visual_review")
+        if isinstance(vr, dict) and isinstance(vr.get("findings"), list):
+            findings_raw = vr["findings"]
+        elif isinstance(feedback.get("visual_review_findings"), list):
+            findings_raw = feedback["visual_review_findings"]
+    if isinstance(findings_raw, list):
+        finding_lines = [f"  - {str(item).strip()}" for item in findings_raw if str(item).strip()]
+        if finding_lines:
+            lines.append("- Visual Review Findings:\n" + "\n".join(finding_lines))
+    vr_summary = ""
+    if isinstance(feedback.get("visual_review"), dict):
+        vr_summary = str(feedback["visual_review"].get("summary", "")).strip()
+    elif isinstance(feedback.get("summary"), str):
+        vr_summary = feedback["summary"].strip()
+    if vr_summary:
+        lines.append(f"- Visual Review Summary: {vr_summary}")
+    audit_issues = feedback.get("audit_issues")
+    if isinstance(audit_issues, list):
+        issue_lines = [f"  - {str(item).strip()}" for item in audit_issues if str(item).strip()]
+        if issue_lines:
+            lines.append("- Audit Issues:\n" + "\n".join(issue_lines))
+    erg_warnings = feedback.get("ergonomics_warnings")
+    if isinstance(erg_warnings, list):
+        warn_lines = [f"  - {str(item).strip()}" for item in erg_warnings if str(item).strip()]
+        if warn_lines:
+            lines.append("- Ergonomics Warnings:\n" + "\n".join(warn_lines))
+    telemetry = feedback.get("visual_telemetry")
+    if isinstance(telemetry, dict) and telemetry:
+        lines.append("- Visual Telemetry: " + json.dumps(telemetry, ensure_ascii=False, separators=(",", ":")))
+    if not lines:
+        return ""
+    return "Retry Visual Feedback:\n" + "\n".join(lines)
+
+
 def _build_prompt(
     context: dict,
     oracle_text: str | None,
@@ -571,6 +688,11 @@ def _build_prompt(
             ]
             if check_lines:
                 parts.append("Mandatory Acceptance Checks:\n" + "\n".join(check_lines))
+        design_brief = inputs.get("oracle_design_brief")
+        if isinstance(design_brief, dict) and design_brief:
+            rendered_brief = _render_design_brief(design_brief)
+            if rendered_brief:
+                parts.append(rendered_brief)
         design_decisions = inputs.get("oracle_design_decisions")
         if isinstance(design_decisions, list) and design_decisions:
             dd_lines: list[str] = []
@@ -579,6 +701,7 @@ def _build_prompt(
                     continue
                 dd_id = str(item.get("id", "")).strip()
                 topic = str(item.get("topic", "")).strip()
+                dd_kind = str(item.get("kind", "")).strip()
                 decision = str(item.get("decision", "")).strip()
                 rationale = str(item.get("rationale", "")).strip()
                 constraints = [
@@ -593,6 +716,8 @@ def _build_prompt(
                         head += f" ({topic})"
                     line = f"{head} {decision}".strip()
                     extras: list[str] = []
+                    if dd_kind:
+                        extras.append(f"kind: {dd_kind}")
                     if rationale:
                         extras.append(f"rationale: {rationale}")
                     if constraints:
@@ -671,12 +796,17 @@ def _build_prompt(
             '- `"schema_version": 1`\n'
             '- `"intent_decisions"`: non-empty array of `{"topic": "...", "decision": "...", "source": "user_explicit" | "agent_default"}`\n'
             '- `"acceptance_checks"`: non-empty array of concrete, observable pass/fail check strings\n'
-            '- `"design_decisions"` (optional array): `{"id": "...", "topic": "...", "decision": "...", "rationale": "...", '
-            '"satisfies_constraints": ["..."], "reference": "..."}` (reference optional)\n'
+            '- `"design_brief"` (optional object, recommended for interactive UIs in `quality` mode): '
+            '`{"layout_archetype": "...", "design_system_basis": "...", "exemplars": [{"name": "...", "borrow": "...", "adapt_or_reject": "..."}], '
+            '"tokens": {"spacing_grid": "...", "type_scale": "...", "control_height": "...", "palette_roles": "...", "border_depth": "...", "radius_scale": "..."}, '
+            '"responsive_rule": "...", "anti_patterns": ["..."]}` (`tokens` optional)\n'
+            '- `"design_decisions"` (optional array): `{"id": "...", "topic": "...", "kind": "behavior" | "craft", "decision": "...", "rationale": "...", '
+            '"satisfies_constraints": ["..."], "reference": "..."}` (`kind` defaults to `"behavior"`; `reference` optional)\n'
             '- `"verification_plan"` (optional array): `{"id": "...", "outcome": "...", "covers": ["..."], '
-            '"layer": "unit" | "integration" | "browser" | "manual", "prunes_redundant": "..."}` (prunes_redundant optional). '
-            "Manhole-Cover rule: when both arrays are provided, every adopted `design_decisions[i].id` MUST appear in at least one "
-            "`verification_plan` entry's `covers`, while lower-level checks already implied by stronger adopted invariants should be pruned.\n"
+            '"layer": "unit" | "integration" | "browser" | "manual", "prunes_redundant": "..."}` (`prunes_redundant` optional). '
+            'Behavior vs Craft Manhole-Cover rule: every `"behavior"` decision MUST appear in at least one `verification_plan` entry\'s `covers`; '
+            '`"craft"` decisions may be covered by `verification_plan` OR governed by a declared `design_brief` and visual screenshot review gate, '
+            "while lower-level checks already implied by stronger adopted invariants should be pruned.\n"
             '- `"tasks"`: 1 independent verification test task (`role: "test"`, `kind: "verification"`, `deliver_to: "local"`) '
             'plus 1..4 adaptive parallel develop tasks (`role: "develop"`, `kind: "change"`, `deliver_to: "local"`), sized to real '
             "architectural seams without over-fragmentation. Every task must declare unique `task_id`, concise `goal`, "
@@ -685,25 +815,24 @@ def _build_prompt(
             "(assign `high` or `ultra` to heavy user-facing UI/craft or intricate core workpacks so UI craftsmanship is never starved)."
         )
         if delivery_mode == "quality":
+            catalogue_summary = _design_catalogue_summary()
+            catalogue_section = f"\n\nDesign Reference Catalogue:\n{catalogue_summary}" if catalogue_summary else ""
             workpacks_block += (
-                "\n\nWorld-Knowledge Design Craftsmanship (`quality` mode):\n"
-                "Proactively apply world knowledge, HCI ergonomics, and established engineering/design standards to propose concrete, "
-                "high-value, low-cost `design_decisions` that elevate usability and reliability without contradicting baseline constraints. "
-                "Every adopted `design_decisions` item must be covered in `verification_plan` (Manhole-Cover principle).\n\n"
-                "Domain-Agnostic HCI World-Knowledge Checklist (ONLY when the confirmed baseline involves an interactive UI; omit for pure CLI/library/headless projects):\n"
-                "1. Value proposition & trust cue visible within 5 seconds above the fold.\n"
-                "2. Zero-friction first run: provide ready-to-use default values, presets, or sample inputs right at input entry (never strand users on a blank canvas).\n"
-                "3. Error prevention at the point of use with inline guidance and an explicit visible reason whenever a control is disabled.\n"
-                "4. Action proximity & no scroll-back: place the primary action at the natural end of the input/reading path or in a sticky bar — never force users to fill fields below the fold and scroll back up to submit.\n"
-                "5. Single focal primary action per view (one clear filled primary CTA; subordinate secondary actions).\n"
-                "6. Preview the output mental model before first run without starving or pushing down above-the-fold primary inputs.\n"
-                "7. Balanced first-screen density, `:root` CSS custom properties with verified foreground/background contrast, zero `0x0` interactive controls, >=24px accessible target sizes, and responsive desktop (`1440x900`) + mobile (`390x844`) layouts with zero horizontal overflow.\n"
-                "8. Recognition over recall: use visible cards, chips, or segmented controls for <=7 choices rather than hiding options behind dropdowns.\n"
-                "9. Clear 3-level typographic hierarchy with restrained, purposeful visual warmth.\n"
-                "10. Mirrored, consistent controls for parallel entities and actionable status/recovery feedback.\n"
-                "Web Runtime Architecture: prefer normal live-server Web architecture verified via managed `ui_probe.server` — "
-                "never downgrade frontend architecture to `file://` classic scripts solely to accommodate static HTML probing.\n\n"
-                "Test-Pruning Directive (Counter Over-Defensive Test Bloat):\n"
+                "\n\nExemplar-Driven Design Craftsmanship (`quality` mode):\n"
+                "Proactively apply established design systems, mature product exemplars, and HCI ergonomics to propose concrete, "
+                "high-value `design_brief` and `design_decisions` that elevate usability and craft without contradicting baseline constraints. "
+                "ONLY emit UI `design_brief` guidance when the confirmed baseline involves an interactive UI (omit for pure CLI/library/headless projects):\n"
+                "- Ground interactive UIs in the Design Reference Catalogue: choose the best-fitting `layout_archetype`, select 2–3 named `exemplars` "
+                "(stating explicit `borrow` principles and `adapt_or_reject` trade-offs), and specify coherent `tokens`, `responsive_rule` "
+                "(preserving matching mobile DOM and visual reading order), and `anti_patterns`.\n"
+                '- Layer decisions cleanly with `"kind": "behavior"` vs `"kind": "craft"`: use `"behavior"` for functional invariants, API/data contracts, '
+                "accessibility/reachability, zero-friction sample defaults/presets, and no scroll-back (primary CTA at the natural end of the input path or sticky); "
+                'use `"craft"` for visual hierarchy, spatial balance, typography, and control polish.\n'
+                '- Explicit Anti-Handcuff Boundary: NEVER freeze or lock brittle visual layout micro-placements (such as sidebar geometry, rigid side-by-side arrangement guesses, or forced control styling) as `"behavior"` test contracts — freeze behavioral outcomes, shared API/data contracts, accessibility/reachability invariants, and a high-level `design_brief` so UI implementers can refine spacing and craft from real rendered screenshots.\n'
+                "- Web Runtime Architecture: prefer normal live-server Web architecture verified via managed `ui_probe.server` — "
+                "never downgrade frontend architecture to `file://` classic scripts solely to accommodate static HTML probing."
+                + catalogue_section
+                + "\n\nTest-Pruning Directive (Counter Over-Defensive Test Bloat):\n"
                 "Keep `verification_plan` lean and 1:1 traceable to confirmed baseline constraints and adopted `design_decisions`. "
                 "Group equivalent inputs and failure variants into table-driven / parameterized cases instead of multiplying repetitive boilerplate tests, "
                 "require a distinct failure signal per planned check, and document pruned redundant low-level checks via `prunes_redundant`."
@@ -736,10 +865,16 @@ def _build_prompt(
             parts.append(
                 "Product Craftsmanship (`quality` mode):\n"
                 "Take full ownership of product craftsmanship and usability within your owned paths. Faithfully implement all adopted design decisions "
-                "and locked intent decisions. For interactive UI work, deliver zero-friction first use with ready-to-use defaults/samples, natural "
-                "action proximity without scroll-back, a single clear focal primary CTA, clean visual hierarchy with accessible labels and target sizes, "
-                "and restrained micro-interactions — keeping normal live-server Web architecture compatible with `ui_probe.server` (never downgrade to "
-                "`file://` classic scripts). Avoid unrequested defensive boilerplate without contract backing."
+                "and locked intent decisions. For interactive UI work, embody the `Oracle Design Brief` exemplars and tokens as a senior product designer "
+                "and frontend engineer: deliver zero-friction first use with ready-to-use defaults/samples, balanced stretch-aligned rows/columns without dead voids, "
+                "a single focal primary CTA comfortably above the desktop 900px fold at the natural end of the input path (zero scroll-back), "
+                "custom-styled controls (never render visible native radio/checkbox circles inside bordered choice chips; keep adjacent inputs and selects uniform in height), "
+                "at most 2 visible border nesting levels, monospace typography for code/data payloads paired with proportional typography for prose, "
+                "and matching DOM and visual reading order on mobile viewports (`390x844`, never hoisting an empty preview above primary inputs). "
+                "Keep normal live-server Web architecture compatible with managed `ui_probe.server` (never downgrade to `file://` classic scripts). "
+                "Do NOT waste turns fighting sandbox loopback Playwright or Chromium — deliver clean, verified code to CoCo's managed `ui_probe.server`, "
+                "which persists real desktop (`1440x900`) and mobile (`390x844`) screenshots, and inspect `Retry Visual Feedback` directly on polish or fix retries. "
+                "Avoid unrequested defensive boilerplate without contract backing."
             )
         else:
             parts.append(
@@ -749,6 +884,11 @@ def _build_prompt(
             )
     retry = context.get("retry_context")
     if isinstance(retry, dict):
+        ui_feedback = retry.get("ui_probe_feedback")
+        if isinstance(ui_feedback, dict) and ui_feedback:
+            rendered_feedback = _render_retry_visual_feedback(ui_feedback)
+            if rendered_feedback:
+                parts.append(rendered_feedback)
         if is_readonly_analysis:
             retry_footer = (
                 "\nAddress the reported feedback directly in your final read-only response without writing files. "
