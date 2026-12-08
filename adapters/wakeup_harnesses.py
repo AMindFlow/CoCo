@@ -22,13 +22,24 @@ class WakeupAdapter(Protocol):
 
 _ADAPTERS: dict[str, WakeupAdapter] = {}
 _SESSION_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}\Z")
+_MODEL_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\Z")
+_REASONING_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "ultra", "max"})
 _LOOPBACK_WS = re.compile(r"ws://(?:127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?/?\Z")
 _WAKEUP_OUTPUT_READ_CAP = 65536
+_ACTIVE_WRITER = re.compile(r"\balready\s+has\s+an\s+active\s+writer\b", re.I)
 _BUSY = re.compile(
     r"\b(?:thread|session|conversation|turn)\b[^\n]{0,40}\b(?:busy|already\s+(?:running|active)|in\s+progress)\b"
-    r"|\bactive\s+turn\b",
+    r"|\bactive\s+turn\b|\balready\s+has\s+an\s+active\s+writer\b",
     re.I,
 )
+
+
+def _failure_reason(combined: str) -> str:
+    if _ACTIVE_WRITER.search(combined):
+        return "ACTIVE_WRITER_CONFLICT"
+    if _BUSY.search(combined):
+        return "SESSION_BUSY"
+    return "WAKEUP_EXIT_NONZERO"
 
 
 def register_wakeup_adapter(name: str, adapter: WakeupAdapter) -> None:
@@ -74,7 +85,7 @@ class _SessionWakeup:
     def validate(self, callback):
         codex = self.name == "codex"
         field = "session_id" if codex else "conversation_id"
-        allowed = {"harness", field} | ({"remote", "json"} if codex else {"session_id"})
+        allowed = {"harness", field} | ({"remote", "json", "model", "reasoning_effort"} if codex else {"session_id"})
         require(callback.keys() <= allowed, "INPUT_INVALID", "Unsupported wakeup callback field")
         selected = callback.get(field, callback.get("session_id"))
         require(isinstance(selected, str) and selected != "auto" and _SESSION_ID.fullmatch(selected),
@@ -88,6 +99,14 @@ class _SessionWakeup:
         if "json" in callback:
             require(type(callback["json"]) is bool, "INPUT_INVALID", "callback.json must be a boolean")
             target["json"] = callback["json"]
+        if "model" in callback:
+            require(isinstance(callback["model"], str) and _MODEL_ID.fullmatch(callback["model"]),
+                    "INPUT_INVALID", "callback.model must be a valid model identifier")
+            target["model"] = callback["model"]
+        if "reasoning_effort" in callback:
+            require(isinstance(callback["reasoning_effort"], str) and callback["reasoning_effort"] in _REASONING_EFFORTS,
+                    "INPUT_INVALID", "callback.reasoning_effort must be a supported effort level")
+            target["reasoning_effort"] = callback["reasoning_effort"]
         return target
 
     def dispatch(self, callback, message, payload):
@@ -95,20 +114,35 @@ class _SessionWakeup:
             argv = ["codex", "exec", "resume"]
             if "remote" in callback:
                 argv.extend(("--remote", callback["remote"]))
+            if "model" in callback:
+                argv.extend(("-m", callback["model"]))
+            if "reasoning_effort" in callback:
+                argv.extend(("-c", f'model_reasoning_effort="{callback["reasoning_effort"]}"'))
             if callback.get("json"):
                 argv.append("--json")
             argv.extend((callback["session_id"], "-"))
-            stdin = message
-        else:
-            argv = ["agy", "--resume", callback["conversation_id"], "--output-format", "json", "-p", message]
-            stdin = None
-        return self._run(argv, stdin)
+            receipt, combined = self._run(argv, message)
+            if not receipt["delivered"] and _ACTIVE_WRITER.search(combined):
+                fork_argv = ["codex", "exec", "fork", "--skip-git-repo-check"]
+                if "model" in callback:
+                    fork_argv.extend(("-m", callback["model"]))
+                if "reasoning_effort" in callback:
+                    fork_argv.extend(("-c", f'model_reasoning_effort="{callback["reasoning_effort"]}"'))
+                if callback.get("json"):
+                    fork_argv.append("--json")
+                fork_argv.extend((callback["session_id"], "-"))
+                fork_receipt, _ = self._run(fork_argv, message, delays=(None,))
+                return {**fork_receipt, "fallback": "fork", "fallback_reason": "ACTIVE_WRITER_CONFLICT"}
+            return receipt
+        argv = ["agy", "--resume", callback["conversation_id"], "--output-format", "json", "-p", message]
+        receipt, _ = self._run(argv, None)
+        return receipt
 
     @staticmethod
-    def _run(argv, stdin):
+    def _run(argv, stdin, *, delays=(0.5, 1.5, 3.0, 5.0, None)):
         env = {key: value for key, value in os.environ.items()
                if key in {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT", "CODEX_HOME"}}
-        for delay in (0.5, 1.5, 3.0, 5.0, None):
+        for delay in delays:
             proc = None
             try:
                 # Keep child stdin/output valid after the parent closes its handles.
@@ -131,9 +165,9 @@ class _SessionWakeup:
                         proc.wait(timeout=2.5)
                     except subprocess.TimeoutExpired:
                         Thread(target=proc.wait, daemon=True).start()
-                        return {"delivered": True, "status": "DELIVERED", "detached": True, "pid": proc.pid}
+                        return {"delivered": True, "status": "DELIVERED", "detached": True, "pid": proc.pid}, ""
                     if proc.returncode == 0:
-                        return {"delivered": True, "status": "DELIVERED"}
+                        return {"delivered": True, "status": "DELIVERED"}, ""
                     err_file.seek(0)
                     out_file.seek(0)
                     combined = b"\n".join((
@@ -149,9 +183,14 @@ class _SessionWakeup:
                         except subprocess.TimeoutExpired:
                             proc.kill()
                             proc.wait()
-                return {"delivered": False, "status": "FAILED", "reason": "WAKEUP_EXEC_FAILED"}
+                return {"delivered": False, "status": "FAILED", "reason": "WAKEUP_EXEC_FAILED"}, ""
             if delay is None or not _BUSY.search(combined):
-                return {"delivered": False, "status": "FAILED", "exit_code": proc.returncode}
+                return {
+                    "delivered": False,
+                    "status": "FAILED",
+                    "exit_code": proc.returncode,
+                    "reason": _failure_reason(combined),
+                }, combined
             time.sleep(delay)
 
 

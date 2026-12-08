@@ -2162,7 +2162,64 @@ class Controller:
         self.current(session, p)
         tasks = {task["task_id"]: task for task in self.store.find(scope, "task")}
         attempts = self.store.find(scope, "attempt")
-        require(not any(t["state"] in {"READY", "OUTPUT_READY"} for t in tasks.values()), "ACTIONABLE_WORK", "Project has actionable work")
+        attempts_by_id = {a["attempt_id"]: a for a in attempts}
+        project = self.project(scope)
+        stage = stages.run_id(project)
+        running_waves = [
+            wave for wave in self.store.find(scope, "wave_job")
+            if wave["status"] == "RUNNING" and stages.run_id(wave) == stage
+        ]
+        wave_claimed_tasks = {
+            tid for wave in running_waves
+            for tid in (wave.get("dispatch", {}).get("pending_task_ids") or [])
+        }
+        wave_verified_tasks = set()
+        auto_verify_waves = [
+            wave for wave in running_waves
+            if wave.get("auto_verify") and not wave.get("dispatch", {}).get("deferred")
+        ]
+        if auto_verify_waves:
+            wave_oracle_refs = set()
+            has_unscoped_auto_wave = False
+            for wave in auto_verify_waves:
+                member_tids = set(wave.get("dispatch", {}).get("pending_task_ids") or [])
+                member_tids.update(
+                    entry["task_id"] for entry in (wave.get("dispatch", {}).get("granted") or [])
+                    if isinstance(entry, dict) and entry.get("task_id")
+                )
+                member_tids.update(
+                    attempts_by_id[aid]["task_id"] for aid in (wave.get("watched_attempt_ids") or [])
+                    if aid in attempts_by_id
+                )
+                if member_tids:
+                    for tid in member_tids:
+                        if tid in tasks:
+                            wave_oracle_refs.add(tasks[tid].get("oracle_ref"))
+                else:
+                    has_unscoped_auto_wave = True
+            for tid, task_rec in tasks.items():
+                if task_rec["state"] == "OUTPUT_READY" and task_rec.get("oracle_ref") in wave_oracle_refs:
+                    wave_verified_tasks.add(tid)
+            if has_unscoped_auto_wave:
+                active_tasks = [t for t in tasks.values() if t["state"] not in {"SUPERSEDED", "CANCELLED"}]
+                oracles_by_id = {o["oracle_id"]: o for o in self.store.find(scope, "oracle")}
+                verifications = self.store.find(scope, "local_verification")
+                _, verify_groups = intent._local_verification_actions(
+                    self.store, scope, project, active_tasks, oracles_by_id, attempts_by_id, verifications
+                )
+                if verify_groups:
+                    verify_test, develops = verify_groups[0]
+                    wave_verified_tasks.add(verify_test["task_id"])
+                    wave_verified_tasks.update(dev["task_id"] for dev in develops)
+        require(
+            not any(
+                (t["state"] == "READY" and tid not in wave_claimed_tasks)
+                or (t["state"] == "OUTPUT_READY" and tid not in wave_verified_tasks)
+                for tid, t in tasks.items()
+            ),
+            "ACTIONABLE_WORK",
+            "Project has actionable work",
+        )
         pending = [a for a in attempts if a["state"] in {"QUEUED", "RESERVED"}]
         require(not any(a["state"] == "RESERVED" for a in pending), "ACTIONABLE_WORK",
                 "Handle the pending reservation before yielding")
@@ -2192,6 +2249,7 @@ class Controller:
         pending_ids = {key for key, task in tasks.items() if task["state"] not in {"DONE", "SUPERSEDED"}}
         pending_ids.update(a["attempt_id"] for a in live + pending)
         pending_ids.update(job["job_id"] for job in self.store.find(scope, "job") if job["status"] == "RUNNING")
+        pending_ids.update(wave["wave_job_id"] for wave in running_waves)
         require(set(waiting_on) <= pending_ids | {"user"}, "DEPENDENCY_UNSATISFIED", "Wait references must identify pending work or the user")
 
         capabilities = session["capabilities"]
@@ -2624,9 +2682,12 @@ class Controller:
             signal_path = Path(callback["signal_path"]).resolve()
             require(not signal_path.is_relative_to(self.store.root.resolve()), "INPUT_INVALID",
                     "signal_path must be outside Controller state")
+        attempts = self.store.find(scope, "attempt")
         ready, _ = intent._ready_dispatch_tasks(self.store, project, self.store.find(scope, "task"),
-                                                self.store.find(scope, "oracle"), self.store.find(scope, "attempt"))
+                                                self.store.find(scope, "oracle"), attempts)
         task_ids = p.get("task_ids")
+        stage = stages.run_id(project)
+        watched_attempt_ids = []
         if task_ids is not None:
             require(intent._strings(task_ids) and task_ids and len(set(task_ids)) == len(task_ids),
                     "INPUT_INVALID", "task_ids must contain distinct non-blank IDs")
@@ -2634,10 +2695,15 @@ class Controller:
             require(all(tid in ready_ids for tid in task_ids), "STATE_CONFLICT", "Requested task is not ready for dispatch")
         else:
             task_ids = [t["task_id"] for t in ready]
+            watched_attempt_ids = [
+                a["attempt_id"] for a in attempts
+                if stages.run_id(a) == stage
+                and stages.attempt_open(a)
+                and a.get("execution_mode") == "cli_sandbox"
+            ]
         job_id = digest([scope, caller.identity, p["request_id"]])
         now = time.time()
         dispatch = {"pending_task_ids": task_ids, "granted": [], "deferred": []}
-        stage = stages.run_id(project)
         acquire = {key: p[key] for key in _BATCH_DISPATCH_FIELDS | _LEASE_SETTINGS if key in p}
         acquire.update(scope_id=scope, request_id=f"wave-job:{job_id}:acquire", run_id=stage, config_groups=groups)
         if task_ids:
@@ -2645,7 +2711,8 @@ class Controller:
         job = self.store.put(scope, "wave_job", job_id, {
             "wave_job_id": job_id, "scope_id": scope, "run_id": stage, "status": "RUNNING",
             "created_at": now, "deadline": now + p.get("timeout_seconds", DEFAULT_WAVE_TIMEOUT_SECONDS),
-            "caller": vars(caller), "acquire": acquire if task_ids else None, "dispatch": dispatch, "dispatched": False,
+            "caller": vars(caller), "acquire": acquire if task_ids else None,
+            "watched_attempt_ids": watched_attempt_ids, "dispatch": dispatch, "dispatched": False,
             "verification_status": None, "wakeup_receipt": None, "callback": callback,
             "notify_on": p.get("notify_on", "wave_terminal"), "auto_verify": p.get("auto_verify", True),
             "verification_overrides": {key: p[key] for key in _VERIFICATION_OVERRIDES if key in p},
@@ -2654,8 +2721,8 @@ class Controller:
 
     @staticmethod
     def wave_job_view(job):
-        fields = ("wave_job_id", "scope_id", "run_id", "status", "dispatch", "verification_status", "verification",
-                  "wakeup_receipt", "error", "created_at", "finished_at")
+        fields = ("wave_job_id", "scope_id", "run_id", "status", "dispatch", "watched_attempt_ids",
+                  "verification_status", "verification", "wakeup_receipt", "error", "created_at", "finished_at")
         view = {**{key: job[key] for key in fields if key in job}, "granted": job["dispatch"]["granted"],
                 "deferred": job["dispatch"]["deferred"], "callback_registered": job.get("callback") is not None}
         if view["callback_registered"] and (view["wakeup_receipt"] or {}).get("status") in {None, "DISPATCHING"}:

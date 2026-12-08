@@ -100,15 +100,19 @@ def _codex_remote():
             home = raw_path.resolve()
         else:
             home = (Path.home() / ".codex").resolve()
+        uid = os.geteuid()
         sock_dir = home / "app-server-control"
         sock = sock_dir / "app-server-control.sock"
-        if not stat.S_ISDIR(os.lstat(sock_dir).st_mode):
+        dir_st = os.lstat(sock_dir)
+        if not stat.S_ISDIR(dir_st.st_mode) or dir_st.st_uid != uid:
             return None
-        if not stat.S_ISSOCK(os.lstat(sock).st_mode):
+        sock_lst = os.lstat(sock)
+        if sock_lst.st_uid != uid:
+            return None
+        target_st = os.stat(sock)
+        if not stat.S_ISSOCK(target_st.st_mode) or target_st.st_uid != uid:
             return None
         resolved_sock = sock.resolve()
-        if not resolved_sock.is_relative_to(home):
-            return None
         candidate = f"unix://{resolved_sock}"
         if not _local_remote(candidate):
             return None

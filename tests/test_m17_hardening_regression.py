@@ -62,13 +62,15 @@ def test_m17_codex_remote_validates_env_symlinks_and_socket_liveness(tmp_path, m
             assert resolved is not None and resolved.startswith("unix:///"), resolved
             assert Path(resolved.removeprefix("unix://")).resolve() == sock_path.resolve()
 
-            # 4. Symlinked socket file and symlinked app-server-control dir are rejected.
+            # 4. Same-UID symlinked socket file (macOS Codex app-server-control.sock layout) is accepted,
+            #    while symlinked app-server-control directory is rejected.
             with _short_socket_dir() as symlink_home:
                 sdir = symlink_home / "app-server-control"
                 sdir.mkdir(parents=True)
                 (sdir / "app-server-control.sock").symlink_to(sock_path)
                 monkeypatch.setenv("CODEX_HOME", str(symlink_home))
-                assert cli_main._codex_remote() is None
+                sym_resolved = cli_main._codex_remote()
+                assert sym_resolved is not None and Path(sym_resolved.removeprefix("unix://")).resolve() == sock_path.resolve(), sym_resolved
 
             with _short_socket_dir() as symlink_dir_home:
                 (symlink_dir_home / "app-server-control").symlink_to(sock_dir)
@@ -203,7 +205,53 @@ raise SystemExit(1)
     monkeypatch.setenv("PATH", f"{db_busy_bin}{os.pathsep}{orig_path}")
     res = wakeup_harnesses.dispatch_wakeup({"harness": "codex", "session_id": session}, "Wave done", payload=payload)
     assert res["delivered"] is False and res["status"] == "FAILED"
+    assert res["reason"] == "WAKEUP_EXIT_NONZERO" and "error_excerpt" not in res, res
+    assert "database is busy" not in json.dumps(res)
     assert int(counter.read_text()) == 1
+
+    # 3. Persistent "already has an active writer" retries resume then falls back to `codex exec fork`
+    #    forwarding optional model and reasoning_effort without `--remote`.
+    monkeypatch.setattr(wakeup_harnesses.time, "sleep", lambda _s: None)
+    fork_bin = tmp_path / "fork-bin"
+    fork_log = tmp_path / "fork-calls.jsonl"
+    _make_executable(
+        fork_bin / "codex",
+        f"""
+import json, sys
+from pathlib import Path
+msg = sys.stdin.read()
+argv = sys.argv[1:]
+with Path({str(fork_log)!r}).open('a', encoding='utf-8') as f:
+    f.write(json.dumps({{'argv': argv, 'stdin': msg}}) + '\\n')
+if argv[:2] == ['exec', 'resume']:
+    sys.stderr.write('Error: thread/resume failed: thread {session} already has an active writer (code -32600)\\n')
+    raise SystemExit(1)
+if argv[:2] == ['exec', 'fork']:
+    print('FORK_OK')
+    raise SystemExit(0)
+raise SystemExit(2)
+""",
+    )
+    monkeypatch.setenv("PATH", f"{fork_bin}{os.pathsep}{orig_path}")
+    fork_res = wakeup_harnesses.dispatch_wakeup(
+        {
+            "harness": "codex",
+            "session_id": session,
+            "remote": "ws://127.0.0.1:9123",
+            "model": "gpt-6.2-sol",
+            "reasoning_effort": "ultra",
+        },
+        "Wave completed.",
+        payload=payload,
+    )
+    assert fork_res["delivered"] is True and fork_res["status"] == "DELIVERED", fork_res
+    assert fork_res.get("fallback") == "fork" and fork_res.get("fallback_reason") == "ACTIVE_WRITER_CONFLICT", fork_res
+    calls = [json.loads(ln) for ln in fork_log.read_text(encoding="utf-8").splitlines()]
+    assert len(calls) == 6, calls  # 5 resume attempts + 1 fork fallback
+    assert calls[-1]["argv"][:3] == ["exec", "fork", "--skip-git-repo-check"], calls[-1]["argv"]
+    assert "--remote" not in calls[-1]["argv"], calls[-1]["argv"]
+    assert "-m" in calls[-1]["argv"] and "gpt-6.2-sol" in calls[-1]["argv"], calls[-1]["argv"]
+    assert 'model_reasoning_effort="ultra"' in calls[-1]["argv"], calls[-1]["argv"]
 
 
 def test_m17_playwright_cache_hardening_and_unresolved_scratch_probe_persist(tmp_path, monkeypatch):
@@ -271,3 +319,165 @@ def test_m17_playwright_cache_hardening_and_unresolved_scratch_probe_persist(tmp
     assert receipt["ok"] is True, receipt
     shots = receipt.get("artifacts", {}).get("screenshots", [])
     assert len(shots) == 1 and shots[0]["viewport"] == "1440x900", receipt
+
+
+def test_m17_wave_start_attaches_to_inflight_cli_attempt_and_session_yield_accepts_wave_job_id(tmp_path):
+    from controller.core import Caller
+    from test_controller_contract import ControllerFixture, task
+    from test_m12_r39_r43_parallel_decomposition_and_composition_contract import _MultiNodeDelivery
+
+    ctrl_dir = tmp_path / "ctrl-hybrid"
+    ctrl_dir.mkdir()
+    harness = ControllerFixture(ctrl_dir)
+    try:
+        pool = {
+            "test": [{"model": "gpt-6.2-sol", "effort": "high", "harness": "codex_exec"}],
+            "develop": [
+                {"model": "gpt-6.2-sol", "effort": "high", "harness": "codex_exec"},
+                {"model": "gemini-4-hydrogen-high", "effort": "high", "harness": "agy_exec"},
+            ],
+        }
+        p = _MultiNodeDelivery(
+            harness,
+            tmp_path / "repo-hybrid",
+            scope="m17-hybrid",
+            tasks=[
+                task("t-test", owned_paths=["tests"])
+                | {"role": "test", "kind": "verification", "deliver_to": "local",
+                   "resource_policy": {"constraints": {"harness": "codex"}}},
+                task("dev-be", owned_paths=["server"])
+                | {"role": "develop", "kind": "change", "deliver_to": "local",
+                   "resource_policy": {"constraints": {"harness": "codex"}}},
+                task("dev-ui", owned_paths=["public"])
+                | {"role": "develop", "kind": "change", "deliver_to": "local",
+                   "resource_policy": {"constraints": {"harness": "agy", "model": "hydrogen"}}},
+            ],
+        )
+        cfg = {"schemaVersion": 1, "groups": {"g": {"maxConcurrent": 4, "pool": pool}}}
+        harness.resource_source.write_text(json.dumps(cfg), encoding="utf-8")
+        harness.query("resources.reload", "authority", caller=harness.operator)
+        for h_name in ("codex_exec", "agy_exec"):
+            p.write("resources.observe", scope_id="authority",
+                    observation={"signal": "HOST_EXPOSED", "source": "test", "harness": h_name})
+        p.produce_git("t-test", {"tests/app.test.mjs": "export const ok = true;\n"})
+        p.register_oracle("t-test", oracle_id="oracle-v1", target_task_ids=["dev-be", "dev-ui"])
+
+        # Acquire mixed wave: dev-be gets native_lease, dev-ui gets cli_sandbox (agy_exec).
+        acq = p.write("wave.acquire", config_groups=["g"], caller_harness="codex", execution_mode="auto")
+        by_task = {g["task_id"]: g for g in acq["granted"]}
+        assert by_task["dev-be"]["execution_mode"] == "native_lease"
+        assert by_task["dev-ui"]["execution_mode"] == "cli_sandbox"
+
+        # Simulate daemon starting the cli_sandbox dev-ui attempt into RUNNING.
+        ui_att = p.read("subagent.status", attempt_id=by_task["dev-ui"]["attempt_id"])
+        ui_begun = harness.controller.execute(
+            "subagent.start",
+            {
+                "scope_id": p.scope,
+                "request_id": "start-ui-cli",
+                "attempt_id": ui_att["attempt_id"],
+                "expected_revision": ui_att["revision"],
+                "ticket": ui_att["ticket"],
+                "plan_digest": ui_att["plan_digest"],
+            },
+            harness.operator,
+            daemon_managed=True,
+        )["result"]
+        harness.controller.execute(
+            "subagent.bind",
+            {
+                "scope_id": p.scope,
+                "request_id": "bind-ui-cli",
+                "attempt_id": ui_begun["attempt_id"],
+                "expected_revision": ui_begun["revision"],
+                "handle": "agy-cli-1",
+            },
+            Caller("controller-runner", "operator"),
+        )
+
+        # Finish dev-be native lease -> OUTPUT_READY while dev-ui cli_sandbox is still RUNNING.
+        (Path(by_task["dev-be"]["worktree"]) / "server").mkdir(parents=True, exist_ok=True)
+        (Path(by_task["dev-be"]["worktree"]) / "server" / "api.mjs").write_text("export const x = 1;\n", encoding="utf-8")
+        p.write("lease.release", releases=[{"attempt_id": by_task["dev-be"]["attempt_id"], "outcome": "SUCCEEDED"}])
+
+        # wave.start with no task_ids attaches to the already-open cli_sandbox dev-ui attempt!
+        wj = p.write("wave.start", config_groups=["g"], auto_verify=True)
+        assert by_task["dev-ui"]["attempt_id"] in wj["watched_attempt_ids"], wj
+
+        # Bind leader session and yield waiting_on=[wave_job_id] cleanly (no ACTIONABLE_WORK or DEPENDENCY_UNSATISFIED).
+        bound = p.write("session.bind", session_id="leader-1", harness="codex", capabilities={})
+        yielded = p.write(
+            "session.yield",
+            session_id="leader-1",
+            expected_revision=bound["revision"],
+            waiting_on=[wj["wave_job_id"]],
+            resume_trigger="CoCo callback",
+            next_action="Inspect wave.status",
+        )
+        assert yielded["waiting_on"] == [wj["wave_job_id"]], yielded
+
+        # Unscoped auto_verify completion-race: even if all tasks finished right before wave.start,
+        # wave.start + session.yield still succeeds for the verifiable OUTPUT_READY group.
+        ui_res_wt = Path(by_task["dev-ui"]["worktree"])
+        (ui_res_wt / "public").mkdir(parents=True, exist_ok=True)
+        (ui_res_wt / "public" / "index.html").write_text("<html><body>ok</body></html>\n", encoding="utf-8")
+        from test_m2_r4_local_verification_contract import commit_files
+        ui_sha = commit_files(ui_res_wt, {"public/index.html": "<html><body>ok</body></html>\n"})
+        ui_task = p.get("dev-ui")
+        harness.controller.execute(
+            "task.submit_result",
+            {
+                "scope_id": p.scope,
+                "request_id": "res-ui-cli",
+                "attempt_id": by_task["dev-ui"]["attempt_id"],
+                "expected_revision": ui_task["task_revision"],
+                "execution_ended": True,
+                "exit_code": 0,
+                "manifest": {
+                    "schema_version": 1,
+                    "project_id": p.scope,
+                    "task_id": "dev-ui",
+                    "task_revision": ui_task["task_revision"],
+                    "task_brief_digest": ui_task["brief_digest"],
+                    "attempt_id": by_task["dev-ui"]["attempt_id"],
+                    "authority_epoch": p.read("project.status")["project"]["epoch"],
+                    "outcome": "OUTPUT_READY",
+                    "outputs": [{"kind": "git_commit", "ref": ui_sha}],
+                },
+            },
+            Caller("controller-runner", "operator"),
+        )
+        # Mark first wave COMPLETED so only a brand-new post-completion wave_job is RUNNING.
+        wj_rec = harness.controller.store.get(p.scope, "wave_job", wj["wave_job_id"])
+        harness.controller.save(p.scope, "wave_job", wj["wave_job_id"], {**wj_rec, "status": "COMPLETED"})
+        wj2 = p.write("wave.start", config_groups=["g"], auto_verify=True)
+        assert wj2["watched_attempt_ids"] == [] and wj2["dispatch"]["pending_task_ids"] == [], wj2
+        yielded2 = p.write(
+            "session.yield",
+            session_id="leader-1",
+            expected_revision=yielded["revision"],
+            waiting_on=[wj2["wave_job_id"]],
+            resume_trigger="CoCo completion-race auto_verify callback",
+            next_action="Inspect verification",
+        )
+        assert yielded2["waiting_on"] == [wj2["wave_job_id"]], yielded2
+
+        # Deferred wave must NOT exempt OUTPUT_READY tasks from ACTIONABLE_WORK.
+        wj2_rec = harness.controller.store.get(p.scope, "wave_job", wj2["wave_job_id"])
+        harness.controller.save(
+            p.scope, "wave_job", wj2["wave_job_id"],
+            {**wj2_rec, "dispatch": {**wj2_rec["dispatch"], "deferred": [{"task_id": "x", "reason": "CAPACITY_LIMITED"}]}},
+        )
+        from controller.errors import DeliveryError
+        with pytest.raises(DeliveryError) as err_info:
+            p.write(
+                "session.yield",
+                session_id="leader-1",
+                expected_revision=yielded2["revision"],
+                waiting_on=[wj2["wave_job_id"]],
+                resume_trigger="Should fail",
+                next_action="Should fail",
+            )
+        assert err_info.value.code == "ACTIONABLE_WORK"
+    finally:
+        harness.controller.close()

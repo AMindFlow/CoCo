@@ -293,7 +293,10 @@ class Daemon:
                     update(dispatch=response["result"], dispatched=True)
                 else:
                     update(dispatch={"granted": [], "deferred": []}, dispatched=True)
-            ids = [entry["attempt_id"] for entry in job["dispatch"]["granted"]]
+            ids = list(dict.fromkeys([
+                *job.get("watched_attempt_ids", []),
+                *(entry["attempt_id"] for entry in job["dispatch"]["granted"]),
+            ]))
             while not self.stopping:
                 async with self._event_cond:
                     attempts = [self.core.attempt(scope, aid) for aid in ids]

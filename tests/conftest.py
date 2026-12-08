@@ -9,7 +9,7 @@ def pytest_xdist_auto_num_workers(config):
     raw = os.environ.get("PYTEST_XDIST_AUTO_NUM_WORKERS", "").strip()
     if raw.isdigit() and int(raw) > 0:
         return int(raw)
-    return min(12, max(1, os.cpu_count() or 1))
+    return min(8, max(1, os.cpu_count() or 1))
 
 
 def pytest_configure(config):
