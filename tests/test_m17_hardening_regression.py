@@ -209,8 +209,8 @@ raise SystemExit(1)
     assert "database is busy" not in json.dumps(res)
     assert int(counter.read_text()) == 1
 
-    # 3. Persistent "already has an active writer" retries resume then falls back to `codex exec fork`
-    #    forwarding optional model and reasoning_effort without `--remote`.
+    # 3. Remote auto tries queue first, then retries resume on a writer conflict before forking
+    #    with the optional model and reasoning_effort and without `--remote`.
     monkeypatch.setattr(wakeup_harnesses.time, "sleep", lambda _s: None)
     fork_bin = tmp_path / "fork-bin"
     fork_log = tmp_path / "fork-calls.jsonl"
@@ -247,8 +247,8 @@ raise SystemExit(2)
     assert fork_res["delivered"] is True and fork_res["status"] == "DELIVERED", fork_res
     assert fork_res.get("fallback") == "fork" and fork_res.get("fallback_reason") == "ACTIVE_WRITER_CONFLICT", fork_res
     calls = [json.loads(ln) for ln in fork_log.read_text(encoding="utf-8").splitlines()]
-    assert [call["argv"][:2] for call in calls[:2]] == [["exec", "resume"], ["exec", "resume"]], calls
-    assert len(calls) == 4 and calls[2]["argv"][0] == "queue", calls
+    assert len(calls) == 4 and calls[0]["argv"][0] == "queue", calls
+    assert [call["argv"][:2] for call in calls[1:3]] == [["exec", "resume"], ["exec", "resume"]], calls
     assert calls[-1]["argv"][:3] == ["exec", "fork", "--skip-git-repo-check"], calls[-1]["argv"]
     assert "--remote" not in calls[-1]["argv"], calls[-1]["argv"]
     assert "-m" in calls[-1]["argv"] and "gpt-6.2-sol" in calls[-1]["argv"], calls[-1]["argv"]

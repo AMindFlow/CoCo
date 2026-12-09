@@ -596,7 +596,7 @@ def test_r64_codex_wakeup_auto_three_tier_fallback_and_resume_mode(tmp_path, mon
     sleep_delays: list[float] = []
     monkeypatch.setattr(wakeup_harnesses.time, "sleep", lambda sec: sleep_delays.append(sec))
 
-    # 1) `delivery_mode="auto"` (omitted default): persistent `already has an active writer`
+    # 1) Headless `delivery_mode="auto"` (omitted default): persistent `already has an active writer`
     #    retries `exec resume` at most ONCE (total 2 resume attempts), then invokes `codex queue`.
     auto_q_bin = tmp_path / "auto-queue-bin"
     auto_q_log = tmp_path / "auto-queue.jsonl"
@@ -624,7 +624,6 @@ raise SystemExit(2)
         {
             "harness": "codex",
             "session_id": session,
-            "remote": remote_addr,
             "model": "gpt-6.2-sol",
             "reasoning_effort": "ultra",
         },
@@ -643,10 +642,10 @@ raise SystemExit(2)
     assert len(queue_calls) == 1, auto_q_calls
     assert len(fork_calls) == 0, auto_q_calls
     assert len(sleep_delays) == 1, f"Expected 1 short retry delay between 2 resume calls, got {sleep_delays!r}"
-    _assert_queue_argv(queue_calls[0]["argv"], session_id=session, message=message, expected_remote=remote_addr)
+    _assert_queue_argv(queue_calls[0]["argv"], session_id=session, message=message, expected_remote=None)
 
-    # 2) `delivery_mode="auto"` when BOTH `exec resume` (`already has an active writer`)
-    #    AND `codex queue` (non-zero exit) fail -> falls back to `codex exec fork --skip-git-repo-check`
+    # 2) Remote `delivery_mode="auto"` tries queue first. If queue and both resume attempts
+    #    fail, it falls back to `codex exec fork --skip-git-repo-check`
     #    without `--remote`, forwarding optional `model` and `reasoning_effort`.
     auto_f_bin = tmp_path / "auto-fork-bin"
     auto_f_log = tmp_path / "auto-fork.jsonl"
@@ -690,9 +689,9 @@ raise SystemExit(9)
     assert auto_f_res.get("fallback_reason") == "ACTIVE_WRITER_CONFLICT", auto_f_res
 
     auto_f_calls = _read_jsonl(auto_f_log)
-    assert len(auto_f_calls) == 4, f"Expected 2 resume + 1 queue + 1 fork calls, got {auto_f_calls!r}"
-    assert [c["argv"][:2] for c in auto_f_calls[:2]] == [["exec", "resume"], ["exec", "resume"]]
-    _assert_queue_argv(auto_f_calls[2]["argv"], session_id=session, message=message, expected_remote=remote_addr)
+    assert len(auto_f_calls) == 4, f"Expected 1 queue + 2 resume + 1 fork calls, got {auto_f_calls!r}"
+    _assert_queue_argv(auto_f_calls[0]["argv"], session_id=session, message=message, expected_remote=remote_addr)
+    assert [c["argv"][:2] for c in auto_f_calls[1:3]] == [["exec", "resume"], ["exec", "resume"]]
     fork_argv = auto_f_calls[3]["argv"]
     assert fork_argv[:3] == ["exec", "fork", "--skip-git-repo-check"], fork_argv
     assert "--remote" not in fork_argv, fork_argv

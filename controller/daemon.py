@@ -263,11 +263,56 @@ class Daemon:
                 message += f" with {verification} verification"
             if payload.get("terminal_attempt_id"):
                 message += f". Attempt {payload['terminal_attempt_id']} reached {payload['terminal_state']}"
+            loop = asyncio.get_running_loop()
+            receipt_ready = asyncio.Event()
+            expected_pid = None
+
+            async def apply_update(late_receipt):
+                nonlocal job, expected_pid
+                # A child can exit just after the timeout, before the initial receipt is saved.
+                await receipt_ready.wait()
+                if self.stopping or expected_pid is None:
+                    return
+                current = self.core.store.get(scope, "wave_job", job_id)
+                stored = current["wakeup_receipt"] or {}
+                if (stored.get("detached") is not True or stored.get("status") != "DELIVERED"
+                        or stored.get("pid") != expected_pid):
+                    return
+                if (late_receipt.get("late_failure") and "pid" in late_receipt
+                        and late_receipt["pid"] != expected_pid):
+                    return
+                job = self.core.save(scope, "wave_job", job_id, {**current, "wakeup_receipt": late_receipt})
+                expected_pid = None
+                if (late_receipt.get("late_recovery") and late_receipt.get("detached") is True
+                        and isinstance(late_receipt.get("pid"), int)):
+                    expected_pid = late_receipt["pid"]
+                await self._notify_events()
+
+            def on_update(late_receipt):
+                def schedule_update():
+                    if self.stopping:
+                        return
+                    task = loop.create_task(apply_update(late_receipt))
+                    self.inflight.add(task)
+                    task.add_done_callback(self.inflight.discard)
+
+                try:
+                    loop.call_soon_threadsafe(schedule_update)
+                except RuntimeError:
+                    if not loop.is_closed():
+                        raise
+
             try:
-                receipt = await self._run_thread(dispatch_wakeup, job["callback"], message + ".", payload=payload)
-            except Exception as error:
-                receipt = {"delivered": False, "status": "UNKNOWN", "reason": getattr(error, "code", "WAKEUP_FAILED")}
-            update(wakeup_receipt=receipt)
+                try:
+                    receipt = await self._run_thread(dispatch_wakeup, job["callback"], message + ".",
+                                                     payload=payload, on_update=on_update)
+                except Exception as error:
+                    receipt = {"delivered": False, "status": "UNKNOWN", "reason": getattr(error, "code", "WAKEUP_FAILED")}
+                update(wakeup_receipt=receipt)
+                if receipt.get("detached") is True and isinstance(receipt.get("pid"), int):
+                    expected_pid = receipt["pid"]
+            finally:
+                receipt_ready.set()
 
         def event():
             return {key: job[key] for key in ("wave_job_id", "scope_id", "status", "verification_status")}

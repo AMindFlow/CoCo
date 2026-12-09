@@ -5,9 +5,10 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 from tempfile import NamedTemporaryFile, TemporaryFile
-from threading import Thread
+from threading import Lock, Thread
 import time
 from typing import Protocol
 
@@ -42,6 +43,51 @@ def _failure_reason(combined: str) -> str:
     return "WAKEUP_EXIT_NONZERO"
 
 
+def _has_active_writer_lock(session_id: str) -> bool:
+    if not isinstance(session_id, str) or not _SESSION_ID.fullmatch(session_id):
+        return False
+    try:
+        import fcntl
+    except ImportError:
+        return False
+    if not hasattr(os, "O_NOFOLLOW") or os.open not in os.supports_dir_fd:
+        return False
+
+    home_value = os.environ.get("CODEX_HOME", "")
+    home = Path(home_value if home_value.strip() else os.path.expanduser("~/.codex"))
+    if not home.is_absolute() or "\0" in str(home) or ".." in home.parts:
+        return False
+    uid = os.geteuid()
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    try:
+        home_fd = os.open(home, flags | os.O_DIRECTORY)
+        try:
+            if os.fstat(home_fd).st_uid != uid:
+                return False
+            directory_fd = os.open("thread-writer-locks", flags | os.O_DIRECTORY, dir_fd=home_fd)
+            try:
+                if os.fstat(directory_fd).st_uid != uid:
+                    return False
+                fd = os.open(f"{session_id}.lock", flags | os.O_NONBLOCK, dir_fd=directory_fd)
+                try:
+                    info = os.fstat(fd)
+                    if info.st_uid != uid or not stat.S_ISREG(info.st_mode):
+                        return False
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        return True
+                finally:
+                    os.close(fd)
+            finally:
+                os.close(directory_fd)
+        finally:
+            os.close(home_fd)
+    except OSError:
+        return False
+    return False
+
+
 def register_wakeup_adapter(name: str, adapter: WakeupAdapter) -> None:
     require(isinstance(name, str) and _SESSION_ID.fullmatch(name) and name not in _ADAPTERS,
             "INPUT_INVALID", "Wakeup adapter name must be valid and unregistered")
@@ -65,10 +111,18 @@ def validate_wakeup(callback: dict) -> dict:
     return {**get_wakeup_adapter(name).validate(callback), "harness": name}
 
 
-def dispatch_wakeup(callback: dict, message: str, *, payload: dict) -> dict:
+def dispatch_wakeup(callback: dict, message: str, *, payload: dict, on_update=None) -> dict:
     target = validate_wakeup(callback)
     name = target["harness"]
-    return {"harness": name, **get_wakeup_adapter(name).dispatch(target, message, payload)}
+    adapter = get_wakeup_adapter(name)
+    if isinstance(adapter, _SessionWakeup) and on_update is not None:
+        def report(receipt):
+            on_update({"harness": name, **receipt})
+
+        receipt = adapter.dispatch(target, message, payload, report_update=report)
+    else:
+        receipt = adapter.dispatch(target, message, payload)
+    return {"harness": name, **receipt}
 
 
 def _local_remote(value):
@@ -118,9 +172,10 @@ class _SessionWakeup:
             target["reasoning_effort"] = callback["reasoning_effort"]
         return target
 
-    def dispatch(self, callback, message, payload):
+    def dispatch(self, callback, message, payload, *, report_update=None):
         if self.name != "codex":
-            return self._run(["agy", "--resume", callback["conversation_id"], "--output-format", "json", "-p", message], None)
+            return self._run(["agy", "--resume", callback["conversation_id"], "--output-format", "json", "-p", message],
+                             None, on_failure=report_update)
 
         session = callback["session_id"]
         mode = callback.get("delivery_mode", "auto")
@@ -128,6 +183,11 @@ class _SessionWakeup:
         queue_argv = ["codex", "queue", *remote_args, "--thread", session, f"--message={message}", "--resume"]
         if mode == "queue":
             return {**self._run(queue_argv, None, delays=(None,), detach=False), "delivery_mode": "queue"}
+        queue_first = mode == "auto" and ("remote" in callback or _has_active_writer_lock(session))
+        if queue_first:
+            queued = self._run(queue_argv, None, delays=(None,), detach=False)
+            if queued["delivered"]:
+                return {**queued, "delivery_mode": "queue", "strategy": "queue_first"}
 
         exec_args = []
         if "model" in callback:
@@ -137,58 +197,102 @@ class _SessionWakeup:
         if callback.get("json"):
             exec_args.append("--json")
         exec_args.extend((session, "-"))
+        update_lock = Lock()
+
+        def on_update(receipt):
+            if report_update is not None:
+                with update_lock:
+                    report_update(receipt)
+
+        def recover(reason):
+            if mode == "auto" and not queue_first:
+                queued = self._run(queue_argv, None, delays=(None,), detach=False)
+                if queued["delivered"]:
+                    return {**queued, "delivery_mode": "queue", "fallback": "queue", "fallback_reason": reason}
+            forked = self._run(["codex", "exec", "fork", "--skip-git-repo-check", *exec_args],
+                               message, delays=(None,), on_failure=on_update)
+            return {**forked, "fallback": "fork", "fallback_reason": reason}
+
+        def on_resume_failure(failure):
+            # Publish the fork PID before its watcher can report a failure.
+            with update_lock:
+                reason = failure["reason"]
+                if reason == "ACTIVE_WRITER_CONFLICT":
+                    recovered = recover(reason)
+                    if recovered["delivered"]:
+                        failure = {**recovered, "late_recovery": True}
+                if report_update is not None:
+                    report_update(failure)
+
         receipt = self._run(["codex", "exec", "resume", *remote_args, *exec_args], message,
-                            short_active_writer_retry=True)
-        reason = receipt.get("reason")
-        if reason != "ACTIVE_WRITER_CONFLICT":
-            return receipt
-        if mode == "auto":
-            queue_receipt = self._run(queue_argv, None, delays=(None,), detach=False)
-            if queue_receipt["delivered"]:
-                return {**queue_receipt, "delivery_mode": "queue", "fallback": "queue", "fallback_reason": reason}
-        fork_receipt = self._run(["codex", "exec", "fork", "--skip-git-repo-check", *exec_args],
-                                 message, delays=(None,))
-        return {**fork_receipt, "fallback": "fork", "fallback_reason": reason}
+                            short_active_writer_retry=True, on_failure=on_resume_failure)
+        if receipt.get("reason") == "ACTIVE_WRITER_CONFLICT":
+            return recover(receipt["reason"])
+        return receipt
 
     @staticmethod
-    def _run(argv, stdin, *, delays=(0.5, 1.5, 3.0, 5.0, None), short_active_writer_retry=False, detach=True):
+    def _exit_failure(proc, out_file, err_file):
+        err_file.seek(0)
+        out_file.seek(0)
+        combined = b"\n".join((
+            err_file.read(_WAKEUP_OUTPUT_READ_CAP),
+            out_file.read(_WAKEUP_OUTPUT_READ_CAP),
+        )).decode("utf-8", errors="replace")
+        return {"delivered": False, "status": "FAILED", "exit_code": proc.returncode,
+                "reason": _failure_reason(combined)}
+
+    @staticmethod
+    def _watch(proc, out_file, err_file, outputs, on_failure):
+        try:
+            if proc.wait() == 0:
+                return
+            failure = _SessionWakeup._exit_failure(proc, out_file, err_file)
+        finally:
+            outputs.close()
+        if on_failure is not None:
+            on_failure({**failure, "detached": True, "pid": proc.pid, "late_failure": True})
+
+    @staticmethod
+    def _run(argv, stdin, *, delays=(0.5, 1.5, 3.0, 5.0, None), short_active_writer_retry=False,
+             detach=True, on_failure=None):
         env = {key: value for key, value in os.environ.items()
                if key in {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT", "CODEX_HOME"}}
+        wait_timeout = 2.5 if detach else 15.0
         active_writer_retried = False
         for delay in delays:
             proc = None
             try:
-                # Keep child stdin/output valid after the parent closes its handles.
-                with ExitStack() as stack:
-                    out_file = stack.enter_context(TemporaryFile(mode="w+b"))
-                    err_file = stack.enter_context(TemporaryFile(mode="w+b"))
-                    if stdin is not None:
-                        in_file = stack.enter_context(TemporaryFile(mode="w+b"))
-                        in_file.write(stdin.encode("utf-8"))
-                        in_file.flush()
-                        in_file.seek(0)
-                        stdin_target = in_file
-                    else:
+                with ExitStack() as outputs:
+                    out_file = outputs.enter_context(TemporaryFile(mode="w+b"))
+                    err_file = outputs.enter_context(TemporaryFile(mode="w+b"))
+                    with ExitStack() as inputs:
                         stdin_target = subprocess.DEVNULL
-                    proc = subprocess.Popen(
-                        argv, stdin=stdin_target,
-                        stdout=out_file, stderr=err_file, env=env, start_new_session=True,
-                    )
+                        if stdin is not None:
+                            in_file = inputs.enter_context(TemporaryFile(mode="w+b"))
+                            in_file.write(stdin.encode("utf-8"))
+                            in_file.flush()
+                            in_file.seek(0)
+                            stdin_target = in_file
+                        proc = subprocess.Popen(
+                            argv, stdin=stdin_target,
+                            stdout=out_file, stderr=err_file, env=env, start_new_session=True,
+                        )
                     try:
-                        proc.wait(timeout=2.5)
+                        proc.wait(timeout=wait_timeout)
                     except subprocess.TimeoutExpired:
                         if not detach:
                             raise
-                        Thread(target=proc.wait, daemon=True).start()
+                        owned_outputs = outputs.pop_all()
+                        try:
+                            Thread(target=_SessionWakeup._watch, daemon=True,
+                                   args=(proc, out_file, err_file, owned_outputs, on_failure)).start()
+                        except RuntimeError as error:
+                            owned_outputs.close()
+                            raise OSError("Could not start wakeup watcher") from error
                         return {"delivered": True, "status": "DELIVERED", "detached": True, "pid": proc.pid}
                     if proc.returncode == 0:
                         return {"delivered": True, "status": "DELIVERED"}
-                    err_file.seek(0)
-                    out_file.seek(0)
-                    combined = b"\n".join((
-                        err_file.read(_WAKEUP_OUTPUT_READ_CAP),
-                        out_file.read(_WAKEUP_OUTPUT_READ_CAP),
-                    )).decode("utf-8", errors="replace")
+                    failure = _SessionWakeup._exit_failure(proc, out_file, err_file)
             except (OSError, subprocess.TimeoutExpired):
                 if proc is not None and proc.poll() is None:
                     with suppress(OSError):
@@ -199,7 +303,7 @@ class _SessionWakeup:
                             proc.kill()
                             proc.wait()
                 return {"delivered": False, "status": "FAILED", "reason": "WAKEUP_EXEC_FAILED"}
-            reason = _failure_reason(combined)
+            reason = failure["reason"]
             if delay is not None and short_active_writer_retry and reason == "ACTIVE_WRITER_CONFLICT":
                 if active_writer_retried:
                     delay = None
@@ -207,12 +311,7 @@ class _SessionWakeup:
                     active_writer_retried = True
                     delay = 0.5
             if delay is None or reason == "WAKEUP_EXIT_NONZERO":
-                return {
-                    "delivered": False,
-                    "status": "FAILED",
-                    "exit_code": proc.returncode,
-                    "reason": reason,
-                }
+                return failure
             time.sleep(delay)
 
 
