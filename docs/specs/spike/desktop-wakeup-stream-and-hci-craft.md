@@ -90,4 +90,4 @@ read_when:
   - 同步 `codex queue`（`detach=False`）耗时超过 `2.5s`（如 `2.9s`）不被误杀，正常返回 `DELIVERED`。
   - `exec resume` 在 `2.5s` detach 后（如 `2.9s`）因 `already has an active writer` 失败时，后台监控线程自动补发 `codex queue`（`auto`）或 `codex exec fork`（`resume`）并通过 `on_update` / `daemon` 更新 `wave_job.wakeup_receipt`（含 `late_recovery: True`）；普通延迟非零退出更新为 `status="FAILED", late_failure: True` 且零原始 stderr 泄露。
   - 符号链接或异属主的锁文件被安全忽略，不会误判持锁。
-- **来源**：2026-12-09 A/B #10（`TriageDesk`）实机复盘（`07:25:07.352Z` 请求、`07:25:10.305Z` 返回 `active writer`，跨过 `2.5s` detach 线丢唤醒）与用户授权；状态 `approved / in_progress`。
+- **来源**：2026-12-09 A/B #10（`TriageDesk`）实机复盘（`07:25:07.352Z` 请求、`07:25:10.305Z` 返回 `active writer`，跨过 `2.5s` detach 线丢唤醒）与用户授权；状态 `approved / complete`（候选 `a70ce45`）。

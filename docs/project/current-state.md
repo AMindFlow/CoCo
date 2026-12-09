@@ -13,7 +13,7 @@ read_when:
 ## 基线状态
 
 - **默认分支**：`main`（远端仍停留在初始化基线 `6e0c55912ced9e658480e749fce981a1451d932e`，尚无已批准的 CI workflow 基线，禁止直推或未经授权合入）。
-- **活跃开发主分支**：`feature/controller-v1`，已合并 G0（`8202242`）、M0–M18（`28c4fc0`～`d3feadc`）与 **M19（Beta 16）技术完成候选 `f5d3ffe`**（冻结规格与 9 项红测 Oracle `3e46676` → 三轨并行实现与集成 `7aea186` → macOS 系统级 `/tmp`/`/var` 祖先别名安全修复 `f5d3ffe`：`COCO_HOME` TCC 前置保护与用户额外可用路径及 `coco-console` UI、`task.retry(fresh_workspace=true)` 与 `STATE_CONFLICT` 修订提示及 `wave.start` `ORACLE_MISMATCH`、`ui_locale` 用户语言保真与纯后端路径纠偏、`ui_probe` ESM 安全 `--click-text` 与窄屏表单降噪、`agy_exec` 同工作树 `--resume` 续聊与真正并行混合调度；显式保留 `max_chars=8000` 截断原样；`pytest -n auto` 全量回归 `1,192 passed, 13 skipped, 52 subtests passed` `3m43s`，0 失败；三轨跨家族只读复核与防过拟合审计全通），关联 draft [PR #1](https://github.com/AMindFlow/CoCo/pull/1)（状态 `approved / complete`，Beta 16 洁净室自检全通，A/B #10 `managit` 基线已审计，CoCo Desktop 臂待人工实测）。
+- **活跃开发主分支**：`feature/controller-v1`，已合并 G0（`8202242`）、M0–M19（`28c4fc0`～`f5d3ffe`）与 **M19.1（Beta 16.1）技术完成候选 `a70ce45`**（冻结 `COCO-BETA-R74` 与 7 项红测 Oracle `2d77405` → `gpt-6.2-sol high` 实现与 `gemini-4-neon-high` R2 `PASS` 集成 `a70ce45`：Codex Desktop / 持锁会话 `auto` 路由 `queue-first`、同步 `codex queue` `15.0s` 超时解耦、无头 `exec resume` detach 后监控线程延迟失败上报与 `ACTIVE_WRITER_CONFLICT` 自动补发及 `daemon.py` `self.inflight`/`expected_pid` 守卫；M16–M19.1 并行回归 `67 passed` `27.24s`，M19 基线全量回归 `1,192 passed`），关联 draft [PR #1](https://github.com/AMindFlow/CoCo/pull/1)（状态 `approved / complete`）。
 - **治理迁移基线（G0）**：已完成 `AMindFlow/managit@9f44dbed89dcd2e51c9badc4871d02ef26b5f4f6`（CLI `0.1.0`）迁移、`managit check --root .` 零错误核验及独立 `GPT-6 Astra (medium)` 静态复核（`PASS_WITH_MINOR_NOTES`，0 P0/P1/P2），已合入 `feature/controller-v1`（技术完成，待最终人审）。
 
 ## 阶段焦点

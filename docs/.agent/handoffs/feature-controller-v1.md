@@ -1,8 +1,8 @@
 ---
-summary: 保存 feature/controller-v1 在 M19（Beta 16，候选 f5d3ffe）技术完成、洁净室自检（含 coco-console 路径 UI）及 A/B #10 managit 基线独立审计后的交接状态。
+summary: 保存 feature/controller-v1 在 M19.1（Beta 16.1，候选 a70ce45）Codex Desktop queue-first 唤醒修复与 A/B #10 TriageDesk 续作后的交接状态。
 read_when:
-  - 在 feature/controller-v1 分支检视 Beta 16 交付成果、A/B #10 TriageDesk managit 基线与 CoCo Desktop 实测接力
-  - 核对 M19 候选 7aea186/f5d3ffe 的三轨跨家族复核、pytest-xdist 全量回归与不改动截断逻辑的显式边界
+  - 在 feature/controller-v1 分支检视 Beta 16 / 16.1 交付成果、R74 Desktop 唤醒修复与 A/B #10 TriageDesk 进展
+  - 核对 M19.1 候选 a70ce45 的跨家族复核、M16-M19.1 并行回归与不改动截断逻辑的显式边界
 ---
 
 # 跨会话交接文档
@@ -12,14 +12,17 @@ read_when:
 ## 基线信息
 
 - **当前分支**：`feature/controller-v1`
-- **关联工作提交**：M19（Beta 16）代码候选 `f5d3ffe`（冻结规格与 9 项红测 Oracle `3e46676` → 三轨并行实现与集成 `7aea186` → macOS 系统根级 `/tmp`/`/var` 祖先别名安全修复 `f5d3ffe`）；M18 基线 `d3feadc`（代码 `7dc17d3`）
-- **关联 Issue / PR / 规格**：[PR #1](https://github.com/AMindFlow/CoCo/pull/1)、[home-paths-recovery-locale-and-resume.md](../../specs/spike/home-paths-recovery-locale-and-resume.md)、[desktop-wakeup-stream-and-hci-craft.md](../../specs/spike/desktop-wakeup-stream-and-hci-craft.md)、[controller.md](../../specs/spike/controller.md)
-- **Checkpoint 来源**：手工提炼（M19 Beta 16 技术完成、洁净室自检全通与 A/B #10 `managit` 臂审计完成，交由人类实测 Codex Desktop）
-- **更新时间**：`2026-12-09 14:56`
+- **关联工作提交**：M19.1（Beta 16.1）代码候选 `a70ce45`（冻结 `COCO-BETA-R74` 与 7 项红测 Oracle `2d77405` → `gpt-6.2-sol high` 实现与 `gemini-4-neon-high` R2 `PASS` 集成 `a70ce45`）；M19 基线 `a93bfe4`（代码 `f5d3ffe`）
+- **关联 Issue / PR / 规格**：[PR #1](https://github.com/AMindFlow/CoCo/pull/1)、[desktop-wakeup-stream-and-hci-craft.md](../../specs/spike/desktop-wakeup-stream-and-hci-craft.md)、[home-paths-recovery-locale-and-resume.md](../../specs/spike/home-paths-recovery-locale-and-resume.md)、[controller.md](../../specs/spike/controller.md)
+- **Checkpoint 来源**：手工提炼（M19.1 Beta 16.1 R74 Desktop 唤醒根治完成，待 A/B #10 双臂 iOS 可见恢复与收尾）
+- **更新时间**：`2026-12-09 17:13`
 
 ## 即时接手
 
-- **已完成进展（G0～M19 `COCO-BETA-R1`～`R73` 全部达成 `approved / complete`）**：
+- **已完成进展（G0～M19.1 `COCO-BETA-R1`～`R74` 全部达成 `approved / complete`）**：
+  - **M19.1（Beta 16.1，`a70ce45`）**：
+    - `R74` 根治 A/B #10 Codex Desktop `2.5s` detach 丢唤醒竞态：`adapters/wakeup_harnesses.py` 新增只读安全 `flock` 锁探针 `_has_active_writer_lock`（`CODEX_HOME`、`thread-writer-locks` 与锁文件三级 `O_NOFOLLOW` + UID + `S_ISREG` 校验），`delivery_mode="auto"` 遇已解析 `remote` 或活跃写锁直接优先同步非 detach `codex queue --resume`（`wait_timeout=15.0s`），无头 `exec resume` detach 后通过 `ExitStack.pop_all()` 移交输出句柄至监控线程，延迟命中 `ACTIVE_WRITER_CONFLICT` 时经 `update_lock` 串行化自动补发 `queue`/`fork` 并由 `controller/daemon.py` 经 `self.inflight` + `expected_pid` 守卫持久化更新 `wave_job.wakeup_receipt`（零原始 stderr 泄露）。
+    - **验证与跨家族审查**：`gpt-6.2-sol high` 实现 → `gemini-4-neon-high` Round 1 `REQUEST_CHANGES`（3 项）→ 修复后 Round 2 **`PASS`（0 P0/P1/P2）**；`a70ce45` 运行 M16–M19.1 并行回归 **`67 passed`（`27.24s`，含 7 项 R74 独立契约测试）**。
   - **M19（Beta 16，`7aea186` + `f5d3ffe`）**：
     - `R69` `COCO_HOME` TCC 保护门禁与用户额外可用路径：新增 `0700`/`0600` 原子持久化策略文件（`COCO_ALLOWED_PATHS_FILE` 可覆盖）、`home.paths.get`/`home.paths.update` 命令、`console_server.py` `GET/POST /api/home-paths` 与 Claude Opus 5.5 实现的 `coco-console` 中文“运行目录与额外可用路径”卡片（支持安全状态徽章、一键填入受阻目录、二次确认移除与 `?demo=1` 演示，同步修复移动端 `.table-wrap` 横向溢出）；`f5d3ffe` 放行 macOS root 拥有的系统级 `/tmp`/`/var` 祖先别名同时关闭祖先符号链接绕过。
     - `R70` 零摩擦恢复与波次一致：`task.retry(fresh_workspace=true)` 清空坏工作树绑定并保留 `oracle_ref` 且允许干净重走 `workspace.prepare`；`STATE_CONFLICT` 统一携带 `current_revision` 消除盲猜；`wave.start(auto_verify=true)` 前置拦截 `ORACLE_MISMATCH` 且自动验证确保覆盖全部受监控 Develop 任务。
