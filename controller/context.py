@@ -203,6 +203,8 @@ def _retry_context(store, scope, task):
     reason, prior_id = task.get("retry_reason"), task.get("retry_from_attempt_id")
     safe_reason = _retry_text(str(reason))[:1200].rstrip() if reason else reason
     retry = {"retry_reason": safe_reason, "prior_attempt_id": prior_id}
+    if prior_id == task.get("current_attempt_id") and task.get("resume_conversation_id"):
+        retry["resume_conversation_id"] = task["resume_conversation_id"]
     if task.get("reopen_completed_local"):
         retry["reopen_completed_local"] = True
     if task.get("retry_escalated_to"):
@@ -359,7 +361,7 @@ def task_context(store, project, task, attempt):
     context = {"schema_version": 1, "project_id": project["project_id"], "run_id": run_id(project), "task_id": task["task_id"],
         "task_revision": task["task_revision"], "task_brief_digest": task["brief_digest"],
         "attempt_id": attempt["attempt_id"], "authority_epoch": project["epoch"], "goal": task["goal"],
-        "role": role, "workspace": attempt["workspace"], "owned_paths": task["owned_paths"],
+               "role": role, "workspace": attempt["workspace"] or project["workspace"], "owned_paths": task["owned_paths"],
         "role_rules": rules, "applicable_instructions": instructions, "inputs": inputs, "dependencies": dependencies,
         "task_brief": brief, "context_transport": attempt["context_transport"],
         "context_budget_bytes": budget,

@@ -30,7 +30,7 @@ from .context import (
 )
 from .errors import DeliveryError, require
 from .github_flow import _branch
-from .home_security import require_private_home
+from .home_security import inspect_home_path_policy, require_private_home, update_home_path_policy
 from .jobs import PHASE_INTEGRATION_COMMANDS, TASK_WRITE_COMMANDS
 from .observability import correlation, identifier, request_secrets
 from .permissions import permission_view, require_supported_permission
@@ -40,7 +40,7 @@ from .runner import redact_text
 from .storage import Store, canonical, digest
 from .specs import ACTIVATION_OBSERVATION, validate_profile, validate_oracle
 from .schemas import DEFAULT_CLI_WALL_SECONDS, RESULT, execution_wall_limit, validate_task
-from .workspaces import registered_checkout_digest
+from .workspaces import prepare_workspace, registered_checkout_digest, validate_workspace
 from . import candidate_gate, changes, intent, local_verification, macos_runner, project_policy, stages
 from .planned_handoff import assert_authority, authority_identity
 from .verification import (
@@ -53,7 +53,7 @@ _EFFORT_LADDER = ("low", "medium", "high", "xhigh", "ultra")
 _PROGRESS_IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 _AUTHORITY_OPERATOR_COMMANDS = {
     "harness.observe", "resources.observe", "resources.probe", "harness.probe",
-    "resources.update", "resources.overview", "resources.bootstrap_local",
+    "resources.update", "resources.overview", "resources.bootstrap_local", "home.paths.get", "home.paths.update",
 }
 
 
@@ -85,13 +85,14 @@ def _require_command_fields(payload, **required):
 def _revision_conflict(field, expected, actual, message):
     return DeliveryError(
         "STATE_CONFLICT", f"{message} ({field}: expected {expected}, actual {actual})",
-        details={"revision_field": field, "expected_revision": expected, "actual_revision": actual},
+        details={"revision_field": field, "expected_revision": expected, "actual_revision": actual,
+                 "current_revision": actual},
     )
 
 
-def _require_revision(field, expected, actual):
+def _require_revision(field, expected, actual, message="Revision changed"):
     if type(expected) is not int or expected != actual:
-        raise _revision_conflict(field, expected, actual, "Revision changed")
+        raise _revision_conflict(field, expected, actual, message)
 
 
 def _require_authority_scope(caller, scope, command):
@@ -272,7 +273,7 @@ class Controller:
             "resources_observe", "resources_recheck_failure", "resources_bootstrap_local", "harness_observe", "session_bind", "session_yield",
             "change_propose", "change_apply", "feedback_record")}
         self.handlers.update({"lease.release": self.lease_release, "lease.renew": self.lease_renew,
-                              "wave.start": self.wave_start})
+                              "wave.start": self.wave_start, "home.paths.update": self.home_paths_update})
         self.handlers["project.policy.apply"] = self.project_policy_apply
         self.handlers["verification.local"] = self.verification_local
         self.handlers["task.dispatch"] = self.task_dispatch
@@ -373,8 +374,9 @@ class Controller:
             stages.require_caller_run(self.project(scope), caller)
 
     def require_mutation_authority(self, scope, command):
-        if (command in self.handlers or command in {"task.batch_dispatch", "wave.advance", "wave.acquire",
-                                                    "wave.collect_and_verify"}) and command != "project.register" and scope != "authority":
+        if (command in self.handlers or command in {
+            "task.batch_dispatch", "wave.advance", "wave.acquire", "wave.collect_and_verify", "workspace.prepare",
+        }) and command != "project.register" and scope != "authority":
             assert_authority(self.project(scope), allow_recovery=command in {"project.attach", "object.put"})
 
     def prepare_materialize_local(self, payload, caller):
@@ -450,7 +452,7 @@ class Controller:
                 },
             )
         self.authorize(caller, scope, command)
-        if command in {"task.dispatch", "review.record_local", "review.record_visual", "review.evaluate_local",
+        if command in {"task.dispatch", "workspace.prepare", "review.record_local", "review.record_visual", "review.evaluate_local",
                        "project.brief", "candidate.evaluate", "candidate.freeze_local",
                        "verification.materialize_local", "verification.screenshots",
                        "oracle.bind", "oracle.apply_decomposition"}:
@@ -473,7 +475,7 @@ class Controller:
             require_supported_permission(self.project(scope))
         refresh = self.resources is not None and (command.startswith(("resources.", "subagent."))
                   or command in {"session.yield", "task.dispatch", "project.brief", "daemon.health", "lease.release"})
-        if command not in self.handlers:
+        if command not in self.handlers and command != "workspace.prepare":
             if refresh:
                 self.refresh_resources()
             if stages.worker_credential(caller):
@@ -538,7 +540,13 @@ class Controller:
         resolved_outputs, output_error, output_version = None, None, None
         prepared_context = None
         prepared = None
-        if command == "verification.local":
+        if command == "workspace.prepare":
+            _require_command_fields(payload, task_id="string", expected_revision="integer", branch="string",
+                                    base_commit="string")
+            prepared = prepare_workspace(self.store, scope, payload["task_id"],
+                                         expected_revision=payload["expected_revision"], branch=payload["branch"],
+                                         base_commit=payload["base_commit"], expected_run_id=payload.get("run_id"))
+        elif command == "verification.local":
             prepared = local_verification.prepare_and_execute(self, scope, payload, caller)
         elif command == "resources.bootstrap_local":
             from .resource_ops import prepare_bootstrap_local_resources
@@ -566,6 +574,11 @@ class Controller:
             workspace_version = prepared[5]
         elif command == "lease.release":
             prepared = self._prepare_lease_release(scope, payload, caller)
+        elif command == "task.retry":
+            flags = ("reopen_completed_local", "escalate_effort", "fresh_workspace")
+            _require_command_fields(payload, **{flag: "boolean" for flag in flags if flag in payload})
+            if not payload.get("fresh_workspace"):
+                prepared = self._prepare_retry_conversation(scope, payload)
         if command == "task.submit_result" and RESULT.is_valid(payload.get("manifest")):
             manifest = payload["manifest"]
             outputs = manifest["outputs"]
@@ -577,7 +590,8 @@ class Controller:
                 attempt = self.attempt(scope, payload["attempt_id"])
                 task, project = self.task(scope, attempt["task_id"]), self.project(scope)
                 require((not caller.delegated and caller.role in {"operator", "leader"}) or caller.task_id == task["task_id"], "PERMISSION_REQUIRED", "Output belongs to another task")
-                require(payload.get("expected_revision") == task["task_revision"], "STATE_CONFLICT", "Task input changed")
+                _require_revision("task_revision", payload.get("expected_revision"), task["task_revision"],
+                                  "Task input changed")
                 if proxy:
                     require(self._result_execution_ended(payload, caller), "STATE_CONFLICT",
                             "Proxy commit requires confirmed ended execution")
@@ -636,7 +650,9 @@ class Controller:
                 task = self.task(scope, task_id)
                 require(self.project(scope)["epoch"] == epoch and task["task_revision"] == revision and task["brief_digest"] == brief_digest,
                         "STATE_CONFLICT", "Output input binding changed during Git validation")
-            if command == "subagent.reserve":
+            if command == "workspace.prepare":
+                result = prepared
+            elif command == "subagent.reserve":
                 result = self.subagent_reserve(scope, payload, caller, prepared_context=prepared_context)
             elif command == "task.dispatch":
                 result = self.task_dispatch(scope, payload, caller, prepared=prepared, lease=lease)
@@ -703,7 +719,11 @@ class Controller:
         return self.store.get(scope, "attempt", attempt_id)
 
     def current(self, record, payload):
-        require(payload.get("expected_revision") == record["revision"], "STATE_CONFLICT", "Expected revision does not match")
+        _require_revision("revision", payload.get("expected_revision"), record["revision"],
+                          "Expected revision does not match")
+
+    def home_paths_update(self, scope, p, caller):
+        return update_home_path_policy(self.store.root, p)
 
     def save(self, scope, kind, key, value):
         return self.store.put(scope, kind, key, value, value["revision"])
@@ -712,7 +732,8 @@ class Controller:
         project = self.project(scope)
         kind = p.get("kind")
         if prepared is None and kind not in {"stage_create", RETRY_DECISION}:
-            require(p.get("expected_revision") == project["baseline_revision"], "STATE_CONFLICT", "Decision baseline changed")
+            _require_revision("baseline_revision", p.get("expected_revision"), project["baseline_revision"],
+                              "Decision baseline changed")
         require(kind in {"spec_change", "change_plan", "project_policy", "stage_create", RETRY_DECISION},
                 "INPUT_INVALID", "Expected a scoped change decision")
         require(isinstance(p.get("raw_message"), str) and p["raw_message"].strip()
@@ -982,6 +1003,7 @@ class Controller:
         if self.store.find(scope, "task"):
             raise DeliveryError("STATE_CONFLICT", "Existing plan requires an explicit change operation", details={
                 "revision_field": "plan_revision", "expected_revision": expected, "actual_revision": actual,
+                "current_revision": actual,
                 "recoverable_action": "Use change.propose, approve it with decision.submit (kind='change_plan'), "
                                       "and apply it with change.apply to update an existing plan.",
             })
@@ -1108,7 +1130,7 @@ class Controller:
 
     def subagent_plan_chain(self, scope, p, caller, *, reuse_current_chain=False):
         task = self.task(scope, p["task_id"])
-        require(p.get("expected_revision") == task["task_revision"], "STATE_CONFLICT", "Task input revision changed")
+        _require_revision("task_revision", p.get("expected_revision"), task["task_revision"], "Task input revision changed")
         require(bool(p.get("selection_reason")), "INPUT_INVALID", "Selection reason required")
         project = self.project(scope)
         candidates = self.candidates(task["role"], p["config_groups"], project=project, task=task,
@@ -1221,7 +1243,7 @@ class Controller:
                 and oracle_context_inputs(self.store, scope, task).get("oracle_revision") == prepared_context["oracle_revision"]
                 and context_dependencies(self.store, scope, task["dependencies"], task) == prepared_context["dependencies"],
                 "STATE_CONFLICT", "Task context inputs changed while preparing the launch plan")
-        require(p.get("expected_revision") == task["task_revision"], "STATE_CONFLICT", "Task input revision changed")
+        _require_revision("task_revision", p.get("expected_revision"), task["task_revision"], "Task input revision changed")
         require(task["state"] == "READY", "STATE_CONFLICT", "Task is not ready; resolve the recorded failure first")
         chain = self.store.get(scope, "chain", p["chain_id"])
         require(chain["task_id"] == task["task_id"] and chain["task_revision"] == task["task_revision"], "STATE_CONFLICT", "Chain is bound to another task revision")
@@ -1255,7 +1277,7 @@ class Controller:
             "configuration_revision": current["configuration_revision"], "policy_revision": current["policy_revision"],
             "probe_revision": current["probe_revision"], "invocation": invocation,
             "observed_harness_family": observed["family"] if observed else None,
-            "workspace": task.get("workspace", project["workspace"]),
+            "workspace": task.get("workspace") or project["workspace"],
             "context_ref": self.store.object_put(scope, prepared_context["content"]),
             "context_transport": prepared_context["context_transport"],
             "context_consumption": "UNVERIFIED",
@@ -1574,7 +1596,7 @@ class Controller:
 
     def _require_result_attempt(self, scope, p, caller, task, attempt):
         require((not caller.delegated and caller.role in {"operator", "leader"}) or caller.task_id == task["task_id"], "PERMISSION_REQUIRED", "Worker is bound to another task")
-        require(p.get("expected_revision") == task["task_revision"], "STATE_CONFLICT", "Task input changed")
+        _require_revision("task_revision", p.get("expected_revision"), task["task_revision"], "Task input changed")
         if attempt.get("execution_mode") == "native_lease":
             require(attempt["lease_expires_at"] > time.time(), "STATE_CONFLICT", "Native lease has expired")
         require(attempt["state"] in {"RUNNING", "WAITING_INPUT"} or (attempt["state"] == "SUSPECT" and caller.identity == "controller-runner" and not attempt.get("cancel_requested")), "STATE_CONFLICT", "Attempt is not accepting output")
@@ -1639,9 +1661,7 @@ class Controller:
         self.save(scope, "attempt", attempt["attempt_id"], attempt)
         return self.save(scope, "task", task["task_id"], task)
 
-    def task_retry(self, scope, p, caller):
-        flags = ("reopen_completed_local", "escalate_effort")
-        _require_command_fields(p, **{flag: "boolean" for flag in flags if flag in p})
+    def task_retry(self, scope, p, caller, *, prepared=None):
         task = self.task(scope, p["task_id"])
         self.current(task, p)
         local_develop = (task["role"] == "develop" and task["kind"] == "change"
@@ -1649,6 +1669,13 @@ class Controller:
         require(bool(task.get("current_attempt_id")), "STATE_CONFLICT", "No previous attempt to retry")
         attempt = self.attempt(scope, task["current_attempt_id"])
         attempt_id = attempt["attempt_id"]
+        fresh_workspace = p.get("fresh_workspace", False)
+        failed_task_states = {"BLOCKED", "FAILED", "LOST"} if fresh_workspace else {"BLOCKED"}
+        if fresh_workspace:
+            require(task["state"] in failed_task_states and not task.get("pending_change_id")
+                    and not any(a["task_id"] == task["task_id"] and stages.attempt_open(a)
+                                for a in self.store.find(scope, "attempt")),
+                    "STATE_CONFLICT", "Fresh workspace recovery requires a failed task with no open attempt or pending change")
         successful_output = task["state"] == "OUTPUT_READY" and attempt["state"] == "SUCCEEDED"
         receipts = [row for row in self.store.find(scope, local_verification.KIND)
                     if row.get("test_attempt_id") == attempt_id
@@ -1696,7 +1723,7 @@ class Controller:
             output_retry = failed_verification or missing_git_output or unfrozen_analysis
             require(attempt["state"] in {"FAILED", "CANCELLED", "LOST"} or output_retry,
                     "STATE_CONFLICT", "Previous attempt has no retryable outcome")
-            require((task["state"] == "BLOCKED" or (task["state"] == "READY" and attempt["state"] == "CANCELLED")
+            require((task["state"] in failed_task_states or (task["state"] == "READY" and attempt["state"] == "CANCELLED")
                      or output_retry),
                     "STATE_CONFLICT", "Retry requires a retryable task and disposition")
             require(output_retry
@@ -1720,7 +1747,21 @@ class Controller:
             task.pop("retry_local_verification_id", None)
             task["retry_from_attempt_id"] = attempt["attempt_id"]
         task.update(state="READY", retry_reason=reason.strip())
+        task.pop("resume_conversation_id", None)
         event = {}
+        if fresh_workspace:
+            task.update(workspace=None, worktree_branch=None, worktree_base_commit=None,
+                        task_revision=task["task_revision"] + 1, fresh_workspace_reset=True)
+            task.pop("worktree_common_dir", None)
+            task["brief_digest"] = digest({"previous_brief_digest": task["brief_digest"],
+                                           "task_revision": task["task_revision"], "workspace": None})
+            event["fresh_workspace_reset"] = True
+        elif prepared is not None:
+            conversation_id, task_revision, attempt_revision, epoch, workspace = prepared
+            project = self.project(scope)
+            if (task["revision"] == task_revision and attempt["revision"] == attempt_revision
+                    and project["epoch"] == epoch and project["workspace"] == workspace):
+                task["resume_conversation_id"] = conversation_id
         if reopen:
             task["reopen_completed_local"] = True
             event["reopen_completed_local"] = True
@@ -1746,6 +1787,28 @@ class Controller:
                 "request_id": identifier(p["request_id"]), **event,
             })
         return self.save(scope, "task", task["task_id"], task)
+
+    def _prepare_retry_conversation(self, scope, payload):
+        task = self.task(scope, payload["task_id"])
+        expected = payload.get("expected_revision")
+        if type(expected) is not int or task["revision"] != expected or not task.get("current_attempt_id"):
+            return None
+        attempt = self.attempt(scope, task["current_attempt_id"])
+        if (attempt.get("terminal_confirmed") is not True
+                or attempt["invocation"].get("adapter") != "agy_exec" or not task.get("worktree_base_commit")
+                or not task.get("workspace") or task["workspace"] != attempt.get("workspace")
+                or task["task_revision"] != attempt["task_revision"]):
+            return None
+        progress = _attempt_live_progress(self.store.root, attempt["attempt_id"]) or {}
+        conversation_id = progress.get("conversation_id")
+        if not conversation_id or len(conversation_id) < 2 or progress.get("adapter", "agy_exec") != "agy_exec":
+            return None
+        project = self.project(scope)
+        try:
+            validate_workspace(project, task, allow_advanced=True)
+        except (DeliveryError, OSError):
+            return None  # Progress is optional, and a missing or moved checkout cannot be resumed.
+        return conversation_id, task["revision"], attempt["revision"], project["epoch"], project["workspace"]
 
     def task_complete(self, scope, p, caller, *, completed_local=False):
         task = self.task(scope, p["task_id"])
@@ -1872,7 +1935,7 @@ class Controller:
         if p["expected_revision"] != task["task_revision"]:
             raise DeliveryError("STATE_CONFLICT", "Task inputs changed", details={
                 "revision_field": "task_revision", "expected_revision": p["expected_revision"],
-                "actual_revision": task["task_revision"],
+                "actual_revision": task["task_revision"], "current_revision": task["task_revision"],
                 "recoverable_action": "Read task.get or project.brief and retry with the current task_revision.",
             })
         tasks = self._oracle_target_tasks(scope, [task["task_id"], *p.get("target_task_ids", [])], task["effective_specs_digest"])
@@ -2720,6 +2783,30 @@ class Controller:
         finally:
             self._release_request_lock(lock_key, lock_entry)
 
+    @staticmethod
+    def _require_wave_oracle(tasks, selected_task_ids, attempts, run_id):
+        selected = set(selected_task_ids)
+        participating = selected | {a["task_id"] for a in attempts
+                                    if stages.attempt_open(a) and stages.run_id(a) == run_id}
+        current_tasks = [task for task in tasks if stages.run_id(task) == run_id]
+        develops = [task for task in current_tasks if task["task_id"] in selected
+                    and (task["role"], task["kind"]) == ("develop", "change")]
+        tests = [task for task in current_tasks
+                 if task["role"] == "test" and task["kind"] not in {"analysis", "document", "release-operation"}
+                 and (task["task_id"] in participating or task["state"] in {"OUTPUT_READY", "DONE"})]
+        if not develops or not tests:
+            return
+        tests.sort(key=lambda task: (
+            task["task_id"] not in selected, task["task_id"] not in participating,
+            task["state"] == "DONE", not task.get("oracle_ref"),
+        ))
+        test = tests[0]
+        expected_oracle = test.get("oracle_ref") or next((dev["oracle_ref"] for dev in develops if dev.get("oracle_ref")), None)
+        mismatches = [dev["task_id"] for dev in develops if dev.get("oracle_ref") != expected_oracle]
+        if mismatches:
+            raise DeliveryError("ORACLE_MISMATCH", "Auto-verification requires the wave to share one Test Oracle",
+                                details={"expected_oracle_id": expected_oracle, "mismatched_task_ids": mismatches})
+
     def wave_start(self, scope, p, caller):
         from adapters.wakeup_harnesses import validate_wakeup
 
@@ -2736,11 +2823,12 @@ class Controller:
             require(not signal_path.is_relative_to(self.store.root.resolve()), "INPUT_INVALID",
                     "signal_path must be outside Controller state")
         attempts = self.store.find(scope, "attempt")
-        ready, _ = intent._ready_dispatch_tasks(self.store, project, self.store.find(scope, "task"),
+        tasks = self.store.find(scope, "task")
+        ready, _ = intent._ready_dispatch_tasks(self.store, project, tasks,
                                                 self.store.find(scope, "oracle"), attempts)
         task_ids = p.get("task_ids")
         stage = stages.run_id(project)
-        watched_attempt_ids = []
+        watched = []
         if task_ids is not None:
             require(intent._strings(task_ids) and task_ids and len(set(task_ids)) == len(task_ids),
                     "INPUT_INVALID", "task_ids must contain distinct non-blank IDs")
@@ -2748,12 +2836,15 @@ class Controller:
             require(all(tid in ready_ids for tid in task_ids), "STATE_CONFLICT", "Requested task is not ready for dispatch")
         else:
             task_ids = [t["task_id"] for t in ready]
-            watched_attempt_ids = [
-                a["attempt_id"] for a in attempts
+            watched = [
+                a for a in attempts
                 if stages.run_id(a) == stage
                 and stages.attempt_open(a)
                 and a.get("execution_mode") == "cli_sandbox"
             ]
+        auto_verify = p.get("auto_verify", True)
+        if auto_verify:
+            self._require_wave_oracle(tasks, [*task_ids, *(a["task_id"] for a in watched)], attempts, stage)
         job_id = digest([scope, caller.identity, p["request_id"]])
         now = time.time()
         dispatch = {"pending_task_ids": task_ids, "granted": [], "deferred": []}
@@ -2765,9 +2856,9 @@ class Controller:
             "wave_job_id": job_id, "scope_id": scope, "run_id": stage, "status": "RUNNING",
             "created_at": now, "deadline": now + p.get("timeout_seconds", DEFAULT_WAVE_TIMEOUT_SECONDS),
             "caller": vars(caller), "acquire": acquire if task_ids else None,
-            "watched_attempt_ids": watched_attempt_ids, "dispatch": dispatch, "dispatched": False,
+            "watched_attempt_ids": [a["attempt_id"] for a in watched], "dispatch": dispatch, "dispatched": False,
             "verification_status": None, "wakeup_receipt": None, "callback": callback,
-            "notify_on": p.get("notify_on", "wave_terminal"), "auto_verify": p.get("auto_verify", True),
+            "notify_on": p.get("notify_on", "wave_terminal"), "auto_verify": auto_verify,
             "verification_overrides": {key: p[key] for key in _VERIFICATION_OVERRIDES if key in p},
         }, None)
         return self.wave_job_view(job)
@@ -3035,6 +3126,8 @@ class Controller:
             validate_command_payload("command.list", p)
             return list_command_contracts(p.get("category"), names_only=p.get("names_only", False))
         scope = p["scope_id"]
+        if command == "home.paths.get":
+            return inspect_home_path_policy(self.store.root)
         if command == "wave.status":
             view = self.wave_job_view(self.store.get(scope, "wave_job", p["wave_job_id"]))
             ids = dict.fromkeys([

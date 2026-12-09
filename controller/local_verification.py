@@ -1728,9 +1728,36 @@ def _run_ui_probe(repo, settings, scratch, env, *, home=None, scope=None):
                                   _ProbeError("UI_PROBE_FAILED", str(error)).as_payload())
                     if code or result.get("ok") is not True:
                         result.update(ok=False, audit_passed=False)
-                    views.append({**result, "name": name})
+                    view_entry = {**result, "name": name}
+                    view_warnings = list(result.get("ergonomics_warnings", []))
+                    if "click_text" in view:
+                        click_text = view["click_text"]
+                        view_entry["click_text"] = click_text
+                        matched = result.get("click_text_matched")
+                        if not isinstance(matched, bool):
+                            vp_rows = result.get("viewports")
+                            if isinstance(vp_rows, list) and any(
+                                isinstance(vp, dict) and isinstance(vp.get("click_text_matched"), bool)
+                                for vp in vp_rows
+                            ):
+                                matched = all(
+                                    vp.get("click_text_matched") is True
+                                    for vp in vp_rows
+                                    if isinstance(vp, dict)
+                                )
+                            else:
+                                matched = None
+                        if isinstance(matched, bool):
+                            view_entry["click_text_matched"] = matched
+                            if matched is False:
+                                view_warnings.append(
+                                    f"CLICK_TEXT_UNMATCHED: click_text {click_text!r} "
+                                    "matched no visible interactive control"
+                                )
+                                view_entry["ergonomics_warnings"] = view_warnings
+                    views.append(view_entry)
                     issues.extend(f"[{name}] {issue}" for issue in result.get("audit_issues", []))
-                    warnings.extend(f"[{name}] {warning}" for warning in result.get("ergonomics_warnings", []))
+                    warnings.extend(f"[{name}] {warning}" for warning in view_warnings)
                 ok = all(view["ok"] for view in views)
                 return int(not ok), {
                     "ok": ok,

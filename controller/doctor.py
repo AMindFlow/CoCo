@@ -254,7 +254,16 @@ def _github_checks(config, project, verify_remote):
 def run_doctor(home, scope, resource_source, last_valid, *, verify_github):
     from .core import Controller
     home = Path(home)
-    report = inspect_private_home(home)
+    try:
+        report = inspect_private_home(home)
+    except DeliveryError as error:
+        if error.code not in {"HOME_TCC_RESTRICTED", "HOME_PATHS_POLICY_INVALID"}:
+            raise
+        details = dict(error.details)
+        action = details.pop("recoverable_action", str(error))
+        checks = [_check("authority.home", "BLOCKED", actor="local_operator", reason=error.code, action=action,
+                         verify="Run doctor and confirm authority.home is VERIFIED.", **details)]
+        return {"scope_id": scope, "runtime": runtime_info(None), "checks": [_annotate_check(check) for check in checks]}
     modes = {"actual_mode": report["actual_mode"], "expected_mode": report["expected_mode"]}
     if report["valid"]:
         checks = [{"check_id": "authority.home", "status": "VERIFIED", **modes}]

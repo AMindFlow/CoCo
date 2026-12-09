@@ -498,6 +498,7 @@
         syncUrl();
         return await loadSnapshot({ restart });
       }
+      if (restart || (!homePaths.data && !homePaths.loading)) loadHomePaths();
       if (DEMO) setLink('demo');
       else {
         const started = restart || !loops.size;
@@ -1637,6 +1638,366 @@
     }));
   }
 
+  // ---------------------------------------------------------------- COCO_HOME · TCC policy · extra allowed paths (R69)
+  // GET /api/home-paths reads the policy; POST /api/home-paths {action:'add'|'remove', path} edits the per-user allowlist.
+  const homePaths = { data: null, error: null, loading: false, gen: 0, pending: '', confirm: '', confirmTimer: 0, fresh: '', feedbackSeq: 0 };
+  const strList = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === 'string' && x.trim() !== '') : []);
+  // Lexical only (no filesystem access): collapse duplicate slashes, drop '.' segments and the trailing slash.
+  const normPath = (p) => '/' + String(p).split('/').filter((s) => s && s !== '.').join('/');
+  const pathCovers = (base, p) => {
+    const b = normPath(base);
+    const q = normPath(p);
+    return b === '/' || q === b || q.startsWith(b + '/');
+  };
+  function normHomePaths(raw) {
+    const r = unwrapResult(raw);
+    const src = isObj(r.home_paths) ? r.home_paths : r;
+    const str = (v) => (typeof v === 'string' && v.trim() !== '' ? v : '');
+    return {
+      current: str(src.current_home),
+      tccRestricted: typeof src.tcc_restricted === 'boolean' ? src.tcc_restricted : undefined,
+      allowedByPolicy: src.allowed_by_user_policy === true,
+      tccRoot: str(src.tcc_root),
+      tccRoots: strList(src.tcc_protected_roots),
+      allowed: strList(src.allowed_paths),
+      recommended: strList(src.recommended_paths),
+      policyPath: str(src.policy_path) || str(src.allowed_paths_file),
+      recoverable: src.recoverable_action,
+      complete: 'current_home' in src,
+    };
+  }
+  function homeVerdict(d) {
+    if (!d) return 'unknown';
+    if (d.tccRestricted === true) return 'alert';
+    if (d.allowedByPolicy) return 'allowed';
+    if (d.tccRestricted === false) return 'ok';
+    return 'unknown';
+  }
+  const HOME_BADGES = {
+    ok: ['安全路径', 'badge'],
+    allowed: ['已由白名单放行', 'badge badge--bloom'],
+    alert: ['受 macOS TCC 保护', 'badge badge--alert'],
+    unknown: ['状态未知', 'badge badge--muted'],
+  };
+  function homeTccRoot(d) {
+    if (!d) return '';
+    if (d.tccRoot) return d.tccRoot;
+    return d.current ? d.tccRoots.find((r) => pathCovers(r, d.current)) || '' : '';
+  }
+  // The user home is never accepted; derive it from the protected roots (~/Documents → ~) for early feedback only.
+  const homeParents = (d) => (d ? d.tccRoots.map((r) => normPath(r).replace(/\/[^/]+$/, '') || '/') : []);
+
+  // Validates the raw input verbatim: never trims, so control characters are rejected rather than stripped and
+  // significant trailing spaces in directory names are preserved exactly as typed.
+  function validateHomePath(raw) {
+    const value = String(raw ?? '');
+    if (!value.trim()) return { error: '请输入要放行的目录绝对路径。' };
+    if (/[\u0000-\u001f\u007f]/.test(value)) return { error: '路径不能包含控制字符（含换行与制表符）。' };
+    if (/^\s/.test(value)) return { error: '路径须以 / 开头，请删除开头的空白字符。' };
+    if (value.startsWith('~')) return { error: '请将 ~ 展开为完整的绝对路径，例如 /Users/you/…' };
+    if (!value.startsWith('/')) return { error: '须为绝对路径（以 / 开头），不支持相对路径。' };
+    if (value.split('/').includes('..')) return { error: '路径不能包含 .. 段。' };
+    const path = normPath(value);
+    if (path === '/') return { error: '不能添加文件系统根目录 /。' };
+    if (homeParents(homePaths.data).includes(path)) return { error: '不能添加用户主目录本身，请选择更具体的子目录。' };
+    if (homePaths.data && homePaths.data.allowed.some((p) => normPath(p) === path)) {
+      return { error: '该目录已在额外可用路径中，无需重复添加。', tone: 'warn' };
+    }
+    return { path };
+  }
+  function setHpFeedback(content, tone) {
+    homePaths.feedbackSeq += 1;
+    const el = $('hp-feedback');
+    fill(el, content || '');
+    if (tone) el.dataset.tone = tone; else delete el.dataset.tone;
+  }
+  function setHpError(error) {
+    const d = errData(error);
+    const code = d.code || (error && error.status ? 'HTTP ' + error.status : '');
+    setHpFeedback([
+      code ? h('span', { class: 'code' }, code) : null,
+      d.message || (error && error.message) || '未知错误',
+      typeof d.field_path === 'string' && d.field_path ? h('span', { class: 'hp__field mono' }, d.field_path) : null,
+    ], 'error');
+  }
+  function markHpInvalid(on) {
+    const input = $('hp-input');
+    if (on) input.setAttribute('aria-invalid', 'true'); else input.removeAttribute('aria-invalid');
+  }
+
+  function renderHomePaths() {
+    renderHomeStatus();
+    renderHomeSummary();
+    renderHomeList();
+  }
+  function renderHomeStatus() {
+    const badge = $('hp-status');
+    let label;
+    let klass;
+    if (homePaths.loading && !homePaths.data) [label, klass] = ['读取中', 'badge badge--muted'];
+    else if (homePaths.error && !homePaths.data) [label, klass] = ['读取失败', 'badge badge--warn'];
+    else [label, klass] = HOME_BADGES[homeVerdict(homePaths.data)];
+    badge.className = klass;
+    setText(badge, label);
+    $('hp-refresh').disabled = homePaths.loading;
+  }
+  function renderHomeSummary() {
+    const d = homePaths.data;
+    const verdict = homeVerdict(d);
+    const root = homeTccRoot(d);
+    const cur = $('hp-current');
+    setText(cur, d && d.current ? d.current : '—');
+    cur.title = d && d.current ? d.current : '';
+    cur.dataset.tone = d ? verdict : 'muted';
+
+    const box = $('hp-verdict');
+    const mono = (t) => h('span', { class: 'mono' }, t);
+    let tone = verdict;
+    let body;
+    if (!d) {
+      const error = homePaths.error;
+      if (error) {
+        tone = 'warn';
+        const absent = error.status === 404;
+        body = [h('p', null, absent
+          ? '当前 coco-console 未提供 /api/home-paths 接口，请升级 deliveryd 与控制台后重新读取。'
+          : error.status === 403 ? '需要本机会话授权后才能读取运行目录策略。' : ['无法读取运行目录策略：', errText(error), '。'])];
+      } else {
+        tone = 'muted';
+        body = [h('p', null, homePaths.loading ? '正在读取运行目录策略…' : '尚未读取运行目录策略。')];
+      }
+    } else if (verdict === 'alert') {
+      body = [
+        h('p', null, h('b', null, '当前运行目录位于受保护目录 '), root ? mono(root) : null, h('b', null, ' 内。'),
+          'CoCo 会以 ', h('span', { class: 'code' }, 'HOME_TCC_RESTRICTED'), ' 前置拒收，避免 launchd Runner 在后台静默卡死。可任选其一：'),
+        h('ol', { class: 'hp__options' },
+          h('li', null, '将 COCO_HOME 迁移到下方的推荐安全路径（无需加入白名单）；'),
+          h('li', null, '确认后台 Runner 已在“系统设置 › 隐私与安全性”获得访问授权后，把该目录加入额外可用路径。')),
+        d.current ? h('div', { class: 'hp__actions' },
+          h('button', { class: 'btn btn--small', type: 'button', 'data-hp-fill': d.current, 'aria-label': '把当前 COCO_HOME 填入添加表单：' + d.current }, '填入当前目录')) : null,
+      ];
+    } else if (verdict === 'allowed') {
+      const match = d.allowed.find((p) => d.current && pathCovers(p, d.current));
+      body = [h('p', null, h('b', null, '当前运行目录位于受保护目录 '), root ? mono(root) : null, h('b', null, ' 内，'),
+        '已由额外可用路径 ', match ? mono(match) : '白名单', ' 放行。白名单不授予系统权限，请确认后台 Runner 已获 macOS 访问授权。')];
+    } else if (verdict === 'ok') {
+      body = [h('p', null, h('b', null, '当前运行目录不在 macOS TCC 受保护目录内。'), 'CoCo 不做前置拦截，也无需加入白名单。')];
+    } else {
+      body = [h('p', null, '暂无可信的路径安全读数，不做推算。')];
+    }
+    const recoverable = d ? (typeof d.recoverable === 'string' ? d.recoverable.trim()
+      : isObj(d.recoverable) ? pick(d.recoverable.summary, d.recoverable.message, d.recoverable.hint) : '') : '';
+    const recoverCommand = d && isObj(d.recoverable) ? cmdBlock(d.recoverable.command, '复制恢复命令') : null;
+    if (recoverable || recoverCommand) {
+      body.push(h('div', { class: 'hp__recover' },
+        h('span', { class: 'hp__recover-label' }, 'recoverable_action'), recoverable || null, recoverCommand));
+    }
+    box.dataset.tone = tone;
+    fill(box, body);
+
+    const roots = $('hp-tcc');
+    fill(roots, d && d.tccRoots.length
+      ? d.tccRoots.map((r) => {
+        const hit = root && normPath(r) === normPath(root);
+        return h('li', { class: cls(hit && (verdict === 'allowed' ? 'is-allowed' : verdict === 'alert' && 'is-hit')), title: hit ? '当前 COCO_HOME 位于此目录内' : null }, r);
+      })
+      : h('li', { class: 'none' }, d ? '无（非 macOS 或未检测到受保护目录）' : '—'));
+
+    const recs = $('hp-recommended');
+    fill(recs, d && d.recommended.length
+      ? d.recommended.map((p) => h('li', { class: 'hp__rec' },
+        d.current && normPath(p) === normPath(d.current) ? h('span', { class: 'badge hp__rec-tag' }, '当前') : null,
+        h('code', { class: 'hp__rec-text' }, p),
+        h('button', { class: 'cmd__copy', type: 'button', 'data-copy': p, 'aria-label': '复制推荐路径 ' + p }, '复制')))
+      : h('li', { class: 'none' }, d ? '服务端未提供推荐路径' : '—'));
+
+    const policy = $('hp-policy');
+    setText(policy, d && d.policyPath ? d.policyPath : '—');
+    policy.title = d && d.policyPath ? d.policyPath : '';
+  }
+  function renderHomeList() {
+    const d = homePaths.data;
+    const list = $('hp-list');
+    const focused = document.activeElement && list.contains(document.activeElement)
+      ? document.activeElement.getAttribute('data-hp-remove') : null;
+    setText($('hp-count'), d && d.allowed.length ? d.allowed.length + ' 条' : '');
+    if (!d) {
+      fill(list, h('li', { class: 'hp__empty' }, homePaths.loading ? '正在读取额外可用路径…' : '读取策略后可在此管理额外可用路径。'));
+      return;
+    }
+    if (!d.allowed.length) {
+      fill(list, h('li', { class: 'hp__empty' },
+        h('strong', null, '尚未添加额外可用路径'),
+        h('span', null, '默认只接受不在 TCC 受保护目录内的 COCO_HOME；需要时在下方添加目录。')));
+      return;
+    }
+    fill(list, d.allowed.map((p) => {
+      const pending = homePaths.pending === 'remove:' + p;
+      const confirming = homePaths.confirm === p && !pending;
+      const coversHome = Boolean(d.current) && pathCovers(p, d.current);
+      return h('li', { class: cls('hp__item', pending && 'is-pending', confirming && 'is-confirm', homePaths.fresh && normPath(homePaths.fresh) === normPath(p) && 'is-new') },
+        h('span', { class: 'hp__item-path', title: p }, p),
+        coversHome ? h('span', { class: 'hp__item-meta' }, h('span', { class: 'badge badge--bloom' }, '覆盖当前 COCO_HOME')) : null,
+        h('button', {
+          class: cls('btn btn--small', confirming ? 'btn--alert' : 'btn--ghost'), type: 'button', 'data-hp-remove': p,
+          disabled: Boolean(homePaths.pending),
+          'aria-label': (confirming ? '确认移除额外可用路径 ' : '移除额外可用路径 ') + p,
+        }, confirming ? '确认移除' : '移除'));
+    }));
+    if (focused) {
+      const again = list.querySelector('[data-hp-remove="' + CSS.escape(focused) + '"]');
+      if (again) again.focus();
+    }
+  }
+
+  async function loadHomePaths({ quiet = false } = {}) {
+    const gen = ++homePaths.gen;
+    homePaths.loading = true;
+    if (!quiet) renderHomePaths();
+    try {
+      const raw = await api('GET', '/api/home-paths');
+      if (gen !== homePaths.gen) return false;
+      homePaths.data = normHomePaths(raw);
+      homePaths.error = null;
+      return true;
+    } catch (error) {
+      if (gen !== homePaths.gen) return false;
+      homePaths.error = error;
+      if (homePaths.data && !quiet) setHpFeedback(['刷新失败，以下为上次读数：', errText(error)], 'warn');
+      return false;
+    } finally {
+      if (gen === homePaths.gen) {
+        homePaths.loading = false;
+        renderHomePaths();
+      }
+    }
+  }
+  function clearHomeConfirm() {
+    clearTimeout(homePaths.confirmTimer);
+    if (!homePaths.confirm) return;
+    homePaths.confirm = '';
+    renderHomeList();
+  }
+  async function mutateHomePaths(action, path) {
+    if (homePaths.pending) return;
+    clearTimeout(homePaths.confirmTimer);
+    homePaths.confirm = '';
+    homePaths.pending = action + ':' + path;
+    homePaths.gen += 1; // drop any in-flight GET that predates this write…
+    homePaths.loading = false; // …and release its loading flag, since its finally block will no longer reset it
+    const addBtn = $('hp-add');
+    if (action === 'add') busy(addBtn, true);
+    renderHomeList();
+    setHpFeedback(action === 'add' ? '正在写入白名单策略文件…' : '正在从白名单移除…');
+    const removedIndex = homePaths.data ? homePaths.data.allowed.indexOf(path) : -1;
+    let ok = false;
+    try {
+      const raw = await api('POST', '/api/home-paths', { request_id: newId('console-home-' + action), action, path });
+      const next = normHomePaths(raw);
+      if (next.complete) homePaths.data = next;
+      else if (homePaths.data && Array.isArray(unwrapResult(raw).allowed_paths)) homePaths.data = { ...homePaths.data, allowed: next.allowed };
+      homePaths.error = null;
+      ok = true;
+      if (action === 'add') {
+        $('hp-input').value = '';
+        markHpInvalid(false);
+        homePaths.fresh = path;
+        setTimeout(() => { if (homePaths.fresh === path) homePaths.fresh = ''; }, 1500);
+        setHpFeedback(['已添加 ', h('span', { class: 'mono' }, path), ' · 已持久写入策略文件。'], 'ok');
+      } else {
+        setHpFeedback(['已移除 ', h('span', { class: 'mono' }, path), '。'], 'ok');
+      }
+    } catch (error) {
+      if (error.status === 403) { requireAuth(); setHpFeedback('需要本机会话授权后才能修改额外可用路径。', 'error'); }
+      else {
+        if (action === 'add' && (error.status === 400 || errData(error).code === 'INPUT_INVALID')) markHpInvalid(true);
+        setHpError(error);
+      }
+    } finally {
+      homePaths.pending = '';
+      if (action === 'add') busy(addBtn, false);
+      renderHomePaths();
+    }
+    if (ok) {
+      if (action === 'remove') {
+        const buttons = $('hp-list').querySelectorAll('[data-hp-remove]');
+        const target = buttons[Math.min(Math.max(removedIndex, 0), buttons.length - 1)];
+        (target || $('hp-input')).focus();
+      }
+      loadHomePaths({ quiet: true }); // re-read the persisted policy so the view mirrors disk, not the echo
+    } else if (action === 'add') {
+      $('hp-input').focus();
+    }
+  }
+  function requestHomeRemove(path) {
+    if (homePaths.pending) return;
+    if (homePaths.confirm === path) { mutateHomePaths('remove', path); return; }
+    clearTimeout(homePaths.confirmTimer);
+    homePaths.confirm = path;
+    renderHomeList();
+    const d = homePaths.data;
+    const guarding = d && d.allowedByPolicy && d.current && pathCovers(path, d.current)
+      && !d.allowed.some((p) => p !== path && pathCovers(p, d.current));
+    setHpFeedback(guarding
+      ? '移除后当前 COCO_HOME 将重新受 TCC 前置拦截（HOME_TCC_RESTRICTED）。再次点击“确认移除”继续，Esc 取消。'
+      : '再次点击“确认移除”从白名单删除该目录，Esc 取消。', 'warn');
+    const promptSeq = homePaths.feedbackSeq;
+    homePaths.confirmTimer = setTimeout(() => {
+      if (homePaths.confirm !== path) return;
+      clearHomeConfirm();
+      if (homePaths.feedbackSeq === promptSeq) setHpFeedback(''); // never erase newer status or error feedback
+    }, 5000);
+  }
+
+  $('hp-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (homePaths.pending) return;
+    clearHomeConfirm();
+    const check = validateHomePath($('hp-input').value);
+    if (check.error) {
+      markHpInvalid(true);
+      setHpFeedback(check.error, check.tone || 'error');
+      $('hp-input').focus();
+      return;
+    }
+    markHpInvalid(false);
+    mutateHomePaths('add', check.path);
+  });
+  $('hp-input').addEventListener('input', () => {
+    clearHomeConfirm();
+    if ($('hp-input').getAttribute('aria-invalid') !== 'true') return;
+    markHpInvalid(false);
+    setHpFeedback('');
+  });
+  $('hp-list').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-hp-remove]');
+    if (btn) requestHomeRemove(btn.getAttribute('data-hp-remove'));
+  });
+  // Document-level so Escape cancels an armed removal even after focus has left the list.
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && homePaths.confirm) { e.preventDefault(); clearHomeConfirm(); setHpFeedback('已取消移除。'); }
+  });
+  $('hp-verdict').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-hp-fill]');
+    if (!btn) return;
+    clearHomeConfirm();
+    const input = $('hp-input');
+    input.value = btn.getAttribute('data-hp-fill');
+    markHpInvalid(false);
+    setHpFeedback('已填入当前 COCO_HOME；也可改为其上级目录以覆盖更多运行目录。确认后点击“添加可用路径”。');
+    input.focus();
+    input.select();
+  });
+  $('hp-refresh').addEventListener('click', async () => {
+    const btn = $('hp-refresh');
+    clearHomeConfirm();
+    busy(btn, true);
+    setHpFeedback('');
+    await loadHomePaths();
+    busy(btn, false);
+    btn.disabled = homePaths.loading;
+  });
+
   // ---------------------------------------------------------------- tabs & URL
   function syncUrl() {
     const url = new URL(location.href);
@@ -2048,6 +2409,45 @@
       }
       return { attempt_id: id, state: a.state, option_id: chosen.option_id };
     }
+    // Mirror home.paths.get / home.paths.update: a demo user whose COCO_HOME sits under ~/Documents (TCC-protected).
+    const DEMO_USER = '/Users/demo';
+    const TCC_ROOTS = ['Documents', 'Desktop', 'Downloads'].map((n) => DEMO_USER + '/' + n);
+    const home = {
+      current_home: DEMO_USER + '/Documents/coco-home',
+      allowed_paths: [DEMO_USER + '/Work/coco-homes'],
+      policy_path: DEMO_USER + '/.config/coco-delivery/allowed-paths.json',
+    };
+    function homePathsView() {
+      const root = TCC_ROOTS.find((r) => pathCovers(r, home.current_home)) || null;
+      const allowed = Boolean(root) && home.allowed_paths.some((p) => pathCovers(p, home.current_home));
+      return {
+        current_home: home.current_home, tcc_restricted: Boolean(root) && !allowed, allowed_by_user_policy: allowed,
+        tcc_root: root, tcc_protected_roots: TCC_ROOTS.slice(), allowed_paths: home.allowed_paths.slice(),
+        recommended_paths: [DEMO_USER + '/.local/state/coco-delivery', DEMO_USER + '/.cache/coco-delivery'],
+        policy_path: home.policy_path,
+        recoverable_action: root && !allowed
+          ? '将 COCO_HOME 迁移到 recommended_paths 之一；或在为后台 Runner 授予 macOS 访问权限后，以 home.paths.update(action="add") 将其所在目录加入 allowed_paths。'
+          : null,
+      };
+    }
+    function updateHomePaths(body) {
+      const invalid = (field, message) => fail(400, { code: 'INPUT_INVALID', message, field_path: '/payload/' + field });
+      if (typeof body.request_id !== 'string' || !body.request_id) invalid('request_id', 'request_id 必填');
+      if (body.action !== 'add' && body.action !== 'remove') invalid('action', 'action 须为 add 或 remove（演示不支持 set）');
+      const raw = typeof body.path === 'string' ? body.path : '';
+      if (!raw.trim()) invalid('path', 'path 须为非空字符串');
+      if (/[\u0000-\u001f\u007f]/.test(raw)) invalid('path', 'path 不能包含控制字符');
+      if (!raw.startsWith('/')) invalid('path', 'path 须为绝对路径');
+      if (raw.split('/').includes('..')) invalid('path', 'path 不能包含 .. 路径段');
+      const path = normPath(raw);
+      if (path === '/') invalid('path', '不能添加文件系统根目录 /');
+      if (path === DEMO_USER) invalid('path', '不能添加用户主目录本身');
+      const has = home.allowed_paths.some((p) => normPath(p) === path);
+      if (body.action === 'add' && !has) home.allowed_paths.push(path);
+      if (body.action === 'remove') home.allowed_paths = home.allowed_paths.filter((p) => normPath(p) !== path);
+      emit('home.paths.updated · ' + body.action, 'authority');
+      return homePathsView();
+    }
     async function handle(method, path, body) {
       await wait(140 + Math.round(Math.random() * 160));
       const url = new URL(path, location.origin);
@@ -2058,6 +2458,8 @@
       if (method === 'POST' && url.pathname === '/api/route-preview') return clone(routePreview(body || {}));
       if (method === 'POST' && url.pathname === '/api/resources/update') return clone({ accepted: true, result: update(body || {}) });
       if (method === 'POST' && url.pathname === '/api/dispatch') return clone({ accepted: true, result: dispatch(body || {}) });
+      if (method === 'GET' && url.pathname === '/api/home-paths') return clone(homePathsView());
+      if (method === 'POST' && url.pathname === '/api/home-paths') return clone({ accepted: true, result: updateHomePaths(body || {}) });
       return fail(404, { code: 'NOT_FOUND', message: path });
     }
     function externalEdit() {
@@ -2085,6 +2487,7 @@
   // ---------------------------------------------------------------- boot
   selectTab(state.tab);
   renderMode();
+  renderHomePaths();
   setLink(DEMO ? 'demo' : 'idle');
   loadSnapshot({ restart: true });
 })();

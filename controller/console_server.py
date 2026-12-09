@@ -443,6 +443,23 @@ class ConsoleServer:
                 await self._send_json(writer, 200, overview.get("route_preview"))
                 return
 
+            if path == "/api/home-paths":
+                if method in {"GET", "HEAD"}:
+                    result = await self._ipc("home.paths.get", {"scope_id": "authority"})
+                elif method == "POST":
+                    try:
+                        data = self._parse_json_object(body)
+                    except ValueError as exc:
+                        raise DeliveryError("INPUT_INVALID", str(exc), details={"field_path": "/payload"}) from exc
+                    data["scope_id"] = "authority"
+                    data.setdefault("request_id", secrets.token_hex(16))
+                    result = await self._ipc("home.paths.update", data)
+                else:
+                    await self._send_json(writer, 405, {"code": "METHOD_NOT_ALLOWED", "message": "Use GET or POST"})
+                    return
+                await self._send_json(writer, 200, result, head_only=head_only)
+                return
+
             if path == "/api/resources/update":
                 if method != "POST":
                     await self._send_json(writer, 405, {"code": "METHOD_NOT_ALLOWED", "message": "Use POST"})

@@ -41,9 +41,19 @@ _ALLOWED_TOP_KEYS = frozenset({
     "schema_version", "intent_decisions", "acceptance_checks", "tasks", "design_brief",
     "design_decisions", "verification_plan", "requirement_coverage",
 })
-_DESIGN_BRIEF_FIELDS = {"layout_archetype", "design_system_basis", "exemplars", "responsive_rule", "anti_patterns"}
+_DESIGN_BRIEF_FIELDS = {"layout_archetype", "design_system_basis", "exemplars", "responsive_rule", "anti_patterns", "ui_locale"}
 _EXEMPLAR_FIELDS = {"name", "borrow", "adapt_or_reject"}
 _DESIGN_TOKEN_FIELDS = {"spacing_grid", "type_scale", "control_height", "palette_roles", "border_depth", "radius_scale"}
+_UI_LOCALE_LANGTAG_RE = re.compile(
+    r"(?P<language>[A-Za-z]{2,3}(?:-[A-Za-z]{3}){0,3})"
+    r"(?:-(?P<script>[A-Za-z]{4}))?"
+    r"(?:-(?P<region>[A-Za-z]{2}|[0-9]{3}))?"
+    r"(?P<variants>(?:-(?:[A-Za-z0-9]{5,8}|[0-9][A-Za-z0-9]{3}))*)"
+    r"(?P<extensions>(?:-[0-9A-WY-Za-wy-z](?:-[A-Za-z0-9]{2,8})+)*)"
+    r"(?:-(?P<privateuse>[Xx](?:-[A-Za-z0-9]{1,8})+))?"
+)
+_UI_LOCALE_PRIVATEUSE_RE = re.compile(r"[Xx](?:-[A-Za-z0-9]{1,8})+")
+_UI_LOCALE_EXT_RE = re.compile(r"-([0-9A-WY-Za-wy-z])(?:-[A-Za-z0-9]{2,8})+")
 _ALLOWED_INTENT_KEYS = frozenset({"topic", "decision", "source"})
 _ALLOWED_INTENT_SOURCES = frozenset({"user_explicit", "agent_default"})
 _ALLOWED_TASK_KEYS = frozenset({
@@ -300,6 +310,27 @@ def _validate_resource_policy(policy: Any, *, role: str, field_path: str) -> dic
     return normalized
 
 
+def _is_valid_ui_locale(value: Any) -> bool:
+    if not isinstance(value, str) or not value or value != value.strip():
+        return False
+    if value == "auto" or _UI_LOCALE_PRIVATEUSE_RE.fullmatch(value):
+        return True
+    match = _UI_LOCALE_LANGTAG_RE.fullmatch(value)
+    if not match:
+        return False
+    variants_raw = match.group("variants") or ""
+    if variants_raw:
+        variants = [v.lower() for v in variants_raw[1:].split("-")]
+        if len(variants) != len(set(variants)):
+            return False
+    extensions_raw = match.group("extensions") or ""
+    if extensions_raw:
+        singletons = [m.group(1).lower() for m in _UI_LOCALE_EXT_RE.finditer(extensions_raw)]
+        if len(singletons) != len(set(singletons)):
+            return False
+    return True
+
+
 def validate_design_brief(value, field_path="/design_brief") -> dict:
     """Validate the frozen brief schema and return an independent copy."""
     def invalid(message, suffix=""):
@@ -330,6 +361,12 @@ def validate_design_brief(value, field_path="/design_brief") -> dict:
         for key, token in tokens.items():
             if not _is_non_blank_str(token):
                 invalid(f"{key} must be a non-blank string", f"/tokens/{key}")
+    if "ui_locale" in value:
+        if not _is_valid_ui_locale(value["ui_locale"]):
+            invalid(
+                "ui_locale must be 'auto' or a valid BCP-47 language tag (e.g. 'zh-CN', 'en-US')",
+                "/ui_locale",
+            )
     return deepcopy(value)
 
 
@@ -742,8 +779,12 @@ def build_architect_prompt(brief_text: str, *, leaf_effort: str = "high", delive
         "When the baseline includes a UI, choose the best-fitting layout_archetype and 2–3 named exemplars. "
         "Emit a top-level `design_brief` object in the workpacks with `layout_archetype`, non-blank "
         "`design_system_basis`, `exemplars` (1–4 objects with non-blank `name`, `borrow`, `adapt_or_reject`), "
-        "a non-blank `responsive_rule` for narrow-screen reading/DOM order and collapse, and `anti_patterns` "
-        "(1–8 non-blank strings). Optional `tokens` uses non-blank strings for "
+        "a non-blank `responsive_rule` for narrow-screen reading/DOM order and collapse, `anti_patterns` "
+        "(1–8 non-blank strings), and optional `ui_locale` (valid BCP-47 tag such as `\"zh-CN\"`, `\"en-US\"`, "
+        "`\"ja-JP\"`, or `\"auto\"`). Detect the user's original language from the project brief and lock "
+        "`design_brief.ui_locale` to match it unless the user explicitly requests a different UI language; "
+        "require all user-facing UI labels, navigation, headings, buttons, empty states, and errors to match "
+        "that language rather than defaulting to English. Optional `tokens` uses non-blank strings for "
         f"{', '.join(sorted(_DESIGN_TOKEN_FIELDS))}.\n"
         "Tag visual craft decisions as `kind: \"craft\"` for screenshot review under the design brief or explicit "
         "verification. Do not lock brittle visual micro-placements or specific control styling as rigid behavior "

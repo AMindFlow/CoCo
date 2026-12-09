@@ -327,7 +327,19 @@ class Daemon:
                 if "verification_action" not in job:
                     _, action = intent._project_brief(self.core, scope, {"scope_id": scope, "compact": True})
                     update(verification_action=action)
-                if action := job["verification_action"]:
+                action = job["verification_action"]
+                if action:
+                    covered = set(intent._develop_task_ids(action))
+                    uncovered = set()
+                    for attempt in terminal:
+                        task = self.core.task(scope, attempt["task_id"])
+                        if (task["role"], task["kind"]) == ("develop", "change") and (
+                            task["task_id"] not in covered or task.get("current_attempt_id") != attempt["attempt_id"]
+                        ):
+                            uncovered.add(task["task_id"])
+                    if uncovered:
+                        raise DeliveryError("DEPENDENCY_UNSATISFIED", "Auto-verification does not cover all wave Develop attempts",
+                                            details={"uncovered_task_ids": sorted(uncovered)})
                     response = await self._run_thread(self.run_policy_command, "verification.local", {
                         **action, **job["verification_overrides"], "run_id": job["run_id"],
                         "request_id": f"wave-job:{job_id}:verify",
@@ -1282,6 +1294,8 @@ def main():
         message = str(error)
         if error.code == "HOME_NOT_PRIVATE":
             message += f". Use a private directory you own and run chmod 700 {quote(str(args.home))}"
+        elif error.code == "HOME_TCC_RESTRICTED":
+            message += ". " + error.details["recoverable_action"]
         print(f"{error.code}: {' '.join(message.splitlines())}", file=sys.stderr)
         raise SystemExit(1) from None
 

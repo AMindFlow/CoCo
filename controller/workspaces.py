@@ -182,13 +182,20 @@ def workspace_receipt(store, scope, payload, selected_run):
 
 
 def _before_dispatch(store, project_id, task, expected_revision):
-    require(task["task_revision"] == expected_revision, "STATE_CONFLICT", "Task input revision changed")
+    from .stages import attempt_open
+
+    if task["task_revision"] != expected_revision:
+        raise DeliveryError("STATE_CONFLICT", "Task input revision changed",
+                            details={"expected_revision": expected_revision, "current_revision": task["task_revision"]})
     require(task["state"] in {"PLANNED", "READY"}, "STATE_CONFLICT", "Worktree must be prepared before dispatch")
     require(not task.get("workspace") and not task.get("pending_change_id"), "STATE_CONFLICT",
             "A bound or suspended task cannot prepare another checkout for the same input")
     require(not any(
         attempt["task_id"] == task["task_id"] and (
-            attempt["state"] not in {"SUCCEEDED", "FAILED", "CANCELLED", "SUPERSEDED"}
+            attempt_open(attempt)
+            or (attempt["state"] not in {"SUCCEEDED", "FAILED", "CANCELLED", "SUPERSEDED"}
+                and not (task.get("fresh_workspace_reset") and attempt["state"] == "LOST"
+                         and attempt.get("task_revision", expected_revision) < expected_revision))
             or (attempt.get("task_revision") == expected_revision and attempt.get("began_at"))
         )
         for attempt in store.find(project_id, "attempt")
@@ -323,6 +330,7 @@ def _prepare_locked(store, project_id, task_id, expected_revision, branch, base_
         require(current["brief_digest"] == original["brief_digest"], "STATE_CONFLICT",
                 "Task brief changed during worktree preparation")
         updated = {**current, **binding, "task_revision": expected_revision + 1}
+        updated.pop("fresh_workspace_reset", None)
         updated["brief_digest"] = digest({
             "previous_brief_digest": current["brief_digest"], "task_revision": updated["task_revision"], **binding,
         })

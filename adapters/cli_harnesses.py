@@ -103,6 +103,7 @@ _CM_OPEN_TILDE_FENCE_RE = re.compile(r"^ {0,3}(~{3,})(.*)$")
 _CM_CLOSE_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
 
 _PROGRESS_CONV_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+_RESUME_CONV_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{1,127}")
 _PROGRESS_STEP_TYPE_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 _PROGRESS_SECRET_RE = re.compile(
     r"(?i)(?:(?:^|[_-])(?:gh[pousr]_|github_pat_|sk-|akia|bearer)|token|secret|password|api[_-]?key)"
@@ -188,7 +189,38 @@ _UI_PATH_SEGMENTS = frozenset({
     "pages",
     "dist",
 })
-_UI_FILE_SUFFIXES = frozenset({".html", ".css", ".jsx", ".tsx", ".vue", ".svelte"})
+_UI_FILE_SUFFIXES = frozenset({
+    ".html",
+    ".htm",
+    ".css",
+    ".scss",
+    ".sass",
+    ".less",
+    ".jsx",
+    ".tsx",
+    ".vue",
+    ".svelte",
+    ".svg",
+})
+_SHARED_LOGIC_SUFFIXES = frozenset({".js", ".mjs", ".cjs", ".ts"})
+_UI_VIEW_STEM_TOKENS = frozenset({
+    "app",
+    "index",
+    "main",
+    "ui",
+    "view",
+    "views",
+    "page",
+    "pages",
+    "client",
+    "browser",
+    "render",
+    "renderer",
+    "component",
+    "components",
+    "widget",
+    "widgets",
+})
 _BACKEND_PATH_SEGMENTS = frozenset({
     "server",
     "backend",
@@ -688,6 +720,26 @@ def _is_readonly_analysis(context: dict) -> bool:
     return kind == "analysis" and not owned
 
 
+def _is_shared_public_logic_file(segments: list[str]) -> bool:
+    if len(segments) < 2 or segments[0] != "public":
+        return False
+    if any(seg in _UI_PATH_SEGMENTS for seg in segments[1:-1]):
+        return False
+    filename = segments[-1]
+    dot_idx = filename.rfind(".")
+    if dot_idx <= 0:
+        return False
+    if filename[dot_idx:] not in _SHARED_LOGIC_SUFFIXES:
+        return False
+    stem = filename[:dot_idx]
+    if not stem or stem.startswith(("view", "page")):
+        return False
+    tokens = [tok for tok in re.split(r"[-_.]+", stem) if tok]
+    if not tokens or any(tok in _UI_VIEW_STEM_TOKENS for tok in tokens):
+        return False
+    return True
+
+
 def _is_pure_backend_develop_task(context: dict) -> bool:
     if not isinstance(context, dict):
         return False
@@ -701,6 +753,7 @@ def _is_pure_backend_develop_task(context: dict) -> bool:
     retry_ctx = context.get("retry_context")
     if isinstance(retry_ctx, dict) and retry_ctx.get("ui_probe_feedback"):
         return False
+    has_backend_path = False
     for raw_path in owned_paths:
         if not isinstance(raw_path, str):
             return False
@@ -713,15 +766,18 @@ def _is_pure_backend_develop_task(context: dict) -> bool:
         segments = [seg.lower() for seg in normalized.split("/") if seg]
         if not segments:
             return False
-        if any(seg in _UI_PATH_SEGMENTS for seg in segments):
-            return False
         last = segments[-1]
         if any(last.endswith(suffix) for suffix in _UI_FILE_SUFFIXES):
+            return False
+        if _is_shared_public_logic_file(segments):
+            continue
+        if any(seg in _UI_PATH_SEGMENTS for seg in segments):
             return False
         anchor = segments[1] if segments[0] == "src" and len(segments) > 1 else segments[0]
         if anchor not in _BACKEND_PATH_SEGMENTS:
             return False
-    return True
+        has_backend_path = True
+    return has_backend_path
 
 
 def _normalize_agy_model(model: str) -> str:
@@ -870,10 +926,13 @@ def _render_design_brief(brief: dict) -> str:
     lines: list[str] = []
     archetype = str(brief.get("layout_archetype", "")).strip()
     basis = str(brief.get("design_system_basis", "")).strip()
+    ui_locale = brief.get("ui_locale").strip() if isinstance(brief.get("ui_locale"), str) else ""
     if archetype:
         lines.append(f"- Layout Archetype: {archetype}")
     if basis:
         lines.append(f"- Design System Basis: {basis}")
+    if ui_locale:
+        lines.append(f"- UI Locale: {ui_locale}")
     exemplars = brief.get("exemplars")
     if isinstance(exemplars, list) and exemplars:
         ex_lines: list[str] = []
@@ -993,6 +1052,7 @@ def _build_prompt(
     raw_guidance = (inputs.get("design_guidance") if isinstance(inputs, dict) else None) or context.get("design_guidance")
     design_guidance = raw_guidance.strip() if isinstance(raw_guidance, str) and raw_guidance.strip() else None
     structured_oracle_rendered = False
+    is_pure_backend = _is_pure_backend_develop_task(context)
     design_brief = inputs.get("oracle_design_brief") if isinstance(inputs, dict) else None
     if isinstance(inputs, dict):
         baseline_content = inputs.get("baseline_content")
@@ -1026,7 +1086,7 @@ def _build_prompt(
             if check_lines:
                 parts.append("Mandatory Acceptance Checks:\n" + "\n".join(check_lines))
                 structured_oracle_rendered = True
-        if isinstance(design_brief, dict) and design_brief:
+        if isinstance(design_brief, dict) and design_brief and not is_pure_backend:
             rendered_brief = _render_design_brief(design_brief)
             if rendered_brief:
                 parts.append(rendered_brief)
@@ -1147,9 +1207,12 @@ def _build_prompt(
             '- `"intent_decisions"`: non-empty array of `{"topic": "...", "decision": "...", "source": "user_explicit" | "agent_default"}`\n'
             '- `"acceptance_checks"`: non-empty array of concrete, observable pass/fail check strings\n'
             '- `"design_brief"` (optional object, recommended for interactive UIs in `quality` mode): '
-            '`{"layout_archetype": "...", "design_system_basis": "...", "exemplars": [{"name": "...", "borrow": "...", "adapt_or_reject": "..."}], '
+            '`{"layout_archetype": "...", "design_system_basis": "...", "ui_locale": "zh-CN", "exemplars": [{"name": "...", "borrow": "...", "adapt_or_reject": "..."}], '
             '"tokens": {"spacing_grid": "...", "type_scale": "...", "control_height": "...", "palette_roles": "...", "border_depth": "...", "radius_scale": "..."}, '
-            '"responsive_rule": "...", "anti_patterns": ["..."]}` (`tokens` optional)\n'
+            '"responsive_rule": "...", "anti_patterns": ["..."]}` (`tokens` and `ui_locale` optional; `ui_locale` accepts `"auto"` or a BCP-47 tag like `"zh-CN"`, `"en-US"`, `"ja-JP"`)\n'
+            '- User-Language Fidelity (`ui_locale`): detect the user\'s original language from `Confirmed Baseline Requirements` and lock `design_brief.ui_locale` '
+            '(unless the user explicitly requests a different UI language). Require all user-facing UI labels, navigation, headings, buttons, form controls, empty states, '
+            'and error messages to match `ui_locale` / the user\'s original language rather than defaulting to English because framework prompts are in English.\n'
             '- `"design_decisions"` (optional array): `{"id": "...", "topic": "...", "kind": "behavior" | "craft", "decision": "...", "rationale": "...", '
             '"satisfies_constraints": ["..."], "reference": "..."}` (`kind` defaults to `"behavior"`; `reference` optional)\n'
             '- `"verification_plan"` (optional array): `{"id": "...", "outcome": "...", "covers": ["..."], '
@@ -1241,7 +1304,7 @@ def _build_prompt(
         parts.append(test_guidance)
     elif role == "develop" and kind == "change":
         if delivery_mode == "quality":
-            if _is_pure_backend_develop_task(context):
+            if is_pure_backend:
                 parts.append(
                     "Backend & Service Craftsmanship (`quality` mode):\n"
                     "- Enforce server-side invariants, input validation, and strict API/data contract fidelity across your owned paths.\n"
@@ -1304,7 +1367,11 @@ def _build_prompt(
                     + ui_layout_clause
                     + ui_style_clause
                     + "and, when mobile/responsive viewports are in scope, matching DOM and visual reading order (`390x844`, never hoisting an empty preview "
-                    "above primary inputs). Keep normal live-server Web architecture compatible with managed `ui_probe.server` (never downgrade to `file://` classic scripts). "
+                    "above primary inputs). "
+                    "User-Language Fidelity: all user-facing UI labels, navigation, headings, buttons, form labels, empty states, and error messages MUST match "
+                    "`UI Locale` (`ui_locale`) in `Oracle Design Brief` (or the user's original language in `Confirmed Baseline Requirements` when omitted or `auto`) "
+                    "rather than defaulting to English because framework prompts are written in English. "
+                    "Keep normal live-server Web architecture compatible with managed `ui_probe.server` (never downgrade to `file://` classic scripts). "
                     "Read `docs/.agent/conventions/frontend.md` when present in the target repository, and scope `viewports` to the confirmed baseline "
                     "(e.g. desktop-only `1440x900` when mobile adaptation is out of scope, `1440x900,390x844` when responsive/mobile is in scope). "
                     "For fast interactive Web UI smoke verification (keep mock-data routes minimal—do NOT spend excessive turns building elaborate mock harnesses or fighting raw sandbox loopback Playwright/Chromium or ad-hoc `render.swift` scripts), "
@@ -1317,11 +1384,17 @@ def _build_prompt(
                     "Avoid unrequested defensive boilerplate without contract backing."
                 )
         else:
-            parts.append(
+            proto_guidance = (
                 "Prototype Delivery (`prototype` mode):\n"
                 "Deliver a clean, minimal, lean, direct, and concise spec-compliant implementation within your owned paths. "
                 "Satisfy explicit baseline requirements and locked contracts quickly without over-engineering or unrequested extras."
             )
+            if not is_pure_backend:
+                proto_guidance += (
+                    " For any user-facing UI, match all labels, navigation, headings, buttons, empty states, and error messages "
+                    "to `UI Locale` (`ui_locale`) or the user's original baseline language rather than defaulting to English."
+                )
+            parts.append(proto_guidance)
     retry = context.get("retry_context")
     if isinstance(retry, dict):
         ui_feedback = retry.get("ui_probe_feedback")
@@ -1879,6 +1952,14 @@ def _update_agy_progress_from_line(raw_line: str, state: dict[str, object], prog
         pass
 
 
+def _validate_resume_conversation_id(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    if not _RESUME_CONV_ID_RE.fullmatch(value):
+        return None
+    return value
+
+
 def _run_agy_exec(
     context: dict,
     result_path: Path,
@@ -1897,29 +1978,74 @@ def _run_agy_exec(
     normalized_effort = _normalize_agy_effort(effort)
     normalized_model = _align_agy_model_effort(_normalize_agy_model(model), normalized_effort)
 
-    cmd = [binary]
+    base_cmd = [binary]
     if normalized_model:
-        cmd.extend(["--model", normalized_model])
+        base_cmd.extend(["--model", normalized_model])
     if normalized_effort:
-        cmd.extend(["--effort", normalized_effort])
-    cmd.extend(["--output-format", "stream-json", "--disable-slash-commands"])
+        base_cmd.extend(["--effort", normalized_effort])
+    base_cmd.extend(["--output-format", "stream-json", "--disable-slash-commands"])
     if is_readonly_analysis:
-        cmd.extend(["--mode", "plan", "--sandbox"])
+        base_cmd.extend(["--mode", "plan", "--sandbox"])
     else:
-        cmd.extend(["--dangerously-skip-permissions", "--sandbox"])
+        base_cmd.extend(["--dangerously-skip-permissions", "--sandbox"])
+
+    retry_ctx = context.get("retry_context")
+    raw_resume_id = retry_ctx.get("resume_conversation_id") if isinstance(retry_ctx, dict) else None
+    resume_id = _validate_resume_conversation_id(raw_resume_id)
 
     progress_path = result_path.parent / "progress.json"
-    progress_state: dict[str, object] = {
-        "adapter": "agy_exec",
-        "conversation_id": None,
-        "step_index": None,
-        "step_type": None,
-        "step_state": None,
-        "updated_at": None,
-    }
+
+    def _fresh_progress_state() -> dict[str, object]:
+        return {
+            "adapter": "agy_exec",
+            "conversation_id": None,
+            "step_index": None,
+            "step_type": None,
+            "step_state": None,
+            "updated_at": None,
+        }
+
+    progress_state = _fresh_progress_state()
 
     def _on_agy_line(line: str) -> None:
         _update_agy_progress_from_line(line, progress_state, progress_path)
+
+    def _build_cmd(active_resume_id: str | None, bridge_path: Path | None) -> list[str]:
+        cmd = list(base_cmd)
+        if active_resume_id is not None:
+            cmd.extend(["--resume", active_resume_id])
+        if bridge_path is not None:
+            cmd.extend(["--add-dir", str(bridge_path)])
+        cmd.extend(["-p", prompt])
+        return cmd
+
+    def _invoke(
+        active_resume_id: str | None,
+        bridge_path: Path | None = None,
+    ) -> tuple[subprocess.CompletedProcess[str], dict | None]:
+        cmd = _build_cmd(active_resume_id, bridge_path)
+        extra_env = {"COCO_PREVIEW_BRIDGE_DIR": str(bridge_path)} if bridge_path is not None else None
+        proc_res = _run_streamed(cmd, workspace, extra_env=extra_env, on_stdout_line=_on_agy_line)
+        return proc_res, _parse_agy_json_event(proc_res.stdout)
+
+    def _has_valid_result_event(parsed_event: dict | None) -> bool:
+        return (
+            isinstance(parsed_event, dict)
+            and isinstance(parsed_event.get("status"), str)
+            and bool(parsed_event["status"].strip())
+        )
+
+    def _run_with_optional_resume(bridge_path: Path | None = None) -> tuple[subprocess.CompletedProcess[str], dict | None]:
+        proc_res, parsed_event = _invoke(resume_id, bridge_path)
+        if resume_id is not None and (proc_res.returncode != 0 or not _has_valid_result_event(parsed_event)):
+            progress_state.clear()
+            progress_state.update(_fresh_progress_state())
+            try:
+                progress_path.unlink()
+            except OSError:
+                pass
+            proc_res, parsed_event = _invoke(None, bridge_path)
+        return proc_res, parsed_event
 
     use_preview_bridge = (
         not is_readonly_analysis
@@ -1934,19 +2060,11 @@ def _run_agy_exec(
         with TemporaryDirectory(prefix="coco-preview-") as bridge_dir:
             bridge_path = Path(bridge_dir)
             os.chmod(bridge_path, 0o700)
-            cmd.extend(["--add-dir", str(bridge_path), "-p", prompt])
             with PreviewBridge(Path(workspace), bridge_path, max_requests=12):
-                completed = _run_streamed(
-                    cmd,
-                    workspace,
-                    extra_env={"COCO_PREVIEW_BRIDGE_DIR": str(bridge_path)},
-                    on_stdout_line=_on_agy_line,
-                )
+                completed, event = _run_with_optional_resume(bridge_path)
     else:
-        cmd.extend(["-p", prompt])
-        completed = _run_streamed(cmd, workspace, on_stdout_line=_on_agy_line)
+        completed, event = _run_with_optional_resume(None)
 
-    event = _parse_agy_json_event(completed.stdout)
     classified: str | None = None
     if event is not None and (event.get("status") != "SUCCESS" or event.get("error")):
         code, msg = _extract_codex_error(event)

@@ -212,6 +212,57 @@
         </article>
       </div>
     </div>
+
+    <article id="hp-card" class="card hp" aria-labelledby="hp-title">
+      <header class="card__head">
+        <div><h2 id="hp-title">运行目录与额外可用路径</h2><small>COCO_HOME 路径安全 · macOS TCC 前置检查 · 按主机用户隔离的白名单</small></div>
+        <div class="hp__head-side">
+          <span id="hp-status" class="badge badge--muted" role="status" aria-live="polite">读取中</span>
+          <button id="hp-refresh" class="btn btn--ghost btn--small" type="button">重新读取</button>
+        </div>
+      </header>
+      <div class="hp__grid">
+        <section class="hp__home" aria-labelledby="hp-home-title">
+          <h3 id="hp-home-title" class="hp__label">当前运行目录 <span class="hp__key mono">COCO_HOME</span></h3>
+          <p id="hp-current" class="hp__path mono">—</p>
+          <div id="hp-verdict" class="hp__verdict" data-tone="muted">
+            <p class="hp__verdict-text">正在读取运行目录策略…</p>
+          </div>
+          <dl class="hp__facts">
+            <div class="hp__fact">
+              <dt>macOS TCC 受保护目录</dt>
+              <dd><ul id="hp-tcc" class="hp__roots"></ul></dd>
+            </div>
+            <div class="hp__fact">
+              <dt>推荐安全路径 <span class="field__opt">无需加入白名单</span></dt>
+              <dd><ul id="hp-recommended" class="hp__recs"></ul></dd>
+            </div>
+            <div class="hp__fact">
+              <dt>白名单策略文件</dt>
+              <dd id="hp-policy" class="hp__policy mono">—</dd>
+            </div>
+          </dl>
+        </section>
+
+        <section class="hp__allow" aria-labelledby="hp-allow-title">
+          <div class="hp__allow-head">
+            <h3 id="hp-allow-title" class="hp__label">额外可用路径</h3>
+            <span id="hp-count" class="meta mono"></span>
+          </div>
+          <p class="note">位于这些目录（含子目录）下的 COCO_HOME 不再被 TCC 前置拦截。白名单只跳过 CoCo 自身的检查，不会授予 macOS 隐私权限；后台 Runner 仍需系统授权才能读写受保护目录。</p>
+          <ul id="hp-list" class="hp__list" aria-label="已添加的额外可用路径"></ul>
+          <form id="hp-form" class="hp__form" novalidate>
+            <label class="field" for="hp-input">添加目录 <span class="field__opt">绝对路径 · 不含 .. · 不可为 / 或用户主目录</span></label>
+            <div class="hp__form-row">
+              <input id="hp-input" class="hp__input mono" type="text" name="path" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="/Users/you/Work/coco-homes" aria-describedby="hp-feedback">
+              <button id="hp-add" class="btn btn--primary" type="submit">添加可用路径</button>
+            </div>
+            <p id="hp-feedback" class="status-text hp__feedback" role="status" aria-live="polite"></p>
+          </form>
+        </section>
+      </div>
+      <p class="card__foot">策略文件按主机用户隔离（目录 0700 · 文件 0600 · 原子替换）。增删立即落盘并对下一次 COCO_HOME 检查生效，已在运行的 deliveryd 与 Worker 不受影响。</p>
+    </article>
   </section>
 
   <!-- ============ 交付判断 ============ -->

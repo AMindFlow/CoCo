@@ -631,6 +631,7 @@ _COLLECT_METRICS_JS = """(function() {
   var maxBorderNesting = 0;
   var distinctFontSizes = 0;
   var mobileVisualDomInverted = false;
+  var mobileBelowFoldFormCta = false;
   var primaryCta = {
     found: false,
     selector: null,
@@ -872,7 +873,17 @@ _COLLECT_METRICS_JS = """(function() {
           if (!firstFocalSel) { firstFocalSel = selectorFor(vb.el); }
         }
       }
-      if (focalCount > 3 || (focalCount === 0 && (visibleFormControls.length >= 2 || visibleSubmitCount > 0))) {
+      var isMobileBelowFoldFormCta = (
+        focalCount === 0
+        && viewportWidth > 0 && viewportWidth < 500
+        && visibleFormControls.length >= 4
+        && primaryCta.found && !primaryCta.occluded && !primaryCta.above_fold
+        && Boolean(primaryCta.rect && primaryCta.rect.top >= viewportHeight)
+      );
+      if (isMobileBelowFoldFormCta) {
+        mobileBelowFoldFormCta = true;
+      }
+      if (focalCount > 3 || (focalCount === 0 && !isMobileBelowFoldFormCta && (visibleFormControls.length >= 2 || visibleSubmitCount > 0))) {
         addAdvisory(
           'A4_FOCAL_COUNT',
           'Above-fold saturated filled primary button count is ' + focalCount + ' (expected 1..3)',
@@ -1631,7 +1642,8 @@ _COLLECT_METRICS_JS = """(function() {
           column_bottom_gap_px: columnBottomGapPx,
           max_border_nesting: maxBorderNesting,
           distinct_font_sizes: distinctFontSizes,
-          mobile_visual_dom_inverted: mobileVisualDomInverted
+          mobile_visual_dom_inverted: mobileVisualDomInverted,
+          mobile_below_fold_form_cta: mobileBelowFoldFormCta
         }
       },
       ergonomics_warnings: ergWarnings
@@ -1677,8 +1689,10 @@ final class ProbeRunner: NSObject, WebFrameLoadDelegate, WebResourceLoadDelegate
     let webView: WebView
     var finished = false
     var appliedInteraction = false
+    var clickTextMatched: Bool? = nil
     var loadGeneration = 0
     var settleTask: DispatchWorkItem?
+    var interactionTask: DispatchWorkItem?
 
     init(config: ProbeConfig) {{
         self.config = config
@@ -1827,17 +1841,23 @@ final class ProbeRunner: NSObject, WebFrameLoadDelegate, WebResourceLoadDelegate
         if frame === sender.mainFrame {{
             loadGeneration += 1
             settleTask?.cancel()
+            interactionTask?.cancel()
         }}
     }}
 
     func webView(_ sender: WebView!, didFinishLoadFor frame: WebFrame!) {{
         guard frame === sender.mainFrame, !finished else {{ return }}
         let generation = loadGeneration
-        if !appliedInteraction {{
+        if !appliedInteraction && (config.clickText != nil || config.htmlHash != nil) {{
             appliedInteraction = true
-            applyInteraction()
+            startInteractionSequence(generation: generation)
+            return
         }}
-        guard generation == loadGeneration else {{ return }}
+        scheduleCollect(generation: generation)
+    }}
+
+    private func scheduleCollect(generation: Int) {{
+        guard !finished, generation == loadGeneration else {{ return }}
         let delay = Double(max(0, config.waitMs)) / 1000.0
         settleTask?.cancel()
         let task = DispatchWorkItem {{ [weak self] in
@@ -1847,17 +1867,105 @@ final class ProbeRunner: NSObject, WebFrameLoadDelegate, WebResourceLoadDelegate
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: task)
     }}
 
-    private func applyInteraction() {{
-        guard config.clickText != nil || config.htmlHash != nil,
-              let data = try? JSONSerialization.data(withJSONObject: [config.htmlHash ?? "", config.clickText ?? ""]),
+    private func startInteractionSequence(generation: Int) {{
+        let hasClick = (config.clickText != nil)
+        let rawInitial = hasClick
+            ? min(max(0.20, Double(max(0, config.waitMs)) / 2000.0), 0.50)
+            : 0.10
+        let initialDelay = min(rawInitial, max(0.05, config.timeoutSec * 0.15))
+        interactionTask?.cancel()
+        let task = DispatchWorkItem {{ [weak self] in
+            guard let self = self, !self.finished, generation == self.loadGeneration else {{ return }}
+            if let hash = self.config.htmlHash {{
+                self.applyHash(hash)
+            }}
+            guard generation == self.loadGeneration else {{ return }}
+            if let target = self.config.clickText {{
+                let findBudget = min(
+                    max(0.65, Double(max(0, self.config.waitMs)) / 1000.0),
+                    max(0.30, self.config.timeoutSec * 0.25)
+                )
+                self.attemptClickText(
+                    target: target,
+                    generation: generation,
+                    findDeadline: Date().addingTimeInterval(findBudget)
+                )
+            }} else {{
+                self.scheduleCollect(generation: generation)
+            }}
+        }}
+        interactionTask = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + initialDelay, execute: task)
+    }}
+
+    private func attemptClickText(
+        target: String,
+        generation: Int,
+        findDeadline: Date
+    ) {{
+        guard !finished, generation == loadGeneration else {{ return }}
+        let ready = webView.stringByEvaluatingJavaScript(from: "String(document.readyState || '')") == "complete"
+        if !ready && Date() < findDeadline {{
+            interactionTask?.cancel()
+            let pollTask = DispatchWorkItem {{ [weak self] in
+                self?.attemptClickText(
+                    target: target,
+                    generation: generation,
+                    findDeadline: findDeadline
+                )
+            }}
+            interactionTask = pollTask
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: pollTask)
+            return
+        }}
+        let clicked = tryClickText(target)
+        if clicked {{
+            clickTextMatched = true
+        }}
+        guard !finished, generation == loadGeneration else {{ return }}
+        if clicked {{
+            scheduleCollect(generation: generation)
+            return
+        }}
+        if Date() < findDeadline {{
+            interactionTask?.cancel()
+            let pollTask = DispatchWorkItem {{ [weak self] in
+                self?.attemptClickText(
+                    target: target,
+                    generation: generation,
+                    findDeadline: findDeadline
+                )
+            }}
+            interactionTask = pollTask
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: pollTask)
+        }} else {{
+            clickTextMatched = false
+            scheduleCollect(generation: generation)
+        }}
+    }}
+
+    private func applyHash(_ hash: String) {{
+        guard let data = try? JSONSerialization.data(withJSONObject: [hash]),
               let arguments = String(data: data, encoding: .utf8) else {{ return }}
+        let script = "(function(args){{ if (args[0]) {{ window.location.hash = args[0]; }} }})(\\(arguments));"
+        _ = webView.stringByEvaluatingJavaScript(from: script)
+    }}
+
+    private func tryClickText(_ target: String) -> Bool {{
+        guard let data = try? JSONSerialization.data(withJSONObject: [target]),
+              let arguments = String(data: data, encoding: .utf8) else {{ return false }}
         let script = \"\"\"
         (function(args) {{
-          if (args[0]) {{ window.location.hash = args[0]; }}
-          if (!args[1]) {{ return; }}
+          if (!args[0]) {{ return '0'; }}
           var elements = document.querySelectorAll("a[href],button,[role='button'],[role='tab'],[role='link'],summary,input[type='button'],input[type='submit']");
           for (var i = 0; i < elements.length; i++) {{
             var el = elements[i];
+            var isDisabled = Boolean(el.disabled)
+              || (el.getAttribute && (el.getAttribute('disabled') !== null || String(el.getAttribute('aria-disabled') || '').toLowerCase() === 'true'));
+            if (!isDisabled && typeof el.matches === 'function') {{
+              try {{ if (el.matches(':disabled')) {{ isDisabled = true; }} }} catch (e) {{}}
+            }}
+            if (isDisabled) {{ continue; }}
             var rect = el.getBoundingClientRect();
             if (rect.width <= 0 || rect.height <= 0 || getComputedStyle(el).visibility !== 'visible') {{ continue; }}
             var visible = true;
@@ -1866,16 +1974,22 @@ final class ProbeRunner: NSObject, WebFrameLoadDelegate, WebResourceLoadDelegate
             }}
             if (!visible) {{ continue; }}
             var text = el.tagName === 'INPUT' ? el.value : (el.innerText || el.textContent || '');
-            if (text.trim() === args[1]) {{ el.click(); break; }}
+            if (text.trim() === args[0]) {{
+              el.click();
+              return '1';
+            }}
           }}
+          return '0';
         }})(\\(arguments));
         \"\"\"
-        _ = webView.stringByEvaluatingJavaScript(from: script)
+        return webView.stringByEvaluatingJavaScript(from: script) == "1"
     }}
 
     func collectAndFinish() {{
         guard !finished else {{ return }}
         finished = true
+        settleTask?.cancel()
+        interactionTask?.cancel()
 
         var evalResult: Any = NSNull()
         var evalErrors: [String] = []
@@ -1984,7 +2098,7 @@ final class ProbeRunner: NSObject, WebFrameLoadDelegate, WebResourceLoadDelegate
             }}
         }}
 
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "ok": true,
             "engine": "macos-webkit",
             "viewport": ["width": config.width, "height": config.height],
@@ -1995,12 +2109,17 @@ final class ProbeRunner: NSObject, WebFrameLoadDelegate, WebResourceLoadDelegate
             "audit": auditMetrics,
             "eval_result": evalResult,
         ]
+        if config.clickText != nil {{
+            payload["click_text_matched"] = clickTextMatched ?? false
+        }}
         writeResult(payload)
         NSApp.terminate(nil)
     }}
 
     func finishWithError(code: String, message: String) {{
         finished = true
+        settleTask?.cancel()
+        interactionTask?.cancel()
         writeResult([
             "ok": false,
             "code": code,
@@ -2781,7 +2900,7 @@ def _execute_single_viewport(
             raise _ProbeError("CAPTURE_FAILED", f"Screenshot file was not written: {resolved_png}")
         screenshot_resolved = str(resolved_png)
 
-    return {
+    single_result = {
         "ok": True,
         "engine": str(raw_result.get("engine") or "macos-webkit"),
         "viewport": {"width": width, "height": height},
@@ -2792,6 +2911,9 @@ def _execute_single_viewport(
         "audit": dict(raw_result.get("audit") or {}),
         "eval_result": raw_result.get("eval_result"),
     }
+    if click_text is not None:
+        single_result["click_text_matched"] = bool(raw_result.get("click_text_matched") is True)
+    return single_result
 
 
 def run_probe(
@@ -2896,6 +3018,8 @@ def run_probe(
                 "dom_metrics": single["dom_metrics"],
                 "eval_result": single["eval_result"],
             }
+            if args.click_text is not None:
+                payload["click_text_matched"] = bool(single.get("click_text_matched") is True)
             if args.audit or args.strict_ergonomics:
                 issues = _compute_audit_issues(single, strict_ergonomics=args.strict_ergonomics)
                 payload["audit"] = single["audit"]
@@ -2947,6 +3071,8 @@ def run_probe(
                 "audit_passed": bool(res["ok"]) and not vp_issues,
                 "audit_issues": vp_issues,
             }
+            if args.click_text is not None:
+                entry["click_text_matched"] = bool(res.get("click_text_matched") is True)
             viewport_entries.append(entry)
 
         all_ok = all(entry.get("ok") is True for entry in viewport_entries)
@@ -2959,6 +3085,10 @@ def run_probe(
             "audit_issues": all_issues,
             "ergonomics_warnings": all_ergonomics_warnings,
         }
+        if args.click_text is not None:
+            multi_payload["click_text_matched"] = bool(viewport_entries) and all(
+                entry.get("click_text_matched") is True for entry in viewport_entries
+            )
         return 0, multi_payload
     finally:
         if fallback_cache is not None:

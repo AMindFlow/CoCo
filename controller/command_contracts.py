@@ -320,7 +320,7 @@ COMMAND_CONTRACTS.update({
                          "expected_revision": 3, "review_ref": _DEMO_DIGEST}, domain_validated=True),
     "task.retry": _contract(
         _CAS | {"task_id": "string", "reason": "string"},
-        _RUN | {"escalate_effort": "boolean", "reopen_completed_local": "boolean"},
+        _RUN | {"escalate_effort": "boolean", "reopen_completed_local": "boolean", "fresh_workspace": "boolean"},
         category="task", summary="Return an eligible task to ready after confirmed execution failure.",
         scope_kind="project", revision_field="revision",
         example_payload={"scope_id": "demo", "request_id": "retry-inspect", "task_id": "inspect",
@@ -702,6 +702,15 @@ COMMAND_CONTRACTS.update({
         reject_unknown=True,
         category="project", summary="Summarize verified evidence, gaps, and pending decisions.",
         scope_kind="project", example_payload={"scope_id": "demo"}),
+    "home.paths.get": _contract(
+        _SCOPE, reject_unknown=True, category="home", scope_kind="authority",
+        summary="Inspect the current COCO_HOME and the user's allowed paths.",
+        example_payload={"scope_id": "authority"}),
+    "home.paths.update": _contract(
+        _WRITE | {"action": "string"}, {"path": "string", "paths": "array"},
+        reject_unknown=True, category="home", scope_kind="authority",
+        summary="Add, remove, or replace the user's allowed COCO_HOME paths.",
+        example_payload={"scope_id": "authority", "request_id": "reset-paths", "action": "set", "paths": []}),
     "resources.update": _contract(
         {"scope_id": "string", "expected_configuration_revision": "string", "changes": "object"},
         {"request_id": "string", "dry_run": "boolean", "source": "string"}, reject_unknown=True,
@@ -740,6 +749,8 @@ COMMAND_CONTRACTS.update({
         category="candidate", summary="Evaluate frozen candidate evidence and release eligibility.",
         scope_kind="project", example_payload={"scope_id": "demo", "candidate_id": "candidate-1"}),
 })
+
+COMMAND_CONTRACTS["home.paths.update"]["fields"]["action"]["enum"] = ["add", "remove", "set"]
 
 for _name, _values in (
     ("design_profile", DESIGN_PHILOSOPHY_PROFILES),
