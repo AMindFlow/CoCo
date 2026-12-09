@@ -18,6 +18,21 @@ def _absolute_path(path):
     return Path("/", *path.parts[1:]) if path.anchor == "//" else path
 
 
+_DARWIN_SYSTEM_SYMLINKS = {Path("/tmp"): Path("/private/tmp"), Path("/var"): Path("/private/var")}
+
+
+def _is_darwin_system_symlink_ancestor(entry, target, info):
+    if sys.platform != "darwin" or entry == target:
+        return False
+    expected = _DARWIN_SYSTEM_SYMLINKS.get(entry)
+    return (
+        expected is not None
+        and stat.S_ISLNK(info.st_mode)
+        and info.st_uid == 0
+        and Path(os.path.realpath(entry)) == expected
+    )
+
+
 def validate_allowed_path(raw_path, *, user_home=None, field_path="/path"):
     def invalid():
         return DeliveryError(
@@ -43,12 +58,12 @@ def validate_allowed_path(raw_path, *, user_home=None, field_path="/path"):
         raise invalid()
     for entry in (*reversed(path.parents), path):
         try:
-            mode = entry.lstat().st_mode
+            info = entry.lstat()
         except FileNotFoundError:
             break
         except OSError:
             raise invalid() from None
-        if not stat.S_ISDIR(mode):
+        if not stat.S_ISDIR(info.st_mode) and not _is_darwin_system_symlink_ancestor(entry, path, info):
             raise invalid()
     return str(path)
 
@@ -152,11 +167,34 @@ def _tcc_root(home, roots):
     return next((root for root in roots if covers_tcc(resolved, Path(os.path.realpath(root)))), None)
 
 
+def _normalize_darwin_system_prefix(path):
+    absolute = _absolute_path(path)
+    if sys.platform != "darwin":
+        return absolute
+    for alias, target in _DARWIN_SYSTEM_SYMLINKS.items():
+        if absolute != alias and absolute.is_relative_to(alias):
+            try:
+                info = alias.lstat()
+            except OSError:
+                break
+            if _is_darwin_system_symlink_ancestor(alias, absolute, info):
+                return target / absolute.relative_to(alias)
+    return absolute
+
+
 def _path_policy_report(home, user_home, path, allowed, roots, tcc_root):
     lexical = _absolute_path(home)
-    covering = [Path(entry) for entry in allowed if lexical.is_relative_to(entry)]
+    canonical_lexical = _normalize_darwin_system_prefix(lexical)
+    covering = [
+        (Path(entry), _normalize_darwin_system_prefix(entry))
+        for entry in allowed
+        if canonical_lexical.is_relative_to(_normalize_darwin_system_prefix(entry))
+    ]
     resolved = Path(os.path.realpath(home)) if covering else None
-    allowed_by_policy = any(resolved.is_relative_to(entry) for entry in covering)
+    allowed_by_policy = any(
+        resolved.is_relative_to(Path(os.path.realpath(entry)))
+        for entry, _ in covering
+    )
     restricted = tcc_root is not None and not allowed_by_policy
     return {
         "current_home": str(lexical), "tcc_restricted": restricted, "allowed_by_user_policy": allowed_by_policy,
