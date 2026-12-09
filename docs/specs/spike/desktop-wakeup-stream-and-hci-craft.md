@@ -19,7 +19,7 @@ read_when:
   5. 全部失败回执延续零原始 stderr 回显，仅输出分类 `reason` 码（`ACTIVE_WRITER_CONFLICT` / `SESSION_BUSY` / `WAKEUP_EXIT_NONZERO` / `WAKEUP_EXEC_FAILED`）。
   6. **显式替代声明**：本条替代 M17.1 加固测试中默认 `auto` 遇持锁重试 5 次直跳 `fork` 的旧断言（改为短重试 1 次后先走 `queue`，仅 `queue` 失败才回退 `fork`）。
 - **验收标准**：`delivery_mode="queue"` 不带 `-m`/effort 参数直调 `codex queue` 成功；`delivery_mode="auto"` 遇 `ACTIVE_WRITER_CONFLICT` 短重试 1 次后走 `codex queue` 原位返回 `fallback="queue"`，若 `codex queue` 不可用/非零退出则继续兜底 `codex exec fork`；`delivery_mode="resume"` 跳过 `queue`；真机模拟持锁 `codex app-server --stdio` 验证原位触发 `turn/started`。
-- **来源**：2026-12-09 用户要求攻关 Codex Desktop 原位异步唤醒并确认 `codex queue` 路径；状态 `approved / in_progress`。
+- **来源**：2026-12-09 用户要求攻关 Codex Desktop 原位异步唤醒并确认 `codex queue` 路径；状态 `approved / complete`（候选 `7dc17d3`）。
 
 ## COCO-BETA-R65 `agy_exec` 实时 `stream-json` 进度可观测
 
@@ -29,7 +29,7 @@ read_when:
   3. `_run_streamed` 支持逐行回调：`_run_agy_exec` 解析实时 `init` / `step_update` / `result` NDJSON 事件，原子写入 `result_path.parent / "progress.json"`（仅记录脱敏元数据 `adapter`, `conversation_id`, `step_index`, `step_type`, `step_state`, `updated_at`，严禁落原始 prompt/stderr/凭据）。
   4. `controller/core.py` `_attempt_view` 与 `controller/resource_ops.py` `_sanitize_attempt` 安全只读加载非符号链接普通文件 `progress.json`（`<= 16 KiB`），对外暴露 `live_progress`，使 `subagent.status`、`wave.status`、`project.brief` 与 `resources.overview`（`coco-console`）均可实时展示 `agy_exec` 会话 ID 与步骤进展。
 - **验收标准**：`_run_agy_exec` 传递 `--output-format stream-json`，实时增量写入 `progress.json` 并在结束时正确解析包装 `result` 与扁平 `json`；符号链接或超限 `progress.json` 被安全忽略；`subagent.status` 与 `resources.overview` 暴露脱敏 `live_progress`。
-- **来源**：2026-12-09 用户反馈 `agy` 子代理进度不可观测；状态 `approved / in_progress`。
+- **来源**：2026-12-09 用户反馈 `agy` 子代理进度不可观测；状态 `approved / complete`（候选 `7dc17d3`）。
 
 ## COCO-BETA-R66 工作区 `NODE_PATH` 只读透传与 `ui_probe` 多视图截图门禁
 
@@ -40,7 +40,7 @@ read_when:
      - `coco-ui-probe` 新增 `--click-text <text>`（在页面加载后于受控探针内查找首个匹配精确可见文本的可交互控件并点击，等待 `wait_ms` 后采集 DOM/审计/截图）。
      - `_run_ui_probe` 遇 `views` 时依次探测各视图并把全部视图截图安全持久化入 `artifacts.screenshots`（每条含 `"view": <name>` 与 `"viewport": "<WxH>"`），汇总所有视图的 `audit_issues`、`ergonomics_warnings` 与视图结果数组 `views`；省略 `views` 时保持 100% 向后兼容。
 - **验收标准**：隔离检出目录缺少 `node_modules` 时仍可通过只读 `NODE_PATH` 加载工作区依赖且 `HOME` 隔离不变、符号链接 `node_modules` 被拒绝；`ui_probe.views`（含 `click_text` 与 `hash`/`path`）持久化全部视图截图与问题汇总，非法配置准确报错。
-- **来源**：2026-12-09 A/B #8 实测摩擦与优化方向 4/5；状态 `approved / in_progress`。
+- **来源**：2026-12-09 A/B #8 实测摩擦与优化方向 4/5；状态 `approved / complete`（候选 `7dc17d3`）。
 
 ## COCO-BETA-R67 解除 UI 隐性布局束缚、扩展 HCI 设计哲学与消除 Oracle 重复膨胀
 
@@ -52,7 +52,7 @@ read_when:
      - 精炼 `coco-ui-mock-preview` 提示为快速冒烟核验，避免浪费回合编写复杂 mock 夹具。
   3. **优化 `A4_FOCAL_COUNT`（`controller/ui_probe.py`）**：在纯只读浏览/仪表盘页面（`visibleFormControls.length < 2` 且无可见 `submit` 按钮）上，允许 `focalCount == 0` 不触发误报；保留表单页 `focalCount == 0` 与任意页 `focalCount > 3` 告警。
 - **验收标准**：`data_table` UI Prompt 不含工作台式常驻 CTA 偏置、包含画布优先与弹窗/抽屉及 HCI 哲学指引，且不重复嵌入原始 `coco-workpacks` JSON 但保留 `Reviewed Oracle:` 顺序；`workbench` 保持向后兼容；纯只读仪表盘页面不触发 `A4_FOCAL_COUNT` 误报。
-- **来源**：2026-12-09 用户指出 4 处摩擦及 1.4 扩展 HCI 设计哲学；状态 `approved / in_progress`。
+- **来源**：2026-12-09 用户指出 4 处摩擦及 1.4 扩展 HCI 设计哲学；状态 `approved / complete`（候选 `7dc17d3`）。
 
 ## COCO-BETA-R68 精细化多 Harness 推理档位适配与技能手册对齐
 
@@ -63,4 +63,4 @@ read_when:
      - `_run_agy_exec` 发现模型名带显式 effort 后缀（如 `gemini-4-hydrogen-high`）且与归一化后的目标 `--effort`（如 `xhigh`）冲突时，自动将 `--model` 规范化为基础模型名（`gemini-4-hydrogen`）并透传目标 `--effort`，避免陈旧后缀静默降档；`_run_codex_exec` 将 `max` 归一化为 `ultra`。
   3. **技能手册与 README 对齐**：紧凑更新 `skills/SKILL.md`、`skills/roles/leader.md` 与 `README.md`，覆盖 Desktop `codex queue` 原位唤醒、`stream-json` `live_progress`、`NODE_PATH` 自动继承、`ui_probe.views` 与 `xhigh` 多 Harness 档位适配，保持 `skills/SKILL.md` + `skills/roles/leader.md` 合计 `<= 22,000` 字节且零 Demo 过拟合词。
 - **验收标准**：`hydrogen` + `ultra`/`xhigh` 在混合池中精确选中 `gemini-4-hydrogen-xhigh`；`_run_agy_exec` 对 `gemini-4-hydrogen-high` + `effort="xhigh"` 输出 `--model gemini-4-hydrogen --effort xhigh`；技能手册预算与防过拟合检查全通。
-- **来源**：2026-12-09 用户要求细化 1.3 跨 Harness 档位适配并执行 5 项优化；状态 `approved / in_progress`。
+- **来源**：2026-12-09 用户要求细化 1.3 跨 Harness 档位适配并执行 5 项优化；状态 `approved / complete`（候选 `7dc17d3`）。
