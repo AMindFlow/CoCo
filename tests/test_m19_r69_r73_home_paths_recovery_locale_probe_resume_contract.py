@@ -1396,22 +1396,21 @@ def test_r71_design_brief_ui_locale_prompt_fidelity_backend_heuristic_and_trunca
             f"Expected pure backend False for UI paths {ui_paths}"
         )
 
-    # 4) Explicit user boundary regression: `controller/intent.py` MUST keep `max_chars=8000` untouched.
+    # 4) M20 R75 supersedes the hard truncation at 8000 characters with Option B.
     intent_path = REPO_ROOT / "controller" / "intent.py"
     intent_tree = ast.parse(intent_path.read_text(encoding="utf-8"), filename=str(intent_path))
-    found_8000 = False
-    for node in ast.walk(intent_tree):
-        if isinstance(node, ast.Call):
-            fn_name = (
-                node.func.id
-                if isinstance(node.func, ast.Name)
-                else (node.func.attr if isinstance(node.func, ast.Attribute) else None)
-            )
-            if fn_name == "_resolve_oracle_document":
-                for kw in node.keywords:
-                    if kw.arg == "max_chars" and isinstance(kw.value, ast.Constant) and kw.value.value == 8000:
-                        found_8000 = True
-    assert found_8000, "Regression: controller/intent.py must keep `_resolve_oracle_document(..., max_chars=8000)` untouched"
+    grant_lease = next(node for node in intent_tree.body if isinstance(node, ast.FunctionDef) and node.name == "_grant_lease")
+    resolve_oracle = next(
+        node for node in ast.walk(grant_lease)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_resolve_oracle_document"
+    )
+    keywords = {kw.arg: kw.value for kw in resolve_oracle.keywords}
+    max_chars = keywords.get("max_chars")
+    reference_dir = keywords.get("reference_dir")
+    strip_workpacks = keywords.get("strip_workpacks")
+    assert isinstance(max_chars, ast.Constant) and max_chars.value == 8000
+    assert isinstance(reference_dir, ast.Name) and reference_dir.id == "folder"
+    assert isinstance(strip_workpacks, ast.Constant) and strip_workpacks.value is True
 
 
 # =============================================================================

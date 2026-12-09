@@ -601,7 +601,8 @@ def test_m16_hardening_prompts_and_develop_skill_respect_design_opt_out(tmp_path
     assert not forbidden_builtin_aesthetic_re.search(oracle_none), oracle_none
     assert not forbidden_builtin_aesthetic_re.search(dev_none), dev_none
     assert "requirement_coverage" in oracle_none and "design_brief" in oracle_none
-    assert "coco-ui-mock-preview" in dev_none and "390x844" in dev_none and "900px" in dev_none
+    # M20 (COCO-BETA-R76) removed hardcoded concrete layout/pixel prescriptions ("900px" fold rule).
+    assert "coco-ui-mock-preview" in dev_none and "390x844" in dev_none and "900px" not in dev_none
 
     # 2) Non-empty custom `design_guidance` is honored verbatim WITHOUT conflicting built-in aesthetic prose.
     custom = "Strict flat monochrome wireframe with 0px border-radius and high-contrast 1px solid hairlines."

@@ -7,10 +7,16 @@ DESIGN_PHILOSOPHY_VERSION = 1
 DESIGN_PHILOSOPHY_PROFILES = ("auto", "tactile_glass", "editorial_craft", "neutral_utility", "none")
 HCI_DESIGN_PHILOSOPHIES = {
     "canvas_first_progressive_disclosure": (
-        "Canvas-first & progressive disclosure: reserve the primary canvas for browsing, scanning, and reading. "
-        "Place infrequent create, edit, or configure forms in button-triggered modals, drawers, or popovers instead "
-        "of permanent inline forms squeezing data views; reserve persistent split panes strictly for simultaneous "
-        "authoring and live comparison workflows."
+        "Canvas-first & action-tiering progressive disclosure: reserve primary canvas space for information browsing, "
+        "scanning, and reading. Keep frequent direct actions immediately operable at the primary layer, while placing "
+        "infrequent create, edit, or configure flows in on-demand secondary layers (button-triggered modals, drawers, "
+        "or popovers) instead of permanent inline forms squeezing data views—tier naturally by workflow frequency "
+        "rather than forcing a rigid template."
+    ),
+    "navigation_return_continuity": (
+        "Return-to-Origin navigation continuity: when a detail or sub-view is reachable from multiple originating "
+        "views (such as a list, board, or overview), the back action must return users directly to the source view "
+        "they entered from with prior filter and browsing context preserved rather than hardcoding a fixed page."
     ),
     "cognitive_load_hicks_law": (
         "Cognitive load & Hick's Law: minimize simultaneous choices per view, group secondary operations behind "
@@ -65,7 +71,10 @@ DESIGN_REFERENCE_CATALOGUE = {
         },
     },
     "master_detail": {
-        "spatial_balance": "Size the index for scanning and reserve reading width for detail. On narrow screens, preserve selection on return.",
+        "spatial_balance": (
+            "Size the index for scanning and reserve reading width for detail. Preserve selection and Return-to-Origin "
+            "continuity across multi-entry and narrow stacked views."
+        ),
         "exemplars": {
             "Apple HIG": {"borrow": "Selection continuity across split and stacked views", "adapt_or_reject": "Avoid a squeezed permanent split"},
             "Notion": {"borrow": "Readable detail with editing tools in context", "adapt_or_reject": "Omit workspace layers unrelated to the current item"},
@@ -73,9 +82,9 @@ DESIGN_REFERENCE_CATALOGUE = {
     },
     "data_table": {
         "spatial_balance": (
-            "Adopt a canvas-first layout devoting primary viewport width to scannable headers, aligned cells, and "
-            "visible filter state; place infrequent create, edit, or configure forms in button-triggered modals or "
-            "drawers rather than permanent inline forms squeezing the table."
+            "Adopt a canvas-first layout devoting primary viewport space to scannable headers, aligned cells, visible "
+            "filter state, and frequent direct row actions; place infrequent create, edit, or configure forms in "
+            "on-demand modals or drawers rather than permanent inline forms squeezing the table."
         ),
         "exemplars": {
             "Airtable": {
@@ -149,7 +158,11 @@ def render_design_catalogue_summary(design_profile: str = "auto", design_guidanc
     if design_guidance is not None:
         preferences["design_guidance"] = design_guidance
     validate_design_preferences(preferences)
-    lines = [f"Design reference catalogue v{DESIGN_CATALOGUE_VERSION}"]
+    lines = [
+        f"Design reference catalogue v{DESIGN_CATALOGUE_VERSION} "
+        "(use these exemplars and design systems to inspire creative, requirement-grounded solutions "
+        "tailored to the user's domain and workflow rather than mechanically copying fixed templates)"
+    ]
     for archetype in LAYOUT_ARCHETYPES:
         entry = DESIGN_REFERENCE_CATALOGUE[archetype]
         lines.append(f"- {archetype} — {entry['spatial_balance']}")

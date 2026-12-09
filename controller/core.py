@@ -19,7 +19,7 @@ import uuid
 from .command_contracts import (
     DEFAULT_LEASE_TTL_SECONDS, DEFAULT_WAVE_TIMEOUT_SECONDS, LEASE_RELEASE_OPTIONAL_FIELDS, LEASE_RELEASE_OUTCOMES,
     VISUAL_REVIEW_VERDICTS,
-    _BATCH_DISPATCH_FIELDS, _LEASE_SETTINGS, _VERIFICATION_OVERRIDES,
+    _BATCH_DISPATCH_FIELDS, _LEASE_SETTINGS, _RETRY_EFFORTS, _VERIFICATION_OVERRIDES,
     enrich_input_invalid, inspect_command_contract, json_type_name, list_command_contracts, project_delivery_mode,
     validate_command_payload, validate_delivery_mode, validate_design_preferences,
 )
@@ -50,6 +50,8 @@ from .verification import (
 ROLES = {"leader", "test", "develop", "integrate"}
 _INPUT_WAIT_REASONS = {"auth", "approval", "clarification"}
 _EFFORT_LADDER = ("low", "medium", "high", "xhigh", "ultra")
+_LOCAL_COMPLETION_FIELDS = ("completion_tier", "delivery_outcome", "verified_output_ref", "completion_review_ref",
+                            "local_verification_id", "local_verification_ref", "verified_combined_tree")
 _PROGRESS_IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 _AUTHORITY_OPERATOR_COMMANDS = {
     "harness.observe", "resources.observe", "resources.probe", "harness.probe",
@@ -1160,8 +1162,8 @@ class Controller:
                 retrying = (retry_from == task.get("current_attempt_id") if retry_from else bool(task.get("retry_local_verification_id")))
                 if prior or retrying or chain.get("cursor", 0) > 0:
                     option = chain["options"][chain["cursor"]]
-                    escalated_to = task.get("retry_escalated_to")
-                    new_effort = escalated_to and escalated_to != option["entry"].get("effort")
+                    retry_effort = task.get("retry_effort_to") or task.get("retry_escalated_to")
+                    new_effort = retry_effort and retry_effort != option["entry"].get("effort")
                     if retrying and (new_effort or task.get("reopen_completed_local")):
                         retry_binding["retry_from_chain_id"] = chain["chain_id"]
                         per_candidate = min(per_candidate, chain["max_attempts_per_candidate"])
@@ -1259,7 +1261,8 @@ class Controller:
             require(chain["chain_id"] == current_chain_id or (
                         chain.get("retry_from_chain_id") and chain["retry_from_chain_id"] == current_chain_id
                         and task.get("retry_from_attempt_id") == task.get("current_attempt_id")
-                        and (task.get("retry_escalated_to") or task.get("reopen_completed_local"))
+                        and (task.get("retry_effort_to") or task.get("retry_escalated_to")
+                             or task.get("reopen_completed_local"))
                     ), "STATE_CONFLICT", "Retry must follow the current approved chain")
         attempt_id = prepared_context["attempt_id"]
         current = self._eligibility(scope, task, chain, option, attempt_id, invocation)
@@ -1291,6 +1294,7 @@ class Controller:
                 attempt["terminal_protocol"] = protocol_id
         attempt["plan_digest"] = digest(attempt)
         result = self.store.put(scope, "attempt", attempt_id, attempt, None)
+        task.pop("retry_effort_to", None)
         task.update(state="ACTIVE", current_attempt_id=attempt_id, current_chain_id=chain["chain_id"])
         self.save(scope, "task", task["task_id"], task)
         return result
@@ -1662,10 +1666,21 @@ class Controller:
         return self.save(scope, "task", task["task_id"], task)
 
     def task_retry(self, scope, p, caller, *, prepared=None):
+        if "escalate_effort" in p and not isinstance(p["escalate_effort"], bool):
+            raise DeliveryError("INPUT_INVALID", "escalate_effort must be a boolean",
+                                details={"field_path": "/escalate_effort"})
+        if "effort" in p:
+            effort = p["effort"]
+            if not isinstance(effort, str) or effort not in _RETRY_EFFORTS:
+                raise DeliveryError("INPUT_INVALID", "Use one of the allowed retry effort values",
+                                    details={"field_path": "/effort", "allowed_values": list(_RETRY_EFFORTS)})
+            if p.get("escalate_effort") is True:
+                raise DeliveryError("INPUT_INVALID", "effort and escalate_effort=true are mutually exclusive",
+                                    details={"field_path": "/effort"})
         task = self.task(scope, p["task_id"])
         self.current(task, p)
-        local_develop = (task["role"] == "develop" and task["kind"] == "change"
-                         and task.get("deliver_to") == "local")
+        role_kind = (task["role"], task["kind"])
+        local_develop = role_kind == ("develop", "change") and task.get("deliver_to") == "local"
         require(bool(task.get("current_attempt_id")), "STATE_CONFLICT", "No previous attempt to retry")
         attempt = self.attempt(scope, task["current_attempt_id"])
         attempt_id = attempt["attempt_id"]
@@ -1695,11 +1710,14 @@ class Controller:
             review = local_verification.latest_matching_visual_review(prior_pass, self.store.find(scope, "visual_review"))
             reopen = review is not None and review["verdict"] == "NEEDS_POLISH"
         if reopen:
-            require(local_develop and task["state"] == "DONE" and task.get("completion_tier") == "local"
+            open_task_ids = {a["task_id"] for a in self.store.find(scope, "attempt") if stages.attempt_open(a)}
+            require(role_kind in {("develop", "change"), ("test", "verification")}
+                    and task.get("deliver_to") == "local"
+                    and task["state"] == "DONE" and task.get("completion_tier") == "local"
                     and not task.get("pending_change_id") and not task.get("policy_revalidation")
-                    and not any(a["task_id"] == task["task_id"] and stages.attempt_open(a)
-                                for a in self.store.find(scope, "attempt")),
-                    "STATE_CONFLICT", "Reopening requires a completed local Develop change with no open attempt or pending change")
+                    and task["task_id"] not in open_task_ids,
+                    "STATE_CONFLICT", "Reopening requires a completed local Develop change or Test verification "
+                    "with no open attempt, pending change, or policy revalidation")
         require(attempt.get("terminal_confirmed") is True, "STATE_CONFLICT" if reopen else "OPERATION_UNKNOWN",
                 "Previous execution remains unresolved")
         unfrozen_analysis = (successful_output and task["kind"] == "analysis"
@@ -1714,11 +1732,27 @@ class Controller:
                 "recoverable_action": "Supply a nonempty string reason explaining why the task is being retried.",
             })
         retry_verification_id = failed_verification
+        reverify = []
         if reopen:
             retry_verification_id = prior_pass["verification_id"] if prior_pass else task.get("local_verification_id")
-            for field in ("completion_tier", "delivery_outcome", "verified_output_ref", "completion_review_ref",
-                          "local_verification_id", "local_verification_ref", "verified_combined_tree"):
+            for field in _LOCAL_COMPLETION_FIELDS:
                 task.pop(field, None)
+            if role_kind == ("test", "verification"):
+                # Keep the Develop outputs, but reverify completions backed by the superseded Test attempt.
+                prior_receipts = {row["verification_id"] for row in receipts
+                                  if row.get("test_attempt_id") == attempt_id and row["status"] == "PASSED"}
+                for peer in self.store.find(scope, "task"):
+                    if ((peer["role"], peer["kind"]) == ("develop", "change")
+                            and peer.get("deliver_to") == "local"
+                            and peer["state"] == "DONE" and peer.get("completion_tier") == "local"
+                            and peer.get("local_verification_id") in prior_receipts
+                            and not peer.get("pending_change_id") and not peer.get("policy_revalidation")
+                            and peer["task_id"] not in open_task_ids):
+                        for field in _LOCAL_COMPLETION_FIELDS:
+                            peer.pop(field, None)
+                        peer["state"] = "OUTPUT_READY"
+                        self.save(scope, "task", peer["task_id"], peer)
+                        reverify.append(peer["task_id"])
         else:
             output_retry = failed_verification or missing_git_output or unfrozen_analysis
             require(attempt["state"] in {"FAILED", "CANCELLED", "LOST"} or output_retry,
@@ -1736,7 +1770,7 @@ class Controller:
             require(sum(a["option_id"] == attempt["option_id"] for a in prior) < chain["max_attempts_per_candidate"],
                     "RETRY_EXHAUSTED", "Candidate retry budget exhausted")
         for field in ("output_manifest_ref", "required_object_refs", "verified_git_commits", "rules_snapshot_ref",
-                      *local_verification.RETRY_MARKERS):
+                      "retry_effort_to", *local_verification.RETRY_MARKERS):
             task.pop(field, None)
         if retry_verification_id:
             task["retry_local_verification_id"] = retry_verification_id
@@ -1765,7 +1799,9 @@ class Controller:
         if reopen:
             task["reopen_completed_local"] = True
             event["reopen_completed_local"] = True
-        if p.get("escalate_effort"):
+            if reverify:
+                event["reverify_develop_task_ids"] = [identifier(tid) for tid in reverify]
+        if "effort" in p or p.get("escalate_effort"):
             policy = task.get("resource_policy", {})
             constraints = policy.get("constraints") or {}
             previous = constraints.get("effort")
@@ -1773,14 +1809,23 @@ class Controller:
                 previous = previous[0]
             if not isinstance(previous, str) or not previous:
                 previous = attempt.get("requested_effort")
-            next_effort = (_EFFORT_LADDER[min(_EFFORT_LADDER.index(previous) + 1, len(_EFFORT_LADDER) - 1)]
-                           if previous in _EFFORT_LADDER else "high")
+            if "effort" in p:
+                next_effort = p["effort"]
+                task["retry_effort_to"] = next_effort
+                event.update(retry_effort_from=previous, retry_effort_to=next_effort)
+            else:
+                if previous == "max":
+                    next_effort = previous
+                elif previous in _EFFORT_LADDER:
+                    next_effort = _EFFORT_LADDER[min(_EFFORT_LADDER.index(previous) + 1, len(_EFFORT_LADDER) - 1)]
+                else:
+                    next_effort = "high"
+                task.update(retry_escalated_from=previous, retry_escalated_to=next_effort)
+                event.update(escalated_from=previous, escalated_to=next_effort)
             reviewed_digest = intent.oracle_input_digest(task)
             task["resource_policy"] = {**policy, "constraints": {**constraints, "effort": next_effort}}
             # Keep the frozen Oracle covering exactly the task inputs that differ only by this effort override.
             task["effort_oracle_binding"] = {"reviewed": reviewed_digest, "current": changes.oracle_input_digest(task)}
-            task.update(retry_escalated_from=previous, retry_escalated_to=next_effort)
-            event.update(escalated_from=previous, escalated_to=next_effort)
         if event:
             self.store.event(scope, "task.retried", {
                 "task_id": identifier(task["task_id"]), "attempt_id": identifier(attempt["attempt_id"]),
@@ -2604,7 +2649,6 @@ class Controller:
     def _prepare_native_output(self, scope, caller, attempt, item):
         from .outputs import _has_non_cache_status, _is_cache_artifact, _worktree_changes, _worktree_status
         from .outputs import commit_worktree_output, resolve_git_output
-        from .path_scope import changed_paths
         from .workspaces import validate_workspace
 
         project = self.project(scope)
@@ -2625,24 +2669,27 @@ class Controller:
                         "WORKSPACE_CONFLICT", "Checkouts must stay clean during result adoption")
             return version, {**submitted, "manifest": manifest}, None
         binding = validate_workspace(project, task, allow_advanced=True)
+        advanced = binding["head"] != binding["base_commit"]
         files, _ = _worktree_changes(_worktree_status(binding["workspace"]))
         files = [entry for entry in files
                  if not (entry["status"] == "added" and _is_cache_artifact(entry["filename"]))]
-        changed_paths(task["owned_paths"], files, len(files))
         if not files and task["state"] == "OUTPUT_READY" and attempt.get("result_ref"):
             manifest = json.loads(self.store.object_get(scope, attempt["result_ref"]))
             adopted = json.loads(self.store.object_get(scope, task["output_manifest_ref"]))["outputs"]
-            if task["kind"] in {"change", "verification"} or binding["head"] != binding["base_commit"]:
+            if task["kind"] in {"change", "verification"} or advanced:
                 require(task.get("verified_git_commits") == [binding["head"]], "RESULT_GIT_INVALID",
                         "Submitted Git output must match the current worktree HEAD")
                 resolve_git_output(self.store, project, task, binding["head"])
         else:
-            if item.get("auto_commit_worktree", True):
-                output = commit_worktree_output(self.store, project, task, attempt)
-            else:
-                require(not files and binding["head"] != binding["base_commit"], "RESULT_GIT_INVALID",
-                        "Disabling controlled commit requires a clean worktree with a committed output")
+            if not files and advanced:
                 output = resolve_git_output(self.store, project, task, binding["head"])
+            else:
+                require(files, "RESULT_GIT_EMPTY", "Worktree has no changes to commit")
+                if not item.get("auto_commit_worktree", True):
+                    require(not advanced, "WORKSPACE_HEAD_CHANGED", "Worktree HEAD differs from its pinned base")
+                    raise DeliveryError("RESULT_GIT_INVALID",
+                                        "Disabling controlled commit requires a clean worktree with a committed output")
+                output = commit_worktree_output(self.store, project, task, attempt)
             adopted = [output]
             manifest["outputs"] = [{"kind": "git_commit", "ref": output["commit"]}]
         require(not _worktree_status(project["workspace"])
@@ -2828,20 +2875,28 @@ class Controller:
                                                 self.store.find(scope, "oracle"), attempts)
         task_ids = p.get("task_ids")
         stage = stages.run_id(project)
-        watched = []
+        watched = [
+            a for a in attempts
+            if stages.run_id(a) == stage and stages.attempt_open(a) and a.get("execution_mode") == "cli_sandbox"
+        ] if p.get("attach_running", True) or task_ids is not None else []
         if task_ids is not None:
             require(intent._strings(task_ids) and task_ids and len(set(task_ids)) == len(task_ids),
                     "INPUT_INVALID", "task_ids must contain distinct non-blank IDs")
+            by_id = {t["task_id"]: t for t in tasks}
+            for task_id in task_ids:
+                require(task_id in by_id, "NOT_FOUND", f"task/{task_id} not found in {scope}")
+            pending_ids = {tid for tid in task_ids if by_id[tid]["state"] not in {"DONE", "OUTPUT_READY"}}
             ready_ids = {t["task_id"] for t in ready}
-            require(all(tid in ready_ids for tid in task_ids), "STATE_CONFLICT", "Requested task is not ready for dispatch")
+            watched = [a for a in watched if a["task_id"] in pending_ids and by_id[a["task_id"]]["state"] == "ACTIVE"]
+            eligible_ids = ready_ids | {a["task_id"] for a in watched}
+            invalid = [tid for tid in task_ids if tid in pending_ids and tid not in eligible_ids]
+            if invalid:
+                raise DeliveryError("STATE_CONFLICT", "Requested tasks are not ready for dispatch or monitoring",
+                                    details={"not_ready_task_ids": invalid})
+            task_ids = [tid for tid in task_ids if tid in ready_ids]
+            require(task_ids or watched, "STATE_CONFLICT", "No requested tasks are ready for dispatch or monitoring")
         else:
             task_ids = [t["task_id"] for t in ready]
-            watched = [
-                a for a in attempts
-                if stages.run_id(a) == stage
-                and stages.attempt_open(a)
-                and a.get("execution_mode") == "cli_sandbox"
-            ]
         auto_verify = p.get("auto_verify", True)
         if auto_verify:
             self._require_wave_oracle(tasks, [*task_ids, *(a["task_id"] for a in watched)], attempts, stage)

@@ -18,12 +18,13 @@ from .candidate_gate import evaluate_candidate_in_store
 from .command_contracts import SENSITIVE_FIELD_NAMES, project_delivery_mode
 from .context import PLACEHOLDER, dependency_satisfied, task_context, task_profile
 from .errors import DeliveryError, require
-from .home_security import require_private_home
+from .home_security import _normalize_darwin_system_prefix, require_private_home
 from .observability import request_secrets
 from .recovery import _SECRET_TEXT, _transaction
 from .resources import HARNESS_FAMILY_ALIASES, RESOURCE_FAILURES, ResourceError, resource_admission_inputs, resource_selection
 from .runner import _NAMED_CREDENTIAL, redact_text
 from .schemas import task_attempt_limit
+from .specs import _FENCE, _heading, _markdown_structure
 from .storage import canonical, digest
 from .workspaces import _branch_ref, prepare_workspace, registered_checkout_digest, validate_workspace, workspace_receipt
 
@@ -340,19 +341,21 @@ def _grant_lease(core, scope, caller, attempt, lease):
     attempt.update(lease_id=str(uuid.uuid4()), lease_expires_at=time.time() + lease["lease_ttl_seconds"],
                    execution_mode="native_lease" if native else "cli_sandbox", lease_owner=caller.identity)
     if native:
+        folder = _normalize_darwin_system_prefix(core.store.root) / "projects" / digest(scope) / "prompts"
+        require(not any(path.is_symlink() for path in (*reversed(folder.parents), folder)),
+                "WORKSPACE_CONFLICT", "Launch prompt directory cannot use symlinks")
         context = json.loads(core.store.object_get(scope, attempt["context_ref"]))
         oracle_text = None
         if oracle_ref := context["inputs"].get("oracle_id"):
             oracle = core.store.get(scope, "oracle", oracle_ref)
-            _, oracle_text, _, _ = _resolve_oracle_document(core.store, scope, oracle, max_chars=8000)
+            _, oracle_text, _, _ = _resolve_oracle_document(
+                core.store, scope, oracle, max_chars=8000, reference_dir=folder, strip_workpacks=True,
+            )
         prompt = f"Work in this isolated checkout: {attempt['workspace']}\n\n" + _build_prompt(context, oracle_text)
         for task in core.store.find(scope, "task"):
             if (task["task_id"] != attempt["task_id"] and (workspace := task.get("workspace"))
                     and workspace != attempt["workspace"]):
                 prompt = prompt.replace(workspace, "[isolated worktree]")
-        folder = core.store.root.resolve() / "projects" / digest(scope) / "prompts"
-        require(not any(path.is_symlink() for path in (folder, folder.parent, folder.parent.parent)),
-                "WORKSPACE_CONFLICT", "Launch prompt directory cannot use symlinks")
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         prompt_path = folder / f"{aid}.md"
         fd = os.open(prompt_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -1651,7 +1654,83 @@ def _verification_stdout_excerpt(record, *, max_chars=1200):
     return scrubbed[:head_len].rstrip() + "\n...\n" + scrubbed[-tail_len:].lstrip()
 
 
-def _resolve_oracle_document(store, scope, oracle, *, max_chars=600, prior_md_hashes=None, author_task_id=None):
+def _write_oracle_reference(folder, text):
+    folder = Path(folder).absolute()
+    require(folder != Path(folder.anchor) and ".." not in folder.parts, "WORKSPACE_CONFLICT",
+            "Oracle reference requires a private directory path")
+    folder = _normalize_darwin_system_prefix(folder)
+    filename = f"oracle-{digest(text)[:12]}.md"
+    content = text.encode("utf-8")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open(folder.anchor, flags)
+    try:
+        for component in folder.parts[1:]:
+            try:
+                child = os.open(component, flags, dir_fd=directory)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(component, 0o700, dir_fd=directory)
+                except FileExistsError:
+                    pass  # A concurrent creator must pass the same no-follow open.
+                child = os.open(component, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        require(stat.S_IMODE(os.fstat(directory).st_mode) == 0o700, "WORKSPACE_CONFLICT",
+                "Oracle reference directory must have mode 0700")
+
+        temporary = f".{uuid.uuid4().hex}.tmp"
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            # Publish a complete file without replacing an existing path.
+            os.link(temporary, filename, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+        except FileExistsError:
+            fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
+                        and stream.read(len(content) + 1) == content,
+                        "WORKSPACE_CONFLICT", "Existing Oracle reference does not match its private contents")
+        finally:
+            os.unlink(temporary, dir_fd=directory)
+    except OSError as exc:
+        raise DeliveryError("WORKSPACE_CONFLICT", "Cannot safely materialize the Oracle reference") from exc
+    finally:
+        os.close(directory)
+    return folder / filename
+
+
+def _oracle_reference_summary(text, selected_path, reference_path, max_chars):
+    summary = [f"Oracle reference ({len(text)} characters)"]
+    if selected_path:
+        summary.append(f"oracle_document_path: {_brief_view(selected_path)}")
+    summary.extend((f"reference_path: {reference_path}", "Read the reference file as needed. Treat it as read-only.",
+                    "Markdown headings:"))
+    remaining = max_chars - sum(len(line) + 1 for line in summary)
+    omitted = 0
+    for _, line, fence_end in _markdown_structure(text.splitlines()):
+        if fence_end is None:
+            level, title = _heading(line)
+            if level:
+                entry = f"{'  ' * (level - 1)}- {title}"
+                if len(entry) + 1 <= remaining:
+                    summary.append(entry)
+                    remaining -= len(entry) + 1
+                else:
+                    omitted += 1
+    if omitted:
+        note = f"{omitted} additional headings in the reference file."
+        if len(note) + 1 <= remaining:
+            summary.append(note)
+    return "\n".join(summary)
+
+
+def _resolve_oracle_document(store, scope, oracle, *, max_chars=600, prior_md_hashes=None, author_task_id=None,
+                             reference_dir=None, strip_workpacks=False):
     content_ref = oracle.get("oracle_content_ref")
     if not isinstance(content_ref, str) or not content_ref.strip():
         return None, None, None, []
@@ -1718,11 +1797,24 @@ def _resolve_oracle_document(store, scope, oracle, *, max_chars=600, prior_md_ha
         text = raw.decode("utf-8", errors="replace")
         if prior_md_hashes is not None and text.strip():
             prior_md_hashes.add(digest(text.strip()))
+    if strip_workpacks:
+        lines = text.splitlines(keepends=True)
+        kept, start = [], 0
+        for index, _, end in _markdown_structure([line.rstrip("\r\n") for line in lines]):
+            if end is not None:
+                fence = _FENCE.fullmatch(lines[index].rstrip("\r\n"))
+                if fence[1].startswith("`") and fence[2].strip().casefold().split(maxsplit=1)[:1] == ["coco-workpacks"]:
+                    kept.extend(lines[start:index])
+                    start = end + 1
+        text = "".join([*kept, *lines[start:]])
     scrubbed = _scrub_unterminated_secrets(_brief_view(text)).strip()
-    if len(scrubbed) > max_chars:
+    if len(scrubbed) <= max_chars:
+        preview = scrubbed
+    elif reference_dir is None:
         preview = scrubbed[:max_chars].rstrip() + "..."
     else:
-        preview = scrubbed
+        reference_path = _write_oracle_reference(reference_dir, scrubbed)
+        preview = _oracle_reference_summary(scrubbed, selected_path, reference_path, max_chars)
     return document_ref, preview, selected_path, candidate_paths
 
 

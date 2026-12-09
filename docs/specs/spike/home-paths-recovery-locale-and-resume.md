@@ -57,6 +57,6 @@ read_when:
   2. **真正并行混合调度与安全路径指引**：更新 `skills/SKILL.md`、`skills/roles/leader.md` 与 `README.md`（保持 `SKILL.md` + `leader.md` 合计 `<= 22,000` 字节且零 Demo 过拟合词）：
      - 明示 Codex Desktop 切勿将 `COCO_HOME` 放在 `~/Documents`/`~/Desktop`/`~/Downloads`（使用 `/tmp/...` 或通过 `home.paths.update` / `coco-console` 显式授权额外可用路径）；
      - 明示 **真正并行混合派发** 路径：在波次 2 仅用**单次** `wave.acquire(execution_mode="auto", task_ids=[...])` 同时后台启动 `agy_exec` 前端并领出全部 GPT `native_lease` 槽位，紧接着在**同一回合内**立即并发拉起全部原生 GPT `spawn_agent`（并快速检查一次 `subagent.status` 确认 `agy_exec` 已产出 `live_progress`），实现前后端真实墙钟重叠；
-     - 明示在 `baseline.approve` 保留用户原始语言并由 `t-oracle` 锁定 `design_brief.ui_locale`。
+     - 明示在 `baseline.confirm` 保留用户原始语言并由 `t-oracle` 锁定 `design_brief.ui_locale`。
 - **验收标准**：同工作树重试 `agy_exec` 时命令带 `--resume <prev_conv_id>`，模拟 `--resume` 失败时自动回退无 `--resume` 新会话成功；`fresh_workspace=true` 时不带 `--resume`；技能文档预算 `<= 22,000 B` 且包含并行混合调度、TCC 安全路径与 `ui_locale` 保真指引。
 - **来源**：2026-12-09 用户要求第 3 条（并行推进原生 GPT 与 `agy` 子代理节省墙钟时间）及 A/B #9 Hydrogen 重试缓存损失归因；状态 `approved / complete`（候选 `f5d3ffe`）。

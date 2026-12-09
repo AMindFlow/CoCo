@@ -632,6 +632,9 @@ _COLLECT_METRICS_JS = """(function() {
   var distinctFontSizes = 0;
   var mobileVisualDomInverted = false;
   var mobileBelowFoldFormCta = false;
+  var repeatedItemActionCount = 0;
+  var rawFocalCount = 0;
+  var effectiveFocalCount = 0;
   var primaryCta = {
     found: false,
     selector: null,
@@ -864,17 +867,176 @@ _COLLECT_METRICS_JS = """(function() {
 
     // A4_FOCAL_COUNT also applies to forms too small for the layout advisories.
     if (viewportHeight > 0) {
-      var focalCount = 0;
+      var isInsideChromeLandmark = function(node) {
+        var cur = node;
+        while (cur && cur.nodeType === 1 && cur !== body && cur !== de) {
+          var t = String(cur.tagName || '').toUpperCase();
+          var r = cur.getAttribute ? String(cur.getAttribute('role') || '').trim().toLowerCase() : '';
+          if (t === 'NAV' || t === 'HEADER' || t === 'FOOTER'
+              || r === 'navigation' || r === 'toolbar' || r === 'menubar' || r === 'tablist' || r === 'menu') {
+            return true;
+          }
+          cur = cur.parentElement;
+        }
+        return false;
+      };
+      var collectNonButtonText = function(el) {
+        if (!el) { return ''; }
+        if (el.nodeType === 3) { return String(el.nodeValue || ''); }
+        if (el.nodeType !== 1) { return ''; }
+        var t = String(el.tagName || '').toUpperCase();
+        var r = el.getAttribute ? String(el.getAttribute('role') || '').trim().toLowerCase() : '';
+        if (t === 'BUTTON' || t === 'INPUT' || t === 'SELECT' || t === 'TEXTAREA' || r === 'button'
+            || t === 'SCRIPT' || t === 'STYLE' || t === 'NOSCRIPT' || t === 'TEMPLATE') {
+          return ' ';
+        }
+        if (!isElementVisible(el) || hasZeroOpacityAncestor(el)) { return ' '; }
+        var kids = el.childNodes;
+        if (!kids || !kids.length) { return String(el.textContent || ''); }
+        var acc = '';
+        for (var k = 0; k < kids.length; k++) {
+          acc += collectNonButtonText(kids[k]);
+        }
+        return ' ' + acc + ' ';
+      };
+      var isInsideInteractiveTrigger = function(el, stopNode) {
+        var p = el ? el.parentElement : null;
+        while (p && p.nodeType === 1 && p !== stopNode) {
+          var pt = String(p.tagName || '').toUpperCase();
+          var pr = p.getAttribute ? String(p.getAttribute('role') || '').trim().toLowerCase() : '';
+          if (pt === 'BUTTON' || pt === 'A' || pt === 'INPUT' || pt === 'SELECT' || pt === 'TEXTAREA'
+              || pr === 'button' || pr === 'menuitem' || pr === 'tab') {
+            return true;
+          }
+          p = p.parentElement;
+        }
+        return false;
+      };
+      var isSubstantiveListItem = function(node) {
+        var cleanTxt = splitWs(collectNonButtonText(node)).join(' ');
+        if (cleanTxt.length >= 3) { return true; }
+        if (typeof node.querySelectorAll === 'function') {
+          var metaEls = node.querySelectorAll('h1,h2,h3,h4,h5,h6,p,dt,dd,time,img');
+          for (var mi = 0; mi < metaEls.length; mi++) {
+            var metaEl = metaEls[mi];
+            if (!metaEl || !isVisibleWithArea(metaEl)) { continue; }
+            if (isInsideInteractiveTrigger(metaEl, node)) { continue; }
+            if (String(metaEl.tagName || '').toUpperCase() === 'IMG') { return true; }
+            if (splitWs(collectNonButtonText(metaEl)).join(' ').length > 0) { return true; }
+          }
+        }
+        return false;
+      };
+      var itemContainerKind = function(node) {
+        if (!node || node.nodeType !== 1) { return ''; }
+        var tag = String(node.tagName || '').toUpperCase();
+        var role = node.getAttribute ? String(node.getAttribute('role') || '').trim().toLowerCase() : '';
+        if (tag === 'ARTICLE') { return 'article'; }
+        if (tag === 'TR' || role === 'row') { return 'row'; }
+        if (tag === 'LI' || role === 'listitem') { return 'listitem'; }
+        return '';
+      };
+      var findRepeatedItemContainer = function(btnEl) {
+        if (!btnEl || isInsideChromeLandmark(btnEl)) { return null; }
+        var cur = btnEl.parentElement;
+        while (cur && cur.nodeType === 1 && cur !== body && cur !== de) {
+          var kind = itemContainerKind(cur);
+          if (kind && cur.parentElement && !isInsideChromeLandmark(cur)) {
+            if (kind === 'listitem' && !isSubstantiveListItem(cur)) {
+              cur = cur.parentElement;
+              continue;
+            }
+            var par = cur.parentElement;
+            var sibs = par.children || [];
+            var sibCount = 0;
+            for (var si = 0; si < sibs.length; si++) {
+              var sib = sibs[si];
+              if (itemContainerKind(sib) === kind && isVisibleWithArea(sib)) {
+                if (kind === 'listitem' && !isSubstantiveListItem(sib)) { continue; }
+                sibCount += 1;
+              }
+            }
+            if (sibCount >= 2) {
+              return { item: cur, parent: par, kind: kind };
+            }
+          }
+          cur = cur.parentElement;
+        }
+        return null;
+      };
+
+      var aboveFoldFocal = [];
       var firstFocalSel = '';
       for (var fbi = 0; fbi < visibleButtons.length; fbi++) {
         var vb = visibleButtons[fbi];
         if (vb.satFilled && vb.rect.top < viewportHeight && vb.rect.bottom > 0) {
-          focalCount += 1;
+          aboveFoldFocal.push(vb);
           if (!firstFocalSel) { firstFocalSel = selectorFor(vb.el); }
         }
       }
+      rawFocalCount = aboveFoldFocal.length;
+
+      var itemEls = [];
+      var itemSatCounts = [];
+      var countBtnIntoItem = function(itemNode) {
+        for (var ii2 = 0; ii2 < itemEls.length; ii2++) {
+          if (itemEls[ii2] === itemNode) {
+            itemSatCounts[ii2] += 1;
+            return;
+          }
+        }
+        itemEls.push(itemNode);
+        itemSatCounts.push(1);
+      };
+      var getItemSatCount = function(itemNode) {
+        for (var ii3 = 0; ii3 < itemEls.length; ii3++) {
+          if (itemEls[ii3] === itemNode) { return itemSatCounts[ii3]; }
+        }
+        return 0;
+      };
+      for (var vbi = 0; vbi < visibleButtons.length; vbi++) {
+        if (!visibleButtons[vbi].satFilled) { continue; }
+        var allMatch = findRepeatedItemContainer(visibleButtons[vbi].el);
+        if (allMatch) { countBtnIntoItem(allMatch.item); }
+      }
+
+      var focalGroups = [];
+      var ungroupedFocalCount = 0;
+      for (var afi = 0; afi < aboveFoldFocal.length; afi++) {
+        var itemMatch = findRepeatedItemContainer(aboveFoldFocal[afi].el);
+        if (itemMatch && getItemSatCount(itemMatch.item) <= 2) {
+          var grp = null;
+          for (var gi = 0; gi < focalGroups.length; gi++) {
+            if (focalGroups[gi].parent === itemMatch.parent && focalGroups[gi].kind === itemMatch.kind) {
+              grp = focalGroups[gi];
+              break;
+            }
+          }
+          if (!grp) {
+            grp = { parent: itemMatch.parent, kind: itemMatch.kind, count: 0, items: [] };
+            focalGroups.push(grp);
+          }
+          grp.count += 1;
+          if (grp.items.indexOf(itemMatch.item) === -1) {
+            grp.items.push(itemMatch.item);
+          }
+        } else {
+          ungroupedFocalCount += 1;
+        }
+      }
+
+      effectiveFocalCount = ungroupedFocalCount;
+      for (var gj = 0; gj < focalGroups.length; gj++) {
+        if (focalGroups[gj].items.length >= 2) {
+          repeatedItemActionCount += focalGroups[gj].count;
+          effectiveFocalCount += 1;
+        } else {
+          effectiveFocalCount += focalGroups[gj].count;
+        }
+      }
+
       var isMobileBelowFoldFormCta = (
-        focalCount === 0
+        effectiveFocalCount === 0
         && viewportWidth > 0 && viewportWidth < 500
         && visibleFormControls.length >= 4
         && primaryCta.found && !primaryCta.occluded && !primaryCta.above_fold
@@ -883,10 +1045,10 @@ _COLLECT_METRICS_JS = """(function() {
       if (isMobileBelowFoldFormCta) {
         mobileBelowFoldFormCta = true;
       }
-      if (focalCount > 3 || (focalCount === 0 && !isMobileBelowFoldFormCta && (visibleFormControls.length >= 2 || visibleSubmitCount > 0))) {
+      if (effectiveFocalCount > 3 || (effectiveFocalCount === 0 && !isMobileBelowFoldFormCta && (visibleFormControls.length >= 2 || visibleSubmitCount > 0))) {
         addAdvisory(
           'A4_FOCAL_COUNT',
-          'Above-fold saturated filled primary button count is ' + focalCount + ' (expected 1..3)',
+          'Above-fold saturated filled primary button count is ' + effectiveFocalCount + ' (expected 1..3)',
           firstFocalSel || (primaryCta.selector || 'body')
         );
       }
@@ -1643,7 +1805,10 @@ _COLLECT_METRICS_JS = """(function() {
           max_border_nesting: maxBorderNesting,
           distinct_font_sizes: distinctFontSizes,
           mobile_visual_dom_inverted: mobileVisualDomInverted,
-          mobile_below_fold_form_cta: mobileBelowFoldFormCta
+          mobile_below_fold_form_cta: mobileBelowFoldFormCta,
+          repeated_item_action_count: repeatedItemActionCount,
+          raw_focal_count: rawFocalCount,
+          effective_focal_count: effectiveFocalCount
         }
       },
       ergonomics_warnings: ergWarnings

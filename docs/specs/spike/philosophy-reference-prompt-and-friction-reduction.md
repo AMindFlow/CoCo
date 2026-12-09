@@ -11,10 +11,11 @@ read_when:
 
 ## 对历史局部规格的显式替代声明
 
-按用户 2026-12-09 明确决策，本规格显式替代以下两条历史约束：
+按用户 2026-12-09 明确决策，本规格显式替代以下三条历史约束：
 
 1. **替代 M19 `COCO-BETA-R71` 第 4 条（保留 `max_chars=8000` 硬截断不动的暂缓边界）**：用户已正式采纳**方案 B（渐进式只读引用文件 + 结构化摘要）**，取代正文/代码块中间的硬截断 `...`（同步更新 `tests/test_m19_r69_r73_home_paths_recovery_locale_probe_resume_contract.py` 中对 `max_chars=8000` 字面调用的 AST 检查）。
-2. **替代 M18 `COCO-BETA-R67` 中 `workbench` 提示词硬编码具体像素/位置处方**（`"single focal primary CTA comfortably above the desktop 900px fold at the natural end of the input path"`）：用户明确要求 CoCo 停止硬塞固定设计方案处方，回归纯设计哲学与成熟案例/规范启发（同步更新 `tests/test_m18_r64_r68_desktop_wakeup_stream_and_hci_craft_contract.py` 中对该硬编码短语的字面断言）。
+2. **替代 M18 `COCO-BETA-R67` 与 M16 硬化测试中硬编码具体像素/位置处方**（`"single focal primary CTA comfortably above the desktop 900px fold at the natural end of the input path"` 及 `900px` 字面断言）：用户明确要求 CoCo 停止硬塞固定设计方案处方，回归纯设计哲学与成熟案例/规范启发（同步更新 `tests/test_m18_r64_r68_desktop_wakeup_stream_and_hci_craft_contract.py` 与 `tests/test_m16_hardening_regression.py` 中对上述硬编码短语的字面断言）。
+3. **替代 M13 `COCO-BETA-R45` 仅限 `develop/change` 使用 `reopen_completed_local=true` 的限制**：本规格 `COCO-BETA-R78` 正式将其扩展覆盖已完成本地 `test/verification` 任务（同步更新 `tests/test_m13_r44_r47_autonomous_wave_and_aesthetic_gate_contract.py` 中旧的本地 `test/verification` 拒收断言）。
 
 ---
 

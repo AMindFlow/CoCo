@@ -1312,14 +1312,14 @@ def test_r45_task_retry_reopen_completed_local_inplace_fix_reverify_freeze_and_r
             )
         assert default_done_err.value.code == "STATE_CONFLICT", default_done_err.value.as_dict()
 
-        # (b) `reopen_completed_local=True` on DONE `test/verification` -> STATE_CONFLICT.
+        # (b) Default `reopen_completed_local=False` on DONE `test/verification` -> STATE_CONFLICT.
+        # (M20 COCO-BETA-R78 explicitly supersedes the M13 ban on `reopen_completed_local=True` for local DONE test/verification.)
         with pytest.raises(DeliveryError) as test_reopen_err:
             p.write(
                 "task.retry",
                 task_id="t-test",
                 expected_revision=p.get("t-test")["revision"],
-                reason="Attempt reopen test task",
-                reopen_completed_local=True,
+                reason="Missing reopen flag on DONE test task",
             )
         assert test_reopen_err.value.code == "STATE_CONFLICT", test_reopen_err.value.as_dict()
 

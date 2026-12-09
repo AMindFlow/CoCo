@@ -1610,7 +1610,8 @@ def test_r67_prompt_archetype_decoupling_and_reviewed_oracle_deduplication(tmp_p
         assert re.search(r"(?i)canvas[- ]first|primary canvas|progressive disclosure", prompt), (archetype, prompt)
         assert re.search(r"(?i)modal|drawer", prompt), (archetype, prompt)
 
-    # 2) `workbench` archetype (and omitted `design_brief`) retains workbench guidance.
+    # 2) `workbench` archetype (and omitted `design_brief`) replaces the superseded hardcoded 900px CTA
+    #    pixel prescription (M20 COCO-BETA-R76) with pure workflow-aligned HCI philosophy.
     wb_brief = _sample_design_brief(include_tokens=True)
     wb_brief["layout_archetype"] = "workbench"
     for label, extra in (
@@ -1628,7 +1629,8 @@ def test_r67_prompt_archetype_decoupling_and_reviewed_oracle_deduplication(tmp_p
             extra_inputs=extra,
         )
         wb_prompt = cli_harnesses._build_prompt(wb_ctx, "# Reviewed Oracle\nWorkbench contract.")
-        assert workbench_cta_bias in wb_prompt, (label, wb_prompt)
+        assert workbench_cta_bias not in wb_prompt, (label, wb_prompt)
+        assert re.search(r"(?i)scroll[- ]back|hick|fitts|gestalt|primary layer", wb_prompt), (label, wb_prompt)
 
     # 3) `Reviewed Oracle:` deduplication when structured Oracle sections are rendered.
     lead_prose = "# Frozen Architecture Notes\nAll persisted timestamps use canonical UTC ISO-8601."

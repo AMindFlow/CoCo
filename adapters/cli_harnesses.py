@@ -4,15 +4,19 @@ from __future__ import annotations
 import argparse
 import asyncio
 import codecs
+import errno
+import hashlib
 import inspect
 import json
 import math
 import os
 from pathlib import Path
 import re
+import secrets
 import selectors
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -24,7 +28,8 @@ if not __package__:
     if not sys.path or sys.path[0] != _ROOT:
         sys.path.insert(0, _ROOT)
 
-from controller.errors import require
+from controller.command_contracts import SENSITIVE_FIELD_NAMES
+from controller.errors import DeliveryError, require
 
 
 ADAPTERS = frozenset({"codex_exec", "dsh_headless", "agy_exec", "stdio_file"})
@@ -101,6 +106,10 @@ _AGY_MODEL_EFFORT_SUFFIX_RE = re.compile(
 _CM_OPEN_BACKTICK_FENCE_RE = re.compile(r"^ {0,3}(`{3,})([^`]*)$")
 _CM_OPEN_TILDE_FENCE_RE = re.compile(r"^ {0,3}(~{3,})(.*)$")
 _CM_CLOSE_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
+_MD_HEADING_RE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
+_ORACLE_INLINE_MAX_CHARS = 8000
+_RETRY_CONTEXT_INLINE_MAX_CHARS = 2000
+_DARWIN_SYSTEM_SYMLINKS = {Path("/tmp"): Path("/private/tmp"), Path("/var"): Path("/private/var")}
 
 _PROGRESS_CONV_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 _RESUME_CONV_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{1,127}")
@@ -877,6 +886,281 @@ def _deduplicate_oracle_text(oracle_text: str) -> str:
     return remaining
 
 
+_STANDALONE_BEARER_RE = re.compile(r"(?i)(\bBearer[ \t]+)([^\s\"'},;\]&#]+)")
+_SENSITIVE_KEY_SUFFIXES = (
+    "_token",
+    "_secret",
+    "_key",
+    "_password",
+    "_passwd",
+    "_credential",
+    "_credentials",
+    "api_key",
+    "apikey",
+    "authorization",
+    "credential",
+)
+
+
+def _is_darwin_system_symlink_ancestor(entry: Path, target: Path, info: os.stat_result) -> bool:
+    if sys.platform != "darwin" or entry == target:
+        return False
+    expected = _DARWIN_SYSTEM_SYMLINKS.get(entry)
+    return (
+        expected is not None
+        and stat.S_ISLNK(info.st_mode)
+        and info.st_uid == 0
+        and Path(os.path.realpath(entry)) == expected
+    )
+
+
+def _open_private_artifact_dir_fd(raw_dir: Path) -> tuple[int, Path]:
+    """Traverse and create `raw_dir` strictly via pinned `dir_fd` + `O_NOFOLLOW` to prevent TOCTOU races."""
+    if not raw_dir.is_absolute():
+        raise DeliveryError("WORKSPACE_CONFLICT", f"Artifact directory must be absolute: {raw_dir}")
+    segments = raw_dir.parts[1:]
+    if not segments:
+        raise DeliveryError("WORKSPACE_CONFLICT", f"Refusing root artifact directory: {raw_dir}")
+
+    open_dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    cur_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    cur_path = Path("/")
+    try:
+        for idx, seg in enumerate(segments):
+            if not seg or seg in {".", ".."} or "\x00" in seg:
+                raise DeliveryError("WORKSPACE_CONFLICT", f"Invalid artifact directory segment: {seg!r}")
+            is_final = idx == len(segments) - 1
+            next_path = cur_path / seg
+            created = False
+            try:
+                next_fd = os.open(seg, open_dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(seg, 0o700, dir_fd=cur_fd)
+                    created = True
+                except FileExistsError:
+                    created = False
+                except OSError as exc:
+                    raise DeliveryError(
+                        "WORKSPACE_CONFLICT",
+                        f"Failed to create private artifact directory {next_path}: {exc}",
+                    ) from exc
+                try:
+                    next_fd = os.open(seg, open_dir_flags, dir_fd=cur_fd)
+                except OSError as exc:
+                    raise DeliveryError(
+                        "WORKSPACE_CONFLICT",
+                        f"Artifact directory component is not a safe directory: {next_path}",
+                    ) from exc
+            except OSError as exc:
+                if exc.errno in {errno.ELOOP, errno.EMLINK, errno.ENOTDIR}:
+                    try:
+                        info = os.lstat(seg, dir_fd=cur_fd)
+                    except OSError as stat_exc:
+                        raise DeliveryError(
+                            "WORKSPACE_CONFLICT",
+                            f"Failed to inspect artifact directory component {next_path}: {stat_exc}",
+                        ) from stat_exc
+                    if not is_final and _is_darwin_system_symlink_ancestor(next_path, raw_dir, info):
+                        expected = _DARWIN_SYSTEM_SYMLINKS[next_path]
+                        priv_fd = -1
+                        try:
+                            priv_fd = os.open("private", open_dir_flags, dir_fd=cur_fd)
+                            next_fd = os.open(expected.name, open_dir_flags, dir_fd=priv_fd)
+                        except OSError as darwin_exc:
+                            raise DeliveryError(
+                                "WORKSPACE_CONFLICT",
+                                f"Failed to open macOS system directory {expected}: {darwin_exc}",
+                            ) from darwin_exc
+                        finally:
+                            if priv_fd >= 0:
+                                os.close(priv_fd)
+                        next_path = expected
+                    else:
+                        raise DeliveryError(
+                            "WORKSPACE_CONFLICT",
+                            f"Artifact directory must not traverse symlinks or non-directories: {raw_dir}",
+                        ) from exc
+                else:
+                    raise DeliveryError(
+                        "WORKSPACE_CONFLICT",
+                        f"Failed to open artifact directory component {next_path}: {exc}",
+                    ) from exc
+
+            try:
+                st = os.fstat(next_fd)
+                if not stat.S_ISDIR(st.st_mode):
+                    raise DeliveryError(
+                        "WORKSPACE_CONFLICT",
+                        f"Artifact directory component is not a directory: {next_path}",
+                    )
+                if created:
+                    os.fchmod(next_fd, 0o700)
+            except BaseException:
+                os.close(next_fd)
+                raise
+
+            os.close(cur_fd)
+            cur_fd = next_fd
+            cur_path = next_path
+        result_fd = cur_fd
+        cur_fd = -1
+        return result_fd, cur_path
+    finally:
+        if cur_fd >= 0:
+            os.close(cur_fd)
+
+
+def _write_private_reference_file(artifact_dir: Path | str, filename: str, content: str) -> Path:
+    """Atomically write a 0600 private reference file inside an fd-pinned non-symlink directory chain."""
+    if (
+        not isinstance(filename, str)
+        or not filename
+        or filename in {".", ".."}
+        or "/" in filename
+        or "\\" in filename
+        or "\x00" in filename
+    ):
+        raise DeliveryError("INPUT_INVALID", f"Invalid reference filename: {filename!r}")
+    raw_dir = Path(os.path.abspath(os.fspath(artifact_dir)))
+    dir_fd, resolved_dir = _open_private_artifact_dir_fd(raw_dir)
+
+    tmp_name = f".{filename}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    created_tmp = False
+    try:
+        try:
+            existing = os.lstat(filename, dir_fd=dir_fd)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None and (stat.S_ISLNK(existing.st_mode) or not stat.S_ISREG(existing.st_mode)):
+            raise DeliveryError("WORKSPACE_CONFLICT", f"Reference target must not be a symlink or non-regular file: {filename}")
+
+        tmp_fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+        created_tmp = True
+        try:
+            os.fchmod(tmp_fd, 0o600)
+            data = content.encode("utf-8")
+            with os.fdopen(tmp_fd, "wb") as stream:
+                tmp_fd = -1
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+        finally:
+            if tmp_fd >= 0:
+                os.close(tmp_fd)
+
+        try:
+            existing_after = os.lstat(filename, dir_fd=dir_fd)
+        except FileNotFoundError:
+            existing_after = None
+        if existing_after is not None and (stat.S_ISLNK(existing_after.st_mode) or not stat.S_ISREG(existing_after.st_mode)):
+            raise DeliveryError("WORKSPACE_CONFLICT", f"Reference target became a symlink or non-regular file: {filename}")
+
+        os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        created_tmp = False
+        return resolved_dir / filename
+    finally:
+        if created_tmp:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        os.close(dir_fd)
+
+
+def _scrub_secret_text(text: str) -> str:
+    from controller.runner import redact_text
+
+    scrubbed = redact_text(text)
+    return _STANDALONE_BEARER_RE.sub(r"\1[REDACTED]", scrubbed)
+
+
+def _is_sensitive_key(key: object) -> bool:
+    if not isinstance(key, str):
+        return False
+    raw = key.strip()
+    if not raw:
+        return False
+    plain = re.sub(r"[\s-]+", "_", raw).lower()
+    split_camel = re.sub(
+        r"([a-z0-9])([A-Z])",
+        r"\1_\2",
+        re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", raw),
+    )
+    norm = re.sub(r"[\s-]+", "_", split_camel).lower()
+    return any(
+        candidate and (candidate in SENSITIVE_FIELD_NAMES or candidate.endswith(_SENSITIVE_KEY_SUFFIXES))
+        for candidate in (plain, norm)
+    )
+
+
+def _scrub_json_obj(value: object) -> object:
+    if isinstance(value, str):
+        return _scrub_secret_text(value)
+    if isinstance(value, dict):
+        out: dict[object, object] = {}
+        for k, v in value.items():
+            if _is_sensitive_key(k) and v is not None:
+                out[k] = "[REDACTED]"
+            else:
+                out[k] = _scrub_json_obj(v)
+        return out
+    if isinstance(value, list):
+        return [_scrub_json_obj(item) for item in value]
+    if isinstance(value, tuple):
+        return [_scrub_json_obj(item) for item in value]
+    return value
+
+
+def _extract_markdown_headings(text: str, *, limit: int = 32) -> list[str]:
+    headings: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    for raw_line in text.splitlines():
+        if not fence_len:
+            m_open = _CM_OPEN_BACKTICK_FENCE_RE.match(raw_line) or _CM_OPEN_TILDE_FENCE_RE.match(raw_line)
+            if m_open:
+                fence_seq = m_open.group(1)
+                fence_char = fence_seq[0]
+                fence_len = len(fence_seq)
+                continue
+            m_head = _MD_HEADING_RE.match(raw_line)
+            if m_head:
+                title = m_head.group(2).strip()
+                if title:
+                    headings.append(f"{m_head.group(1)} {title}")
+                    if len(headings) >= limit:
+                        break
+        else:
+            m_close = _CM_CLOSE_FENCE_RE.match(raw_line)
+            if m_close and m_close.group(1)[0] == fence_char and len(m_close.group(1)) >= fence_len:
+                fence_char = ""
+                fence_len = 0
+    return headings
+
+
+def _materialize_oracle_option_b(
+    oracle_text: str,
+    artifact_dir: Path | str,
+    *,
+    oracle_document_path: str | None = None,
+) -> str:
+    scrubbed = _scrub_secret_text(oracle_text).strip()
+    digest12 = hashlib.sha256(scrubbed.encode("utf-8")).hexdigest()[:12]
+    ref_path = _write_private_reference_file(artifact_dir, f"oracle-{digest12}.md", scrubbed + "\n")
+    lines = [
+        f"Full Reviewed Oracle saved to a read-only reference file ({len(scrubbed)} chars); read it directly when full contract detail is needed:",
+        f"- Reference File: {ref_path}",
+    ]
+    if isinstance(oracle_document_path, str) and oracle_document_path.strip():
+        lines.append(f"- Oracle Document Path: {oracle_document_path.strip()}")
+    headings = _extract_markdown_headings(scrubbed)
+    if headings:
+        lines.append("- Section Outline:")
+        lines.extend(f"  - {heading}" for heading in headings)
+    return "\n".join(lines)
+
+
 def _design_catalogue_summary(
     design_profile: str = "auto",
     design_guidance: str | None = None,
@@ -933,6 +1217,15 @@ def _render_design_brief(brief: dict) -> str:
         lines.append(f"- Design System Basis: {basis}")
     if ui_locale:
         lines.append(f"- UI Locale: {ui_locale}")
+    view_archetypes = brief.get("view_archetypes")
+    if isinstance(view_archetypes, dict) and view_archetypes:
+        va_lines = [
+            f"  - {k.strip()}: {v.strip()}"
+            for k, v in view_archetypes.items()
+            if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()
+        ]
+        if va_lines:
+            lines.append("- View Archetypes:\n" + "\n".join(va_lines))
     exemplars = brief.get("exemplars")
     if isinstance(exemplars, list) and exemplars:
         ex_lines: list[str] = []
@@ -978,56 +1271,89 @@ def _render_design_brief(brief: dict) -> str:
     return "Oracle Design Brief:\n" + "\n".join(lines)
 
 
-def _render_retry_visual_feedback(feedback: dict) -> str:
+def _cap_inline_snippet(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    return f"{text[:max_chars].rstrip()} [truncated; {len(text)} chars total in reference JSON]"
+
+
+def _render_retry_visual_feedback(feedback: dict, *, compact: bool = False) -> str:
+    scrubbed_feedback = _scrub_json_obj(feedback)
+    if not isinstance(scrubbed_feedback, dict):
+        return ""
     lines: list[str] = []
-    ver_id = str(feedback.get("verification_id", "")).strip()
+    ver_id = str(scrubbed_feedback.get("verification_id", "")).strip()
     if ver_id:
         lines.append(f"- Verification ID: {ver_id}")
-    if isinstance(feedback.get("audit_passed"), bool):
-        lines.append(f"- UI Probe Audit Passed: {str(feedback['audit_passed']).lower()}")
-    screenshots = feedback.get("screenshots")
+    if isinstance(scrubbed_feedback.get("audit_passed"), bool):
+        lines.append(f"- UI Probe Audit Passed: {str(scrubbed_feedback['audit_passed']).lower()}")
+    screenshots = scrubbed_feedback.get("screenshots")
     if isinstance(screenshots, list) and screenshots:
         shot_lines: list[str] = []
-        for shot in screenshots:
+        max_shots = 12 if compact else len(screenshots)
+        for shot in screenshots[:max_shots]:
             if not isinstance(shot, dict):
                 continue
             vp = str(shot.get("viewport", "")).strip() or "unknown"
             path = str(shot.get("path") or shot.get("rel_path") or "").strip()
             if path:
                 shot_lines.append(f"  - [{vp}] {path}")
+        if compact and len(screenshots) > max_shots:
+            shot_lines.append(f"  - (+{len(screenshots) - max_shots} more screenshot(s) in reference JSON)")
         if shot_lines:
             lines.append("- Persisted Rendered Screenshots (inspect directly before editing):\n" + "\n".join(shot_lines))
-    findings_raw = feedback.get("findings")
+    findings_raw = scrubbed_feedback.get("findings")
     if not isinstance(findings_raw, list):
-        vr = feedback.get("visual_review")
+        vr = scrubbed_feedback.get("visual_review")
         if isinstance(vr, dict) and isinstance(vr.get("findings"), list):
             findings_raw = vr["findings"]
-        elif isinstance(feedback.get("visual_review_findings"), list):
-            findings_raw = feedback["visual_review_findings"]
+        elif isinstance(scrubbed_feedback.get("visual_review_findings"), list):
+            findings_raw = scrubbed_feedback["visual_review_findings"]
     if isinstance(findings_raw, list):
-        finding_lines = [f"  - {str(item).strip()}" for item in findings_raw if str(item).strip()]
-        if finding_lines:
-            lines.append("- Visual Review Findings:\n" + "\n".join(finding_lines))
+        clean_findings = [str(item).strip() for item in findings_raw if str(item).strip()]
+        if clean_findings:
+            if compact:
+                shown = [f"  - {_cap_inline_snippet(item, 200)}" for item in clean_findings[:5]]
+                if len(clean_findings) > 5:
+                    shown.append(f"  - (+{len(clean_findings) - 5} more finding(s) in reference JSON)")
+                lines.append("- Visual Review Findings:\n" + "\n".join(shown))
+            else:
+                lines.append("- Visual Review Findings:\n" + "\n".join(f"  - {item}" for item in clean_findings))
     vr_summary = ""
-    if isinstance(feedback.get("visual_review"), dict):
-        vr_summary = str(feedback["visual_review"].get("summary", "")).strip()
-    elif isinstance(feedback.get("summary"), str):
-        vr_summary = feedback["summary"].strip()
+    if isinstance(scrubbed_feedback.get("visual_review"), dict):
+        vr_summary = str(scrubbed_feedback["visual_review"].get("summary", "")).strip()
+    elif isinstance(scrubbed_feedback.get("summary"), str):
+        vr_summary = scrubbed_feedback["summary"].strip()
     if vr_summary:
-        lines.append(f"- Visual Review Summary: {vr_summary}")
-    audit_issues = feedback.get("audit_issues")
+        lines.append(f"- Visual Review Summary: {_cap_inline_snippet(vr_summary, 240) if compact else vr_summary}")
+    audit_issues = scrubbed_feedback.get("audit_issues")
     if isinstance(audit_issues, list):
-        issue_lines = [f"  - {str(item).strip()}" for item in audit_issues if str(item).strip()]
-        if issue_lines:
-            lines.append("- Audit Issues:\n" + "\n".join(issue_lines))
-    erg_warnings = feedback.get("ergonomics_warnings")
+        clean_issues = [str(item).strip() for item in audit_issues if str(item).strip()]
+        if clean_issues:
+            if compact:
+                shown = [f"  - {_cap_inline_snippet(item, 200)}" for item in clean_issues[:5]]
+                if len(clean_issues) > 5:
+                    shown.append(f"  - (+{len(clean_issues) - 5} more issue(s) in reference JSON)")
+                lines.append("- Audit Issues:\n" + "\n".join(shown))
+            else:
+                lines.append("- Audit Issues:\n" + "\n".join(f"  - {item}" for item in clean_issues))
+    erg_warnings = scrubbed_feedback.get("ergonomics_warnings")
     if isinstance(erg_warnings, list):
-        warn_lines = [f"  - {str(item).strip()}" for item in erg_warnings if str(item).strip()]
-        if warn_lines:
-            lines.append("- Ergonomics Warnings:\n" + "\n".join(warn_lines))
-    telemetry = feedback.get("visual_telemetry")
+        clean_warns = [str(item).strip() for item in erg_warnings if str(item).strip()]
+        if clean_warns:
+            if compact:
+                shown = [f"  - {_cap_inline_snippet(item, 200)}" for item in clean_warns[:5]]
+                if len(clean_warns) > 5:
+                    shown.append(f"  - (+{len(clean_warns) - 5} more warning(s) in reference JSON)")
+                lines.append("- Ergonomics Warnings:\n" + "\n".join(shown))
+            else:
+                lines.append("- Ergonomics Warnings:\n" + "\n".join(f"  - {item}" for item in clean_warns))
+    telemetry = scrubbed_feedback.get("visual_telemetry")
     if isinstance(telemetry, dict) and telemetry:
-        lines.append("- Visual Telemetry: " + json.dumps(telemetry, ensure_ascii=False, separators=(",", ":")))
+        if compact:
+            lines.append(f"- Visual Telemetry: omitted inline ({len(telemetry)} keys; see reference JSON)")
+        else:
+            lines.append("- Visual Telemetry: " + json.dumps(telemetry, ensure_ascii=False, separators=(",", ":")))
     if not lines:
         return ""
     return "Retry Visual Feedback:\n" + "\n".join(lines)
@@ -1038,6 +1364,7 @@ def _build_prompt(
     oracle_text: str | None,
     *,
     allow_nested_subagents: bool = False,
+    artifact_dir: Path | str | None = None,
 ) -> str:
     parts = [str(context["goal"])]
     owned = context.get("owned_paths") or []
@@ -1170,6 +1497,13 @@ def _build_prompt(
             parts.append(f"Custom Design Guidance:\n{design_guidance}")
     if oracle_text is not None:
         rendered_oracle = _deduplicate_oracle_text(oracle_text) if structured_oracle_rendered else oracle_text
+        if artifact_dir is not None and len(rendered_oracle) > _ORACLE_INLINE_MAX_CHARS:
+            oracle_doc_path = inputs.get("oracle_document_path") if isinstance(inputs, dict) else None
+            rendered_oracle = _materialize_oracle_option_b(
+                rendered_oracle,
+                artifact_dir,
+                oracle_document_path=oracle_doc_path if isinstance(oracle_doc_path, str) else None,
+            )
         parts.append("Reviewed Oracle:\n" + rendered_oracle)
     is_readonly_analysis = _is_readonly_analysis(context)
     if is_readonly_analysis:
@@ -1207,9 +1541,11 @@ def _build_prompt(
             '- `"intent_decisions"`: non-empty array of `{"topic": "...", "decision": "...", "source": "user_explicit" | "agent_default"}`\n'
             '- `"acceptance_checks"`: non-empty array of concrete, observable pass/fail check strings\n'
             '- `"design_brief"` (optional object, recommended for interactive UIs in `quality` mode): '
-            '`{"layout_archetype": "...", "design_system_basis": "...", "ui_locale": "zh-CN", "exemplars": [{"name": "...", "borrow": "...", "adapt_or_reject": "..."}], '
+            '`{"layout_archetype": "...", "design_system_basis": "...", "ui_locale": "zh-CN", "view_archetypes": {"<view>": "<layout_archetype>"}, '
+            '"exemplars": [{"name": "...", "borrow": "...", "adapt_or_reject": "..."}], '
             '"tokens": {"spacing_grid": "...", "type_scale": "...", "control_height": "...", "palette_roles": "...", "border_depth": "...", "radius_scale": "..."}, '
-            '"responsive_rule": "...", "anti_patterns": ["..."]}` (`tokens` and `ui_locale` optional; `ui_locale` accepts `"auto"` or a BCP-47 tag like `"zh-CN"`, `"en-US"`, `"ja-JP"`)\n'
+            '"responsive_rule": "...", "anti_patterns": ["..."]}` (`tokens`, `ui_locale`, and `view_archetypes` optional; '
+            '`ui_locale` accepts `"auto"` or a BCP-47 tag like `"zh-CN"`, `"en-US"`, `"ja-JP"`; `view_archetypes` maps 1..12 named views to supported layout archetypes)\n'
             '- User-Language Fidelity (`ui_locale`): detect the user\'s original language from `Confirmed Baseline Requirements` and lock `design_brief.ui_locale` '
             '(unless the user explicitly requests a different UI language). Require all user-facing UI labels, navigation, headings, buttons, form controls, empty states, '
             'and error messages to match `ui_locale` / the user\'s original language rather than defaulting to English because framework prompts are in English.\n'
@@ -1266,9 +1602,9 @@ def _build_prompt(
                 "- Map every explicit baseline requirement in `requirement_coverage` with its user-facing `entry_point`, `behavior_ids`, and `verification_ids` "
                 "so required capabilities remain discoverable and explicitly verified.\n"
                 '- Layer decisions cleanly with `"kind": "behavior"` vs `"kind": "craft"`: use `"behavior"` for functional invariants, API/data contracts, '
-                "accessibility/reachability, zero-friction sample defaults/presets, and no scroll-back (e.g. primary CTA at the natural end of the input path or sticky on workbenches, and canvas-first modal/drawer triggers on browsing views); "
-                'use `"craft"` for visual hierarchy, spatial balance, typography, and control polish.\n'
-                '- Explicit Anti-Handcuff Boundary: NEVER freeze or lock brittle visual layout micro-placements (such as sidebar geometry, rigid side-by-side arrangement guesses, permanent inline forms, or forced control styling) as `"behavior"` test contracts — freeze behavioral outcomes, shared API/data contracts, accessibility/reachability invariants, and a high-level `design_brief` so UI implementers can refine spacing and craft from real rendered screenshots. Keep `[B-UI]` test locator contracts interaction-archetype agnostic so they accommodate two-step trigger-to-modal/drawer creation and edit flows (never lock permanent inline forms).\n'
+                "accessibility/reachability, zero-friction defaults/samples, and Return-to-Origin navigation continuity across multi-entry views; "
+                'use `"craft"` for visual hierarchy, spatial balance, action-frequency tiering (primary-layer frequent actions vs on-demand secondary modals/drawers/popovers), typography, and interaction craft.\n'
+                '- Explicit Anti-Handcuff Boundary: NEVER freeze or lock brittle visual layout micro-placements (such as sidebar geometry, rigid side-by-side arrangement guesses, permanent inline forms, or forced control styling) as `"behavior"` test contracts — freeze behavioral outcomes, shared API/data contracts, accessibility/reachability invariants, and a high-level `design_brief` so UI implementers can derive creative, requirement-grounded solutions and refine spacing and craft from real rendered screenshots. Keep `[B-UI]` test locator contracts interaction-archetype agnostic so they accommodate natural primary-layer actions and on-demand secondary modal/drawer flows.\n'
                 "- Web Runtime Architecture: prefer normal live-server Web architecture verified via managed `ui_probe.server` — "
                 "never downgrade frontend architecture to `file://` classic scripts solely to accommodate static HTML probing; "
                 "read `docs/.agent/conventions/frontend.md` when present in the target repository and scope `viewports` to the confirmed baseline "
@@ -1332,31 +1668,36 @@ def _build_prompt(
                         "rather than flattening to sterile gray): "
                     )
                     ui_style_clause = (
-                        "custom-styled controls (never render visible native radio/checkbox circles inside bordered choice chips; "
-                        "keep adjacent inputs and selects uniform in height), at most 2 visible border nesting levels, monospace typography "
-                        "for code/data payloads paired with proportional typography for prose, "
+                        "derive cohesive visual hierarchy, typography, surface craft, and control ergonomics creatively from the "
+                        "confirmed requirements and mature design systems rather than mechanically copying fixed templates, "
                     )
                 archetype = (
                     str(design_brief.get("layout_archetype", "")).strip()
                     if isinstance(design_brief, dict) and design_brief
                     else ""
                 )
+                hci_philosophy_clause = (
+                    "apply complete HCI design philosophy—reserve primary canvas space for information browsing, scanning, and reading, "
+                    "keep frequent direct actions immediately operable at the primary layer, place infrequent create, edit, or configure "
+                    "flows in on-demand secondary layers (modals, drawers, or popovers) matched to workflow frequency, preserve "
+                    "Return-to-Origin navigation continuity across multi-entry views (returning directly to the originating source view "
+                    "with prior context intact), and ground layout ergonomics in Hick's Law, Fitts's Law, Gestalt grouping and whitespace "
+                    "rhythm, and recognition over recall with immediate state feedback—"
+                )
                 if not archetype or archetype == "workbench":
                     ui_layout_clause = (
-                        "balanced stretch-aligned rows/columns without dead voids, a single focal primary CTA comfortably above the desktop 900px fold at the natural end "
-                        "of the input path (zero scroll-back), "
+                        "balanced workflow-aligned spatial hierarchy with proximate primary actions (zero unnecessary scroll-back), "
+                        + hci_philosophy_clause
                     )
                 elif archetype in _CANVAS_FIRST_ARCHETYPES:
                     ui_layout_clause = (
-                        "canvas-first & progressive disclosure layout (reserve the primary canvas for scanning, browsing, and reading data; "
-                        "move infrequent create, edit, or configure actions into button-triggered modals, drawers, or popovers rather than permanent inline forms squeezing tables or cards), "
-                        "applying established HCI laws (Hick's Law to minimize cognitive load, Fitts's Law for action proximity, Gestalt grouping and whitespace rhythm, and recognition over recall with clear immediate state feedback), "
+                        "canvas-first & progressive disclosure spatial hierarchy tailored to data scanning and browsing, "
+                        + hci_philosophy_clause
                     )
                 else:
                     ui_layout_clause = (
-                        "clear archetype-aligned visual hierarchy and ergonomic flow grounded in established HCI principles "
-                        "(Hick's Law to minimize cognitive load, Fitts's Law for action proximity, Gestalt grouping and whitespace rhythm, "
-                        "and recognition over recall with immediate validation and state feedback), "
+                        "clear archetype-aligned visual hierarchy and ergonomic flow, "
+                        + hci_philosophy_clause
                     )
                 parts.append(
                     "Product Craftsmanship (`quality` mode):\n"
@@ -1397,22 +1738,104 @@ def _build_prompt(
             parts.append(proto_guidance)
     retry = context.get("retry_context")
     if isinstance(retry, dict):
-        ui_feedback = retry.get("ui_probe_feedback")
+        scrubbed_retry = _scrub_json_obj(retry)
+        if isinstance(scrubbed_retry, dict):
+            ui_feedback = scrubbed_retry.get("ui_probe_feedback")
+            if isinstance(ui_feedback, dict) and ui_feedback:
+                rendered_feedback = _render_retry_visual_feedback(ui_feedback)
+                if rendered_feedback:
+                    parts.append(rendered_feedback)
+            if is_readonly_analysis:
+                retry_footer = (
+                    "\nAddress the reported feedback directly in your final read-only response without writing files. "
+                    "Do not repeat the prior failing output."
+                )
+            else:
+                retry_footer = (
+                    "\nInspect the bound worktree and fix the reported failure within the owned paths. "
+                    "Produce the required Git changes for code or test delivery. Do not repeat the prior failing change."
+                )
+            parts.append("Retry Context\n" + json.dumps(scrubbed_retry, ensure_ascii=False, indent=2) + retry_footer)
+    return "\n\n".join(parts)
+
+
+def _build_resume_delta_prompt(
+    context: dict,
+    *,
+    artifact_dir: Path | str | None = None,
+) -> str:
+    """Build a concise incremental retry prompt for `agy_exec --resume <conversation_id>`."""
+    task_id = str(context.get("task_id") or "").strip() or "unknown-task"
+    parts = [f"Resume Delta Retry (Task: {task_id})"]
+    owned = context.get("owned_paths") or []
+    if owned:
+        parts.append("Owned paths: " + ", ".join(str(item) for item in owned))
+
+    retry = context.get("retry_context")
+    if isinstance(retry, dict) and retry:
+        raw_retry_json = json.dumps(retry, ensure_ascii=False)
+        scrubbed_retry = _scrub_json_obj(retry)
+        assert isinstance(scrubbed_retry, dict)
+        is_large_retry = len(raw_retry_json) > _RETRY_CONTEXT_INLINE_MAX_CHARS
+
+        retry_reason = scrubbed_retry.get("retry_reason")
+        if isinstance(retry_reason, str) and retry_reason.strip():
+            reason_clean = retry_reason.strip()
+            if is_large_retry:
+                reason_clean = _cap_inline_snippet(reason_clean, 300)
+            parts.append("Retry Reason: " + reason_clean)
+        prior_attempt = scrubbed_retry.get("prior_attempt_id")
+        if isinstance(prior_attempt, str) and prior_attempt.strip():
+            parts.append("Prior Attempt: " + prior_attempt.strip())
+        ui_feedback = scrubbed_retry.get("ui_probe_feedback")
         if isinstance(ui_feedback, dict) and ui_feedback:
-            rendered_feedback = _render_retry_visual_feedback(ui_feedback)
+            rendered_feedback = _render_retry_visual_feedback(ui_feedback, compact=is_large_retry)
             if rendered_feedback:
                 parts.append(rendered_feedback)
-        if is_readonly_analysis:
-            retry_footer = (
-                "\nAddress the reported feedback directly in your final read-only response without writing files. "
-                "Do not repeat the prior failing output."
-            )
+
+        if is_large_retry:
+            keys_summary = ", ".join(sorted(str(k) for k in scrubbed_retry.keys()))
+            if artifact_dir is not None:
+                raw_aid = str(context.get("attempt_id") or "retry").strip()
+                safe_aid = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_aid).strip(".-") or "retry"
+                ref_name = f"retry-context-{safe_aid[:64]}.json"
+                spilled_json = json.dumps(scrubbed_retry, ensure_ascii=False, indent=2) + "\n"
+                ref_path = _write_private_reference_file(artifact_dir, ref_name, spilled_json)
+                parts.append(
+                    f"Retry Context Reference ({len(raw_retry_json)} chars; keys: {keys_summary}):\n"
+                    f"- Read-only JSON file: {ref_path}\n"
+                    "Inspect the reference file on demand if you need full failure details beyond the summary above."
+                )
+            else:
+                parts.append(
+                    f"Retry Context Summary ({len(raw_retry_json)} chars; keys: {keys_summary}; "
+                    "omitted inline to keep resumed context focused)."
+                )
         else:
-            retry_footer = (
-                "\nInspect the bound worktree and fix the reported failure within the owned paths. "
-                "Produce the required Git changes for code or test delivery. Do not repeat the prior failing change."
-            )
-        parts.append("Retry Context\n" + json.dumps(retry, ensure_ascii=False, indent=2) + retry_footer)
+            extra_retry = {
+                k: v
+                for k, v in scrubbed_retry.items()
+                if k not in {"retry_reason", "prior_attempt_id", "resume_conversation_id", "ui_probe_feedback"}
+                and v is not None
+            }
+            if extra_retry:
+                parts.append(
+                    "Additional Retry Context:\n"
+                    + json.dumps(extra_retry, ensure_ascii=False, indent=2)
+                )
+
+    if _is_readonly_analysis(context):
+        parts.append(
+            "Instructions: You are resuming your prior read-only analysis conversation. "
+            "Address only the reported delta feedback directly in your final response without writing files."
+        )
+    else:
+        parts.append(
+            "Instructions: You are resuming your prior conversation in the existing worktree. "
+            "Apply the targeted fix within your owned paths (do not run `git commit`; CoCo Runner commits clean edits on exit). "
+            "If this retry is a narrow copy, spacing, or styling tweak—or targeted screenshots are already attached above—"
+            "apply the focused edit directly and exit for CoCo managed verification without rebuilding a full `coco-ui-mock-preview` harness."
+        )
     return "\n\n".join(parts)
 
 
@@ -1682,7 +2105,12 @@ def _run_codex_exec(
     allow_nested_subagents: bool = False,
 ) -> int:
     oracle_text = _fetch_oracle(context)
-    prompt = _build_prompt(context, oracle_text, allow_nested_subagents=allow_nested_subagents)
+    prompt = _build_prompt(
+        context,
+        oracle_text,
+        allow_nested_subagents=allow_nested_subagents,
+        artifact_dir=result_path.parent,
+    )
     workspace = context["workspace"]
     is_readonly_analysis = _is_readonly_analysis(context)
     head_before = None if is_readonly_analysis else (_git_head(workspace) if _is_git_worktree(workspace) else None)
@@ -1969,8 +2397,7 @@ def _run_agy_exec(
     model: str,
     effort: str,
 ) -> int:
-    oracle_text = _fetch_oracle(context)
-    prompt = _build_prompt(context, oracle_text)
+    artifact_dir = result_path.parent
     workspace = context["workspace"]
     is_readonly_analysis = _is_readonly_analysis(context)
     head_before = None if is_readonly_analysis else (_git_head(workspace) if _is_git_worktree(workspace) else None)
@@ -1992,6 +2419,19 @@ def _run_agy_exec(
     retry_ctx = context.get("retry_context")
     raw_resume_id = retry_ctx.get("resume_conversation_id") if isinstance(retry_ctx, dict) else None
     resume_id = _validate_resume_conversation_id(raw_resume_id)
+
+    full_prompt_cache: list[str] = []
+    delta_prompt_cache: list[str] = []
+
+    def _get_prompt(active_resume_id: str | None) -> str:
+        if active_resume_id is not None:
+            if not delta_prompt_cache:
+                delta_prompt_cache.append(_build_resume_delta_prompt(context, artifact_dir=artifact_dir))
+            return delta_prompt_cache[0]
+        if not full_prompt_cache:
+            oracle_text = _fetch_oracle(context)
+            full_prompt_cache.append(_build_prompt(context, oracle_text, artifact_dir=artifact_dir))
+        return full_prompt_cache[0]
 
     progress_path = result_path.parent / "progress.json"
 
@@ -2016,7 +2456,7 @@ def _run_agy_exec(
             cmd.extend(["--resume", active_resume_id])
         if bridge_path is not None:
             cmd.extend(["--add-dir", str(bridge_path)])
-        cmd.extend(["-p", prompt])
+        cmd.extend(["-p", _get_prompt(active_resume_id)])
         return cmd
 
     def _invoke(
@@ -2120,7 +2560,7 @@ def _run_dsh_headless(
     from controller import dsh_headless
 
     oracle_text = _fetch_oracle(context)
-    prompt = _build_prompt(context, oracle_text)
+    prompt = _build_prompt(context, oracle_text, artifact_dir=result_path.parent)
     workspace = context["workspace"]
     head_before = None if _is_readonly_analysis(context) else (_git_head(workspace) if _is_git_worktree(workspace) else None)
 

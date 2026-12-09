@@ -1,4 +1,4 @@
-"""Public command input metadata and value-free validation errors."""
+"""Public command metadata and value-free validation errors."""
 from copy import deepcopy
 
 from .design_references import DESIGN_PHILOSOPHY_PROFILES, validate_design_preferences
@@ -11,6 +11,7 @@ DEFAULT_LEASE_TTL_SECONDS = 1800
 LEASE_EXECUTION_MODES = ("auto", "native_lease", "cli_sandbox")
 LEASE_RELEASE_OUTCOMES = ("SUCCEEDED", "FAILED", "CANCELLED")
 DELIVERY_MODES = ("quality", "prototype")
+_RETRY_EFFORTS = ("low", "medium", "high", "xhigh", "ultra", "max")
 SENSITIVE_FIELD_NAMES = frozenset({
     "token", "coco_token", "github_token", "gh_token", "access_token", "api_key",
     "private_key", "access_key", "bearer", "authorization", "password", "passwd",
@@ -252,7 +253,7 @@ COMMAND_CONTRACTS.update({
         example_payload={"category": "project"}),
     "command.contract": _contract(
         {"command": "string"}, _SCOPE, reject_unknown=True,
-        category="command", summary="Inspect the input fields and example for one public command.",
+        category="command", summary="Inspect the inputs, examples, and response shape for one public command.",
         example_payload={"command": "project.register"}),
     "project.register": _contract(
         _WRITE | {"expected_absent": "boolean", "repository_id": "string", "name": "string",
@@ -320,9 +321,11 @@ COMMAND_CONTRACTS.update({
                          "expected_revision": 3, "review_ref": _DEMO_DIGEST}, domain_validated=True),
     "task.retry": _contract(
         _CAS | {"task_id": "string", "reason": "string"},
-        _RUN | {"escalate_effort": "boolean", "reopen_completed_local": "boolean", "fresh_workspace": "boolean"},
+        _RUN | {"effort": "string", "escalate_effort": "boolean", "reopen_completed_local": "boolean",
+                "fresh_workspace": "boolean"},
         category="task", summary="Return an eligible task to ready after confirmed execution failure.",
         scope_kind="project", revision_field="revision",
+        field_summaries={"effort": "Set the retry's reasoning effort explicitly. Mutually exclusive with escalate_effort=true."},
         example_payload={"scope_id": "demo", "request_id": "retry-inspect", "task_id": "inspect",
                          "expected_revision": 3, "reason": "Retry after correcting the input."}, domain_validated=True),
     "subagent.status": _contract(
@@ -672,9 +675,12 @@ COMMAND_CONTRACTS.update({
         item_schemas=_LEASE_RELEASE_ITEMS,
         example_payload={"scope_id": "demo", "request_id": "verify-wave", "attempt_ids": ["attempt-1", "attempt-2"]}),
     "wave.start": _contract(
-        _WRITE | {"config_groups": "array"}, _WAVE_SETTINGS | _LEASE_SETTINGS | _ASYNC_WAVE_SETTINGS,
+        _WRITE | {"config_groups": "array"},
+        _WAVE_SETTINGS | _LEASE_SETTINGS | _ASYNC_WAVE_SETTINGS | {"attach_running": "boolean"},
         reject_unknown=True, category="wave", scope_kind="project",
         summary="Start a durable background wave with an optional completion callback.",
+        field_summaries={"attach_running": "Watch open CLI sandbox attempts in the current run. Defaults to true. "
+                                           "Explicit task_ids always watch eligible attempts for those tasks."},
         example_payload={"scope_id": "demo", "request_id": "start-wave", "config_groups": ["local"]}),
     "wave.status": _contract(
         _SCOPE | {"wave_job_id": "string"}, reject_unknown=True, category="wave", scope_kind="project",
@@ -751,6 +757,7 @@ COMMAND_CONTRACTS.update({
 })
 
 COMMAND_CONTRACTS["home.paths.update"]["fields"]["action"]["enum"] = ["add", "remove", "set"]
+COMMAND_CONTRACTS["task.retry"]["fields"]["effort"]["enum"] = list(_RETRY_EFFORTS)
 
 for _name, _values in (
     ("design_profile", DESIGN_PHILOSOPHY_PROFILES),
@@ -772,6 +779,13 @@ def _pointer(name):
 
 def validate_command_payload(command, payload):
     contract = COMMAND_CONTRACTS.get(command)
+    if command == "task.retry" and "effort" in payload:
+        if payload["effort"] not in _RETRY_EFFORTS:
+            raise DeliveryError("INPUT_INVALID", "Use one of the allowed retry effort values",
+                                details={"field_path": "/effort", "allowed_values": list(_RETRY_EFFORTS)})
+        if payload.get("escalate_effort") is True:
+            raise DeliveryError("INPUT_INVALID", "effort and escalate_effort=true are mutually exclusive",
+                                details={"field_path": "/effort"})
     # These legacy handlers own validation order and result semantics (including
     # failed result adoption and registration's expected_absent permission check).
     if contract is None or contract["domain_validated"]:
@@ -868,6 +882,141 @@ def _validate_verification_develop_inputs(payload):
                                 details={"field_path": "/expected_develop_commits" + _pointer(tid)})
 
 
+_CATALOG_FIELDS = ("category", "summary", "scope_kind", "required_fields", "optional_fields", "revision_field",
+                   "example_payload")
+_WAVE_JOB_KEYS = ("wave_job_id", "scope_id", "run_id", "status", "dispatch", "watched_attempt_ids",
+                  "verification_status", "wakeup_receipt", "created_at", "granted", "deferred", "callback_registered")
+_RESOURCE_CANDIDATE_KEYS = (
+    "role", "config_groups", "constraints", "configuration_revision", "semantic_digest", "source_schema",
+    "policy_revision", "probe_revision", "capacity_by_group", "candidates", "exclusions", "wait_reason",
+    "candidate_set_id", "source_diagnostic", "last_successful_load_at", "capacity_scope", "authority_id",
+)
+_RESOURCE_SCHEMA_KEYS = ("reader_versions", "migration_paths", "valid", "source_schema", "source_file_digest",
+                         "configuration_revision", "semantic_digest", "diagnostics")
+# Daemon job submissions return a job receipt. Synchronous controller writes return a result.
+_JOB_SUBMISSIONS = frozenset("""
+    artifacts.fetch branch.push branch.push.reconcile database.backup doctor handoff.export handoff.import
+    handoff.keygen recover.github resources.migrate resources.probe specs.snapshot specs.validate stage.create
+    pr.open pr.open.reconcile pr.refresh pr.complete_ready pr.sync.prepare pr.ready pr.ready.reconcile
+    pr.integrate pr.integrate.reconcile review.request review.request.reconcile report.submit
+    candidate.freeze candidate.accept candidate.reject candidate.review.open candidate.review.open.reconcile
+    candidate.review.request candidate.review.request.reconcile
+    merge_queue.start merge_queue.advance merge_queue.reconcile
+    verification.prepare verification.observe verification.reconcile verification.retry
+    promotion.open promotion.open.reconcile promotion.prepare promotion.reconcile
+    promotion.apply promotion.apply.reconcile release.approve release.request release.advance
+    release.smoke.observe release.finalize workspace.prepare
+""".split())
+_OBJECT_KEYS = {
+    "candidate.evaluate": ("candidate_id", "target", "eligible", "verdict", "hold", "binding",
+                           "asset_digests_verified", "effective_decision_ids", "blocking_reasons"),
+    "change.get": ("change_id", "state", "revision"),
+    "command.contract": ("command", *_CATALOG_FIELDS, "contract_version", "fields", "reject_unknown",
+                         "legacy_fields", "response_shape", "examples"),
+    "command.list": ("contract_version", "commands"),
+    "daemon.health": ("python", "sqlite", "database_schema", "platform", "permission_mode", "resource_readers",
+                      "resources_source", "resources_loaded", "configured_groups"),
+    "daemon.stop": ("stopped", "already_stopped"),
+    "database.inspect_schema": ("status", "schema_version", "supported_versions", "migration"),
+    "feedback.get": ("feedback_id", "category", "candidate_id", "state", "revision"),
+    "github.capabilities": ("target_branch", "native_merge_queue_available", "classic_protection_enabled",
+                            "strict_status_checks", "single_writer_app_restricted", "required_checks",
+                            "missing_policy_checks", "identity_mode", "configured_delivery_tier",
+                            "configured_merge_policy", "supported_tiers", "effective_status", "blocking_reasons"),
+    "handoff.authority": ("authority_id", "ed25519_public_key", "public_key_fingerprint"),
+    "handoff.prepare": ("prepare_id", "source_project_id", "target_project_id", "checkpoint_id", "authority_status"),
+    "harness.probe": ("harness", "family", "binary", "binary_path", "found", "installed", "version",
+                      "version_exit_code", "adapter", "version_status", "capabilities", "observed_capabilities",
+                      "missing_receipts", "allowed_deliver_to"),
+    "home.paths.get": ("current_home", "tcc_restricted", "allowed_by_user_policy", "tcc_root", "tcc_protected_roots",
+                       "allowed_paths", "recommended_paths", "policy_path", "allowed_paths_file", "recoverable_action"),
+    "job.status": ("job_id", "command", "status", "revision"),
+    "metrics.read": ("scope_id", "samples"),
+    "object.get": ("object_ref", "content"),
+    "project.brief": ("project_summary", "oracles", "task_counts", "tasks", "verified_evidence", "evidence_gaps",
+                      "pending_decisions", "next_actions", "resource_summary", "candidate_evaluations",
+                      "cross_review_summary", "visual_review_summary", "local_delivery_summary", "local_candidates",
+                      "details", "markdown"),
+    "project.policy.get": ("project_id", "policy_revision", "configuration_revision", "profile_revision",
+                           "policy", "spec_profile"),
+    "project.status": ("project", "tasks", "attempts"),
+    "project.wait": ("scope_id", "events", "after_cursor", "next_cursor", "latest_cursor", "matched", "timed_out",
+                     "idle", "gap_detected", "snapshot_required", "stopped", "brief"),
+    "recover.apply": ("project_id", "authority_status", "control_status", "checkpoint_id", "keep_tasks", "rebuild_tasks"),
+    "recover.plan": ("project_id", "selected_checkpoint", "keep_tasks", "rebuild_tasks", "rebuild_reasons",
+                     "quarantined_attempts", "missing_inputs", "remote_facts", "remote_operations",
+                     "remote_operations_to_reconcile", "required_reauth", "authority_status", "estimated_rework",
+                     "next_actions", "permission_boundary"),
+    "release.status": ("candidate_id", "candidate_revision", "permission_mode", "permission_status",
+                       "permission_boundary", "decision", "hold", "acceptance_ref", "release_approval_ref",
+                       "promotion", "release", "operations"),
+    "report.validate": ("valid", "report_id", "report_ref", "authored_report_ref", "source_commit", "candidate_id"),
+    "resources.candidates": _RESOURCE_CANDIDATE_KEYS,
+    "resources.diagnose": (*_RESOURCE_CANDIDATE_KEYS, "excluded_candidates", "observations"),
+    "resources.inspect_schema": _RESOURCE_SCHEMA_KEYS,
+    "resources.migrate_plan": ("source_schema", "target_schema", "source_file_digest", "target_file_digest",
+                               "configuration_revision", "target_configuration_revision", "semantic_digest",
+                               "semantic_equivalent", "changed", "applicable", "diff", "unknown_fields"),
+    "resources.overview": ("configuration_revision", "source_schema", "loaded", "groups", "options",
+                           "active_attempts", "queued_attempts", "projects", "latest_cursor", "route_preview"),
+    "resources.reload": ("loaded", "snapshot", "configuration_revision", "last_successful_load_at", "diagnostic",
+                         "new_dispatch_blocked"),
+    "resources.validate": _RESOURCE_SCHEMA_KEYS,
+    "resume.brief": ("project_id", "state", "control_status", "baseline_ref", "task_count", "tasks", "omitted_tasks",
+                     "details_command", "history"),
+    "review.evaluate_local": ("target_sha", "status", "coverage", "covered_scopes", "pending_scopes"),
+    "session.status": ("session_id", "harness", "caller", "displayed_cursor", "consumed_cursor", "capabilities",
+                       "revision"),
+    "setup.github_apps": ("leader", "test", "develop", "integrate"),
+    "stage.get": ("project_id", "previous_run_id", "phase_id", "target_branch", "base_commit", "state",
+                  "control_status", "stage_decision_ref", "stage_protection_ref", "run_id", "revision", "current",
+                  "released_candidate_id", "release_report_ref", "record", "record_index"),
+    "stage.list": ("project_id", "current_run_id", "stages"),
+    "subagent.status": ("attempt_id", "task_id", "state", "revision", "spool_logs", "spool_bytes",
+                        "last_spool_write_at", "last_heartbeat_at", "last_activity_at", "activity_source",
+                        "spool_buffering", "live_progress", "suspect_diagnostics"),
+    "task.context": ("schema_version", "project_id", "run_id", "task_id", "task_revision", "task_brief_digest",
+                     "attempt_id", "authority_epoch", "goal", "role", "workspace", "owned_paths", "role_rules",
+                     "applicable_instructions", "inputs", "dependencies", "task_brief", "context_transport",
+                     "context_budget_bytes", "result_protocol", "retry_context"),
+    "task.get": ("task_id", "task_revision", "role", "kind", "state", "revision"),
+    "verification.materialize_local": ("verification_id", "combined_tree", "output_dir", "materialized_delivery_dir",
+                                       "test_commit", "develop_commit", "develop_commits", "target_branch"),
+    "verification.screenshots": ("verification_id", "combined_tree", "status", "screenshots", "ui_probe_summary"),
+    "wave.status": (*_WAVE_JOB_KEYS, "verification", "error", "finished_at", "attempts"),
+}
+_ARRAY_ITEM_KEYS = {
+    "checkpoint.list": ("checkpoint_id", "manifest", "portable_manifest_digest", "revision"),
+    "events.read": ("seq", "kind", "data"),
+}
+_RESULT_KEYS = {
+    "baseline.confirm": ("project_id", "state", "baseline_ref", "baseline_revision", "delivery_mode", "revision"),
+    "candidate.freeze_local": ("candidate_id", "run_id", "verification_id", "combined_tree", "oracle_id", "test_commit",
+                               "develop_commits", "bundle_sha256", "notes", "revision"),
+    "lease.release": ("released", "pending", "available_slots", "next_deferred_task_ids"),
+    "oracle.apply_decomposition": ("oracle_id", "state", "oracle_content_ref", "author_attempt_id",
+                                   "task_ids", "task_input_digests", "revision"),
+    "task.retry": ("task_id", "task_revision", "state", "retry_reason", "retry_from_attempt_id", "retry_effort_to",
+                   "revision"),
+    "wave.acquire": ("scope_id", "granted", "deferred", "quota"),
+    "wave.collect_and_verify": ("verification", "brief", "release"),
+    "wave.start": _WAVE_JOB_KEYS,
+}
+
+
+def _response_shape(command):
+    if command in _ARRAY_ITEM_KEYS:
+        return {"envelope": "top_level_array", "top_level_keys": [], "item_keys": list(_ARRAY_ITEM_KEYS[command])}
+    if command in _JOB_SUBMISSIONS:
+        return {"envelope": "top_level_object", "top_level_keys": ["accepted", "job_id", "events_cursor"]}
+    if command in _OBJECT_KEYS:
+        return {"envelope": "top_level_object", "top_level_keys": list(_OBJECT_KEYS[command])}
+    shape = {"envelope": "envelope_result", "top_level_keys": ["accepted", "result", "events_cursor"]}
+    if command in _RESULT_KEYS:
+        shape["result_keys"] = list(_RESULT_KEYS[command])
+    return shape
+
+
 def inspect_command_contract(command):
     if not isinstance(command, str) or command not in COMMAND_CONTRACTS:
         raise DeliveryError("COMMAND_UNSUPPORTED", f"Unknown command {command}")
@@ -875,16 +1024,15 @@ def inspect_command_contract(command):
     result = {**_catalog_entry(command, contract), "contract_version": CONTRACT_VERSION,
               "fields": deepcopy(contract["fields"]),
               "reject_unknown": contract["reject_unknown"],
-              "legacy_fields": dict(contract["legacy_fields"])}
+              "legacy_fields": dict(contract["legacy_fields"]),
+              "response_shape": _response_shape(command)}
     if "examples" in contract:
         result["examples"] = deepcopy(contract["examples"])
     return result
 
 
 def _catalog_entry(command, contract):
-    return {"command": command,
-            **deepcopy({key: contract[key] for key in ("category", "summary", "scope_kind", "required_fields",
-                                                      "optional_fields", "revision_field", "example_payload")})}
+    return {"command": command, **deepcopy({key: contract[key] for key in _CATALOG_FIELDS})}
 
 
 def list_command_contracts(category=None, *, names_only=False):

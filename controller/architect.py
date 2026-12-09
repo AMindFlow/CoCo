@@ -41,7 +41,10 @@ _ALLOWED_TOP_KEYS = frozenset({
     "schema_version", "intent_decisions", "acceptance_checks", "tasks", "design_brief",
     "design_decisions", "verification_plan", "requirement_coverage",
 })
-_DESIGN_BRIEF_FIELDS = {"layout_archetype", "design_system_basis", "exemplars", "responsive_rule", "anti_patterns", "ui_locale"}
+_DESIGN_BRIEF_FIELDS = {
+    "layout_archetype", "design_system_basis", "exemplars", "responsive_rule",
+    "anti_patterns", "ui_locale", "view_archetypes",
+}
 _EXEMPLAR_FIELDS = {"name", "borrow", "adapt_or_reject"}
 _DESIGN_TOKEN_FIELDS = {"spacing_grid", "type_scale", "control_height", "palette_roles", "border_depth", "radius_scale"}
 _UI_LOCALE_LANGTAG_RE = re.compile(
@@ -367,6 +370,21 @@ def validate_design_brief(value, field_path="/design_brief") -> dict:
                 "ui_locale must be 'auto' or a valid BCP-47 language tag (e.g. 'zh-CN', 'en-US')",
                 "/ui_locale",
             )
+    if "view_archetypes" in value:
+        view_archetypes = value["view_archetypes"]
+        if not isinstance(view_archetypes, dict) or not (1 <= len(view_archetypes) <= 12):
+            invalid(
+                "view_archetypes must be an object with 1 to 12 view-to-archetype entries",
+                "/view_archetypes",
+            )
+        for view_name, arch in view_archetypes.items():
+            if not _is_non_blank_str(view_name):
+                invalid("view_archetypes keys must be non-blank view names", "/view_archetypes")
+            if not isinstance(arch, str) or arch not in LAYOUT_ARCHETYPES:
+                invalid(
+                    f"view_archetypes[{view_name!r}] must be a supported layout archetype",
+                    f"/view_archetypes/{view_name}",
+                )
     return deepcopy(value)
 
 
@@ -780,8 +798,9 @@ def build_architect_prompt(brief_text: str, *, leaf_effort: str = "high", delive
         "Emit a top-level `design_brief` object in the workpacks with `layout_archetype`, non-blank "
         "`design_system_basis`, `exemplars` (1–4 objects with non-blank `name`, `borrow`, `adapt_or_reject`), "
         "a non-blank `responsive_rule` for narrow-screen reading/DOM order and collapse, `anti_patterns` "
-        "(1–8 non-blank strings), and optional `ui_locale` (valid BCP-47 tag such as `\"zh-CN\"`, `\"en-US\"`, "
-        "`\"ja-JP\"`, or `\"auto\"`). Detect the user's original language from the project brief and lock "
+        "(1–8 non-blank strings), optional `view_archetypes` (1–12 non-blank view names mapped to supported "
+        "layout archetypes for multi-view applications), and optional `ui_locale` (valid BCP-47 tag such as "
+        "`\"zh-CN\"`, `\"en-US\"`, `\"ja-JP\"`, or `\"auto\"`). Detect the user's original language from the project brief and lock "
         "`design_brief.ui_locale` to match it unless the user explicitly requests a different UI language; "
         "require all user-facing UI labels, navigation, headings, buttons, empty states, and errors to match "
         "that language rather than defaulting to English. Optional `tokens` uses non-blank strings for "
@@ -926,9 +945,21 @@ def _validate_out_path(raw_out: str) -> Path:
 
 
 def _run_validate(args: argparse.Namespace) -> dict[str, Any]:
-    raw_file = args.file
+    flag_file = args.file
+    pos_file = getattr(args, "path", None)
+    if flag_file is not None and pos_file is not None:
+        raise DeliveryError(
+            "INPUT_INVALID",
+            "Provide either --file <path> or positional <path>, not both",
+            details={"field_path": "/file"},
+        )
+    raw_file = flag_file if flag_file is not None else pos_file
     if not _is_non_blank_str(raw_file) or "\x00" in raw_file:
-        raise DeliveryError("INPUT_INVALID", "--file must be a valid non-blank file path")
+        raise DeliveryError(
+            "INPUT_INVALID",
+            "Provide a valid non-blank file path via --file <path> or positional <path>",
+            details={"field_path": "/file"},
+        )
     path = Path(raw_file)
     if not path.exists() or not path.is_file():
         raise DeliveryError("INPUT_INVALID", f"Workpacks file does not exist: {raw_file}")
@@ -1142,7 +1173,8 @@ def _build_parser() -> _ArchitectArgumentParser:
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
     p_val = sub.add_parser("validate", help="Deterministically validate a coco-workpacks JSON or Markdown file offline")
-    p_val.add_argument("--file", required=True, help="Path to JSON or Markdown file containing coco-workpacks")
+    p_val.add_argument("path", nargs="?", default=None, help="Positional path to JSON or Markdown file containing coco-workpacks")
+    p_val.add_argument("--file", default=None, help="Path to JSON or Markdown file containing coco-workpacks")
 
     p_dec = sub.add_parser(
         "decompose",
