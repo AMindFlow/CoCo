@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from functools import reduce
 from hashlib import sha256
 import json
 import os
@@ -23,7 +24,19 @@ TRANSIENT_FAILURE_COOLDOWN = timedelta(seconds=60)
 ENTRY_KEYS = ("model", "effort", "harness")
 HARNESS_FAMILY_ALIASES = {"codex_exec": "codex", "agy_exec": "agy", "dsh_headless": "dsh", "stdio_file": "stdio"}
 _AGY_MODEL_ALIASES = {"hydrogen": "gemini-4-hydrogen", "agy-hydrogen": "gemini-4-hydrogen"}
-_AGY_MODEL_EFFORTS = {"low", "medium", "high", "xhigh", "max"}
+_AGY_MODEL_EFFORTS = {"low", "medium", "high", "xhigh", "ultra", "max"}
+_EFFORT_ALIASES = {
+    "agy": {"ultra": "xhigh", "xhigh": "ultra"},
+    "codex": {"max": "ultra", "ultra": "max"},
+}
+
+
+class _LayeredConstraints(dict):
+    """Keep family-specific effort intersections while selecting candidates in-process."""
+
+    def __init__(self, values, efforts_by_family):
+        super().__init__(values)
+        self.efforts_by_family = efforts_by_family
 
 
 class ResourceError(ValueError):
@@ -485,6 +498,7 @@ class ResourceManager:
         if not _name(role):
             raise ResourceError("RESOURCE_SCOPE_INVALID", "Provide a role")
         config_groups = _selection_groups(config_groups)
+        efforts_by_family = constraints.efforts_by_family if isinstance(constraints, _LayeredConstraints) else {}
         constraints = _selection_constraints(constraints)
         with self._lock:
             status = self.reload() if snapshot_status is None else snapshot_status
@@ -503,26 +517,37 @@ class ResourceManager:
                                             "or restart deliveryd/deliveryctl daemon.start with --resources <path-to-resources.json>."))
             results, excluded = [], []
             now = _text_time(self._clock())
+            pool = []
+            exact_efforts_by_family: dict[str, set[str]] = {}
+            default_efforts = efforts_by_family.get(None, constraints.get("effort"))
             for group in config_groups:
                 group_info = snapshot["groups"][group]
                 group_enabled = group_info.get("enabled", True)
-                pool = group_info["pool"]
-                for option_id in dict.fromkeys(pool.get(role, [])):
+                for option_id in dict.fromkeys(group_info["pool"].get(role, [])):
                     option = snapshot["options"][option_id]
                     values = {"option_id": option_id, **option["entry"]}
-                    item, _ = self._availability(option, now)
-                    if not group_enabled:
-                        item["availability"] = "UNAVAILABLE"
-                        item["basis"] = "GROUP_DISABLED"
-                        item["exclusion_reason"] = "GROUP_DISABLED"
-                    elif any(not _constraint_matches(key, values[key], allowed) for key, allowed in constraints.items()):
-                        item["exclusion_reason"] = "TASK_CONSTRAINT"
-                    elif item["availability"] == "EXPECTED_AVAILABLE":
-                        results.append(item)
-                        continue
-                    else:
-                        item["exclusion_reason"] = item["basis"]
-                    excluded.append(item)
+                    family = HARNESS_FAMILY_ALIASES.get(values["harness"], values["harness"])
+                    matches = all(_constraint_matches(key, values[key], allowed)
+                                  for key, allowed in constraints.items() if key != "effort")
+                    efforts = efforts_by_family.get(family, default_efforts)
+                    pool.append((option, group_enabled, matches, family, efforts))
+                    if (group_enabled and option["enabled"] and matches
+                            and efforts is not None and values["effort"] in efforts):
+                        exact_efforts_by_family.setdefault(family, set()).add(values["effort"])
+            for option, group_enabled, matches, family, efforts in pool:
+                item, _ = self._availability(option, now)
+                if not group_enabled:
+                    item.update(availability="UNAVAILABLE", basis="GROUP_DISABLED", exclusion_reason="GROUP_DISABLED")
+                elif not matches or (efforts is not None and not _constraint_matches(
+                        "effort", option["entry"]["effort"], efforts, family=family,
+                        exact_efforts=exact_efforts_by_family.get(family, ()))):
+                    item["exclusion_reason"] = "TASK_CONSTRAINT"
+                elif item["availability"] == "EXPECTED_AVAILABLE":
+                    results.append(item)
+                    continue
+                else:
+                    item["exclusion_reason"] = item["basis"]
+                excluded.append(item)
             basis = [
                 [item["option_id"], item["availability"], item["basis"], item["observation_refs"]]
                 for item in [*results, *excluded] if item.get("exclusion_reason") != "TASK_CONSTRAINT"
@@ -573,12 +598,15 @@ def _agy_model_base(model):
     return base if base.startswith("gemini-4-") and effort in _AGY_MODEL_EFFORTS else model
 
 
-def _constraint_matches(key, actual, allowed):
+def _constraint_matches(key, actual, allowed, *, family=None, exact_efforts=()):
     if actual in allowed:
         return True
     if key == "harness":
         family = HARNESS_FAMILY_ALIASES.get(actual, actual)
         return any(HARNESS_FAMILY_ALIASES.get(value, value) == family for value in allowed)
+    if key == "effort":
+        aliases = _EFFORT_ALIASES.get(family, {})
+        return any(value not in exact_efforts and actual == aliases.get(value) for value in allowed)
     if key == "model":
         actual = _AGY_MODEL_ALIASES.get(actual, actual)
         actual_base = _agy_model_base(actual)
@@ -635,7 +663,7 @@ def _selection_policy(project, task):
     return selection_policy
 
 
-def _intersect_constraint_values(field, left, right):
+def _intersect_constraint_values(field, left, right, *, family=None):
     if field == "harness":
         out = set()
         for a in left:
@@ -665,14 +693,33 @@ def _intersect_constraint_values(field, left, right):
                     elif nb == bb:
                         out.add(na)
         return sorted(out)
+    if field == "effort":
+        # Retain the narrower layer's requested spelling for exact-first selection.
+        return sorted(value for value in right if _constraint_matches("effort", value, left, family=family))
     return sorted(set(left) & set(right))
 
 
-def _intersection(effective, constraints):
-    merged = dict(effective)
-    for field, values in constraints.items():
-        merged[field] = (_intersect_constraint_values(field, effective[field], values)
-                         if field in effective else sorted(set(values)))
+def _intersection(*layers):
+    merged = {}
+    efforts = []
+    for constraints in layers:
+        for field, values in constraints.items():
+            if field == "effort":
+                efforts.append(values)
+            else:
+                merged[field] = (_intersect_constraint_values(field, merged[field], values)
+                                 if field in merged else values)
+    if not efforts:
+        return merged
+    families = ({HARNESS_FAMILY_ALIASES.get(value, value) for value in merged["harness"]}
+                if "harness" in merged else {None, *_EFFORT_ALIASES})
+    by_family = {
+        family: reduce(lambda left, right: _intersect_constraint_values("effort", left, right, family=family), efforts)
+        for family in families
+    }
+    merged["effort"] = sorted({value for values in by_family.values() for value in values})
+    if any(values != merged["effort"] for values in by_family.values()):
+        return _LayeredConstraints(merged, by_family)
     return merged
 
 
@@ -682,8 +729,12 @@ def resource_admission_inputs(project, task=None):
     groups = actual["config_groups"]
     if group := selected.get("config_group"):
         groups = [group] if groups is None or group in groups else []
-    return {"config_groups": groups, "constraints": _intersection(actual["constraints"], selected.get("constraints", {})),
-            "allow_cross_group": actual["allow_cross_group"]}
+    constraints = _intersection(actual["constraints"], selected.get("constraints", {}))
+    result = {"config_groups": groups, "constraints": constraints, "allow_cross_group": actual["allow_cross_group"]}
+    if isinstance(constraints, _LayeredConstraints):
+        # Policy impact compares the effective family restrictions as well as their display union.
+        result["effort_by_harness"] = {family or "*": values for family, values in constraints.efforts_by_family.items()}
+    return result
 
 
 def resource_selection(project, task, role, config_groups, constraints):
@@ -699,8 +750,8 @@ def resource_selection(project, task, role, config_groups, constraints):
             raise ResourceError("RESOURCE_SCOPE_INVALID", "Role is outside the task resource policy")
         if "config_group" in task.get("resource_policy", {}) and groups != [selected["config_group"]]:
             raise ResourceError("RESOURCE_SCOPE_INVALID", "Configuration group is outside the task resource policy")
-    effective = _intersection(policy["constraints"], selected.get("constraints", {}))
-    return groups, _intersection(effective, _selection_constraints(constraints)), "sha256:" + _revision(policy)
+    effective = _intersection(policy["constraints"], selected.get("constraints", {}), _selection_constraints(constraints))
+    return groups, effective, "sha256:" + _revision(policy)
 
 
 def _migration_plan(source_bytes, to):

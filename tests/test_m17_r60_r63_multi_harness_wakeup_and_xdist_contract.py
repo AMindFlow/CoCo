@@ -472,7 +472,7 @@ print(json.dumps({{'status': 'SUCCESS', 'response': {ro_text!r}}}))
     flags_before_p = ro_args[:p_idx]
     assert flags_before_p[flags_before_p.index("--model") + 1] == "gemini-4-hydrogen", ro_args
     assert flags_before_p[flags_before_p.index("--effort") + 1] == "xhigh", ro_args
-    assert flags_before_p[flags_before_p.index("--output-format") + 1] == "json", ro_args
+    assert flags_before_p[flags_before_p.index("--output-format") + 1] == "stream-json", ro_args
     assert "--disable-slash-commands" in flags_before_p, ro_args
     assert flags_before_p[flags_before_p.index("--mode") + 1] == "plan", ro_args
     assert "--sandbox" in flags_before_p, ro_args
@@ -535,7 +535,7 @@ print(json.dumps({{'status': 'SUCCESS', 'response': 'Updated public/index.html'}
     ui_flags = ui_args[:ui_p_idx]
     assert ui_flags[ui_flags.index("--model") + 1] == "gemini-4-hydrogen", ui_args
     assert ui_flags[ui_flags.index("--effort") + 1] == "high", ui_args
-    assert ui_flags[ui_flags.index("--output-format") + 1] == "json", ui_args
+    assert ui_flags[ui_flags.index("--output-format") + 1] == "stream-json", ui_args
     assert "--disable-slash-commands" in ui_flags, ui_args
     assert "--dangerously-skip-permissions" in ui_flags, ui_args
     assert "--sandbox" in ui_flags, ui_args

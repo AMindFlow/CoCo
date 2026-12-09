@@ -535,6 +535,51 @@ def _ui_probe_server_settings(server):
     return settings
 
 
+def _ui_probe_view_settings(views, *, html_mode):
+    from .ui_probe import _ProbeError, _parse_click_text, _parse_hash
+
+    root = "/ui_probe/views"
+    if not isinstance(views, list) or not 1 <= len(views) <= 8:
+        raise DeliveryError("INPUT_INVALID", "ui_probe.views must be a list of 1..8 views", details={"field_path": root})
+    seen_lower = set()
+    settings = []
+    for index, view in enumerate(views):
+        pointer = f"{root}/{index}"
+        if not isinstance(view, dict):
+            raise DeliveryError("INPUT_INVALID", "UI probe view must be an object", details={"field_path": pointer})
+        if unknown := sorted(view.keys() - {"name", "path", "hash", "click_text", "wait_ms"}):
+            paths = [pointer + "/" + key.replace("~", "~0").replace("/", "~1") for key in unknown]
+            raise DeliveryError("INPUT_INVALID", "Remove unsupported UI probe view fields",
+                                details={"field_path": paths[0], "unknown_fields": paths})
+        name = view.get("name")
+        if (not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,32}", name)
+                or name.lower() in seen_lower):
+            raise DeliveryError("INPUT_INVALID",
+                                "UI probe view name must be a case-insensitively unique 1..32 character identifier",
+                                details={"field_path": pointer + "/name"})
+        seen_lower.add(name.lower())
+        if "path" in view:
+            path = view["path"]
+            decoded = unquote(path) if isinstance(path, str) else ""
+            if (html_mode or not isinstance(path, str) or not path.startswith("/")
+                    or ".." in decoded or "\\" in decoded
+                    or any(ch.isspace() or ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in decoded)):
+                raise DeliveryError("INPUT_INVALID", "UI probe view path must be an absolute server path without traversal",
+                                    details={"field_path": pointer + "/path"})
+        if "wait_ms" in view and (type(view["wait_ms"]) is not int or not 0 <= view["wait_ms"] <= 15000):
+            raise DeliveryError("INPUT_INVALID", "UI probe view wait_ms must be an integer within 0..15000",
+                                details={"field_path": pointer + "/wait_ms"})
+        normalized = dict(view)
+        for field, parse in (("hash", _parse_hash), ("click_text", _parse_click_text)):
+            if field in view:
+                try:
+                    normalized[field] = parse(view[field])
+                except _ProbeError as error:
+                    raise DeliveryError("INPUT_INVALID", str(error), details={"field_path": f"{pointer}/{field}"}) from error
+        settings.append(normalized)
+    return settings
+
+
 def _ui_probe_settings(probe):
     from .ui_probe import _ProbeError, _parse_viewports
 
@@ -542,7 +587,7 @@ def _ui_probe_settings(probe):
                 "strict_ergonomics": False, "eval_js": None, "wait_ms": None}
     if not isinstance(probe, dict):
         raise DeliveryError("INPUT_INVALID", "ui_probe must be an object", details={"field_path": "/ui_probe"})
-    if unknown := sorted(probe.keys() - (defaults.keys() | {"html", "server"})):
+    if unknown := sorted(probe.keys() - (defaults.keys() | {"html", "server", "views"})):
         paths = ["/ui_probe/" + key.replace("~", "~0").replace("/", "~1") for key in unknown]
         raise DeliveryError("INPUT_INVALID", "Remove unsupported ui_probe fields",
                             details={"field_path": paths[0], "unknown_fields": paths})
@@ -581,6 +626,8 @@ def _ui_probe_settings(probe):
     except (ValueError, _ProbeError) as error:
         raise viewport_error from error
     settings["viewports"] = [f"{width}x{height}" for width, height in dimensions]
+    if "views" in probe:
+        settings["views"] = _ui_probe_view_settings(probe["views"], html_mode="html" in probe)
     return settings
 
 
@@ -630,7 +677,7 @@ def prepare_and_execute(core, scope, payload, caller):
     settings = _settings(payload)
     store = core.store
     project = core.project(scope)
-    workspace = Path(project["workspace"]).resolve()
+    workspace = Path(project["workspace"])
     runner = settings["test_runner"]
     executable_field = "node_executable" if "node_executable" in settings else "python_executable"
     executable = settings.get(executable_field)
@@ -1339,14 +1386,13 @@ def _read_probe_screenshot_in_dir(out, raw_screenshot):
     if not isinstance(raw_screenshot, str) or not raw_screenshot or "\0" in raw_screenshot:
         raise ValueError("Invalid screenshot path")
     candidate = Path(raw_screenshot)
-    out_resolved = out.resolve(strict=True)
     if candidate.is_absolute():
-        rel = candidate.relative_to(out_resolved)
+        rel = candidate.relative_to(out)
     else:
         rel = candidate
     if not rel.parts or ".." in rel.parts:
         raise ValueError("Screenshot escapes probe output directory")
-    dir_fd = os.open(out_resolved, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    dir_fd = os.open(out, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         for part in rel.parts[:-1]:
             nxt = os.open(part, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
@@ -1432,13 +1478,17 @@ def resolve_screenshots(store, scope, verification):
 
 
 def ui_probe_summary(probe):
-    entries = probe.get("viewports", [probe])
+    views = probe.get("views")
+    multi_view = isinstance(views, list) and bool(views)
     telemetry = {}
-    for entry in entries:
-        audit = entry.get("audit") or {}
-        metrics = (audit.get("ergonomics") or {}).get("visual_telemetry")
-        if metrics is not None:
-            telemetry[_viewport_label(entry)] = metrics
+    for view in (views if multi_view else [probe]):
+        for entry in view.get("viewports", [view]):
+            audit = entry.get("audit") or {}
+            metrics = (audit.get("ergonomics") or {}).get("visual_telemetry")
+            if metrics is not None:
+                viewport = _viewport_label(entry)
+                label = f"{view['name']}/{viewport}" if multi_view else viewport
+                telemetry[label] = metrics
     audit = probe.get("audit") or {}
     return {
         "audit_passed": probe.get("audit_passed"),
@@ -1561,8 +1611,8 @@ def _stop_probe_server(proc):
         time.sleep(0.05)
 
 
-def _run_managed_probe(repo, settings, args, scratch, env):
-    from .ui_probe import _ProbeError, run_probe
+def _run_managed_probe(repo, settings, probe, scratch, env):
+    from .ui_probe import _ProbeError
 
     host = "127.0.0.1"
     with socket.socket() as sock:
@@ -1572,7 +1622,6 @@ def _run_managed_probe(repo, settings, args, scratch, env):
     server_env.update({settings["host_env"]: host, settings["port_env"]: str(port)})
     for key in ("HOME", "TMPDIR", "PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX"):
         server_env[key] = env[key]
-    url = f"http://{host}:{port}{settings['path']}"
     stopped = Event()
     with ((scratch / "ui-server.stdout.log").open("w+b") as stdout,
           (scratch / "ui-server.stderr.log").open("w+b") as stderr,
@@ -1583,7 +1632,7 @@ def _run_managed_probe(repo, settings, args, scratch, env):
         try:
             capture = executor.submit(_capture_server_logs, proc, stdout, stderr, stopped)
             _wait_for_probe_server(proc, host, port, settings)
-            code, result = run_probe(["--url", url, *args])
+            code, result = probe(f"http://{host}:{port}")
         except (_ProbeError, OSError, UnicodeError) as error:
             code = 1
             result = (error.as_payload() if isinstance(error, _ProbeError) else
@@ -1607,6 +1656,24 @@ def _run_managed_probe(repo, settings, args, scratch, env):
     return code, result
 
 
+def _probe_view_args(settings, view, view_out, *, html_target, origin):
+    if html_target is None:
+        path = view.get("path", settings["server"]["path"])
+        if "hash" in view:
+            path = path.split("#", 1)[0] + view["hash"]
+        target_args = ["--url", origin + path]
+    else:
+        target_args = ["--html", str(html_target)]
+        if "hash" in view:
+            target_args.extend(("--html-hash", view["hash"]))
+    if click := view.get("click_text"):
+        target_args.extend([f"--click-text={click}"] if click.startswith("-") else ["--click-text", click])
+    if (wait_ms := view.get("wait_ms", settings.get("wait_ms"))) is not None:
+        target_args.extend(("--wait-ms", str(wait_ms)))
+    screenshot = view_out / "probe.png" if len(settings["viewports"]) == 1 else view_out
+    return [*target_args, "--out", str(screenshot)]
+
+
 def _run_ui_probe(repo, settings, scratch, env, *, home=None, scope=None):
     from .ui_probe import _ProbeError, run_probe
 
@@ -1616,34 +1683,67 @@ def _run_ui_probe(repo, settings, scratch, env, *, home=None, scope=None):
     try:
         with TemporaryDirectory(prefix="ui-probe-", dir=scratch) as out:
             out_dir = Path(out).resolve()
-            viewports = settings["viewports"]
-            screenshot_out = str(out_dir / "probe.png") if len(viewports) == 1 else str(out_dir)
-            args = ["--viewports", ",".join(viewports), "--out", screenshot_out]
+            args = ["--viewports", ",".join(settings["viewports"])]
             if html is not None and settings["inline_assets"]:
                 args.append("--inline-assets")
             if settings["audit"]:
                 args.append("--audit")
             if settings["strict_ergonomics"]:
                 args.append("--strict-ergonomics")
-            if (wait_ms := settings.get("wait_ms")) is not None:
-                args.extend(("--wait-ms", str(wait_ms)))
             if settings["eval_js"] is not None:
                 # The probe CLI interprets @ as a file input. Give it only a file we own.
                 script = out_dir / "eval.js"
                 script.write_text(settings["eval_js"], encoding="utf-8")
                 args.extend(("--eval-js", f"@{script}"))
-            if html is None:
-                code, result = _run_managed_probe(repo, settings["server"], args, scratch, env)
-            else:
+            target = None
+            if html is not None:
                 try:
                     target = (repo / html).resolve(strict=True)
                 except (OSError, RuntimeError) as error:
                     raise _ProbeError("INPUT_INVALID", "UI probe HTML could not be resolved in the combined tree") from error
                 if not target.is_relative_to(repo) or target.is_relative_to(repo / ".git") or not target.is_file():
                     raise _ProbeError("INPUT_INVALID", "UI probe HTML must be a file inside the combined tree")
-                code, result = run_probe(["--html", str(target), *args])
-            if home is not None:
-                screenshots = _persist_probe_screenshots(result, out_dir, home, scope)
+
+            def capture(view, view_out, origin):
+                command = _probe_view_args(settings, view, view_out, html_target=target, origin=origin)
+                code, result = run_probe([*command, *args])
+                if home is not None:
+                    saved = _persist_probe_screenshots(result, view_out, home, scope)
+                    screenshots.extend({**shot, "view": view["name"]} if "name" in view else shot for shot in saved)
+                return code, result
+
+            def probe(origin):
+                if "views" not in settings:
+                    return capture({}, out_dir, origin)
+                views, issues, warnings = [], [], []
+                for index, view in enumerate(settings["views"]):
+                    name = view["name"]
+                    view_out = out_dir / f"{index}-{name}"
+                    try:
+                        view_out.mkdir()
+                        code, result = capture(view, view_out, origin)
+                    except (_ProbeError, OSError, UnicodeError) as error:
+                        code = 1
+                        result = (error.as_payload() if isinstance(error, _ProbeError) else
+                                  _ProbeError("UI_PROBE_FAILED", str(error)).as_payload())
+                    if code or result.get("ok") is not True:
+                        result.update(ok=False, audit_passed=False)
+                    views.append({**result, "name": name})
+                    issues.extend(f"[{name}] {issue}" for issue in result.get("audit_issues", []))
+                    warnings.extend(f"[{name}] {warning}" for warning in result.get("ergonomics_warnings", []))
+                ok = all(view["ok"] for view in views)
+                return int(not ok), {
+                    "ok": ok,
+                    "audit_passed": all(view.get("audit_passed") is True for view in views),
+                    "audit_issues": issues,
+                    "ergonomics_warnings": warnings,
+                    "views": views,
+                }
+
+            if html is None:
+                code, result = _run_managed_probe(repo, settings["server"], probe, scratch, env)
+            else:
+                code, result = probe(None)
     except (_ProbeError, OSError) as error:
         code = 1
         result = (error.as_payload() if isinstance(error, _ProbeError) else
@@ -1719,6 +1819,20 @@ def _playwright_cache_dir():
     return None
 
 
+def _non_symlink_directory(path):
+    if not path.is_absolute() or ".." in path.parts:
+        return False
+    try:
+        return all(stat.S_ISDIR(os.lstat(part).st_mode) for part in (*reversed(path.parents), path))
+    except (OSError, ValueError):
+        return False
+
+
+def _workspace_node_modules_dir(workspace):
+    path = Path(workspace) / "node_modules"
+    return path if _non_symlink_directory(path) else None
+
+
 def _run_in_directory(workspace, common, inputs, settings, runner, executable, changed,
                       home, scope, directory, isolation):
     repo = Path(directory) / "repo"
@@ -1730,6 +1844,15 @@ def _run_in_directory(workspace, common, inputs, settings, runner, executable, c
     env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ}
     env.update(HOME=str(scratch), TMPDIR=str(scratch), PYTHONDONTWRITEBYTECODE="1",
                PYTHONPYCACHEPREFIX=str(scratch / "pycache"))
+    node_modules = None
+    if runner == "node_test" or "server" in (settings.get("ui_probe") or {}):
+        node_modules = _workspace_node_modules_dir(workspace)
+        if node_modules is not None:
+            env["NODE_PATH"] = os.pathsep.join(filter(None, (str(node_modules), os.environ.get("NODE_PATH"))))
+            node_bin = node_modules / ".bin"
+            if _non_symlink_directory(node_bin):
+                env["PATH"] = os.pathsep.join(filter(None, (env.get("PATH", os.defpath), str(node_bin))))
+    isolation["node_path_inherited"] = node_modules is not None
     if (cache_dir := _playwright_cache_dir()) is not None:
         env["PLAYWRIGHT_BROWSERS_PATH"] = str(cache_dir)
     if runner == "node_test":

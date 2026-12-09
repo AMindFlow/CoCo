@@ -1,5 +1,6 @@
 """Transactional application commands, shared by CLI and MCP."""
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass
 from errno import ENOENT, ESRCH
 import fcntl
@@ -31,10 +32,11 @@ from .errors import DeliveryError, require
 from .github_flow import _branch
 from .home_security import require_private_home
 from .jobs import PHASE_INTEGRATION_COMMANDS, TASK_WRITE_COMMANDS
-from .observability import correlation, identifier
+from .observability import correlation, identifier, request_secrets
 from .permissions import permission_view, require_supported_permission
 from .recovery import _machine_path
 from .resources import RESOURCE_FAILURES, ResourceError, resource_selection
+from .runner import redact_text
 from .storage import Store, canonical, digest
 from .specs import ACTIVATION_OBSERVATION, validate_profile, validate_oracle
 from .schemas import DEFAULT_CLI_WALL_SECONDS, RESULT, execution_wall_limit, validate_task
@@ -48,6 +50,7 @@ from .verification import (
 ROLES = {"leader", "test", "develop", "integrate"}
 _INPUT_WAIT_REASONS = {"auth", "approval", "clarification"}
 _EFFORT_LADDER = ("low", "medium", "high", "xhigh", "ultra")
+_PROGRESS_IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 _AUTHORITY_OPERATOR_COMMANDS = {
     "harness.observe", "resources.observe", "resources.probe", "harness.probe",
     "resources.update", "resources.overview", "resources.bootstrap_local",
@@ -108,27 +111,83 @@ def suspect_diagnostics(attempt):
     }
 
 
-def _heartbeat_at(path, *, dir_fd=None):
+def _invalid_json_constant(_):
+    raise ValueError("Non-finite JSON number")
+
+
+def _read_spool_json(path, *, dir_fd, single_link=False):
     limit = 16384
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
         fd = os.open(path, flags, dir_fd=dir_fd)
         with os.fdopen(fd, "rb") as stream:
             st = os.fstat(stream.fileno())
-            if not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= limit:
+            if (not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= limit
+                    or (single_link and st.st_nlink != 1)):
                 return None
             raw = stream.read(limit + 1)
         if len(raw) > limit:
             return None
-        heartbeat = json.loads(raw)
-        at = heartbeat.get("at") if isinstance(heartbeat, dict) else None
-        if type(at) in (int, float) and math.isfinite(at):
-            return at
+        parsed = json.loads(raw, parse_constant=_invalid_json_constant)
+        return parsed if isinstance(parsed, dict) else None
     except (OSError, ValueError, OverflowError, RecursionError):
         return None
 
 
-def _attempt_view(attempt, *, store_root=None):
+def _heartbeat_at(path, *, dir_fd=None):
+    at = (_read_spool_json(path, dir_fd=dir_fd) or {}).get("at")
+    try:
+        if type(at) in (int, float) and math.isfinite(at):
+            return at
+    except OverflowError:
+        return None
+
+
+@contextmanager
+def _attempt_spool(store_root, attempt_id):
+    if (store_root is None or not isinstance(attempt_id, str) or not attempt_id
+            or attempt_id in {".", ".."} or any(c in attempt_id for c in ("/", "\\", "\0"))):
+        yield None
+        return
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        spool_fd = os.open(Path(store_root) / "spool", dir_flags)
+        try:
+            attempt_fd = os.open(attempt_id, dir_flags, dir_fd=spool_fd)
+        finally:
+            os.close(spool_fd)
+    except OSError:
+        yield None
+    else:
+        try:
+            yield attempt_fd
+        finally:
+            os.close(attempt_fd)
+
+
+def _progress_at(dir_fd):
+    progress = _read_spool_json("progress.json", dir_fd=dir_fd, single_link=True) or {}
+    result = {}
+    for field in ("adapter", "conversation_id", "step_type", "step_state"):
+        value = progress.get(field)
+        if (isinstance(value, str) and _PROGRESS_IDENTIFIER.fullmatch(value)
+                and redact_text(value, request_secrets.get()) == value):
+            result[field] = value
+    index = progress.get("step_index")
+    if type(index) is int and 0 <= index <= sys.maxsize:
+        result["step_index"] = index
+    at = progress.get("updated_at")
+    if (type(at) is int and 0 <= at <= sys.maxsize) or (type(at) is float and math.isfinite(at) and at >= 0):
+        result["updated_at"] = at
+    return result or None
+
+
+def _attempt_live_progress(store_root, attempt_id):
+    with _attempt_spool(store_root, attempt_id) as dir_fd:
+        return _progress_at(dir_fd) if dir_fd is not None else None
+
+
+def _attempt_view(attempt, *, store_root=None, include_progress=True):
     lifecycle_ts = [
         attempt[field]
         for field in ("created_at", "began_at", "reserved_at", "started_at", "updated_at", "ended_at")
@@ -137,32 +196,24 @@ def _attempt_view(attempt, *, store_root=None):
     spool_logs = {}
     spool_bytes = {"stdout": 0, "stderr": 0}
     last_spool_write_at = last_heartbeat_at = None
+    live_progress = None
     attempt_id = attempt.get("attempt_id")
-    if (store_root is not None and isinstance(attempt_id, str) and attempt_id
-            and attempt_id not in {".", ".."} and "/" not in attempt_id and "\\" not in attempt_id):
-        spool_root = Path(store_root) / "spool"
-        folder = spool_root / attempt_id
-        if folder.parent == spool_root:
-            dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
-            try:
-                dir_fd = os.open(folder, dir_flags)
-            except OSError:
-                dir_fd = None
-            if dir_fd is not None:
+    with _attempt_spool(store_root, attempt_id) as dir_fd:
+        if dir_fd is not None:
+            folder = Path(store_root) / "spool" / attempt_id
+            for name, filename in (("stdout", "stdout.log"), ("stderr", "stderr.log")):
                 try:
-                    for name, filename in (("stdout", "stdout.log"), ("stderr", "stderr.log")):
-                        try:
-                            st = os.lstat(filename, dir_fd=dir_fd)
-                        except OSError:
-                            continue
-                        if stat.S_ISREG(st.st_mode):
-                            spool_logs[name] = str(folder / filename)
-                            spool_bytes[name] = st.st_size
-                            if st.st_size > 0 and (last_spool_write_at is None or st.st_mtime > last_spool_write_at):
-                                last_spool_write_at = st.st_mtime
-                    last_heartbeat_at = _heartbeat_at("heartbeat.json", dir_fd=dir_fd)
-                finally:
-                    os.close(dir_fd)
+                    st = os.lstat(filename, dir_fd=dir_fd)
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    spool_logs[name] = str(folder / filename)
+                    spool_bytes[name] = st.st_size
+                    if st.st_size > 0 and (last_spool_write_at is None or st.st_mtime > last_spool_write_at):
+                        last_spool_write_at = st.st_mtime
+            last_heartbeat_at = _heartbeat_at("heartbeat.json", dir_fd=dir_fd)
+            if include_progress:
+                live_progress = _progress_at(dir_fd)
     # max preserves the first candidate when timestamps tie.
     activity = (("spool_output", last_spool_write_at), ("heartbeat", last_heartbeat_at),
                 ("attempt_lifecycle", max(lifecycle_ts, default=None)))
@@ -171,6 +222,8 @@ def _attempt_view(attempt, *, store_root=None):
     view = attempt | {"spool_logs": spool_logs, "spool_bytes": spool_bytes,
                       "last_spool_write_at": last_spool_write_at, "last_heartbeat_at": last_heartbeat_at,
                       "last_activity_at": last_activity_at, "activity_source": source, "spool_buffering": "line_streamed"}
+    if live_progress is not None:
+        view["live_progress"] = live_progress
     if attempt.get("state") == "SUSPECT" and "suspect_diagnostics" not in attempt:
         view["suspect_diagnostics"] = suspect_diagnostics(attempt)
     return view
@@ -619,7 +672,7 @@ class Controller:
                 "subagent.report_start_failure", "subagent.reconcile_suspect",
                 "subagent.cancel", "subagent.waiting", "subagent.resume", "subagent.confirm_exit",
             }:
-                result = _attempt_view(result, store_root=self.store.root)
+                result = _attempt_view(result, store_root=self.store.root, include_progress=False)
             response = {"accepted": True, "result": result, "events_cursor": seq}
             db.execute("INSERT INTO commands VALUES(?,?,?,?)", (caller.identity, request, fingerprint, canonical(response)))
             db.execute("COMMIT")
@@ -2965,22 +3018,42 @@ class Controller:
         })
         return record
 
+    def _project_brief_view(self, scope, payload):
+        brief = intent.project_brief(self, scope, payload)
+        current_run = brief["project_summary"]["run_id"]
+        tasks = {task["task_id"]: task for task in brief["tasks"]}
+        for attempt in self.store.find(scope, "attempt"):
+            task = tasks.get(attempt.get("task_id"))
+            attempt_id = attempt.get("attempt_id")
+            if task is not None and attempt_id and stages.run_id(attempt) == current_run and stages.attempt_active(attempt):
+                if progress := _attempt_live_progress(self.store.root, attempt_id):
+                    task.update(attempt_id=attempt_id, live_progress=progress)
+        return brief
+
     def query(self, command, p, caller):
         if command == "command.list":
             validate_command_payload("command.list", p)
             return list_command_contracts(p.get("category"), names_only=p.get("names_only", False))
         scope = p["scope_id"]
         if command == "wave.status":
-            return self.wave_job_view(self.store.get(scope, "wave_job", p["wave_job_id"]))
+            view = self.wave_job_view(self.store.get(scope, "wave_job", p["wave_job_id"]))
+            ids = dict.fromkeys([
+                *view.get("watched_attempt_ids", []),
+                *(grant["attempt_id"] for grant in view["granted"]),
+            ])
+            for attempt_id in ids:
+                if progress := _attempt_live_progress(self.store.root, attempt_id):
+                    view.setdefault("attempts", []).append({"attempt_id": attempt_id, "live_progress": progress})
+            return view
         if command == "project.wait":
             result = intent.project_wait(self, scope, p, caller)
             if p.get("include_brief"):
-                result["brief"] = intent.project_brief(self, scope, {"scope_id": scope})
+                result["brief"] = self._project_brief_view(scope, {"scope_id": scope})
             return result
         if command == "review.evaluate_local":
             return intent.evaluate_local_review(self, scope, p)
         if command == "project.brief":
-            return intent.project_brief(self, scope, p)
+            return self._project_brief_view(scope, p)
         if command == "verification.materialize_local":
             return local_verification.materialize_local(self, scope, p, caller)
         if command == "verification.screenshots":

@@ -5,6 +5,30 @@ from .errors import DeliveryError
 DESIGN_CATALOGUE_VERSION = 1
 DESIGN_PHILOSOPHY_VERSION = 1
 DESIGN_PHILOSOPHY_PROFILES = ("auto", "tactile_glass", "editorial_craft", "neutral_utility", "none")
+HCI_DESIGN_PHILOSOPHIES = {
+    "canvas_first_progressive_disclosure": (
+        "Canvas-first & progressive disclosure: reserve the primary canvas for browsing, scanning, and reading. "
+        "Place infrequent create, edit, or configure forms in button-triggered modals, drawers, or popovers instead "
+        "of permanent inline forms squeezing data views; reserve persistent split panes strictly for simultaneous "
+        "authoring and live comparison workflows."
+    ),
+    "cognitive_load_hicks_law": (
+        "Cognitive load & Hick's Law: minimize simultaneous choices per view, group secondary operations behind "
+        "clear disclosure triggers, and keep primary scanning paths uncluttered."
+    ),
+    "action_proximity_fitts_law": (
+        "Action proximity & Fitts's Law: give frequent actions generous target area and position controls close to "
+        "the data, selection, or workflow endpoint they act upon to minimize pointer travel and scroll-back."
+    ),
+    "gestalt_rhythm": (
+        "Gestalt grouping, whitespace & visual rhythm: convey hierarchy through proximity, alignment, figure-ground "
+        "contrast, and deliberate whitespace rather than heavy nested borders."
+    ),
+    "recognition_over_recall": (
+        "Recognition over recall & immediate state feedback: keep active filters, selection state, defaults, "
+        "validation, and progress visible in context so users recognize state at a glance instead of memorizing it."
+    ),
+}
 DESIGN_PHILOSOPHY_GUIDANCE = {
     "auto": (
         "Draw on physical objects for materiality, tactile depth and layered translucency. Use intentional light, "
@@ -48,10 +72,20 @@ DESIGN_REFERENCE_CATALOGUE = {
         },
     },
     "data_table": {
-        "spatial_balance": "Align headers and cells, prioritize identifying columns and keep filter state visible near the rows.",
+        "spatial_balance": (
+            "Adopt a canvas-first layout devoting primary viewport width to scannable headers, aligned cells, and "
+            "visible filter state; place infrequent create, edit, or configure forms in button-triggered modals or "
+            "drawers rather than permanent inline forms squeezing the table."
+        ),
         "exemplars": {
-            "Airtable": {"borrow": "Clear active views, column types and row selection", "adapt_or_reject": "Avoid exposing every editing tool at once"},
-            "GitHub Primer": {"borrow": "Compact toolbar and clear bulk-action state", "adapt_or_reject": "Keep essential actions visible outside overflow menus"},
+            "Airtable": {
+                "borrow": "Canvas-first browsing with clear active views, column types, and modal/drawer record editors",
+                "adapt_or_reject": "Avoid permanent inline creation forms or exposing every editing tool at once",
+            },
+            "GitHub Primer": {
+                "borrow": "Compact toolbar with trigger button for transient creation modals and clear bulk-action state",
+                "adapt_or_reject": "Keep essential actions visible outside overflow menus without cluttering the data canvas",
+            },
         },
     },
     "conversational": {
@@ -76,9 +110,15 @@ DESIGN_REFERENCE_CATALOGUE = {
         },
     },
     "dashboard_grid": {
-        "spatial_balance": "Size modules by decision priority and align comparable metrics on shared baselines.",
+        "spatial_balance": (
+            "Keep the primary canvas dedicated to scannable decision modules and aligned metric baselines; tuck "
+            "infrequent configuration, filter builders, or creation flows into transient drawers, modals, or popovers."
+        ),
         "exemplars": {
-            "Stripe Dashboard": {"borrow": "A consistent metric grid and aligned date ranges", "adapt_or_reject": "Avoid charts without a decision or comparison"},
+            "Stripe Dashboard": {
+                "borrow": "Canvas-first metric grid with aligned date ranges and transient drawers for secondary setup",
+                "adapt_or_reject": "Avoid charts without a decision or permanent forms competing with summary modules",
+            },
             "Refactoring UI": {"borrow": "Use type weight and whitespace for hierarchy", "adapt_or_reject": "Avoid identical emphasis on every tile"},
         },
     },
@@ -115,6 +155,12 @@ def render_design_catalogue_summary(design_profile: str = "auto", design_guidanc
         lines.append(f"- {archetype} — {entry['spatial_balance']}")
         for name, exemplar in entry["exemplars"].items():
             lines.append(f"  {name} — Borrow: {exemplar['borrow']}. Adapt/Reject: {exemplar['adapt_or_reject']}.")
+    lines.append(
+        "HCI design philosophies (proactively draw on established HCI laws and mature design literature — "
+        "Apple HIG, Material 3, Norman, Nielsen, Tufte, Refactoring UI — for superior browsing and interaction ergonomics):"
+    )
+    for principle in HCI_DESIGN_PHILOSOPHIES.values():
+        lines.append(f"- {principle}")
     guidance = DESIGN_PHILOSOPHY_GUIDANCE[design_profile] if design_guidance is None else design_guidance
     if guidance:
         lines.extend((f"Design philosophy v{DESIGN_PHILOSOPHY_VERSION} ({design_profile})", guidance))

@@ -5,6 +5,7 @@ from pathlib import Path
 import time
 
 from adapters.cli_harnesses import probe_harness
+from .core import _attempt_live_progress
 from .errors import DeliveryError, require
 from .observability import identifier
 from .resources import ResourceError, read_resources, update_resources
@@ -523,11 +524,11 @@ def execute_resources_update(controller, p, caller):
     return resources_update_apply(controller, p, caller)
 
 
-def _sanitize_attempt(attempt):
+def _sanitize_attempt(attempt, *, store_root):
     option = attempt.get("option") or {}
     entry = option.get("entry") if isinstance(option, dict) else {}
     invocation = attempt.get("invocation") or {}
-    return {
+    view = {
         "attempt_id": attempt.get("attempt_id"),
         "project_id": attempt.get("project_id"),
         "task_id": attempt.get("task_id"),
@@ -547,6 +548,9 @@ def _sanitize_attempt(attempt):
         "wait_reason": attempt.get("wait_reason"),
         "cancel_requested": bool(attempt.get("cancel_requested", False)),
     }
+    if progress := _attempt_live_progress(store_root, attempt.get("attempt_id")):
+        view["live_progress"] = progress
+    return view
 
 
 def _build_route_preview(controller, preview_request, default_project_id):
@@ -725,8 +729,10 @@ def resources_overview(controller, p, caller):
                 "quota_source": "unknown",
             }
 
-    active_attempts = [_sanitize_attempt(a) for _, a in all_attempts if stages.attempt_active(a)]
-    queued_attempts = [_sanitize_attempt(a) for _, a in all_attempts if a.get("state") == "QUEUED"]
+    active_attempts = [_sanitize_attempt(a, store_root=controller.store.root)
+                       for _, a in all_attempts if stages.attempt_active(a)]
+    queued_attempts = [_sanitize_attempt(a, store_root=controller.store.root)
+                       for _, a in all_attempts if a.get("state") == "QUEUED"]
     projects = [
         {
             "project_id": project["project_id"],

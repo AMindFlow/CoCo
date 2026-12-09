@@ -29,7 +29,7 @@ _WAKEUP_OUTPUT_READ_CAP = 65536
 _ACTIVE_WRITER = re.compile(r"\balready\s+has\s+an\s+active\s+writer\b", re.I)
 _BUSY = re.compile(
     r"\b(?:thread|session|conversation|turn)\b[^\n]{0,40}\b(?:busy|already\s+(?:running|active)|in\s+progress)\b"
-    r"|\bactive\s+turn\b|\balready\s+has\s+an\s+active\s+writer\b",
+    r"|\bactive\s+turn\b",
     re.I,
 )
 
@@ -60,6 +60,8 @@ def list_wakeup_adapters() -> tuple[str, ...]:
 def validate_wakeup(callback: dict) -> dict:
     require(isinstance(callback, dict), "INPUT_INVALID", "callback must be an object")
     name = callback.get("harness")
+    require(name == "codex" or "delivery_mode" not in callback,
+            "INPUT_INVALID", "callback.delivery_mode is only supported by codex")
     return {**get_wakeup_adapter(name).validate(callback), "harness": name}
 
 
@@ -85,7 +87,9 @@ class _SessionWakeup:
     def validate(self, callback):
         codex = self.name == "codex"
         field = "session_id" if codex else "conversation_id"
-        allowed = {"harness", field} | ({"remote", "json", "model", "reasoning_effort"} if codex else {"session_id"})
+        allowed = {"harness", field} | (
+            {"remote", "json", "model", "reasoning_effort", "delivery_mode"} if codex else {"session_id"}
+        )
         require(callback.keys() <= allowed, "INPUT_INVALID", "Unsupported wakeup callback field")
         selected = callback.get(field, callback.get("session_id"))
         require(isinstance(selected, str) and selected != "auto" and _SESSION_ID.fullmatch(selected),
@@ -93,6 +97,11 @@ class _SessionWakeup:
         if not codex and "conversation_id" in callback and "session_id" in callback:
             require(callback["session_id"] == selected, "INPUT_INVALID", "Conflicting conversation identifiers")
         target = {field: selected}
+        if "delivery_mode" in callback:
+            mode = callback["delivery_mode"]
+            require(isinstance(mode, str) and mode in ("auto", "resume", "queue"),
+                    "INPUT_INVALID", "callback.delivery_mode must be auto, resume, or queue")
+            target["delivery_mode"] = mode
         if "remote" in callback:
             require(_local_remote(callback["remote"]), "INPUT_INVALID", "Wakeup remote must be a local Unix or loopback WebSocket address")
             target["remote"] = callback["remote"]
@@ -110,38 +119,42 @@ class _SessionWakeup:
         return target
 
     def dispatch(self, callback, message, payload):
-        if self.name == "codex":
-            argv = ["codex", "exec", "resume"]
-            if "remote" in callback:
-                argv.extend(("--remote", callback["remote"]))
-            if "model" in callback:
-                argv.extend(("-m", callback["model"]))
-            if "reasoning_effort" in callback:
-                argv.extend(("-c", f'model_reasoning_effort="{callback["reasoning_effort"]}"'))
-            if callback.get("json"):
-                argv.append("--json")
-            argv.extend((callback["session_id"], "-"))
-            receipt, combined = self._run(argv, message)
-            if not receipt["delivered"] and _ACTIVE_WRITER.search(combined):
-                fork_argv = ["codex", "exec", "fork", "--skip-git-repo-check"]
-                if "model" in callback:
-                    fork_argv.extend(("-m", callback["model"]))
-                if "reasoning_effort" in callback:
-                    fork_argv.extend(("-c", f'model_reasoning_effort="{callback["reasoning_effort"]}"'))
-                if callback.get("json"):
-                    fork_argv.append("--json")
-                fork_argv.extend((callback["session_id"], "-"))
-                fork_receipt, _ = self._run(fork_argv, message, delays=(None,))
-                return {**fork_receipt, "fallback": "fork", "fallback_reason": "ACTIVE_WRITER_CONFLICT"}
+        if self.name != "codex":
+            return self._run(["agy", "--resume", callback["conversation_id"], "--output-format", "json", "-p", message], None)
+
+        session = callback["session_id"]
+        mode = callback.get("delivery_mode", "auto")
+        remote_args = ["--remote", callback["remote"]] if "remote" in callback else []
+        queue_argv = ["codex", "queue", *remote_args, "--thread", session, f"--message={message}", "--resume"]
+        if mode == "queue":
+            return {**self._run(queue_argv, None, delays=(None,), detach=False), "delivery_mode": "queue"}
+
+        exec_args = []
+        if "model" in callback:
+            exec_args.extend(("-m", callback["model"]))
+        if "reasoning_effort" in callback:
+            exec_args.extend(("-c", f'model_reasoning_effort="{callback["reasoning_effort"]}"'))
+        if callback.get("json"):
+            exec_args.append("--json")
+        exec_args.extend((session, "-"))
+        receipt = self._run(["codex", "exec", "resume", *remote_args, *exec_args], message,
+                            short_active_writer_retry=True)
+        reason = receipt.get("reason")
+        if reason != "ACTIVE_WRITER_CONFLICT":
             return receipt
-        argv = ["agy", "--resume", callback["conversation_id"], "--output-format", "json", "-p", message]
-        receipt, _ = self._run(argv, None)
-        return receipt
+        if mode == "auto":
+            queue_receipt = self._run(queue_argv, None, delays=(None,), detach=False)
+            if queue_receipt["delivered"]:
+                return {**queue_receipt, "delivery_mode": "queue", "fallback": "queue", "fallback_reason": reason}
+        fork_receipt = self._run(["codex", "exec", "fork", "--skip-git-repo-check", *exec_args],
+                                 message, delays=(None,))
+        return {**fork_receipt, "fallback": "fork", "fallback_reason": reason}
 
     @staticmethod
-    def _run(argv, stdin, *, delays=(0.5, 1.5, 3.0, 5.0, None)):
+    def _run(argv, stdin, *, delays=(0.5, 1.5, 3.0, 5.0, None), short_active_writer_retry=False, detach=True):
         env = {key: value for key, value in os.environ.items()
                if key in {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT", "CODEX_HOME"}}
+        active_writer_retried = False
         for delay in delays:
             proc = None
             try:
@@ -164,17 +177,19 @@ class _SessionWakeup:
                     try:
                         proc.wait(timeout=2.5)
                     except subprocess.TimeoutExpired:
+                        if not detach:
+                            raise
                         Thread(target=proc.wait, daemon=True).start()
-                        return {"delivered": True, "status": "DELIVERED", "detached": True, "pid": proc.pid}, ""
+                        return {"delivered": True, "status": "DELIVERED", "detached": True, "pid": proc.pid}
                     if proc.returncode == 0:
-                        return {"delivered": True, "status": "DELIVERED"}, ""
+                        return {"delivered": True, "status": "DELIVERED"}
                     err_file.seek(0)
                     out_file.seek(0)
                     combined = b"\n".join((
                         err_file.read(_WAKEUP_OUTPUT_READ_CAP),
                         out_file.read(_WAKEUP_OUTPUT_READ_CAP),
                     )).decode("utf-8", errors="replace")
-            except OSError:
+            except (OSError, subprocess.TimeoutExpired):
                 if proc is not None and proc.poll() is None:
                     with suppress(OSError):
                         proc.terminate()
@@ -183,14 +198,21 @@ class _SessionWakeup:
                         except subprocess.TimeoutExpired:
                             proc.kill()
                             proc.wait()
-                return {"delivered": False, "status": "FAILED", "reason": "WAKEUP_EXEC_FAILED"}, ""
-            if delay is None or not _BUSY.search(combined):
+                return {"delivered": False, "status": "FAILED", "reason": "WAKEUP_EXEC_FAILED"}
+            reason = _failure_reason(combined)
+            if delay is not None and short_active_writer_retry and reason == "ACTIVE_WRITER_CONFLICT":
+                if active_writer_retried:
+                    delay = None
+                else:
+                    active_writer_retried = True
+                    delay = 0.5
+            if delay is None or reason == "WAKEUP_EXIT_NONZERO":
                 return {
                     "delivered": False,
                     "status": "FAILED",
                     "exit_code": proc.returncode,
-                    "reason": _failure_reason(combined),
-                }, combined
+                    "reason": reason,
+                }
             time.sleep(delay)
 
 

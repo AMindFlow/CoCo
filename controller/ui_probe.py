@@ -664,6 +664,12 @@ _COLLECT_METRICS_JS = """(function() {
       }
     }
 
+    var submitButtons = doc.querySelectorAll("button[type='submit'],input[type='submit'],form button:not([type='button']):not([type='reset'])");
+    var visibleSubmitCount = 0;
+    for (var sbi = 0; sbi < submitButtons.length; sbi++) {
+      if (isVisibleWithArea(submitButtons[sbi])) { visibleSubmitCount += 1; }
+    }
+
     var regionCandidates = [];
     var rawRegions = doc.querySelectorAll("main,aside,section,article,[role='main'],[role='complementary'],[role='region'],main > div,body > div");
     for (var rgi = 0; rgi < rawRegions.length; rgi++) {
@@ -855,6 +861,26 @@ _COLLECT_METRICS_JS = """(function() {
       ergWarnings.push(id + ': ' + message);
     };
 
+    // A4_FOCAL_COUNT also applies to forms too small for the layout advisories.
+    if (viewportHeight > 0) {
+      var focalCount = 0;
+      var firstFocalSel = '';
+      for (var fbi = 0; fbi < visibleButtons.length; fbi++) {
+        var vb = visibleButtons[fbi];
+        if (vb.satFilled && vb.rect.top < viewportHeight && vb.rect.bottom > 0) {
+          focalCount += 1;
+          if (!firstFocalSel) { firstFocalSel = selectorFor(vb.el); }
+        }
+      }
+      if (focalCount > 3 || (focalCount === 0 && (visibleFormControls.length >= 2 || visibleSubmitCount > 0))) {
+        addAdvisory(
+          'A4_FOCAL_COUNT',
+          'Above-fold saturated filled primary button count is ' + focalCount + ' (expected 1..3)',
+          firstFocalSel || (primaryCta.selector || 'body')
+        );
+      }
+    }
+
     // 4. Advisory ergonomics signals (run ONLY when applicable=true).
     if (ergApplicable) {
 
@@ -883,26 +909,6 @@ _COLLECT_METRICS_JS = """(function() {
             'A1_SCROLL_BACK',
             'Primary CTA (' + primaryCta.selector + ') is positioned above form inputs while controls extend far below (top=' + Math.round(cRect.top) + ', last_control_bottom=' + Math.round(lastCtrlBottom) + ', vh=' + viewportHeight + ') without sticky positioning',
             primaryCta.selector
-          );
-        }
-      }
-
-      // A4_FOCAL_COUNT
-      if (viewportHeight > 0) {
-        var focalCount = 0;
-        var firstFocalSel = '';
-        for (var fbi = 0; fbi < visibleButtons.length; fbi++) {
-          var vb = visibleButtons[fbi];
-          if (vb.satFilled && vb.rect.top < viewportHeight && vb.rect.bottom > 0) {
-            focalCount += 1;
-            if (!firstFocalSel) { firstFocalSel = selectorFor(vb.el); }
-          }
-        }
-        if (focalCount === 0 || focalCount > 3) {
-          addAdvisory(
-            'A4_FOCAL_COUNT',
-            'Above-fold saturated filled primary button count is ' + focalCount + ' (expected 1..3)',
-            firstFocalSel || (primaryCta.selector || 'body')
           );
         }
       }
@@ -1649,6 +1655,8 @@ struct ProbeConfig: Decodable {{
     let width: Int
     let height: Int
     let waitMs: Int
+    let clickText: String?
+    let htmlHash: String?
     let outPath: String?
     let evalJs: String?
     let resultPath: String
@@ -1668,6 +1676,9 @@ final class ProbeRunner: NSObject, WebFrameLoadDelegate, WebResourceLoadDelegate
     let window: NSWindow
     let webView: WebView
     var finished = false
+    var appliedInteraction = false
+    var loadGeneration = 0
+    var settleTask: DispatchWorkItem?
 
     init(config: ProbeConfig) {{
         self.config = config
@@ -1812,12 +1823,54 @@ final class ProbeRunner: NSObject, WebFrameLoadDelegate, WebResourceLoadDelegate
         }}
     }}
 
+    func webView(_ sender: WebView!, didStartProvisionalLoadFor frame: WebFrame!) {{
+        if frame === sender.mainFrame {{
+            loadGeneration += 1
+            settleTask?.cancel()
+        }}
+    }}
+
     func webView(_ sender: WebView!, didFinishLoadFor frame: WebFrame!) {{
         guard frame === sender.mainFrame, !finished else {{ return }}
+        let generation = loadGeneration
+        if !appliedInteraction {{
+            appliedInteraction = true
+            applyInteraction()
+        }}
+        guard generation == loadGeneration else {{ return }}
         let delay = Double(max(0, config.waitMs)) / 1000.0
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {{ [weak self] in
+        settleTask?.cancel()
+        let task = DispatchWorkItem {{ [weak self] in
             self?.collectAndFinish()
         }}
+        settleTask = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: task)
+    }}
+
+    private func applyInteraction() {{
+        guard config.clickText != nil || config.htmlHash != nil,
+              let data = try? JSONSerialization.data(withJSONObject: [config.htmlHash ?? "", config.clickText ?? ""]),
+              let arguments = String(data: data, encoding: .utf8) else {{ return }}
+        let script = \"\"\"
+        (function(args) {{
+          if (args[0]) {{ window.location.hash = args[0]; }}
+          if (!args[1]) {{ return; }}
+          var elements = document.querySelectorAll("a[href],button,[role='button'],[role='tab'],[role='link'],summary,input[type='button'],input[type='submit']");
+          for (var i = 0; i < elements.length; i++) {{
+            var el = elements[i];
+            var rect = el.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0 || getComputedStyle(el).visibility !== 'visible') {{ continue; }}
+            var visible = true;
+            for (var parent = el; parent; parent = parent.parentElement) {{
+              if (getComputedStyle(parent).opacity === '0') {{ visible = false; break; }}
+            }}
+            if (!visible) {{ continue; }}
+            var text = el.tagName === 'INPUT' ? el.value : (el.innerText || el.textContent || '');
+            if (text.trim() === args[1]) {{ el.click(); break; }}
+          }}
+        }})(\\(arguments));
+        \"\"\"
+        _ = webView.stringByEvaluatingJavaScript(from: script)
     }}
 
     func collectAndFinish() {{
@@ -2192,6 +2245,19 @@ def _compute_audit_issues(entry: dict, *, prefix: str = "", strict_ergonomics: b
     return issues
 
 
+def _parse_click_text(raw: str) -> str:
+    if not isinstance(raw, str) or not raw.strip() or len(raw) > 80 or "\0" in raw:
+        raise _ProbeError("INPUT_INVALID", "Click text must contain 1..80 characters without NUL")
+    return raw.strip()
+
+
+def _parse_hash(raw: str) -> str:
+    if (not isinstance(raw, str) or not raw.startswith("#")
+            or any(ch.isspace() or ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in raw)):
+        raise _ProbeError("INPUT_INVALID", "Hash must start with # and contain no whitespace or control characters")
+    return raw
+
+
 def _parse_wait_ms(raw: str) -> int:
     try:
         value = int(raw)
@@ -2527,6 +2593,8 @@ def _build_parser() -> _ProbeArgumentParser:
     )
     parser.add_argument("--out", default=None, help="Optional output PNG screenshot path (or directory with --viewports)")
     parser.add_argument("--wait-ms", default="300", help="Post-load settle delay in ms (default: 300)")
+    parser.add_argument("--click-text", type=_parse_click_text, help="Click the first visible control with this exact text")
+    parser.add_argument("--html-hash", type=_parse_hash, help="Set the URL fragment when rendering --html")
     parser.add_argument("--eval-js", default=None, help="Optional JS expression/script or @path/to/file.js")
     parser.add_argument(
         "--inline-assets",
@@ -2580,6 +2648,8 @@ def _execute_single_viewport(
     out_path: Path | None,
     eval_js: str | None,
     timeout: float,
+    click_text: str | None = None,
+    html_hash: str | None = None,
     cancel_event: Event | None = None,
     deadline: float | None = None,
 ) -> dict:
@@ -2610,6 +2680,8 @@ def _execute_single_viewport(
             "width": width,
             "height": height,
             "waitMs": wait_ms,
+            "clickText": click_text,
+            "htmlHash": html_hash,
             "outPath": out_abs,
             "evalJs": eval_js,
             "resultPath": str(result_path),
@@ -2735,6 +2807,8 @@ def run_probe(
     has_html = args.html is not None
     if has_url == has_html:
         raise _ProbeError("INPUT_INVALID", "Provide exactly one of --url or --html")
+    if has_url and args.html_hash is not None:
+        raise _ProbeError("INPUT_INVALID", "--html-hash requires --html")
 
     multi_viewport = args.viewports is not None
     if multi_viewport:
@@ -2803,6 +2877,8 @@ def run_probe(
                 width=width,
                 height=height,
                 wait_ms=wait_ms,
+                click_text=args.click_text,
+                html_hash=args.html_hash,
                 out_path=vp_out,
                 eval_js=eval_js,
                 timeout=timeout,
@@ -2844,6 +2920,8 @@ def run_probe(
                 width=width,
                 height=height,
                 wait_ms=wait_ms,
+                click_text=args.click_text,
+                html_hash=args.html_hash,
                 out_path=vp_out,
                 eval_js=eval_js,
                 timeout=timeout,

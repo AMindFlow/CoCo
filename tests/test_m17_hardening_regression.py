@@ -247,7 +247,8 @@ raise SystemExit(2)
     assert fork_res["delivered"] is True and fork_res["status"] == "DELIVERED", fork_res
     assert fork_res.get("fallback") == "fork" and fork_res.get("fallback_reason") == "ACTIVE_WRITER_CONFLICT", fork_res
     calls = [json.loads(ln) for ln in fork_log.read_text(encoding="utf-8").splitlines()]
-    assert len(calls) == 6, calls  # 5 resume attempts + 1 fork fallback
+    assert [call["argv"][:2] for call in calls[:2]] == [["exec", "resume"], ["exec", "resume"]], calls
+    assert len(calls) == 4 and calls[2]["argv"][0] == "queue", calls
     assert calls[-1]["argv"][:3] == ["exec", "fork", "--skip-git-repo-check"], calls[-1]["argv"]
     assert "--remote" not in calls[-1]["argv"], calls[-1]["argv"]
     assert "-m" in calls[-1]["argv"] and "gpt-6.2-sol" in calls[-1]["argv"], calls[-1]["argv"]

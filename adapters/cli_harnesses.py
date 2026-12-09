@@ -6,6 +6,7 @@ import asyncio
 import codecs
 import inspect
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -14,7 +15,7 @@ import shutil
 import signal
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Event, Thread
 import time
 
@@ -91,7 +92,87 @@ _AGY_MODEL_ALIASES = {
     "hydrogen": "gemini-4-hydrogen",
     "agy-hydrogen": "gemini-4-hydrogen",
 }
+_AGY_KNOWN_MODEL_BASES = frozenset(_AGY_MODEL_ALIASES.values())
 _AGY_VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+_AGY_MODEL_EFFORT_SUFFIX_RE = re.compile(
+    r"^(?P<base>.+)-(?P<suffix>low|medium|high|xhigh|ultra|max)$",
+    re.IGNORECASE,
+)
+_CM_OPEN_BACKTICK_FENCE_RE = re.compile(r"^ {0,3}(`{3,})([^`]*)$")
+_CM_OPEN_TILDE_FENCE_RE = re.compile(r"^ {0,3}(~{3,})(.*)$")
+_CM_CLOSE_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
+
+_PROGRESS_CONV_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+_PROGRESS_STEP_TYPE_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+_PROGRESS_SECRET_RE = re.compile(
+    r"(?i)(?:(?:^|[_-])(?:gh[pousr]_|github_pat_|sk-|akia|bearer)|token|secret|password|api[_-]?key)"
+)
+_PROGRESS_ALLOWED_STEP_STATES = frozenset({
+    "ACTIVE",
+    "RUNNING",
+    "PENDING",
+    "QUEUED",
+    "DONE",
+    "COMPLETED",
+    "SUCCESS",
+    "ERROR",
+    "FAILED",
+    "CANCELLED",
+    "CANCELED",
+    "INIT",
+    "STARTED",
+    "WAITING",
+    "IDLE",
+})
+_PROGRESS_ALLOWED_STEP_TYPES = frozenset({
+    "init",
+    "user_input",
+    "agent_response",
+    "planner_response",
+    "thinking",
+    "thought",
+    "tool_call",
+    "tool_use",
+    "tool_result",
+    "command",
+    "run_command",
+    "command_status",
+    "send_command_input",
+    "file_edit",
+    "edit_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "view_file",
+    "view_file_outline",
+    "view_code_item",
+    "find_by_name",
+    "grep_search",
+    "list_dir",
+    "code_action",
+    "mcp_tool",
+    "read_url_content",
+    "search_web",
+    "notify_user",
+    "checkpoint",
+    "ephemeral_message",
+    "task_boundary",
+    "error_message",
+    "subagent",
+    "read",
+    "write",
+    "search",
+    "result",
+    "error",
+    "status",
+    "message",
+})
+_CANVAS_FIRST_ARCHETYPES = frozenset({
+    "data_table",
+    "dashboard_grid",
+    "master_detail",
+    "canvas_inspector",
+})
 
 _UI_PATH_SEGMENTS = frozenset({
     "public",
@@ -489,12 +570,28 @@ def resolve_cli_invocation(
 
 def _write_json_atomic(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    with temporary.open("w", encoding="utf-8") as stream:
-        json.dump(payload, stream, ensure_ascii=False, separators=(",", ":"))
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, path)
+    tmp_path: str | None = None
+    try:
+        with NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.stem}-",
+            suffix=".tmp",
+            delete=False,
+        ) as stream:
+            tmp_path = stream.name
+            json.dump(payload, stream, ensure_ascii=False, separators=(",", ":"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def _write_outcome(outcome_path: Path, failure_class: str, reason: str = "", *, diagnostic_ref: str | None = None) -> None:
@@ -641,6 +738,87 @@ def _normalize_agy_effort(effort: str) -> str:
     if cleaned in _AGY_VALID_EFFORTS:
         return cleaned
     return "high"
+
+
+def _is_known_agy_model_base(base: str) -> bool:
+    lowered = base.lower()
+    return lowered.startswith("gemini-4-") or lowered in _AGY_KNOWN_MODEL_BASES
+
+
+def _align_agy_model_effort(model: str, effort: str) -> str:
+    if not model or not effort:
+        return model
+    match = _AGY_MODEL_EFFORT_SUFFIX_RE.match(model)
+    if not match:
+        return model
+    base = match.group("base")
+    if not _is_known_agy_model_base(base):
+        return model
+    if match.group("suffix").lower() != effort.lower():
+        return base
+    return model
+
+
+def _normalize_codex_effort(effort: str) -> str:
+    cleaned = effort.strip() if isinstance(effort, str) else ""
+    if not cleaned:
+        return ""
+    if cleaned.lower() == "max":
+        return "ultra"
+    return cleaned
+
+
+def _deduplicate_oracle_text(oracle_text: str) -> str:
+    """Strip top-level ```coco-workpacks / ~~~coco-workpacks fenced blocks while preserving surrounding prose."""
+    kept_segments: list[str] = []
+    removed = False
+    fence_char = ""
+    fence_len = 0
+    in_workpacks = False
+    fence_lines: list[str] = []
+
+    for line in oracle_text.splitlines(keepends=True):
+        stripped_eol = line.rstrip("\r\n")
+        if not fence_len:
+            match = _CM_OPEN_BACKTICK_FENCE_RE.match(stripped_eol) or _CM_OPEN_TILDE_FENCE_RE.match(stripped_eol)
+            if match:
+                fence_seq = match.group(1)
+                fence_char = fence_seq[0]
+                fence_len = len(fence_seq)
+                info = match.group(2).strip()
+                if info.lower() == "coco-workpacks":
+                    in_workpacks = True
+                    fence_lines = [line]
+                    continue
+            kept_segments.append(line)
+        else:
+            close = _CM_CLOSE_FENCE_RE.match(stripped_eol)
+            is_closing = bool(
+                close and close.group(1)[0] == fence_char and len(close.group(1)) >= fence_len
+            )
+            if in_workpacks:
+                fence_lines.append(line)
+                if is_closing:
+                    removed = True
+                    in_workpacks = False
+                    fence_char = ""
+                    fence_len = 0
+                    fence_lines = []
+            else:
+                kept_segments.append(line)
+                if is_closing:
+                    fence_char = ""
+                    fence_len = 0
+
+    if in_workpacks:
+        kept_segments.extend(fence_lines)
+        return oracle_text
+    if not removed:
+        return oracle_text
+    remaining = re.sub(r"\n{3,}", "\n\n", "".join(kept_segments)).strip()
+    if not remaining:
+        return "[Structured coco-workpacks fields rendered above]"
+    return remaining
 
 
 def _design_catalogue_summary(
@@ -814,6 +992,8 @@ def _build_prompt(
     design_profile = raw_profile.strip() if has_explicit_profile else "auto"
     raw_guidance = (inputs.get("design_guidance") if isinstance(inputs, dict) else None) or context.get("design_guidance")
     design_guidance = raw_guidance.strip() if isinstance(raw_guidance, str) and raw_guidance.strip() else None
+    structured_oracle_rendered = False
+    design_brief = inputs.get("oracle_design_brief") if isinstance(inputs, dict) else None
     if isinstance(inputs, dict):
         baseline_content = inputs.get("baseline_content")
         if isinstance(baseline_content, str) and baseline_content.strip():
@@ -835,6 +1015,7 @@ def _build_prompt(
                         decision_lines.append(f"- [{source}] {topic}: {decision}")
             if decision_lines:
                 parts.append("Locked Intent Decisions:\n" + "\n".join(decision_lines))
+                structured_oracle_rendered = True
         acceptance_checks = inputs.get("oracle_acceptance_checks")
         if isinstance(acceptance_checks, list) and acceptance_checks:
             check_lines = [
@@ -844,7 +1025,7 @@ def _build_prompt(
             ]
             if check_lines:
                 parts.append("Mandatory Acceptance Checks:\n" + "\n".join(check_lines))
-        design_brief = inputs.get("oracle_design_brief")
+                structured_oracle_rendered = True
         if isinstance(design_brief, dict) and design_brief:
             rendered_brief = _render_design_brief(design_brief)
             if rendered_brief:
@@ -885,6 +1066,7 @@ def _build_prompt(
                     dd_lines.append(line)
             if dd_lines:
                 parts.append("Adopted Design Decisions:\n" + "\n".join(dd_lines))
+                structured_oracle_rendered = True
         verification_plan = inputs.get("oracle_verification_plan")
         if isinstance(verification_plan, list) and verification_plan:
             vp_lines: list[str] = []
@@ -915,6 +1097,7 @@ def _build_prompt(
                     vp_lines.append(line)
             if vp_lines:
                 parts.append("Verification Plan (Pruned & Traceable):\n" + "\n".join(vp_lines))
+                structured_oracle_rendered = True
         req_coverage = inputs.get("oracle_requirement_coverage") or inputs.get("requirement_coverage")
         if isinstance(req_coverage, list) and req_coverage:
             rendered_cov = _render_requirement_coverage(req_coverage)
@@ -926,7 +1109,8 @@ def _build_prompt(
         if design_guidance:
             parts.append(f"Custom Design Guidance:\n{design_guidance}")
     if oracle_text is not None:
-        parts.append("Reviewed Oracle:\n" + oracle_text)
+        rendered_oracle = _deduplicate_oracle_text(oracle_text) if structured_oracle_rendered else oracle_text
+        parts.append("Reviewed Oracle:\n" + rendered_oracle)
     is_readonly_analysis = _is_readonly_analysis(context)
     if is_readonly_analysis:
         hygiene = (
@@ -981,8 +1165,8 @@ def _build_prompt(
             'plus 1..4 adaptive parallel develop tasks (`role: "develop"`, `kind: "change"`, `deliver_to: "local"`), sized to real '
             "architectural seams without over-fragmentation. Every task must declare unique `task_id`, concise `goal`, "
             "`dependencies: []`, non-empty repository-relative pairwise-disjoint `owned_paths` (no overlaps, parent/child containment, "
-            "`..`, or leading `/`), and optional `resource_policy: {\"constraints\": {\"effort\": \"medium\" | \"high\" | \"ultra\"}}` "
-            "(assign `high` or `ultra` to heavy user-facing UI/craft or intricate core workpacks so UI craftsmanship is never starved)."
+            '`..`, or leading `/`), and optional `resource_policy: {"constraints": {"effort": "low" | "medium" | "high" | "xhigh" | "ultra" | "max"}}` '
+            "(recommend `xhigh` or `ultra` for heavy user-facing UI/craft or intricate core workpacks so UI craftsmanship is never starved)."
         )
         if delivery_mode == "quality":
             catalogue_summary = _design_catalogue_summary(
@@ -1019,9 +1203,9 @@ def _build_prompt(
                 "- Map every explicit baseline requirement in `requirement_coverage` with its user-facing `entry_point`, `behavior_ids`, and `verification_ids` "
                 "so required capabilities remain discoverable and explicitly verified.\n"
                 '- Layer decisions cleanly with `"kind": "behavior"` vs `"kind": "craft"`: use `"behavior"` for functional invariants, API/data contracts, '
-                "accessibility/reachability, zero-friction sample defaults/presets, and no scroll-back (primary CTA at the natural end of the input path or sticky); "
+                "accessibility/reachability, zero-friction sample defaults/presets, and no scroll-back (e.g. primary CTA at the natural end of the input path or sticky on workbenches, and canvas-first modal/drawer triggers on browsing views); "
                 'use `"craft"` for visual hierarchy, spatial balance, typography, and control polish.\n'
-                '- Explicit Anti-Handcuff Boundary: NEVER freeze or lock brittle visual layout micro-placements (such as sidebar geometry, rigid side-by-side arrangement guesses, or forced control styling) as `"behavior"` test contracts — freeze behavioral outcomes, shared API/data contracts, accessibility/reachability invariants, and a high-level `design_brief` so UI implementers can refine spacing and craft from real rendered screenshots.\n'
+                '- Explicit Anti-Handcuff Boundary: NEVER freeze or lock brittle visual layout micro-placements (such as sidebar geometry, rigid side-by-side arrangement guesses, permanent inline forms, or forced control styling) as `"behavior"` test contracts — freeze behavioral outcomes, shared API/data contracts, accessibility/reachability invariants, and a high-level `design_brief` so UI implementers can refine spacing and craft from real rendered screenshots. Keep `[B-UI]` test locator contracts interaction-archetype agnostic so they accommodate two-step trigger-to-modal/drawer creation and edit flows (never lock permanent inline forms).\n'
                 "- Web Runtime Architecture: prefer normal live-server Web architecture verified via managed `ui_probe.server` — "
                 "never downgrade frontend architecture to `file://` classic scripts solely to accommodate static HTML probing; "
                 "read `docs/.agent/conventions/frontend.md` when present in the target repository and scope `viewports` to the confirmed baseline "
@@ -1089,24 +1273,44 @@ def _build_prompt(
                         "keep adjacent inputs and selects uniform in height), at most 2 visible border nesting levels, monospace typography "
                         "for code/data payloads paired with proportional typography for prose, "
                     )
+                archetype = (
+                    str(design_brief.get("layout_archetype", "")).strip()
+                    if isinstance(design_brief, dict) and design_brief
+                    else ""
+                )
+                if not archetype or archetype == "workbench":
+                    ui_layout_clause = (
+                        "balanced stretch-aligned rows/columns without dead voids, a single focal primary CTA comfortably above the desktop 900px fold at the natural end "
+                        "of the input path (zero scroll-back), "
+                    )
+                elif archetype in _CANVAS_FIRST_ARCHETYPES:
+                    ui_layout_clause = (
+                        "canvas-first & progressive disclosure layout (reserve the primary canvas for scanning, browsing, and reading data; "
+                        "move infrequent create, edit, or configure actions into button-triggered modals, drawers, or popovers rather than permanent inline forms squeezing tables or cards), "
+                        "applying established HCI laws (Hick's Law to minimize cognitive load, Fitts's Law for action proximity, Gestalt grouping and whitespace rhythm, and recognition over recall with clear immediate state feedback), "
+                    )
+                else:
+                    ui_layout_clause = (
+                        "clear archetype-aligned visual hierarchy and ergonomic flow grounded in established HCI principles "
+                        "(Hick's Law to minimize cognitive load, Fitts's Law for action proximity, Gestalt grouping and whitespace rhythm, "
+                        "and recognition over recall with immediate validation and state feedback), "
+                    )
                 parts.append(
                     "Product Craftsmanship (`quality` mode):\n"
                     "Take full ownership of product craftsmanship and usability within your owned paths. Faithfully implement all adopted design decisions, "
                     "locked intent decisions, and `Requirement Coverage Map` entry points. "
                     + ui_guidance_lead
                     + "deliver zero-friction first use with ready-to-use defaults/samples, "
-                    "balanced stretch-aligned rows/columns without dead voids, a single focal primary CTA comfortably above the desktop 900px fold at the natural end "
-                    "of the input path (zero scroll-back), "
+                    + ui_layout_clause
                     + ui_style_clause
                     + "and, when mobile/responsive viewports are in scope, matching DOM and visual reading order (`390x844`, never hoisting an empty preview "
                     "above primary inputs). Keep normal live-server Web architecture compatible with managed `ui_probe.server` (never downgrade to `file://` classic scripts). "
                     "Read `docs/.agent/conventions/frontend.md` when present in the target repository, and scope `viewports` to the confirmed baseline "
                     "(e.g. desktop-only `1440x900` when mobile adaptation is out of scope, `1440x900,390x844` when responsive/mobile is in scope). "
-                    "For interactive Web UI self-testing, do NOT fight raw sandbox loopback Playwright or Chromium or write ad-hoc `render.swift` scripts; instead run "
-                    "`coco-ui-mock-preview --entry <html_path> [--mock-routes <mock.json>] --viewports <baseline_viewports> --audit --strict-ergonomics` "
-                    "(e.g. `1440x900` desktop-only or `1440x900,390x844` responsive) "
-                    "to render your UI in a real browser with declarative mock-data routes (transparently routed through CoCo's managed preview bridge when sandboxed) "
-                    "and inspect the returned sanitized PNG screenshots, console errors, and ergonomics telemetry directly inside your turn. "
+                    "For fast interactive Web UI smoke verification (keep mock-data routes minimal—do NOT spend excessive turns building elaborate mock harnesses or fighting raw sandbox loopback Playwright/Chromium or ad-hoc `render.swift` scripts), "
+                    "run `coco-ui-mock-preview --entry <html_path> [--mock-routes <mock.json>] --viewports <baseline_viewports> --audit --strict-ergonomics` "
+                    "to render your UI in a real browser (routed through CoCo's managed preview bridge when sandboxed) "
+                    "and inspect the sanitized PNG screenshots, console errors, and ergonomics telemetry directly. "
                     "Deliver clean, verified code to CoCo's managed `ui_probe.server`, which persists real screenshots for the configured viewports "
                     "(desktop `1440x900` and, when in scope, mobile `390x844`), "
                     "and inspect `Retry Visual Feedback` directly on polish or fix retries. "
@@ -1233,14 +1437,16 @@ def _run_streamed(
     workspace: str,
     *,
     extra_env: dict[str, str] | None = None,
+    on_stdout_line=None,
 ) -> subprocess.CompletedProcess[str]:
     stdout, stderr = [], []
     errors = []
     stop_event = Event()
     timed_out = Event()
 
-    def forward(source, destination, lines, *, max_chars: int | None = None):
+    def forward(source, destination, lines, *, max_chars: int | None = None, on_line=None):
         retained = 0
+        line_buf = ""
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         try:
             with source, selectors.DefaultSelector() as selector:
@@ -1268,6 +1474,15 @@ def _run_streamed(
                                 take = tail[: max_chars - retained]
                                 lines.append(take)
                                 retained += len(take)
+                            if on_line is not None:
+                                line_buf += tail
+                        if on_line is not None and line_buf:
+                            for raw_line in line_buf.splitlines():
+                                try:
+                                    on_line(raw_line)
+                                except Exception:
+                                    pass
+                            line_buf = ""
                         return
                     text = decoder.decode(chunk, final=False)
                     if text:
@@ -1282,6 +1497,14 @@ def _run_streamed(
                             take = text[: max_chars - retained]
                             lines.append(take)
                             retained += len(take)
+                        if on_line is not None:
+                            line_buf += text
+                            while "\n" in line_buf:
+                                raw_line, line_buf = line_buf.split("\n", 1)
+                                try:
+                                    on_line(raw_line.rstrip("\r"))
+                                except Exception:
+                                    pass
                     if stop_event.is_set():
                         timed_out.set()
                         return
@@ -1301,7 +1524,12 @@ def _run_streamed(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
-    stdout_reader = Thread(target=forward, args=(proc.stdout, sys.stdout, stdout), daemon=True)
+    stdout_reader = Thread(
+        target=forward,
+        args=(proc.stdout, sys.stdout, stdout),
+        kwargs={"on_line": on_stdout_line},
+        daemon=True,
+    )
     stderr_reader = Thread(
         target=forward,
         args=(proc.stderr, sys.stderr, stderr),
@@ -1391,8 +1619,9 @@ def _run_codex_exec(
         cmd.extend(["--disable", "multi_agent"])
     if model:
         cmd.extend(["-m", model])
-    if effort:
-        cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
+    normalized_effort = _normalize_codex_effort(effort)
+    if normalized_effort:
+        cmd.extend(["-c", f'model_reasoning_effort="{normalized_effort}"'])
     sandbox_mode = "read-only" if is_readonly_analysis else "workspace-write"
     use_preview_bridge = (
         not is_readonly_analysis
@@ -1474,6 +1703,16 @@ def _run_codex_exec(
     return 0
 
 
+def _unwrap_agy_event(obj: dict) -> tuple[bool, dict]:
+    ev_kind = obj.get("event")
+    if isinstance(ev_kind, str) and ev_kind == "result" and isinstance(obj.get("result"), dict):
+        unwrapped = dict(obj["result"])
+        if not unwrapped.get("conversation_id") and isinstance(obj.get("conversation_id"), str):
+            unwrapped["conversation_id"] = obj["conversation_id"]
+        return True, unwrapped
+    return False, obj
+
+
 def _parse_agy_json_event(stdout: str) -> dict | None:
     stripped = stdout.strip()
     if not stripped:
@@ -1483,7 +1722,17 @@ def _parse_agy_json_event(stdout: str) -> dict | None:
     except ValueError:
         parsed = None
     if isinstance(parsed, dict):
+        is_wrapped, unwrapped = _unwrap_agy_event(parsed)
+        if is_wrapped:
+            return unwrapped
+        ev_kind = parsed.get("event")
+        if isinstance(ev_kind, str) and ev_kind in {"init", "step_update"} and not any(
+            key in parsed for key in ("status", "response", "error")
+        ):
+            return None
         return parsed
+    last_result: dict | None = None
+    last_flat_terminal: dict | None = None
     last_dict: dict | None = None
     for line in stdout.splitlines():
         candidate = line.strip()
@@ -1493,9 +1742,141 @@ def _parse_agy_json_event(stdout: str) -> dict | None:
             obj = json.loads(candidate)
         except ValueError:
             continue
-        if isinstance(obj, dict):
-            last_dict = obj
-    return last_dict
+        if not isinstance(obj, dict):
+            continue
+        is_wrapped, unwrapped = _unwrap_agy_event(obj)
+        if is_wrapped:
+            last_result = unwrapped
+        else:
+            ev_kind = obj.get("event")
+            if not (isinstance(ev_kind, str) and ev_kind in {"init", "step_update"}):
+                if any(key in obj for key in ("status", "response", "error")):
+                    last_flat_terminal = obj
+                last_dict = obj
+    return last_result if last_result is not None else (last_flat_terminal if last_flat_terminal is not None else last_dict)
+
+
+def _validate_progress_conversation_id(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not _PROGRESS_CONV_ID_RE.fullmatch(cleaned):
+        return None
+    if _PROGRESS_SECRET_RE.search(cleaned):
+        return None
+    from controller.runner import redact_text
+
+    if redact_text(cleaned) != cleaned:
+        return None
+    return cleaned
+
+
+def _validate_progress_step_type(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not _PROGRESS_STEP_TYPE_RE.fullmatch(cleaned):
+        return None
+    base = cleaned.lower().removeprefix("cortex_step_type_")
+    if base not in _PROGRESS_ALLOWED_STEP_TYPES:
+        return None
+    return cleaned
+
+
+def _validate_progress_step_state(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip().upper().removeprefix("CORTEX_STEP_STATUS_")
+    if cleaned not in _PROGRESS_ALLOWED_STEP_STATES:
+        return None
+    return cleaned
+
+
+def _update_agy_progress_from_line(raw_line: str, state: dict[str, object], progress_path: Path) -> None:
+    stripped = raw_line.strip()
+    if not stripped or not stripped.startswith("{"):
+        return
+    try:
+        obj = json.loads(stripped)
+    except ValueError:
+        return
+    if not isinstance(obj, dict):
+        return
+    ev = obj.get("event")
+    if not isinstance(ev, str) or ev not in {"init", "step_update", "result"}:
+        return
+
+    conv = _validate_progress_conversation_id(obj.get("conversation_id"))
+    if ev == "result" and isinstance(obj.get("result"), dict):
+        inner = obj["result"]
+        conv = _validate_progress_conversation_id(inner.get("conversation_id")) or conv
+        if conv is not None:
+            state["conversation_id"] = conv
+        res_status = _validate_progress_step_state(inner.get("status"))
+        if res_status is not None:
+            state["step_state"] = res_status
+        if state.get("step_type") is None:
+            state["step_type"] = "RESULT"
+    elif ev == "init":
+        if conv is not None:
+            state["conversation_id"] = conv
+        if state.get("step_state") is None:
+            state["step_state"] = "INIT"
+    elif ev == "step_update":
+        if conv is not None:
+            state["conversation_id"] = conv
+        step_obj = obj.get("step") if isinstance(obj.get("step"), dict) else {}
+        raw_idx = obj.get("step_index")
+        if raw_idx is None:
+            raw_idx = step_obj.get("index", step_obj.get("step_index"))
+        if type(raw_idx) is int and 0 <= raw_idx <= 1_000_000:
+            state["step_index"] = raw_idx
+        step_type = (
+            _validate_progress_step_type(obj.get("step_type"))
+            or _validate_progress_step_type(step_obj.get("type"))
+            or _validate_progress_step_type(step_obj.get("step_type"))
+        )
+        if step_type is not None:
+            state["step_type"] = step_type
+        step_state = (
+            _validate_progress_step_state(obj.get("step_state"))
+            or _validate_progress_step_state(step_obj.get("state"))
+            or _validate_progress_step_state(step_obj.get("status"))
+            or _validate_progress_step_state(obj.get("state"))
+            or _validate_progress_step_state(obj.get("status"))
+        )
+        if step_state is not None:
+            state["step_state"] = step_state
+
+    adapter = state.get("adapter")
+    if not isinstance(adapter, str) or adapter not in ADAPTERS:
+        adapter = "agy_exec"
+    updated_at = round(time.time(), 3)
+    if not (isinstance(updated_at, float) and math.isfinite(updated_at) and updated_at > 0):
+        return
+    state["updated_at"] = updated_at
+
+    sanitized: dict[str, object] = {
+        "adapter": adapter,
+        "updated_at": updated_at,
+    }
+    valid_conv = _validate_progress_conversation_id(state.get("conversation_id"))
+    if valid_conv is not None:
+        sanitized["conversation_id"] = valid_conv
+    valid_idx = state.get("step_index")
+    if type(valid_idx) is int and 0 <= valid_idx <= 1_000_000:
+        sanitized["step_index"] = valid_idx
+    valid_type = _validate_progress_step_type(state.get("step_type"))
+    if valid_type is not None:
+        sanitized["step_type"] = valid_type
+    valid_state = _validate_progress_step_state(state.get("step_state"))
+    if valid_state is not None:
+        sanitized["step_state"] = valid_state
+
+    try:
+        _write_json_atomic(progress_path, sanitized)
+    except OSError:
+        pass
 
 
 def _run_agy_exec(
@@ -1513,19 +1894,32 @@ def _run_agy_exec(
     is_readonly_analysis = _is_readonly_analysis(context)
     head_before = None if is_readonly_analysis else (_git_head(workspace) if _is_git_worktree(workspace) else None)
 
-    normalized_model = _normalize_agy_model(model)
     normalized_effort = _normalize_agy_effort(effort)
+    normalized_model = _align_agy_model_effort(_normalize_agy_model(model), normalized_effort)
 
     cmd = [binary]
     if normalized_model:
         cmd.extend(["--model", normalized_model])
     if normalized_effort:
         cmd.extend(["--effort", normalized_effort])
-    cmd.extend(["--output-format", "json", "--disable-slash-commands"])
+    cmd.extend(["--output-format", "stream-json", "--disable-slash-commands"])
     if is_readonly_analysis:
         cmd.extend(["--mode", "plan", "--sandbox"])
     else:
         cmd.extend(["--dangerously-skip-permissions", "--sandbox"])
+
+    progress_path = result_path.parent / "progress.json"
+    progress_state: dict[str, object] = {
+        "adapter": "agy_exec",
+        "conversation_id": None,
+        "step_index": None,
+        "step_type": None,
+        "step_state": None,
+        "updated_at": None,
+    }
+
+    def _on_agy_line(line: str) -> None:
+        _update_agy_progress_from_line(line, progress_state, progress_path)
 
     use_preview_bridge = (
         not is_readonly_analysis
@@ -1546,10 +1940,11 @@ def _run_agy_exec(
                     cmd,
                     workspace,
                     extra_env={"COCO_PREVIEW_BRIDGE_DIR": str(bridge_path)},
+                    on_stdout_line=_on_agy_line,
                 )
     else:
         cmd.extend(["-p", prompt])
-        completed = _run_streamed(cmd, workspace)
+        completed = _run_streamed(cmd, workspace, on_stdout_line=_on_agy_line)
 
     event = _parse_agy_json_event(completed.stdout)
     classified: str | None = None
