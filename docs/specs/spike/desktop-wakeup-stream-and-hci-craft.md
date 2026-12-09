@@ -1,8 +1,8 @@
 ---
-summary: 定义 CoCo M18（Beta 15，COCO-BETA-R64～R68）冻结规格：Codex Desktop 原位异步唤醒、agy_exec 实时 stream-json 进度可观测、NODE_PATH 透传与多视图 ui_probe、HCI 设计哲学与去重 Prompt、精细化多 Harness 档位适配。
+summary: 定义 CoCo M18（Beta 15，COCO-BETA-R64～R68）及 M19.1（Beta 16.1，COCO-BETA-R74）冻结规格：Codex Desktop 原位异步唤醒（含 queue-first 防竞态与 detach 延迟失败恢复）、agy_exec 实时 stream-json 进度可观测、NODE_PATH 透传与多视图 ui_probe、HCI 设计哲学与去重 Prompt、精细化多 Harness 档位适配。
 read_when:
-  - 设计、实现、复核或验收 M18（Beta 15）Codex Desktop 原位唤醒、agy_exec 流式进度、NODE_PATH 透传、ui_probe.views、HCI 哲学解耦、Oracle Prompt 去重或跨 Harness 档位适配
-  - 核对 COCO-BETA-R64 至 COCO-BETA-R68 契约、替代关系与防过拟合边界
+  - 设计、实现、复核或验收 M18（Beta 15）/ M19.1（Beta 16.1）Codex Desktop 原位唤醒、queue-first 唤醒路由、detach 后延迟失败恢复、agy_exec 流式进度、NODE_PATH 透传、ui_probe.views、HCI 哲学解耦、Oracle Prompt 去重或跨 Harness 档位适配
+  - 核对 COCO-BETA-R64 至 COCO-BETA-R68 及 COCO-BETA-R74 契约、替代关系与防过拟合边界
 ---
 
 # Desktop 原位唤醒、流式可观测与 HCI 工艺（desktop-wakeup-stream-and-hci-craft 维度）
@@ -64,3 +64,30 @@ read_when:
   3. **技能手册与 README 对齐**：紧凑更新 `skills/SKILL.md`、`skills/roles/leader.md` 与 `README.md`，覆盖 Desktop `codex queue` 原位唤醒、`stream-json` `live_progress`、`NODE_PATH` 自动继承、`ui_probe.views` 与 `xhigh` 多 Harness 档位适配，保持 `skills/SKILL.md` + `skills/roles/leader.md` 合计 `<= 22,000` 字节且零 Demo 过拟合词。
 - **验收标准**：`hydrogen` + `ultra`/`xhigh` 在混合池中精确选中 `gemini-4-hydrogen-xhigh`；`_run_agy_exec` 对 `gemini-4-hydrogen-high` + `effort="xhigh"` 输出 `--model gemini-4-hydrogen --effort xhigh`；技能手册预算与防过拟合检查全通。
 - **来源**：2026-12-09 用户要求细化 1.3 跨 Harness 档位适配并执行 5 项优化；状态 `approved / complete`（候选 `7dc17d3`）。
+
+## COCO-BETA-R74 Codex Desktop `queue-first` 唤醒、同步超时与 detach 延迟失败恢复
+
+- **要求（`adapters/wakeup_harnesses.py`、`controller/daemon.py`）**：
+  1. **同步队列超时与 detach 阈值解耦（`adapters/wakeup_harnesses.py`）**：
+     - `_SessionWakeup._run` 将 `detach=False` 的同步等待超时（`wait_timeout`，用于 `codex queue --resume`，默认 `15.0s`）与 `detach=True` 的启动观察窗口（默认 `2.5s`）分离，杜绝 `codex queue` 耗时超过 `2.5s` 被误杀为 `WAKEUP_EXEC_FAILED`。
+  2. **Desktop / 持锁会话 `queue-first` 路由（`adapters/wakeup_harnesses.py`）**：
+     - 提供只读安全锁探针 `_has_active_writer_lock(session_id)`：按 `CODEX_HOME`（默认 `~/.codex`）安全解析 `<codex_home>/thread-writer-locks/<session_id>.lock`（拒绝 NUL、路径穿越、目录或锁文件符号链接、非当前 UID 归属），以 `os.O_RDONLY | os.O_NOFOLLOW` 打开并用非阻塞 `fcntl.flock(fd, LOCK_SH | LOCK_NB)` 探测；仅当命中 `BlockingIOError`（存在活跃独占写锁）时返回 `True`（不支持 `fcntl` 或文件不存在时安全返回 `False`）。
+     - 在 `delivery_mode == "auto"` 下，当 `callback` 含已解析的 `remote` 控制端 **或** `_has_active_writer_lock(session_id)` 为 `True` 时，**优先执行同步非 detach 的 `codex queue`**（`--resume`，严禁传 `-m`/effort）：
+       - 退出 0 时直接返回 `{"delivered": True, "status": "DELIVERED", "delivery_mode": "queue", "strategy": "queue_first"}`（彻底消除 `exec resume` `2.5s` detach 竞态丢消息）。
+       - 仅当优先 `codex queue` 自身失败（非零或超时）时，回退 `codex exec resume`（含 1 次短重试与 post-detach 监控）；若 `exec resume` 命中 `ACTIVE_WRITER_CONFLICT`（无论在 `2.5s` 内或 detach 之后），直接兜底 `codex exec fork --skip-git-repo-check`（不带 `--remote`，不重复调已失败的 `codex queue`），返回 `fallback: "fork", fallback_reason: "ACTIVE_WRITER_CONFLICT"`。
+     - 当 `delivery_mode == "auto"` 且既无 `remote` 又无活跃写锁时（纯无头 CLI `codex exec`），保持先走 `codex exec resume` → `ACTIVE_WRITER_CONFLICT` 时回退 `codex queue`（同步非 detach）→ `queue` 失败再兜底 `codex exec fork`。
+     - `delivery_mode == "queue"`（直调同步 `codex queue`）与 `delivery_mode == "resume"`（跳过 `codex queue`，仅 `exec resume` → `exec fork`）语义保持不变。
+  3. **detach 后持续监控、延迟失败上报与延迟持锁自动补发（`adapters/wakeup_harnesses.py`、`controller/daemon.py`）**：
+     - `dispatch_wakeup(callback, message, *, payload, on_update=None)` 支持可选仅关键字回调 `on_update(receipt: dict)`（未传时 100% 向后兼容）。
+     - 当 `detach=True` 的子进程在初始观察窗口（`2.5s`）超时后进入后台，**不得在父进程退出 `ExitStack` 时关闭并丢弃其 `stdout`/`stderr` 临时文件**；必须将 `proc` 及输出临时文件所有权移交后台监控线程（`finally` 中确保关闭零泄漏）。
+     - 监控线程等待 `proc.wait()` 结束后：若 `returncode == 0` 静默收尾；若 `returncode != 0`，按 `_WAKEUP_OUTPUT_READ_CAP`（65536 字节）读取输出并分类 `reason = _failure_reason(combined)`（**严禁透出任何原始 stderr 或凭据**）：
+       - 若为 `codex` 的 `exec resume` 延迟命中 `ACTIVE_WRITER_CONFLICT`：自动执行后续恢复链路（`auto` 且未先试过 `queue` 时先试 `codex queue --resume`，成功则上报 `{"harness": "codex", "delivered": True, "status": "DELIVERED", "delivery_mode": "queue", "fallback": "queue", "fallback_reason": "ACTIVE_WRITER_CONFLICT", "late_recovery": True}`；`queue` 已失败或 `resume` 模式则兜底 `codex exec fork --skip-git-repo-check` 并上报 `fallback: "fork", late_recovery: True`，禁止无限递归）。
+       - 若为其他延迟失败（如 `WAKEUP_EXIT_NONZERO` / `SESSION_BUSY`）或延迟恢复仍失败：通过 `on_update` 上报 `{"harness": <name>, "delivered": False, "status": "FAILED", "detached": True, "pid": proc.pid, "exit_code": proc.returncode, "reason": <reason>, "late_failure": True}`（不含 `error_excerpt` 或原始日志）。
+     - `controller/daemon.py` 在 `_run_wave_job` 调用 `dispatch_wakeup` 时传入线程安全的 `on_update`（通过事件循环 `call_soon_threadsafe` 持久化更新 `wave_job.wakeup_receipt` 并触发 `_notify_events()`；仅当已持久化的 `wakeup_receipt` 仍对应同一 `detached` 进程 `pid` 且守护进程未停止时更新，避免覆盖新状态）。
+  4. **显式替代声明**：本条替代 `COCO-BETA-R64` 第 3 条及 M17/M18 测试中“当 `delivery_mode == 'auto'` 且携带 `remote` 控制端时仍先试 2 次 `exec resume` 再回退 `queue`”的旧顺序（改为有 `remote` 或活跃写锁时直接 `queue-first`，无 `remote` 且无持锁时继续先 `exec resume` 再按三阶回退）。
+- **验收标准**：
+  - `delivery_mode="auto"` 携带 `remote`（`unix://` 或 `ws://`）或目标线程存在真实 `flock` 独占锁时，首次即同步调用 `codex queue --resume` 且返回 `strategy="queue_first", delivery_mode="queue"`；当优先 `queue` 失败时回退 `exec resume` → `exec fork` 且不重复调 `queue`。
+  - 同步 `codex queue`（`detach=False`）耗时超过 `2.5s`（如 `2.9s`）不被误杀，正常返回 `DELIVERED`。
+  - `exec resume` 在 `2.5s` detach 后（如 `2.9s`）因 `already has an active writer` 失败时，后台监控线程自动补发 `codex queue`（`auto`）或 `codex exec fork`（`resume`）并通过 `on_update` / `daemon` 更新 `wave_job.wakeup_receipt`（含 `late_recovery: True`）；普通延迟非零退出更新为 `status="FAILED", late_failure: True` 且零原始 stderr 泄露。
+  - 符号链接或异属主的锁文件被安全忽略，不会误判持锁。
+- **来源**：2026-12-09 A/B #10（`TriageDesk`）实机复盘（`07:25:07.352Z` 请求、`07:25:10.305Z` 返回 `active writer`，跨过 `2.5s` detach 线丢唤醒）与用户授权；状态 `approved / in_progress`。
