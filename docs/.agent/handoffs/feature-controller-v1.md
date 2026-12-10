@@ -1,8 +1,8 @@
 ---
-summary: 保存 feature/controller-v1 在 M21（Beta 18，候选 00afc96）代理透传、[hidden] 硬门禁与感知响应哲学落地后的交接状态。
+summary: 保存 feature/controller-v1 在 Milestone #1（v0.2-beta18，候选 00afc96 / 文档 690e2b6）收口与 A/B #12 验收后的跨会话交接，指向下一阶段 M22（dsh 与 agy 深度适配及防滞后唤醒）。
 read_when:
-  - 在 feature/controller-v1 分支检视 M21（Beta 18）交付成果、双轨跨家族复核、全量回归与 A/B #12 准备状态
-  - 核对 COCO-BETA-R79～R82 落地证据及 managit 感知响应哲学同步基线
+  - 新会话在 feature/controller-v1 接手 CoCo 开发并启动 M22（dsh & agy 宿主深度适配与防滞后唤醒）
+  - 核对 Milestone #1（v0.2-beta18）收口基线、A/B #12 结论、Codex 协议笔记与未决人工门禁
 ---
 
 # 跨会话交接文档
@@ -12,30 +12,30 @@ read_when:
 ## 基线信息
 
 - **当前分支**：`feature/controller-v1`
-- **关联工作提交**：M21（Beta 18）代码候选 `00afc96`（冻结 `COCO-BETA-R79`～`R82` 与 5 项独立红测 Oracle `cd52b3c` → Track A `gpt-6.2-sol high` + `gemini-4-neon-high` R2 `PASS` 与 Track B Gemini 4 + `gpt-6-astra medium` R2 `PASS` 双轨集成 `00afc96`）；`managit` 侧独立分支 `feature/frontend-conventions`（`2112a24` / `9153b29`）已重装至 `~/.local/bin/managit`
-- **关联 Issue / PR / 规格**：[PR #1](https://github.com/AMindFlow/CoCo/pull/1)、[runner-proxy-hidden-dom-and-responsiveness.md](../../specs/spike/runner-proxy-hidden-dom-and-responsiveness.md)、[philosophy-reference-prompt-and-friction-reduction.md](../../specs/spike/philosophy-reference-prompt-and-friction-reduction.md)
-- **Checkpoint 来源**：手工提炼（M21 Beta 18 代码与治理同步完成，准备 Beta 18 洁净室打包与 A/B #12 `Release Inspector` + OpenAI Sites 实测）
-- **更新时间**：`2026-12-10 13:18`
+- **关联工作提交**：代码候选 `00afc96`（M21 Beta 18，`COCO-BETA-R79`～`R82`）；文档同步 `690e2b6`（[Codex 宿主笔记](../../workflow/codex-harness-notes.md)、[项目路线图](../../project/roadmap.md)、[当前状态](../../project/current-state.md)）；`managit` 独立仓库 `feature/frontend-conventions`（`2112a24` / `9153b29`）已重装至 `~/.local/bin/managit`
+- **关联 Issue / PR / Milestone**：
+  - 收口基线：[Milestone #1 · v0.2-beta18](https://github.com/AMindFlow/CoCo/milestone/1)、[PR #1](https://github.com/AMindFlow/CoCo/pull/1)
+  - 下一阶段追踪：[Milestone #2 · M22](https://github.com/AMindFlow/CoCo/milestone/2)、[Issue #3](https://github.com/AMindFlow/CoCo/issues/3)（历史接续入口：[Issue #2](https://github.com/AMindFlow/CoCo/issues/2)）
+- **Checkpoint 来源**：手工提炼（Milestone #1 收口与交接准备）
+- **更新时间**：`2026-12-10 15:08`
 
 ## 即时接手
 
-- **已完成进展（G0～M21 `COCO-BETA-R1`～`R82` 全部达成 `approved / complete`）**：
-  - **M21（Beta 18，`00afc96`）**：
-    - `R79` Runner 代理/CA 透传与 `agy_exec` 修复：`controller/daemon.py` 导出 20 键 `RUNNER_ENV_ALLOWLIST` 并同步 `adapters/cli_harnesses.py` `_SAFE_ENV_KEYS`（透传大小写代理、CA 证书与 `USER`/`LOGNAME`，严格保留 `_FORBIDDEN_CHILD_ENV` 过滤，离线探活 `_run_probe_cmd` 对大小写代理双黑洞隔离）；`_run_agy_exec` 对已带档位后缀的模型不再重复追加 `--effort`，非零退出时经含 `socks://` 与嵌 `@` 用户信息脱敏的 `_scrub_secret_text` 透出单行错误摘要（`<= 240` 字符）。
-    - `R80` 通用 `[hidden]` CSS 级联暴露硬缺陷门禁：`controller/ui_probe.py` 新增 `H4_HIDDEN_ATTR_OVERRIDDEN` 硬门禁与 `visual_telemetry.hidden_overridden_count`，精准拦截 `.alert { display: flex }` / `.btn { display: inline-flex }` 覆盖 `[hidden]` 导致的空框体暴露，同时兼容关闭态 `display: none` 祖先、非视觉元数据标签与 HTML 标准 `hidden="until-found"`（`content-visibility: hidden`）。
-    - `R81` 感知响应哲学：`controller/design_references.py` `HCI_DESIGN_PHILOSOPHIES` 新增 `perceived_responsiveness`（Doherty 阈值、即时框架与加载过渡、避免冗余串行等待），并在 `adapters/cli_harnesses.py` 纯哲学 UI 提示中对齐（零硬编码 UI 处方）。
-    - `R82` 技能收敛：`skills/SKILL.md`、`skills/roles/leader.md` 与 `README.md` 纳入 `H4_HIDDEN_ATTR_OVERRIDDEN`、托管 `ui_probe.views`（`click_text`）优先于重复手工浏览器 E2E、以及 Codex Desktop 下优先 `wave.start` Codex `remote: "auto"` 回调（`SKILL.md + leader.md = 21,744 B <= 22,000 B`）。
-    - **双轨跨家族审查与全量验证**：Track A（`fa0c787`，`gpt-6.2-sol high`）→ `gemini-4-neon-high` R2 **`PASS`**；Track B（`082e667`，Gemini 4）→ `gpt-6-astra medium` R2 **`PASS`**；全量并行回归 **`1,216 passed, 13 skipped, 52 subtests passed`（`3m31s`，0 失败）**。
-  - **`managit` 同步（独立仓 `feature/frontend-conventions` `2112a24` / `9153b29`）**：双语 `frontend.md` 补齐 `Perceived Responsiveness / Doherty Threshold`（50 行 `< 60`），经 `cargo fmt`/`clippy`/`test`（13/13）与 `gpt-6-astra medium` R2 `PASS` 并重装 `~/.local/bin/managit`。
-- **下一步**：
-  1. 构建并洁净室自检 Beta 18 试用包 `/tmp/coco-trial-bundle-v18`（含实测带代理的 `agy_exec` 行为）；
-  2. 执行 A/B #12（`Release Inspector · 发布候选体检台`，口语化首轮提示词 + 部署 OpenAI Sites）`managit` 臂无头对照实验，并向人类交付配套 CoCo Beta 18 臂提示词。
+- **Milestone #1（G0 + M0–M21 `COCO-BETA-R1`～`R82`）已完成并验证**：
+  - **全量并行回归**：`.venv/bin/python -m pytest -n auto -q -p no:cacheprovider` → **`1,216 passed, 13 skipped, 52 subtests passed`**（0 失败）。
+  - **文档治理校验**：`~/.local/bin/managit check --root .` → **`0 error(s)`**（5 条历史长基线软告警）。
+  - **A/B #12 实证（`Release Inspector` + OpenAI Sites + iPhone 15 Pro 自然语言追改）**：
+    - 首轮建项 + 部署 CoCo Beta 18 墙钟 **`17m04s`** 优于 `managit` `20m47s`（-17.8%），总加权算力基本打平（`3.288M` vs `3.292M`）；R79 代理透传使 5 次 `agy_exec` 0 次挂死且 Hydrogen + GPT 核心 + GPT 测试三路真并发；产出的 Master–Detail 工作台在 `coco-ui-probe --strict-ergonomics` 双视口（`1440x900` / `393x852`）均 0 告警（`hidden_overridden_count = 0`）。
+    - 二轮自然语言移动端追改顺利冻结 `rc2-mobile` 并更新线上；全程总墙钟 CoCo `30m34s` 优于 `managit` `32m14s`（-5.2%），总加权算力 `6.423M` vs `5.920M`（+8.5%，去 5 次滞后唤醒后 +6.5%）。
+- **已沉淀复用知识**：[codex-harness-notes.md](../../workflow/codex-harness-notes.md) 已记录实机验证过的两项结论——(1) 用 `codex app-server --stdio`（`clientInfo.name="vscode"`）`thread/start` + `turn/start` 直接创建无分叉 Desktop/iOS 可见会话（`source="vscode", forked_from_id=None`）；(2) Codex `app-server` 协议原生支持 `turn/steer` 插队，但默认 Codex Desktop 仅走私有 `stdio` 管道，外部进程仅可写 `queue_1.sqlite`。
+- **下一会话直接动作（启动 M22 · [Issue #3](https://github.com/AMindFlow/CoCo/issues/3)）**：
+  1. 调研并冻结 M22 规格（`docs/specs/spike/`），覆盖：`dsh` 与 `agy` 宿主深度适配（受管派发、会话发现、进度可观测、双向异步唤醒与能力分级 `steer / queue / resume`）、CoCo 侧过期唤醒抑制与去重（消除 A/B #12 中 5 次滞后僵尸通知）及 `wave.start` 通知模式区分、以及二轮追改跨基线对齐与 `ui_probe` `sr-only`/弹窗遮挡边界收敛。
+  2. 先由独立 Test 冻结红测 Oracle，再并行实现、双向异家只读复核与全量回归。
 - **验证入口**：
-  - 文档治理检查：`~/.local/bin/managit check --root .`（0 错误，历史长基线软告警单列）
-  - 全量并行回归：`.venv/bin/python -m pytest -n auto -q -p no:cacheprovider`（`1,216 passed, 13 skipped`，约 `3m31s`）
+  - 文档治理：`~/.local/bin/managit check --root .`
+  - 全量回归：`.venv/bin/python -m pytest -n auto -q -p no:cacheprovider`
 
 ## 未决风险与阻塞
 
-- `main` 仍停留在初始化基线 `6e0c559`，尚无直推、合入 `main`、打标签或正式发布授权。
-- `CoCo-demo-codex` PR #2 历史 `UNKNOWN` 推送维持冻结，严禁重推或清空 `UNKNOWN`。
-- AC-010 结构化 Review 模式在真实平台确认前保持阻断；触发评论仅使用 `@codex review` 与操作标记。
+- **主分支与发版硬门禁**：`main` 仍停留在初始化基线 `6e0c559`；将 `feature/controller-v1`（[PR #1](https://github.com/AMindFlow/CoCo/pull/1)）合入 `main`、打 Tag 或发布 GitHub Release 均须等人类明确授权（目前以 [Milestone #1](https://github.com/AMindFlow/CoCo/milestone/1) 完成阶段收口）。
+- **既有演示仓遗留项**：`CoCo-demo-codex` PR #2 历史 `UNKNOWN` 推送维持冻结（严禁重推或清空 `UNKNOWN`）；AC-010 结构化 Review 模式保持阻断；触发远端评论仅用 `@codex review` 与操作标记。
