@@ -4,6 +4,7 @@ import asyncio
 from base64 import b64decode
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import socketserver
 from threading import Event, Thread
 import time
 
@@ -64,7 +65,12 @@ def models_server():
             calls.append(("POST", self.path, "unexpected"))
             self.send_error(405)
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Models) as server:
+    class _FastThreadingHTTPServer(ThreadingHTTPServer):
+        def server_bind(self):
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address[:2]
+
+    with _FastThreadingHTTPServer(("127.0.0.1", 0), Models) as server:
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
@@ -281,38 +287,35 @@ import socket
 import sys
 import time
 
-from controller.core import Controller
+import controller.daemon as daemon_module
 from controller.daemon import main
-from controller.resource_probes import ProbeSample
+from controller.resource_probes import ProbeSample, verify_binding
 
 signals, mode = Path(sys.argv[1]), sys.argv[2]
 if mode == 'revoke':
+    # Disable background automatic probes in this fault-injection daemon so only the
+    # explicit `resources.probe` submission enters the revocation boundary.
+    daemon_module.due_probe = lambda *args, **kwargs: None
     sampled = False
     normal_to_thread = asyncio.to_thread
-    normal_refresh = Controller.refresh_resources
 
-    async def mark_sample_finished(work, *args, **kwargs):
+    async def pause_before_adoption(work, *args, **kwargs):
         global sampled
-        result = await normal_to_thread(work, *args, **kwargs)
-        if isinstance(result, ProbeSample) and not (signals / 'awaiting-adoption').exists():
-            sampled = True
-        return result
-
-    def pause_after_config_refresh(core):
-        global sampled
-        result = normal_refresh(core)
-        if sampled:
+        if sampled and work is verify_binding:
             sampled = False
             (signals / 'awaiting-adoption').touch()
             deadline = time.monotonic() + 20
             while not (signals / 'allow-adoption').exists():
                 if time.monotonic() >= deadline:
                     raise TimeoutError('Fixture timed out before granting the adoption step')
-                time.sleep(0.01)
+                await asyncio.sleep(0.01)
+            return await normal_to_thread(work, *args, **kwargs)
+        result = await normal_to_thread(work, *args, **kwargs)
+        if isinstance(result, ProbeSample) and not (signals / 'awaiting-adoption').exists():
+            sampled = True
         return result
 
-    asyncio.to_thread = mark_sample_finished
-    Controller.refresh_resources = pause_after_config_refresh
+    asyncio.to_thread = pause_before_adoption
 else:
     resolve = socket.getaddrinfo
 

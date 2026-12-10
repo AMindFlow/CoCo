@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import math
 import os
 import subprocess
 import sys
@@ -36,9 +37,9 @@ class LocalDelivery:
                 stdout=subprocess.DEVNULL,
                 stderr=log,
             )
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 20
         while time.monotonic() < deadline and self.daemon.poll() is None:
-            result = self.cli_process("daemon.health", {"scope_id": "authority"})
+            result = self.cli_process("daemon.health", {"scope_id": "authority"}, timeout=10)
             if result.returncode == 0:
                 return
             time.sleep(0.025)
@@ -53,9 +54,19 @@ class LocalDelivery:
                 self.daemon.kill()
                 self.daemon.wait(timeout=5)
 
-    def cli_process(self, command, payload):
+    def cli_process(self, command, payload, *, timeout=None):
         env = os.environ.copy()
         env.pop("COCO_TOKEN", None)
+        if timeout is None:
+            wall = payload.get("wall_seconds") if isinstance(payload, dict) else None
+            timeout = 30.0
+            if isinstance(wall, (int, float)) and not isinstance(wall, bool):
+                try:
+                    wall_float = float(wall)
+                except OverflowError:
+                    wall_float = 0.0
+                if math.isfinite(wall_float) and 0 < wall_float <= 600:
+                    timeout = max(30.0, wall_float + 15.0)
         return subprocess.run(
             [
                 str(Path(sys.executable).with_name("deliveryctl")), "--home", str(self.home),
@@ -63,7 +74,7 @@ class LocalDelivery:
             ],
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=timeout,
             check=False,
             env=env,
         )
