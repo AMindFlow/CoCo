@@ -13,7 +13,7 @@ read_when:
 ## 基线状态
 
 - **默认分支**：`main`（远端仍停留在初始化基线 `6e0c55912ced9e658480e749fce981a1451d932e`，尚无已批准的 CI workflow 基线，禁止直推或未经授权合入）。
-- **活跃开发主分支**：`feature/controller-v1`，已合并 G0（`8202242`）、M0–M20（`28c4fc0`～`c954340`）与 **M21（Beta 18）技术完成候选 `00afc96`**（冻结 `COCO-BETA-R79`～`R82` 与 5 项独立红测 Oracle `cd52b3c` → Track A `gpt-6.2-sol high` + `gemini-4-neon-high` R2 `PASS` 与 Track B Gemini 4 + `gpt-6-astra medium` R2 `PASS` 双轨集成 `00afc96`：Runner 代理/CA 环境变量安全透传、`agy_exec` 档位后缀去重与脱敏错误摘要、`ui_probe` `[hidden]` CSS 暴露硬门禁 `H4_HIDDEN_ATTR_OVERRIDDEN`、`perceived_responsiveness` 感知响应哲学与技能收敛；全量并行回归 **`1,216 passed, 13 skipped, 52 subtests passed`** 0 失败），关联 draft [PR #1](https://github.com/AMindFlow/CoCo/pull/1)（状态 `approved / complete`）。
+- **活跃开发主分支**：`feature/controller-v1`，已合并 G0（`8202242`）、M0–M20（`28c4fc0`～`c954340`）与 **M21（Beta 18）技术完成候选 `00afc96`**（冻结 `COCO-BETA-R79`～`R82` 与 5 项独立红测 Oracle `cd52b3c` → Track A `gpt-6.2-sol high` + `gemini-4-neon-high` R2 `PASS` 与 Track B Gemini 4 + `gpt-6-astra medium` R2 `PASS` 双轨集成 `00afc96`：Runner 代理/CA 环境变量安全透传、`agy_exec` 档位后缀去重与脱敏错误摘要、`ui_probe` `[hidden]` CSS 暴露硬门禁 `H4_HIDDEN_ATTR_OVERRIDDEN`、`perceived_responsiveness` 感知响应哲学与技能收敛），并已完成 **`v0.2.0` 发版前置工程收口**（版本号升至 `0.2.0`、新增 `.github/workflows/release.yml`、`.github/workflows/test.yml` 启用 `pytest -n auto` 并行回归并修复 Ubuntu/macOS 4 项 CI 根因），关联 draft [PR #1](https://github.com/AMindFlow/CoCo/pull/1)（状态 `approved / complete`，待人类授权合入 `main` 与打 `v0.2.0` Tag）。
 - **治理迁移基线（G0）**：已完成 `AMindFlow/managit@9f44dbed89dcd2e51c9badc4871d02ef26b5f4f6`（CLI `0.1.0`）迁移、`managit check --root .` 零错误核验及独立 `GPT-6 Astra (medium)` 静态复核（`PASS_WITH_MINOR_NOTES`，0 P0/P1/P2），已合入 `feature/controller-v1`（技术完成，待最终人审）。
 
 ## 阶段焦点
@@ -43,7 +43,7 @@ read_when:
 ## 验证入口
 
 - **文档防漂移检查**：`managit check --root .`（推送前须 0 错误；历史长基线文档的 150 行软预算告警单列）
-- **本地单元测试与集成回归**：`.venv/bin/python -m pytest -n auto -q -p no:cacheprovider`（约 `2m44s`，`tests/conftest.py` 自动封顶 8 worker + `--dist loadfile`；单进程调试用 `.venv/bin/python -m pytest -q`；远端 CI：`.github/workflows/test.yml`）
+- **本地单元测试与集成回归**：`.venv/bin/python -m pytest -n auto -q -p no:cacheprovider`（`tests/conftest.py` 自动封顶 8 worker + `--dist loadfile`；单进程调试用 `.venv/bin/python -m pytest -q`；远端 CI：`.github/workflows/test.yml` 同用 `pytest -n auto -q -p no:cacheprovider`；Tag 发版流水线：`.github/workflows/release.yml`）
 - **可选本地性能量测**：`python -m pytest -q -s tests/measure_local_performance.py --tb=short`（默认 CI 不收集）
 
 ## 下一步建议阅读

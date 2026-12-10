@@ -1,0 +1,328 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing Git release tag to verify, build, and publish (e.g. v0.2.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify-tag:
+    name: verify-tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.verify.outputs.version }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+    steps:
+      - name: Validate tag reference
+        id: resolve
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          if ! [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag format: ${TAG}"
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          if [[ "${TAG}" == *-* ]]; then
+            echo "prerelease=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "prerelease=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.resolve.outputs.tag }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify tag matches package version
+        id: verify
+        shell: bash
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          python3 - <<'PYTHON'
+          import ast
+          import os
+          from pathlib import Path
+          import sys
+          import tomllib
+
+          tag = os.environ["TAG"]
+          pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          version = pyproject["project"]["version"]
+          expected_tag = f"v{version}"
+          if tag != expected_tag:
+              sys.exit(f"Tag mismatch: tag={tag!r} != expected={expected_tag!r} from pyproject.toml")
+
+          init_tree = ast.parse(Path("controller/__init__.py").read_text(encoding="utf-8"))
+          init_version = None
+          for node in init_tree.body:
+              if isinstance(node, ast.Assign):
+                  for target in node.targets:
+                      if isinstance(target, ast.Name) and target.id == "__version__":
+                          init_version = ast.literal_eval(node.value)
+          if init_version != version:
+              sys.exit(f"Version mismatch: controller/__init__.py={init_version!r} != pyproject.toml={version!r}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={version}\n")
+          print(f"Verified tag {tag} matches coco-delivery {version}")
+          PYTHON
+
+  build-and-publish:
+    name: build-and-publish
+    needs: verify-tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.verify-tag.outputs.tag }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned build backend
+        run: |
+          python - <<'PYTHON'
+          import subprocess
+          import sys
+          import tomllib
+
+          with open("pyproject.toml", "rb") as project:
+              build_requires = tomllib.load(project)["build-system"]["requires"]
+          subprocess.run([sys.executable, "-m", "pip", "install", *build_requires], check=True)
+          PYTHON
+
+      - name: Build deterministic wheel, sdist, skills bundle, and checksums
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify-tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          rm -rf dist
+          mkdir -p dist
+          python -m pip wheel --no-deps --no-build-isolation --wheel-dir dist .
+          python - <<'PYTHON'
+          import gzip
+          import os
+          from pathlib import Path
+          import tarfile
+          import time
+          import zipfile
+          from setuptools import build_meta
+
+          epoch = int(os.environ["SOURCE_DATE_EPOCH"])
+          zip_date = time.gmtime(epoch)[:6]
+          version = os.environ["VERSION"]
+          dist = Path("dist")
+
+          sdist_name = build_meta.build_sdist(str(dist))
+          expected_wheel = f"coco_delivery-{version}-py3-none-any.whl"
+          expected_sdist = f"coco_delivery-{version}.tar.gz"
+          if sdist_name != expected_sdist:
+              raise SystemExit(f"Unexpected sdist filename: {sdist_name!r} != {expected_sdist!r}")
+
+          def normalize_wheel(path: Path) -> None:
+              tmp = path.with_suffix(".whl.tmp")
+              with zipfile.ZipFile(path, "r") as zin:
+                  infos = sorted(zin.infolist(), key=lambda i: i.filename)
+                  with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+                      for info in infos:
+                          data = zin.read(info.filename)
+                          new_info = zipfile.ZipInfo(filename=info.filename, date_time=zip_date)
+                          new_info.compress_type = zipfile.ZIP_DEFLATED
+                          new_info.external_attr = info.external_attr
+                          zout.writestr(new_info, data)
+              tmp.replace(path)
+
+          def normalize_tar_gz(path: Path) -> None:
+              tmp = path.with_suffix(".gz.tmp")
+              with tarfile.open(path, "r:gz") as tin:
+                  members = sorted(tin.getmembers(), key=lambda m: m.name)
+                  with tmp.open("wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=epoch) as gz:
+                      with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tout:
+                          for member in members:
+                              data = tin.extractfile(member) if member.isfile() else None
+                              clean = tarfile.TarInfo(name=member.name)
+                              clean.type = member.type
+                              clean.size = member.size if member.isfile() else 0
+                              clean.mtime = epoch
+                              clean.uid = 0
+                              clean.gid = 0
+                              clean.uname = ""
+                              clean.gname = ""
+                              clean.mode = 0o755 if (member.isdir() or (member.mode & 0o111)) else 0o644
+                              clean.linkname = member.linkname
+                              tout.addfile(clean, data)
+              tmp.replace(path)
+
+          def build_skills_bundle(dest: Path) -> None:
+              entries = [Path("README.md")]
+              for root, dirs, files in os.walk("skills"):
+                  dirs[:] = sorted(d for d in dirs if d != "__pycache__")
+                  root_path = Path(root)
+                  entries.append(root_path)
+                  for name in sorted(files):
+                      if name.endswith(".pyc"):
+                          continue
+                      entries.append(root_path / name)
+              entries = sorted(set(entries), key=lambda p: p.as_posix())
+              with dest.open("wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=epoch) as gz:
+                  with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tout:
+                      for entry in entries:
+                          info = tout.gettarinfo(str(entry), arcname=entry.as_posix())
+                          info.mtime = epoch
+                          info.uid = 0
+                          info.gid = 0
+                          info.uname = ""
+                          info.gname = ""
+                          info.mode = 0o755 if (entry.is_dir() or (info.mode & 0o111)) else 0o644
+                          if entry.is_file():
+                              with entry.open("rb") as fh:
+                                  tout.addfile(info, fh)
+                          else:
+                              tout.addfile(info)
+
+          wheel_path = dist / expected_wheel
+          sdist_path = dist / expected_sdist
+          skills_path = dist / "coco-skills.tar.gz"
+          for path in (wheel_path, sdist_path):
+              if not path.is_file() or path.stat().st_size == 0:
+                  raise SystemExit(f"Missing or empty distribution artifact: {path}")
+          normalize_wheel(wheel_path)
+          normalize_tar_gz(sdist_path)
+          build_skills_bundle(skills_path)
+          PYTHON
+          (
+            cd dist
+            LC_ALL=C sha256sum \
+              "coco_delivery-${VERSION}-py3-none-any.whl" \
+              "coco_delivery-${VERSION}.tar.gz" \
+              "coco-skills.tar.gz" > SHA256SUMS
+          )
+          cat dist/SHA256SUMS
+
+      - name: Verify built wheel installs cleanly in isolation
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify-tag.outputs.version }}
+          VERIFY_VENV: ${{ runner.temp }}/verify-venv
+        run: |
+          set -euo pipefail
+          rm -rf "${VERIFY_VENV}"
+          python -m venv "${VERIFY_VENV}"
+          "${VERIFY_VENV}/bin/python" -m pip install --no-deps "dist/coco_delivery-${VERSION}-py3-none-any.whl"
+          cd "${RUNNER_TEMP}"
+          "${VERIFY_VENV}/bin/python" -I - <<'PYTHON'
+          import os
+          from pathlib import Path
+          import controller
+
+          installed = Path(controller.__file__).resolve()
+          venv_root = Path(os.environ["VERIFY_VENV"]).resolve()
+          if not installed.is_relative_to(venv_root):
+              raise SystemExit(f"Imported controller outside verify venv: {installed}")
+          if controller.__version__ != os.environ["VERSION"]:
+              raise SystemExit(f"Version mismatch: {controller.__version__!r} != {os.environ['VERSION']!r}")
+          print(f"Verified isolated wheel import: {installed} (version {controller.__version__})")
+          PYTHON
+
+      - name: Publish GitHub Release (byte-identical idempotency)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify-tag.outputs.tag }}
+          VERSION: ${{ needs.verify-tag.outputs.version }}
+          PRERELEASE: ${{ needs.verify-tag.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          ASSETS=(
+            "dist/coco_delivery-${VERSION}-py3-none-any.whl"
+            "dist/coco_delivery-${VERSION}.tar.gz"
+            "dist/coco-skills.tar.gz"
+            "dist/SHA256SUMS"
+          )
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            EXISTING_DIR="${RUNNER_TEMP}/existing-release"
+            MISSING_FILE="${RUNNER_TEMP}/missing-assets.txt"
+            rm -rf "${EXISTING_DIR}" "${MISSING_FILE}"
+            mkdir -p "${EXISTING_DIR}"
+            ASSET_COUNT="$(gh release view "${TAG}" --json assets --jq '.assets | length')"
+            if [ "${ASSET_COUNT}" -gt 0 ]; then
+              gh release download "${TAG}" --dir "${EXISTING_DIR}"
+            fi
+            EXISTING_DIR="${EXISTING_DIR}" MISSING_FILE="${MISSING_FILE}" python3 - <<'PYTHON'
+          import hashlib
+          import os
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          expected = [
+              f"coco_delivery-{version}-py3-none-any.whl",
+              f"coco_delivery-{version}.tar.gz",
+              "coco-skills.tar.gz",
+              "SHA256SUMS",
+          ]
+          dist_dir = Path("dist")
+          existing_dir = Path(os.environ["EXISTING_DIR"])
+          missing = []
+          for name in expected:
+              built_path = dist_dir / name
+              existing_path = existing_dir / name
+              if not existing_path.exists():
+                  missing.append(str(built_path))
+                  continue
+              built_bytes = built_path.read_bytes()
+              existing_bytes = existing_path.read_bytes()
+              if built_bytes != existing_bytes:
+                  b_sha = hashlib.sha256(built_bytes).hexdigest()
+                  e_sha = hashlib.sha256(existing_bytes).hexdigest()
+                  raise SystemExit(
+                      f"Refusing to overwrite published release asset {name}: "
+                      f"built sha256={b_sha} != published sha256={e_sha}"
+                  )
+          Path(os.environ["MISSING_FILE"]).write_text("\n".join(missing), encoding="utf-8")
+          PYTHON
+            mapfile -t MISSING < "${MISSING_FILE}"
+            if [ "${#MISSING[@]}" -gt 0 ] && [ -n "${MISSING[0]}" ]; then
+              gh release upload "${TAG}" "${MISSING[@]}"
+            else
+              echo "Release ${TAG} already contains byte-identical assets; skipping upload."
+            fi
+          else
+            EXTRA_ARGS=()
+            if [ "${PRERELEASE}" = "true" ]; then
+              EXTRA_ARGS+=(--prerelease)
+            fi
+            gh release create "${TAG}" "${ASSETS[@]}" \
+              --title "CoCo ${TAG}" \
+              --generate-notes \
+              "${EXTRA_ARGS[@]}"
+          fi
