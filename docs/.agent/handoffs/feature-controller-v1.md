@@ -1,5 +1,5 @@
 ---
-summary: 保存 feature/controller-v1 在 Milestone #1（v0.2-beta18，候选 00afc96 / 文档 690e2b6）收口与 A/B #12 验收后的跨会话交接，指向下一阶段 M22（dsh 与 agy 深度适配及防滞后唤醒）。
+summary: 保存 feature/controller-v1 在 v0.2.0 发版前置收口（CI 修复 27c95eb、发版流水线与版本升至 0.2.0 9ed2aa9）后的跨会话交接，待人类授权合入 main 与打 Tag，后续指向 M22。
 read_when:
   - 新会话在 feature/controller-v1 接手 CoCo 开发并启动 M22（dsh & agy 宿主深度适配与防滞后唤醒）
   - 核对 Milestone #1（v0.2-beta18）收口基线、A/B #12 结论、Codex 协议笔记与未决人工门禁
@@ -12,18 +12,26 @@ read_when:
 ## 基线信息
 
 - **当前分支**：`feature/controller-v1`
-- **关联工作提交**：代码候选 `00afc96`（M21 Beta 18，`COCO-BETA-R79`～`R82`）；交付与文档同步 `534d106`（面向未接入 Agent 的分步接入 [README.md](../../../README.md)、先冻结再部署与让出 turn 技能引导、[Codex 宿主笔记](../../workflow/codex-harness-notes.md) A/B #12 三项待办、`coco-console` 按钮样式修正，经 `gpt-6-astra medium` `PASS`）；`managit` 独立仓库 `feature/frontend-conventions`（`2112a24` / `9153b29`）已重装至 `~/.local/bin/managit`
+- **关联工作提交**：代码候选 `00afc96`（M21 Beta 18，`COCO-BETA-R79`～`R82`）；交付与文档同步 `534d106`；CI 修复与 xdist 并行 `27c95eb`；`v0.2.0` 版本同步与确定性发版流水线 `9ed2aa9`（经 `gpt-6-astra medium` R3 只读异家复核 `VERDICT: PASS`，0 P0/P1/P2）；`managit` 独立仓库 `feature/frontend-conventions`（`2112a24` / `9153b29`）已重装至 `~/.local/bin/managit`
 - **关联 Issue / PR / Milestone**：
   - 收口基线：[Milestone #1 · v0.2-beta18](https://github.com/AMindFlow/CoCo/milestone/1)、[PR #1](https://github.com/AMindFlow/CoCo/pull/1)
   - 下一阶段追踪：[Milestone #2 · M22](https://github.com/AMindFlow/CoCo/milestone/2)、[Issue #3](https://github.com/AMindFlow/CoCo/issues/3)（历史接续入口：[Issue #2](https://github.com/AMindFlow/CoCo/issues/2)）
-- **Checkpoint 来源**：手工提炼（Milestone #1 收口与交接准备）
-- **更新时间**：`2026-12-10 15:08`
+- **Checkpoint 来源**：手工提炼（无原生 compact；`v0.2.0` 发版前置工程收口与推送前交接）
+- **更新时间**：`2026-12-10 22:20`
 
 ## 即时接手
 
-- **Milestone #1（G0 + M0–M21 `COCO-BETA-R1`～`R82`）已完成并验证**：
-  - **全量并行回归**：`.venv/bin/python -m pytest -n auto -q -p no:cacheprovider` → **`1,216 passed, 13 skipped, 52 subtests passed`**（0 失败）。
+- **Milestone #1（G0 + M0–M21 `COCO-BETA-R1`～`R82`）及 `v0.2.0` 发版前置工程已完成并验证**：
+  - **CI 根因修复与并行化（`27c95eb`）**：
+    1. Linux DSH `preexisting-canonical`：`controller/daemon.py` 仅在 Linux 协议独占收割路径豁免 `result.json`，非 DSH 预存 `result.json` 显式隔离为 `SUSPECT`（补回归 `test_preexisting_result_json_quarantines_non_dsh_launch_without_accepting_manifest`）；
+    2. 非 Darwin `test_m13_h4`：无 macOS `swiftc` 时以有效 PNG stub 覆盖软链 `home` 截图持久化与 `_suspect_develops`，macOS 保留实机 WebKit；
+    3. macOS `UI_PROBE_SERVER_START_TIMEOUT`：`controller/ui_mock_preview.py` 与受管 HTTP 测试夹具覆写 `server_bind` 跳过 `socket.getfqdn()` 反向 DNS 阻塞；
+    4. Python 3.12 `test_r64`/`test_r74` `sleep_delays` 污染：改用模块作用域 `_WakeupTimeProxy` 避免污染全局 `time.sleep`（`subprocess.Popen._wait`）；
+    5. `.github/workflows/test.yml` 启用 `python -m pytest -n auto -q -p no:cacheprovider`（保留 `COCO_DSH_*` 与 `checkout-evidence`）。
+  - **`v0.2.0` 发版工程（`9ed2aa9`）**：`pyproject.toml` 与 `controller/__init__.py` 升至 `0.2.0`；新增 `.github/workflows/release.yml`（`verify-tag` 校验 tag/版本一致，`build-and-publish` 基于 `SOURCE_DATE_EPOCH` 构建字节级确定性 wheel/sdist/`coco-skills.tar.gz` 与 `SHA256SUMS`，以 `python -I` 隔离验装，重跑按字节比对幂等拒绝覆盖）。
+  - **全量并行回归**：`.venv/bin/python -m pytest -n auto -q -p no:cacheprovider` → **`1,217 passed, 13 skipped, 52 subtests passed`**（0 失败）。
   - **文档治理校验**：`~/.local/bin/managit check --root .` → **`0 error(s)`**（5 条历史长基线软告警）。
+  - **异家独立只读复核**：`gpt-6-astra (medium)` R1（1 P1 + 2 P2）→ 修复 → R2（1 P2 sdist 确定性）→ 修复并双轮构建同字节实证 → R3 **`VERDICT: PASS`**（0 P0/P1/P2）。
   - **A/B #12 实证（`Release Inspector` + OpenAI Sites + iPhone 15 Pro 自然语言追改）**：
     - 首轮建项 + 部署 CoCo Beta 18 墙钟 **`17m04s`** 优于 `managit` `20m47s`（-17.8%），总加权算力基本打平（`3.288M` vs `3.292M`）；R79 代理透传使 5 次 `agy_exec` 0 次挂死且 Hydrogen + GPT 核心 + GPT 测试三路真并发；产出的 Master–Detail 工作台在 `coco-ui-probe --strict-ergonomics` 双视口（`1440x900` / `393x852`）均 0 告警（`hidden_overridden_count = 0`）。
     - 二轮自然语言移动端追改顺利冻结 `rc2-mobile` 并更新线上；全程总墙钟 CoCo `30m34s` 优于 `managit` `32m14s`（-5.2%），总加权算力 `6.423M` vs `5.920M`（+8.5%，去 5 次滞后唤醒后 +6.5%）。
@@ -40,5 +48,5 @@ read_when:
 
 ## 未决风险与阻塞
 
-- **主分支与发版硬门禁**：`main` 仍停留在初始化基线 `6e0c559`；将 `feature/controller-v1`（[PR #1](https://github.com/AMindFlow/CoCo/pull/1)）合入 `main`、打 Tag 或发布 GitHub Release 均须等人类明确授权（目前以 [Milestone #1](https://github.com/AMindFlow/CoCo/milestone/1) 完成阶段收口）。
+- **主分支与发版硬门禁**：`main` 仍停留在初始化基线 `6e0c559`；将 `feature/controller-v1`（[PR #1](https://github.com/AMindFlow/CoCo/pull/1)）合入 `main`（合入前需按规范移除本临时交接文件）、打 `v0.2.0` Tag 或发布 GitHub Release 均须等人类明确授权。工作区含历史未跟踪 `error.log`，未纳入提交。
 - **既有演示仓遗留项**：`CoCo-demo-codex` PR #2 历史 `UNKNOWN` 推送维持冻结（严禁重推或清空 `UNKNOWN`）；AC-010 结构化 Review 模式保持阻断；触发远端评论仅用 `@codex review` 与操作标记。
