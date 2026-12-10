@@ -41,7 +41,14 @@ ADAPTER_FAILURE_CLASSES = frozenset({
     "EXECUTION_FAILED",
 })
 
-_SAFE_ENV_KEYS = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT")
+_BASE_ENV_KEYS = frozenset({"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT"})
+_PROXY_ENV_KEYS = frozenset({
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+})
+_SAFE_ENV_KEYS = _BASE_ENV_KEYS | _PROXY_ENV_KEYS | {
+    "USER", "LOGNAME", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
+}
 _FORBIDDEN_CHILD_ENV = ("COCO_TOKEN", "COCO_HOME", "COCO_CONTEXT_PATH", "COCO_RESULT_PATH")
 _VERSION_RE = re.compile(r"\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\b")
 _FLAG_C_RE = re.compile(r"(?<!\S)(?:-C|--cd)\b")
@@ -248,16 +255,18 @@ _BACKEND_PATH_SEGMENTS = frozenset({
 })
 
 
-def _safe_env() -> dict[str, str]:
-    env = {key: os.environ[key] for key in _SAFE_ENV_KEYS if key in os.environ}
-    for forbidden in _FORBIDDEN_CHILD_ENV:
-        env.pop(forbidden, None)
+def _safe_env(keys: frozenset[str] = _SAFE_ENV_KEYS) -> dict[str, str]:
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key in keys and key not in _FORBIDDEN_CHILD_ENV
+    }
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
 
 def _git_env() -> dict[str, str]:
-    env = {key: value for key, value in _safe_env().items() if not key.startswith("GIT_")}
+    env = _safe_env(_BASE_ENV_KEYS)
     env["GIT_TERMINAL_PROMPT"] = "0"
     return env
 
@@ -271,11 +280,15 @@ def _kill_probe_group(pid: int) -> None:
 
 def _run_probe_cmd(argv: list[str], *, timeout: float) -> tuple[int, str]:
     probe_env = {
-        **_safe_env(),
+        **_safe_env(_SAFE_ENV_KEYS - _PROXY_ENV_KEYS),
         "HTTP_PROXY": "http://127.0.0.1:1",
         "HTTPS_PROXY": "http://127.0.0.1:1",
         "ALL_PROXY": "http://127.0.0.1:1",
         "NO_PROXY": "",
+        "http_proxy": "http://127.0.0.1:1",
+        "https_proxy": "http://127.0.0.1:1",
+        "all_proxy": "http://127.0.0.1:1",
+        "no_proxy": "",
         "CODEX_OFFLINE": "1",
     }
     try:
@@ -1072,6 +1085,11 @@ def _scrub_secret_text(text: str) -> str:
     from controller.runner import redact_text
 
     scrubbed = redact_text(text)
+    scrubbed = re.sub(
+        r"""(?i)(\bsocks(?:4a?|5h?)?://)[^/\s"'<>()\[\]{},;]+(@)""",
+        r"\1[REDACTED]\2",
+        scrubbed,
+    )
     return _STANDALONE_BEARER_RE.sub(r"\1[REDACTED]", scrubbed)
 
 
@@ -1709,6 +1727,8 @@ def _build_prompt(
                     + ui_style_clause
                     + "and, when mobile/responsive viewports are in scope, matching DOM and visual reading order (`390x844`, never hoisting an empty preview "
                     "above primary inputs). "
+                    "Support perceived responsiveness with immediate loading feedback during view changes, filtering, and refreshes. "
+                    "Keep transitions non-blocking, avoid freezing the previous view, and avoid redundant serial requests. "
                     "User-Language Fidelity: all user-facing UI labels, navigation, headings, buttons, form labels, empty states, and error messages MUST match "
                     "`UI Locale` (`ui_locale`) in `Oracle Design Brief` (or the user's original language in `Confirmed Baseline Requirements` when omitted or `auto`) "
                     "rather than defaulting to English because framework prompts are written in English. "
@@ -2408,7 +2428,7 @@ def _run_agy_exec(
     base_cmd = [binary]
     if normalized_model:
         base_cmd.extend(["--model", normalized_model])
-    if normalized_effort:
+    if normalized_effort and not _AGY_MODEL_EFFORT_SUFFIX_RE.match(normalized_model):
         base_cmd.extend(["--effort", normalized_effort])
     base_cmd.extend(["--output-format", "stream-json", "--disable-slash-commands"])
     if is_readonly_analysis:
@@ -2506,17 +2526,23 @@ def _run_agy_exec(
         completed, event = _run_with_optional_resume(None)
 
     classified: str | None = None
-    if event is not None and (event.get("status") != "SUCCESS" or event.get("error")):
+    msg = ""
+    if event is not None and (completed.returncode != 0 or event.get("status") != "SUCCESS" or event.get("error")):
         code, msg = _extract_codex_error(event)
         classified = _classify_failure(code=code, text=msg)
 
     if completed.returncode != 0:
         if classified is None:
             classified = _classify_failure(text=completed.stderr + "\n" + completed.stdout)
+        detail = msg or next((line for line in completed.stderr.splitlines() if line.strip()), "")
+        detail = _scrub_secret_text(" ".join(detail.split()))
+        reason = f"agy_exec exited with status {completed.returncode}"
+        if detail:
+            reason = f"{reason}: {detail[:240]}"[:280].rstrip()
         _write_outcome(
             outcome_path,
             classified or "EXECUTION_FAILED",
-            f"agy_exec exited with status {completed.returncode}",
+            reason,
         )
         return completed.returncode if completed.returncode > 0 else 1
 

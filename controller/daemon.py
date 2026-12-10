@@ -15,7 +15,7 @@ import sys
 import time
 import uuid
 
-from adapters.cli_harnesses import ADAPTERS
+from adapters.cli_harnesses import ADAPTERS, _SAFE_ENV_KEYS
 from adapters.wakeup_harnesses import dispatch_wakeup
 from .command_contracts import (
     enrich_input_invalid, inspect_command_contract, json_type_name, list_command_contracts, validate_command_payload,
@@ -42,6 +42,7 @@ from .serial_integration import COMMANDS as SERIAL_COMMANDS
 from .verification import COMMANDS as VERIFICATION_COMMANDS, RETRY as VERIFICATION_RETRY, validate_verification_payload
 
 MAX_FRAME = 2 * 1024 * 1024
+RUNNER_ENV_ALLOWLIST = frozenset(_SAFE_ENV_KEYS)
 _RUNNER_DIAGNOSTIC_LIMIT = 65536
 _WORKER_TOKEN_REQUEST_PREFIX = "worker-token:"
 
@@ -1029,7 +1030,7 @@ class Daemon:
         credential = self.core.execute("credential.issue", {"scope_id": scope, **stage, "request_id": _WORKER_TOKEN_REQUEST_PREFIX + attempt["attempt_id"],
             "role": task["role"], "identity": "worker:" + attempt["attempt_id"], "task_id": task["task_id"],
             "attempt_id": attempt["attempt_id"]}, Caller("controller-runner", "operator"))["result"]["token"]
-        env = {key: value for key, value in os.environ.items() if key in {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT"}}
+        env = {key: value for key, value in os.environ.items() if key in RUNNER_ENV_ALLOWLIST}
         env.update(COCO_TOKEN=credential, COCO_HOME=str(self.home.resolve()))
         argv = [sys.executable, str(Path(runner_file).resolve()), str(folder.resolve())]
         if sys.platform == "darwin":

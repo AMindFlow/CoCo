@@ -635,6 +635,7 @@ _COLLECT_METRICS_JS = """(function() {
   var repeatedItemActionCount = 0;
   var rawFocalCount = 0;
   var effectiveFocalCount = 0;
+  var hiddenOverriddenCount = 0;
   var primaryCta = {
     found: false,
     selector: null,
@@ -852,6 +853,57 @@ _COLLECT_METRICS_JS = """(function() {
         severity: 'hard',
         message: 'Primary CTA (' + primaryCta.selector + ') is occluded at its center by ' + (ctaOccludingSelector || 'an obscuring element'),
         evidence_selector: primaryCta.selector || 'body'
+      });
+    }
+
+    var hiddenSkipTags = {
+      TEMPLATE: 1, SCRIPT: 1, STYLE: 1, META: 1, LINK: 1, HEAD: 1,
+      TITLE: 1, NOSCRIPT: 1, DATALIST: 1, OPTION: 1, SOURCE: 1, PARAM: 1
+    };
+    var hiddenEls = doc.querySelectorAll('[hidden]');
+    var firstHiddenOverriddenSel = '';
+    for (var hi = 0; hi < hiddenEls.length; hi++) {
+      var hel = hiddenEls[hi];
+      if (!hel || hel.nodeType !== 1) { continue; }
+      var hTag = String(hel.tagName || '').toUpperCase();
+      if (hiddenSkipTags[hTag]) { continue; }
+      var hCs = window.getComputedStyle(hel);
+      if (!hCs) { continue; }
+      var hDisp = String(hCs.display || '').toLowerCase();
+      var hVis = String(hCs.visibility || '').toLowerCase();
+      if (hDisp === 'none' || hVis === 'hidden' || hVis === 'collapse') { continue; }
+      var hAttrVal = hel.getAttribute ? String(hel.getAttribute('hidden') || '').trim().toLowerCase() : '';
+      var hContentVis = String(hCs.contentVisibility || '').toLowerCase();
+      if (hAttrVal === 'until-found' && hContentVis === 'hidden') { continue; }
+      var hOp = parseFloat(hCs.opacity);
+      if (!isNaN(hOp) && hOp <= 0.01) { continue; }
+      if (hasZeroOpacityAncestor(hel)) { continue; }
+      var hHiddenAnc = false;
+      var hAnc = hel.parentElement;
+      while (hAnc && hAnc.nodeType === 1) {
+        var hAncTag = String(hAnc.tagName || '').toUpperCase();
+        if (hiddenSkipTags[hAncTag]) { hHiddenAnc = true; break; }
+        var hAncCs = window.getComputedStyle(hAnc);
+        if (hAncCs && String(hAncCs.display || '').toLowerCase() === 'none') {
+          hHiddenAnc = true;
+          break;
+        }
+        hAnc = hAnc.parentElement;
+      }
+      if (hHiddenAnc) { continue; }
+      var hRect = getRect(hel);
+      if (!hRect || !(hRect.width > 0 && hRect.height > 0)) { continue; }
+      hiddenOverriddenCount += 1;
+      if (!firstHiddenOverriddenSel) {
+        firstHiddenOverriddenSel = selectorFor(hel) || hTag.toLowerCase();
+      }
+    }
+    if (hiddenOverriddenCount > 0) {
+      ergSignals.push({
+        id: 'H4_HIDDEN_ATTR_OVERRIDDEN',
+        severity: 'hard',
+        message: hiddenOverriddenCount + ' [hidden] element(s) remain visibly rendered because CSS overrides display:none (first: ' + firstHiddenOverriddenSel + ')',
+        evidence_selector: firstHiddenOverriddenSel || '[hidden]'
       });
     }
 
@@ -1808,7 +1860,8 @@ _COLLECT_METRICS_JS = """(function() {
           mobile_below_fold_form_cta: mobileBelowFoldFormCta,
           repeated_item_action_count: repeatedItemActionCount,
           raw_focal_count: rawFocalCount,
-          effective_focal_count: effectiveFocalCount
+          effective_focal_count: effectiveFocalCount,
+          hidden_overridden_count: hiddenOverriddenCount
         }
       },
       ergonomics_warnings: ergWarnings
@@ -2476,7 +2529,7 @@ def _resolve_viewport_out_path(out_path: Path | None, width: int, height: int, *
     return out_path.parent / f"{stem}-{width}x{height}{suffix}"
 
 
-_HARD_ERGONOMICS_IDS = frozenset({"H2_OCCLUDED_CTA", "H5_RENDER_LEAK"})
+_HARD_ERGONOMICS_IDS = frozenset({"H2_OCCLUDED_CTA", "H4_HIDDEN_ATTR_OVERRIDDEN", "H5_RENDER_LEAK"})
 _STRICT_ERGONOMICS_IDS = frozenset({
     "A1_SCROLL_BACK",
     "A8_BLANK_CANVAS",

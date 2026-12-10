@@ -34,6 +34,12 @@ HCI_DESIGN_PHILOSOPHIES = {
         "Recognition over recall & immediate state feedback: keep active filters, selection state, defaults, "
         "validation, and progress visible in context so users recognize state at a glance instead of memorizing it."
     ),
+    "perceived_responsiveness": (
+        "Perceived responsiveness & Doherty Threshold: on view switches, filter changes, or remote refreshes, "
+        "immediately render the target view frame with clear loading placeholder or state feedback instead of "
+        "freezing the prior canvas until every async request resolves; avoid duplicate or unnecessary serial "
+        "fetches so both local and network-delayed hosted experiences stay fluid and responsive."
+    ),
 }
 DESIGN_PHILOSOPHY_GUIDANCE = {
     "auto": (
