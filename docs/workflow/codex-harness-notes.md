@@ -46,4 +46,12 @@ A/B #12 中 CoCo 组在 `wave.start` 挂了 `codex` 回调却留在当前回合�
    - 连接到可访问控制端点的 `codex app-server --listen ...`（以及后续 `dsh` / `agy` 支持回合中注入的宿主通道）时，先查活跃 `turnId`，活跃则发 `turn/steer` 插队，空闲则 `turn/start` / `queue --resume`。
    - 对默认 `stdio` 版 Codex Desktop 仍走 `codex queue --resume`，不试图绕过进程边界或篡改宿主私有状态。
 2. **CoCo 侧过期唤醒抑制与去重**：波次结束准备发唤醒前，若 Leader 已通过 `wave.status`、`verification.local`、`candidate.freeze_local` 消费该波次结果，或同一任务已启动更新波次，则跳过发送过期通知（记为 `suppressed_stale`），消除回合结束后的连环僵尸通知。
-3. **显式区分“交出回合”与“回合内推进”**：`wave.start` 支持仅失败唤醒（如 `notify_on: "failed_only"`）或无回调模式；仅在 Leader 准备立即交出回合时挂载默认终态回调。
+3. **显式区分“交出回合”与“回合内推进”**：`wave.start` 支持仅失败唤醒（如 `notify_on: "failed_only"`）或无回调模式；仅在 Leader 准备立即交出回合时挂载默认终态回调。同时在角色技能中引导 Leader 先完成全部开发验证并冻结候选再展开外部部署/发布，增加交出 turn 的空隙。
+
+## 3. A/B #12 记录的 3 项待推进不足（留待下一会话 M22 处理）
+
+以下三项均已在 A/B #12 实测复盘中确认根因与数据，本轮仅建档归口至 [Issue #3](https://github.com/AMindFlow/CoCo/issues/3)，不在本会话改动控制器实现：
+
+1. **滞后 `queue` 僵尸通知与回合内空转**：CoCo 组在 `wave.start` 挂回调却未交出 turn，导致 5 条过期 `codex queue` 通知在回合结束瞬间连发，额外消耗 `1.12M` raw / `115.3K` weighted tokens。后续通过“过期唤醒抑制 + 通知模式区分 + 支持端点 `turn/steer`”收口。
+2. **自然语言二轮追改的跨基线拒派摩擦**：首轮冻结提交推进特性分支后，二轮移动端追改首次 `wave.start` 因前序 `t-test` 仍锚定旧基线触发拒派并重开任务，拉高二轮墙钟 `+2m03s`、加权算力 `+507K`。后续在 `change.apply` / `project.brief` 中增强共享基线提示与同基线重绑体验。
+3. **`coco-ui-probe` 对无障碍与弹窗模式的边界误报**：对照页采用标准 `sr-only` 样式隐藏 `<input type="file">` 触发 `H3_SMALL_TARGET`，打开 `<dialog>` 后背景被遮挡按钮触发 `H2_OCCLUDED_CTA`。后续在探针规则中细化视觉隐藏输入控件与模态激活态的背景豁免。

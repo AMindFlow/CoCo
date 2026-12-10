@@ -275,7 +275,7 @@ progress.cap.is-off::-moz-progress-bar { background: #aab5a8; }
 .btn--alert:hover:not(:disabled) { background: #74201b; }
 .btn--ghost { background: transparent; border-color: transparent; color: var(--accent); }
 .btn--ghost:hover:not(:disabled) { background: #e8eddf; }
-.btn--small { padding: 4px 9px; font-size: 12px; }
+.btn--small { padding: 4px 9px; font-size: 12px; white-space: nowrap; }
 .btn.is-busy { position: relative; color: transparent !important; }
 .btn.is-busy::after {
   content: ""; position: absolute; width: 14px; height: 14px; border-radius: 50%;
