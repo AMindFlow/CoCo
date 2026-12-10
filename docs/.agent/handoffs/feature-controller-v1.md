@@ -1,5 +1,5 @@
 ---
-summary: 保存 feature/controller-v1 在 v0.2.0 发版前置收口（CI 修复 27c95eb、发版流水线与版本升至 0.2.0 9ed2aa9）后的跨会话交接，待人类授权合入 main 与打 Tag，后续指向 M22。
+summary: 保存 feature/controller-v1 在 v0.2.0 发版前置收口（CI 修复 27c95eb、发版流水线 9ed2aa9、macOS 探针收口 1814db8）后的跨会话交接，待人类授权合入 main 与打 Tag，后续指向 M22。
 read_when:
   - 新会话在 feature/controller-v1 接手 CoCo 开发并启动 M22（dsh & agy 宿主深度适配与防滞后唤醒）
   - 核对 Milestone #1（v0.2-beta18）收口基线、A/B #12 结论、Codex 协议笔记与未决人工门禁
@@ -12,12 +12,12 @@ read_when:
 ## 基线信息
 
 - **当前分支**：`feature/controller-v1`
-- **关联工作提交**：代码候选 `00afc96`（M21 Beta 18，`COCO-BETA-R79`～`R82`）；交付与文档同步 `534d106`；CI 修复与 xdist 并行 `27c95eb`；`v0.2.0` 版本同步与确定性发版流水线 `9ed2aa9`（经 `gpt-6-astra medium` R3 只读异家复核 `VERDICT: PASS`，0 P0/P1/P2）；`managit` 独立仓库 `feature/frontend-conventions`（`2112a24` / `9153b29`）已重装至 `~/.local/bin/managit`
+- **关联工作提交**：代码候选 `00afc96`（M21 Beta 18，`COCO-BETA-R79`～`R82`）；交付与文档同步 `534d106`；CI 修复与 xdist 并行 `27c95eb`；`v0.2.0` 版本同步与确定性发版流水线 `9ed2aa9`；macOS 探针收口 `1814db8`（均经 `gpt-6-astra medium` 只读异家复核 `VERDICT: PASS`，0 P0/P1/P2）；`managit` 独立仓库 `feature/frontend-conventions`（`2112a24` / `9153b29`）已重装至 `~/.local/bin/managit`
 - **关联 Issue / PR / Milestone**：
   - 收口基线：[Milestone #1 · v0.2-beta18](https://github.com/AMindFlow/CoCo/milestone/1)、[PR #1](https://github.com/AMindFlow/CoCo/pull/1)
   - 下一阶段追踪：[Milestone #2 · M22](https://github.com/AMindFlow/CoCo/milestone/2)、[Issue #3](https://github.com/AMindFlow/CoCo/issues/3)（历史接续入口：[Issue #2](https://github.com/AMindFlow/CoCo/issues/2)）
 - **Checkpoint 来源**：手工提炼（无原生 compact；`v0.2.0` 发版前置工程收口与推送前交接）
-- **更新时间**：`2026-12-10 22:20`
+- **更新时间**：`2026-12-10 23:02`
 
 ## 即时接手
 
@@ -29,9 +29,12 @@ read_when:
     4. Python 3.12 `test_r64`/`test_r74` `sleep_delays` 污染：改用模块作用域 `_WakeupTimeProxy` 避免污染全局 `time.sleep`（`subprocess.Popen._wait`）；
     5. `.github/workflows/test.yml` 启用 `python -m pytest -n auto -q -p no:cacheprovider`（保留 `COCO_DSH_*` 与 `checkout-evidence`）。
   - **`v0.2.0` 发版工程（`9ed2aa9`）**：`pyproject.toml` 与 `controller/__init__.py` 升至 `0.2.0`；新增 `.github/workflows/release.yml`（`verify-tag` 校验 tag/版本一致，`build-and-publish` 基于 `SOURCE_DATE_EPOCH` 构建字节级确定性 wheel/sdist/`coco-skills.tar.gz` 与 `SHA256SUMS`，以 `python -I` 隔离验装，重跑按字节比对幂等拒绝覆盖）。
-  - **全量并行回归**：`.venv/bin/python -m pytest -n auto -q -p no:cacheprovider` → **`1,217 passed, 13 skipped, 52 subtests passed`**（0 失败）。
+  - **macOS 并行 CI 探针收口（`1814db8`）**：
+    1. `controller/local_verification.py` `_stop_probe_server`：修复 macOS/XNU 进程组 `P_WEXIT`/zombie 退出窗口 `os.killpg()` 瞬态 `EPERM` 误触发 `UI_PROBE_SERVER_STOP_FAILED`（改为持续轮询收割直至 `ESRCH`，超时或持久 `EPERM` 仍闭环拒收，并补回归 `test_stop_probe_server_recovers_from_transient_eperm_and_fails_on_persistent_eperm` 与 `test_r66` 诊断加强）；
+    2. `controller/ui_probe.py` `ProbeRunner`：通过 `WebResourceLoadDelegate` 追踪在飞 `http`/`https`/`file` 子资源，在 `--click-text` 前按有界网络静默窗口（含 80ms 微任务静默与长连接上限）等待 ES module 异步 `fetch` 完成后再点击，同时 `_esm_spa_server` 跳过 `socket.getfqdn()` 并补 `boot_delay_sec=0.35` 慢启动回归。
+  - **全量并行回归**：`.venv/bin/python -m pytest -n auto -q -p no:cacheprovider` → **`1,219 passed, 13 skipped, 52 subtests passed`**（0 失败）。
   - **文档治理校验**：`~/.local/bin/managit check --root .` → **`0 error(s)`**（5 条历史长基线软告警）。
-  - **异家独立只读复核**：`gpt-6-astra (medium)` R1（1 P1 + 2 P2）→ 修复 → R2（1 P2 sdist 确定性）→ 修复并双轮构建同字节实证 → R3 **`VERDICT: PASS`**（0 P0/P1/P2）。
+  - **异家独立只读复核**：`gpt-6-astra (medium)` 对 `27c95eb` + `9ed2aa9`（R3）与 `1814db8`（R1）均给出 **`VERDICT: PASS`**（0 P0/P1/P2）。
   - **A/B #12 实证（`Release Inspector` + OpenAI Sites + iPhone 15 Pro 自然语言追改）**：
     - 首轮建项 + 部署 CoCo Beta 18 墙钟 **`17m04s`** 优于 `managit` `20m47s`（-17.8%），总加权算力基本打平（`3.288M` vs `3.292M`）；R79 代理透传使 5 次 `agy_exec` 0 次挂死且 Hydrogen + GPT 核心 + GPT 测试三路真并发；产出的 Master–Detail 工作台在 `coco-ui-probe --strict-ergonomics` 双视口（`1440x900` / `393x852`）均 0 告警（`hidden_overridden_count = 0`）。
     - 二轮自然语言移动端追改顺利冻结 `rc2-mobile` 并更新线上；全程总墙钟 CoCo `30m34s` 优于 `managit` `32m14s`（-5.2%），总加权算力 `6.423M` vs `5.920M`（+8.5%，去 5 次滞后唤醒后 +6.5%）。
