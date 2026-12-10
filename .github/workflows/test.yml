@@ -80,7 +80,7 @@ jobs:
         env:
           COCO_DSH_CLI_ACCEPTANCE: ${{ runner.os == 'Linux' && '1' || '0' }}
           COCO_DSH_BWRAP_ACCEPTANCE: ${{ runner.os == 'Linux' && '1' || '0' }}
-        run: python -m pytest -q
+        run: python -m pytest -n auto -q -p no:cacheprovider
       - run: python -m pip wheel --no-deps --wheel-dir dist .
 
   checkout-evidence:

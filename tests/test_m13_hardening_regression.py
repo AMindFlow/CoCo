@@ -7,12 +7,17 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
+import struct
+import sys
 from types import SimpleNamespace
+import zlib
 
 import pytest
 
 from controller import context as ctx_mod
 from controller import local_verification
+from controller import ui_probe
 from controller.core import Caller
 from controller.daemon import Daemon
 from controller.errors import DeliveryError
@@ -226,7 +231,60 @@ def test_m13_h3_corrupt_or_missing_baseline_ref_fails_closed(tmp_path):
         harness.controller.close()
 
 
-def test_m13_h4_symlinked_home_ui_probe_and_suspect_query_fragment_attribution(tmp_path):
+def test_m13_h4_symlinked_home_ui_probe_and_suspect_query_fragment_attribution(tmp_path, monkeypatch):
+    if not (sys.platform == "darwin" and shutil.which("swiftc")):
+        def _minimal_png() -> bytes:
+            def _chunk(tag: bytes, data: bytes) -> bytes:
+                body = tag + data
+                return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+            ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+            idat = zlib.compress(b"\x00\x20\x40\x60")
+            return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+
+        def _fake_run_probe(argv: list[str]) -> tuple[int, dict]:
+            out_arg = Path(argv[argv.index("--out") + 1])
+            vp_arg = argv[argv.index("--viewports") + 1]
+            viewports = ui_probe._parse_viewports(vp_arg)
+            entries = []
+            for width, height in viewports:
+                vp_out = ui_probe._resolve_viewport_out_path(out_arg, width, height, multi=True)
+                assert vp_out is not None
+                vp_out.parent.mkdir(parents=True, exist_ok=True)
+                vp_out.write_bytes(_minimal_png())
+                entries.append(
+                    {
+                        "ok": True,
+                        "viewport": {"width": width, "height": height},
+                        "screenshot_path": str(vp_out.resolve()),
+                        "console_errors": [],
+                        "page_errors": [],
+                        "dom_metrics": {
+                            "title": "Symlink Home Probe",
+                            "root_text_len": 24,
+                            "scroll_width": width,
+                            "client_width": width,
+                            "horizontal_overflow": False,
+                            "interactive_count": 1,
+                        },
+                        "eval_result": None,
+                        "audit": {"ergonomics": {"applicable": False, "signals": [], "visual_telemetry": {}}},
+                        "audit_passed": True,
+                        "audit_issues": [],
+                    }
+                )
+            return 0, {
+                "ok": True,
+                "engine": "mock-webkit-non-darwin",
+                "target": argv[argv.index("--html") + 1],
+                "viewports": entries,
+                "audit_passed": True,
+                "audit_issues": [],
+                "ergonomics_warnings": [],
+            }
+
+        monkeypatch.setattr(ui_probe, "run_probe", _fake_run_probe)
+
     real_home = tmp_path / "real-home"
     real_home.mkdir()
     os.chmod(real_home, 0o700)

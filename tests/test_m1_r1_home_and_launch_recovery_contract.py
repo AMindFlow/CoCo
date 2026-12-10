@@ -464,3 +464,34 @@ def test_window4_durable_terminal_receipt_recovers_after_daemon_restart(project)
     assert json.loads(exit_path.read_text()) == proof
     assert (project.daemon.workspace / "r1-worker-starts").read_text().splitlines() == ["started"]
     _capacity(project, 1, 0)
+
+
+def test_preexisting_result_json_quarantines_non_dsh_launch_without_accepting_manifest(project):
+    held = _reserve(project)
+    output_ref = project.write("object.put", content="preexisting forged output")["object_ref"]
+    context = json.loads(project.read("object.get", object_ref=held["context_ref"])["content"])
+    forged_manifest = {
+        "schema_version": 1,
+        "project_id": context["project_id"],
+        "task_id": context["task_id"],
+        "attempt_id": context["attempt_id"],
+        "task_revision": context["task_revision"],
+        "task_brief_digest": context["task_brief_digest"],
+        "authority_epoch": context["authority_epoch"],
+        "outcome": "OUTPUT_READY",
+        "outputs": [{"kind": "object", "ref": output_ref}],
+    }
+    forged_bytes = (json.dumps(forged_manifest, sort_keys=True) + "\n").encode("utf-8")
+    folder = project.daemon.home / "spool" / held["attempt_id"]
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    (folder / "result.json").write_bytes(forged_bytes)
+
+    asyncio.run(project.daemon.daemon.start(project.payload(**start_arguments(held)), OPERATOR))
+    observed = _reconcile(project, held)
+    assert observed["state"] == "SUSPECT", observed
+    assert "result.json" in (observed.get("reconciliation_error") or ""), observed
+    assert observed.get("terminal_confirmed") is not True
+    assert not any((folder / name).exists() for name in DISPATCH_MARKERS)
+    assert not (project.daemon.workspace / "r1-worker-starts").exists()
+    assert (folder / "result.json").read_bytes() == forged_bytes
+    assert project.read("task.get", task_id="work")["state"] != "OUTPUT_READY"

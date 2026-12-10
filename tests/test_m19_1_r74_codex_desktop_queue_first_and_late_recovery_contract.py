@@ -559,7 +559,16 @@ def test_r74_queue_first_fallback_chain_headless_auto_and_resume_mode(tmp_path, 
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
 
     sleep_delays: list[float] = []
-    monkeypatch.setattr(wakeup_harnesses.time, "sleep", lambda sec: sleep_delays.append(sec))
+    real_time = wakeup_harnesses.time
+
+    class _WakeupTimeProxy:
+        def __getattr__(self, name):
+            return getattr(real_time, name)
+
+        def sleep(self, sec):
+            sleep_delays.append(sec)
+
+    monkeypatch.setattr(wakeup_harnesses, "time", _WakeupTimeProxy())
 
     logs_dir = tmp_path / "logs"
     gates_dir = tmp_path / "gates"

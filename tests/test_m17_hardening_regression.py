@@ -211,7 +211,16 @@ raise SystemExit(1)
 
     # 3. Remote auto tries queue first, then retries resume on a writer conflict before forking
     #    with the optional model and reasoning_effort and without `--remote`.
-    monkeypatch.setattr(wakeup_harnesses.time, "sleep", lambda _s: None)
+    real_time = wakeup_harnesses.time
+
+    class _WakeupTimeProxy:
+        def __getattr__(self, name):
+            return getattr(real_time, name)
+
+        def sleep(self, _s):
+            return None
+
+    monkeypatch.setattr(wakeup_harnesses, "time", _WakeupTimeProxy())
     fork_bin = tmp_path / "fork-bin"
     fork_log = tmp_path / "fork-calls.jsonl"
     _make_executable(

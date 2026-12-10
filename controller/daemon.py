@@ -984,10 +984,27 @@ class Daemon:
         scope = attempt["project_id"]
         folder = self.home / "spool" / attempt["attempt_id"]
         status = {"attempt_id": attempt["attempt_id"], "state": attempt["state"]}
-        launch_blockers = (*DISPATCH_MARKERS, "cancel")
-        if (attempt["state"] != "STARTING" or attempt.get("cancel_requested")
-                or any((folder / name).exists() for name in launch_blockers)):
+        if attempt["state"] != "STARTING" or attempt.get("cancel_requested"):
             return status
+        invocation_argv = attempt["invocation"]["argv"]
+        protocol_id = attempt.get("terminal_protocol")
+        protocol = terminal_protocol(protocol_id)
+        matches_protocol = (
+            protocol is not None
+            and protocol.matches(self.core.harness_observation(attempt["option"]), invocation_argv)
+        )
+        # Only Linux protocol-backed launches use an isolated exchange dir with `O_EXCL`
+        # harvesting (`_harvest_dsh_result`), which preserves preexisting `result.json` and
+        # fails closed as `RESULT_INVALID`. Other launches expose `folder / "result.json"`
+        # directly via `COCO_RESULT_PATH` and must quarantine a preexisting result instead
+        # of launching or silently wedging in `STARTING`.
+        uses_exclusive_harvest = sys.platform == "linux" and matches_protocol
+        dispatch_blockers = (*(name for name in DISPATCH_MARKERS if name != "result.json"), "cancel")
+        if any((folder / name).exists() for name in dispatch_blockers):
+            return status
+        if not uses_exclusive_harvest and (folder / "result.json").exists():
+            self.quarantine(scope, attempt, "Preexisting result.json blocks unconfirmed launch")
+            return {"attempt_id": attempt["attempt_id"], "state": "SUSPECT"}
         try:
             require_private_home(self.home)
         except DeliveryError as exc:
@@ -1013,15 +1030,13 @@ class Daemon:
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         write_json(folder / "context.json", json.loads(self.core.store.object_get(scope, attempt["context_ref"])))
         wall_seconds = attempt.get("max_execution_wall_seconds") or execution_wall_limit(task) or DEFAULT_CLI_WALL_SECONDS
-        argv = attempt["invocation"]["argv"]
+        argv = invocation_argv
         plan = {"attempt_id": attempt["attempt_id"], "argv": argv,
             "context_ref": attempt["context_ref"],
             "context_placeholder": PLACEHOLDER if attempt["context_transport"] == "argv_inline" else None,
             "cwd": attempt["workspace"], "wall_seconds": wall_seconds,
             "log_limit": project["policy"].get("log_limit_bytes", 1024 * 1024)}
-        protocol_id = attempt.get("terminal_protocol")
-        protocol = terminal_protocol(protocol_id)
-        if protocol is not None and protocol.matches(self.core.harness_observation(attempt["option"]), argv):
+        if matches_protocol:
             plan["terminal_protocol"] = protocol_id
         if adapter := attempt["invocation"].get("adapter"):
             plan["adapter"] = adapter
@@ -1037,8 +1052,11 @@ class Daemon:
             self.macos_launches.add(attempt["attempt_id"])
             try:
                 with _launch_lock(folder) as acquired:
-                    if not acquired or any((folder / name).exists() for name in launch_blockers):
+                    if not acquired or any((folder / name).exists() for name in dispatch_blockers):
                         return status
+                    if not uses_exclusive_harvest and (folder / "result.json").exists():
+                        self.quarantine(scope, attempt, "Preexisting result.json blocks unconfirmed launch")
+                        return {"attempt_id": attempt["attempt_id"], "state": "SUSPECT"}
                     intent = macos_runner.prepare(folder, [*argv, "--launchd"], write_json, controller_binding=binding)
                 await asyncio.to_thread(macos_runner.launch, folder, intent, env)
             except OSError:
@@ -1049,8 +1067,11 @@ class Daemon:
                 self.macos_launches.discard(attempt["attempt_id"])
             return status
         with _launch_lock(folder) as acquired:
-            if not acquired or any((folder / name).exists() for name in launch_blockers):
+            if not acquired or any((folder / name).exists() for name in dispatch_blockers):
                 return status
+            if not uses_exclusive_harvest and (folder / "result.json").exists():
+                self.quarantine(scope, attempt, "Preexisting result.json blocks unconfirmed launch")
+                return {"attempt_id": attempt["attempt_id"], "state": "SUSPECT"}
             write_json(folder / "runner-dispatch.json", {
                 "attempt_id": attempt["attempt_id"], "dispatched_at": time.time(),
             }, sync_directory=True)

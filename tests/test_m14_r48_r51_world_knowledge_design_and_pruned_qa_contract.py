@@ -322,6 +322,13 @@ LIVE_HTTP_SERVER_PY = '''import html
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
+import socketserver
+
+
+class _FastHTTPServer(HTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 HTML_TEMPLATE = """<!doctype html>
@@ -404,12 +411,19 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     host = os.environ.get("HOST", "127.0.0.1")
     port = int(os.environ["PORT"])
-    HTTPServer((host, port), Handler).serve_forever()
+    _FastHTTPServer((host, port), Handler).serve_forever()
 '''
 
 HANGING_503_SERVER_PY = """from http.server import BaseHTTPRequestHandler, HTTPServer
 import os
 from pathlib import Path
+import socketserver
+
+
+class _FastHTTPServer(HTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -428,7 +442,7 @@ if __name__ == "__main__":
         Path(pid_file).write_text(str(os.getpid()), encoding="utf-8")
     host = os.environ.get("HOST", "127.0.0.1")
     port = int(os.environ["PORT"])
-    HTTPServer((host, port), Handler).serve_forever()
+    _FastHTTPServer((host, port), Handler).serve_forever()
 """
 
 CRASHING_SERVER_PY = """import sys

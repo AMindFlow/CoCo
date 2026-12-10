@@ -1555,7 +1555,7 @@ def _wait_for_probe_server(proc, host, port, settings):
     while (remaining := deadline - time.monotonic()) > 0:
         if proc.poll() is not None:
             raise _ProbeError("UI_PROBE_SERVER_START_FAILED", f"UI probe server exited with status {proc.returncode}")
-        conn = HTTPConnection(host, port, timeout=min(0.25, remaining))
+        conn = HTTPConnection(host, port, timeout=min(0.5, remaining))
         try:
             ready_path = settings["ready_path"].split("#", 1)[0]
             conn.request("GET", ready_path)

@@ -26,6 +26,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import secrets
 import socket
+import socketserver
 import stat
 import sys
 import tempfile
@@ -575,6 +576,14 @@ class _QuietThreadingHTTPServer(ThreadingHTTPServer):
         self._active_sockets_lock = Lock()
         self._active_sockets: set[Any] = set()
         super().__init__(server_address, RequestHandlerClass)
+
+    def server_bind(self) -> None:
+        # Skip `socket.getfqdn()` reverse-DNS lookup in `HTTPServer.server_bind`, which can
+        # stall 15-30s on headless macOS runners without an FQDN configured.
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
 
     def process_request_thread(self, request: Any, client_address: Any) -> None:
         with self._active_sockets_lock:

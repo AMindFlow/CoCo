@@ -257,10 +257,16 @@ MULTI_VIEW_SERVER_PY = textwrap.dedent(
     """\
     import http.server
     import os
+    import socketserver
     import sys
 
     host = os.environ.get("HOST", "127.0.0.1")
     port = int(os.environ.get("PORT", "8000"))
+
+    class _FastThreadingHTTPServer(http.server.ThreadingHTTPServer):
+        def server_bind(self):
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address[:2]
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
@@ -274,7 +280,7 @@ MULTI_VIEW_SERVER_PY = textwrap.dedent(
         def log_message(self, format, *args):
             pass
 
-    srv = http.server.ThreadingHTTPServer((host, port), Handler)
+    srv = _FastThreadingHTTPServer((host, port), Handler)
     srv.serve_forever()
     """
 )
@@ -594,7 +600,16 @@ def test_r64_codex_wakeup_auto_three_tier_fallback_and_resume_mode(tmp_path, mon
     message = "Wave finished; continue verification."
 
     sleep_delays: list[float] = []
-    monkeypatch.setattr(wakeup_harnesses.time, "sleep", lambda sec: sleep_delays.append(sec))
+    real_time = wakeup_harnesses.time
+
+    class _WakeupTimeProxy:
+        def __getattr__(self, name):
+            return getattr(real_time, name)
+
+        def sleep(self, sec):
+            sleep_delays.append(sec)
+
+    monkeypatch.setattr(wakeup_harnesses, "time", _WakeupTimeProxy())
 
     # 1) Headless `delivery_mode="auto"` (omitted default): persistent `already has an active writer`
     #    retries `exec resume` at most ONCE (total 2 resume attempts), then invokes `codex queue`.
