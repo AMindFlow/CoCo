@@ -18,10 +18,12 @@ read_when:
 
 ## 阶段焦点
 
-- **当前聚焦（M21 Beta 18 技术完成与 A/B #12 `Release Inspector` + OpenAI Sites 实测启动）**：G0 与 **M0–M21（`COCO-BETA-R1`～`R82`）** 已全部达成技术完成（`approved / complete`，M21 代码候选 **`00afc96`**；`managit` 侧亦已在独立分支 `feature/frontend-conventions` `2112a24` 补齐感知响应哲学并重装 `~/.local/bin/managit`）：
-  - **A/B #11（`ResourceHub`，简化口语化首轮提示词，人工实测与取证审计完成）**：双臂在美术与人机交互打平且 `managit` 治理 100% 合规（均在特性分支、`docs/specs/spike/`、`frontend.md` 隔离 0 误读）；CoCo 组 Hydrogen 加权算力较 `managit` 低 **51.9%**（`583.5K` vs `1,214.2K`）且 `ui_probe` 真实拦下 `H3_SMALL_TARGET`，但暴露出 `daemon.py` 剥离代理变量致 `agy_exec` 两次挂死 6 分钟、弹窗 `[hidden]` CSS 级联空红框漏检及无加载占位导致云端卡顿感，全部已根治收敛至 M21 / Beta 18。
-  - **A/B #12（`Release Inspector · 发布候选体检台`，口语化首轮提示词 + 双臂部署 OpenAI Sites）**：对比更新后的 `managit` 与 CoCo Beta 18（`/tmp/coco-trial-bundle-v18`），实测修复后的 `agy_exec` 托管代理直通、`codex queue` 异步唤醒、`H4_HIDDEN_ATTR_OVERRIDDEN` 与感知响应体验。
-  - **历史基线对照（A/B #4～#10）**：A/B #8–#10 见里程碑与交接记录。
+- **当前聚焦（Milestone #1 `v0.2-beta18` 收口交接，准备进入 M22 `dsh` & `agy` 深度适配）**：G0 与 **M0–M21（`COCO-BETA-R1`～`R82`）** 已全部达成技术完成（`approved / complete`，代码候选 **`00afc96`**，关联 [Milestone #1](https://github.com/AMindFlow/CoCo/milestone/1) 与 [PR #1](https://github.com/AMindFlow/CoCo/pull/1)）；下一阶段 **M22（`dsh` & `agy` 宿主深度适配与防滞后唤醒）** 已建档于 [Milestone #2](https://github.com/AMindFlow/CoCo/milestone/2) 与 [Issue #3](https://github.com/AMindFlow/CoCo/issues/3)：
+  - **A/B #12（`Release Inspector · 发布候选体检台`，口语化首轮提示词 + OpenAI Sites 私有部署 + iPhone 15 Pro 自然语言追改，双臂验收与全量取证完成）**：
+    - **首轮建项 + 验证 + OpenAI Sites 部署**：CoCo Beta 18 墙钟 **`17m04s`**（对比 `managit` `20m47s`，快 **17.8%**），总加权算力 **`3.288M`**（去僵尸唤醒 `3.249M` vs `managit` `3.292M`，基本打平）；R79 代理透传使 5 次 `agy_exec` 0 次挂死，三路（Hydrogen 前端 + GPT 核心 + GPT 独立测试）实现真并发，产出的 Master–Detail 工作台在 `coco-ui-probe --strict-ergonomics` 双视口（`1440x900` & `393x852`）均 **`audit_passed: True` / 0 告警**（`hidden_overridden_count = 0`）。
+    - **二轮自然语言追改（iPhone 15 Pro 适配 + 线上更新）**：CoCo 组 `13m30s` / `3.135M` weighted 冻结 `rc2-mobile` 并更新线上；全程总墙钟 CoCo **`30m34s`** 优于 `managit` **`32m14s`**（-5.2%），总加权算力 `6.423M` vs `5.920M`（+8.5%，去 5 次滞后僵尸唤醒后 +6.5%）。
+    - **沉淀至 M22 的明确改进项**：CoCo 侧过期 `queue` 唤醒抑制与支持端点 `turn/steer` 插队、Codex `app-server` 无分叉原生建链（详见 [Codex 宿主笔记](../workflow/codex-harness-notes.md)）、二轮演进基线对齐与 `ui_probe` `sr-only`/弹窗遮挡误报收敛。
+  - **历史基线对照（A/B #4～#11）**：见 [项目路线图](roadmap.md) 与分支交接记录。
 - **M2 / M3 / M4 人工试用入口**：
   - M2 `textproc` 本地交付：`.venv/bin/python examples/textproc/run_local_demo.py`（离线 2 秒）或 `.venv/bin/python examples/textproc/run_local_demo.py --codex`（真机 Codex `76.11s`）。
   - M3 本机资源工作台控制台：`.venv/bin/coco-console --home <COCO_HOME> --project <PROJECT_ID>`（仅限 `127.0.0.1` 回环，终端输出一次性 `/auth?ticket=...` 链接，浏览器 `?demo=1` 支持离线预览）。
@@ -48,5 +50,6 @@ read_when:
 
 - 跨会话即时续作：[主线交接](../.agent/handoff.md) 与特性分支 `docs/.agent/handoffs/<branch-or-workpack>.md`
 - 路线图与需求入口：[项目路线图](roadmap.md)、[需求总览](../requirements/overview.md)
+- 多 Harness 与 Codex 唤醒笔记：[Codex 宿主笔记](../workflow/codex-harness-notes.md)（无分叉会话创建、`turn/steer` 插队边界与 M22 唤醒分级参考）
 - 活跃维度规格：`docs/specs/spike/controller.md`、`docs/specs/spike/resource-workbench.md`、`docs/specs/spike/remote-delivery.md`、`docs/specs/spike/onboarding-and-usability.md`、`docs/specs/spike/retry-observability-and-delivery.md`、`docs/specs/spike/integration-runner-mcp-hardening.md`、`docs/specs/spike/brief-idempotency-and-oracle-preview.md`、`docs/specs/spike/low-friction-qa-loop.md`、`docs/specs/spike/parallel-decomposition-and-composition.md`、`docs/specs/spike/autonomous-wave-and-aesthetic-gate.md`、`docs/specs/spike/world-knowledge-design-and-pruned-qa.md`、`docs/specs/spike/design-exemplars-and-visual-qa.md`、`docs/specs/spike/async-lease-and-aesthetic-philosophy.md`、`docs/specs/spike/multi-harness-wakeup-and-xdist.md`、`docs/specs/spike/desktop-wakeup-stream-and-hci-craft.md`、`docs/specs/spike/home-paths-recovery-locale-and-resume.md`、`docs/specs/spike/philosophy-reference-prompt-and-friction-reduction.md`、`docs/specs/spike/runner-proxy-hidden-dom-and-responsiveness.md`、`docs/specs/spike/github-baseline.md`
 - 历史换宿主现场与证据：[接续交接](Continuation_Handoff.md)、[本地运行](Local_Runtime.md)
