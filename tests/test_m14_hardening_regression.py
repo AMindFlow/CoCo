@@ -32,6 +32,7 @@ from copy import deepcopy
 import io
 import os
 import shutil
+import signal
 import subprocess
 import sys
 from threading import Event, Thread
@@ -412,6 +413,93 @@ def test_probe_server_log_drain_ready_exit_race_and_sigkill_process_group_cleanu
     for pid in (stubborn.pid, child_pid):
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
+
+
+def test_stop_probe_server_recovers_from_transient_eperm_and_fails_on_persistent_eperm(monkeypatch):
+    # 1) Transient macOS/XNU P_WEXIT EPERM during SIGTERM polling recovers once ESRCH arrives.
+    class _TransientProc:
+        pid = 424242
+
+        def __init__(self):
+            self.polls = 0
+            self.waited = False
+
+        def poll(self):
+            self.polls += 1
+            return -signal.SIGTERM if self.polls >= 2 else None
+
+        def wait(self, timeout=None):
+            self.waited = True
+            return -signal.SIGTERM
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+    seen_signals: list[int] = []
+    probe_calls = {"count": 0}
+
+    def fake_killpg_transient(pgid, sig):
+        assert pgid == 424242
+        seen_signals.append(sig)
+        if sig == signal.SIGTERM:
+            return
+        if sig == 0:
+            probe_calls["count"] += 1
+            if probe_calls["count"] == 1:
+                raise PermissionError(1, "Operation not permitted")
+            raise ProcessLookupError(3, "No such process")
+        raise AssertionError(f"Unexpected signal after transient EPERM: {sig}")
+
+    class _FastTime:
+        def __init__(self):
+            self.now = 100.0
+
+        def monotonic(self):
+            return self.now
+
+        def sleep(self, secs):
+            self.now += secs
+
+    proc_ok = _TransientProc()
+    monkeypatch.setattr(local_verification.os, "killpg", fake_killpg_transient)
+    monkeypatch.setattr(local_verification, "time", _FastTime())
+    local_verification._stop_probe_server(proc_ok)
+    assert proc_ok.waited is True
+    assert seen_signals == [signal.SIGTERM, 0, 0]
+
+    # 2) Persistent EPERM after SIGKILL past cleanup deadline still fails closed with UI_PROBE_SERVER_STOP_FAILED.
+    class _PersistentProc:
+        pid = 434343
+
+        def __init__(self):
+            self.kill_called = False
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            return -signal.SIGKILL
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            self.kill_called = True
+
+    def fake_killpg_persistent(pgid, sig):
+        assert pgid == 434343
+        raise PermissionError(1, "Operation not permitted")
+
+    proc_bad = _PersistentProc()
+    monkeypatch.setattr(local_verification.os, "killpg", fake_killpg_persistent)
+    monkeypatch.setattr(local_verification, "time", _FastTime())
+    with pytest.raises(ui_probe._ProbeError) as exc_info:
+        local_verification._stop_probe_server(proc_bad)
+    assert exc_info.value.code == "UI_PROBE_SERVER_STOP_FAILED"
+    assert proc_bad.kill_called is True
 
 
 def test_run_ui_probe_normalizes_target_even_on_spawn_oserror(tmp_path):

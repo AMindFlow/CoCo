@@ -1579,8 +1579,14 @@ def _stop_probe_server(proc):
 
     try:
         os.killpg(proc.pid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError):
+    except ProcessLookupError:
         pass
+    except PermissionError:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except (ProcessLookupError, PermissionError):
+                pass
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline:
         proc.poll()
@@ -1590,25 +1596,46 @@ def _stop_probe_server(proc):
             proc.wait()
             return
         except PermissionError:
-            break
-        time.sleep(0.05)
+            # On macOS/XNU, killpg() transiently returns EPERM while the last member
+            # of a process group is in P_WEXIT/zombie teardown; keep polling and reaping
+            # until ESRCH confirms the group is gone or the deadline expires.
+            pass
+        time.sleep(0.02)
+    kill_perm_error = None
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
     except PermissionError as error:
-        raise _ProbeError("UI_PROBE_SERVER_STOP_FAILED", "Cannot terminate the UI probe server process group") from error
-    kill_deadline = time.monotonic() + 2
+        kill_perm_error = error
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except (ProcessLookupError, PermissionError):
+                pass
     try:
         proc.wait(timeout=2)
     except subprocess.TimeoutExpired as error:
         raise _ProbeError("UI_PROBE_SERVER_STOP_FAILED", "UI probe server did not exit after cleanup") from error
-    while time.monotonic() < kill_deadline:
+    kill_deadline = time.monotonic() + 2
+    last_perm_error = kill_perm_error
+    while True:
         try:
             os.killpg(proc.pid, 0)
-        except (ProcessLookupError, PermissionError):
+            last_perm_error = None
+        except ProcessLookupError:
             return
-        time.sleep(0.05)
+        except PermissionError as error:
+            last_perm_error = error
+        if time.monotonic() >= kill_deadline:
+            break
+        time.sleep(0.02)
+    if last_perm_error is not None:
+        raise _ProbeError(
+            "UI_PROBE_SERVER_STOP_FAILED",
+            "Cannot terminate the UI probe server process group",
+        ) from last_perm_error
+    raise _ProbeError("UI_PROBE_SERVER_STOP_FAILED", "UI probe server did not exit after cleanup")
 
 
 def _run_managed_probe(repo, settings, probe, scratch, env):

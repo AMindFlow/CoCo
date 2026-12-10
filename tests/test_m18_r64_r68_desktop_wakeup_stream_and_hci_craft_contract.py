@@ -1531,9 +1531,9 @@ def test_r66_run_ui_probe_multi_view_forwarding_screenshots_and_aggregation(tmp_
     receipt_fail = local_verification._run_ui_probe(
         repo, server_settings, scratch, env, home=home, scope="m18-r66-mv-fail"
     )
-    assert receipt_fail["audit_passed"] is False, receipt_fail
+    assert receipt_fail["ok"] is True and receipt_fail["audit_passed"] is False, receipt_fail
     issues = receipt_fail.get("audit_issues") or []
-    assert any("H5_RENDER_LEAK_VIEW_1" in iss for iss in issues), issues
+    assert any("H5_RENDER_LEAK_VIEW_1" in iss for iss in issues), receipt_fail
     fail_shots = receipt_fail.get("artifacts", {}).get("screenshots", [])
     assert len(fail_shots) == 4, fail_shots
     assert {(s.get("view"), s.get("viewport")) for s in fail_shots} == {

@@ -1909,6 +1909,9 @@ final class ProbeRunner: NSObject, WebFrameLoadDelegate, WebResourceLoadDelegate
     var appliedInteraction = false
     var clickTextMatched: Bool? = nil
     var loadGeneration = 0
+    var nextResourceId = 0
+    var activeResourceIds = Set<Int>()
+    var lastResourceActivityAt = Date()
     var settleTask: DispatchWorkItem?
     var interactionTask: DispatchWorkItem?
 
@@ -1990,6 +1993,20 @@ final class ProbeRunner: NSObject, WebFrameLoadDelegate, WebResourceLoadDelegate
         }}
     }}
 
+    private func isTrackedResourceURL(_ url: URL) -> Bool {{
+        let scheme = (url.scheme ?? "").lowercased()
+        return scheme == "http" || scheme == "https" || scheme == "file"
+    }}
+
+    func webView(
+        _ sender: WebView!,
+        identifierForInitialRequest request: URLRequest!,
+        from dataSource: WebDataSource!
+    ) -> Any! {{
+        nextResourceId += 1
+        return NSNumber(value: nextResourceId)
+    }}
+
     func webView(
         _ sender: WebView!,
         resource identifier: Any!,
@@ -1998,9 +2015,43 @@ final class ProbeRunner: NSObject, WebFrameLoadDelegate, WebResourceLoadDelegate
         from dataSource: WebDataSource!
     ) -> URLRequest! {{
         guard let req = request, let url = req.url else {{
+            if let num = identifier as? NSNumber {{
+                activeResourceIds.remove(num.intValue)
+            }}
             return config.allowedPort != nil ? nil : request
         }}
-        return isAllowedURL(url) ? req : nil
+        if isAllowedURL(url) {{
+            if let num = identifier as? NSNumber, isTrackedResourceURL(url) {{
+                activeResourceIds.insert(num.intValue)
+                lastResourceActivityAt = Date()
+            }}
+            return req
+        }}
+        if let num = identifier as? NSNumber {{
+            activeResourceIds.remove(num.intValue)
+        }}
+        return nil
+    }}
+
+    func webView(
+        _ sender: WebView!,
+        resource identifier: Any!,
+        didFinishLoadingFrom dataSource: WebDataSource!
+    ) {{
+        if let num = identifier as? NSNumber, activeResourceIds.remove(num.intValue) != nil {{
+            lastResourceActivityAt = Date()
+        }}
+    }}
+
+    func webView(
+        _ sender: WebView!,
+        resource identifier: Any!,
+        didFailLoadingWithError error: Error!,
+        from dataSource: WebDataSource!
+    ) {{
+        if let num = identifier as? NSNumber, activeResourceIds.remove(num.intValue) != nil {{
+            lastResourceActivityAt = Date()
+        }}
     }}
 
     func webView(
@@ -2099,6 +2150,10 @@ final class ProbeRunner: NSObject, WebFrameLoadDelegate, WebResourceLoadDelegate
             }}
             guard generation == self.loadGeneration else {{ return }}
             if let target = self.config.clickText {{
+                let networkIdleBudget = min(
+                    max(1.50, Double(max(0, self.config.waitMs)) / 1000.0 * 3.0),
+                    max(0.40, self.config.timeoutSec * 0.25)
+                )
                 let findBudget = min(
                     max(0.65, Double(max(0, self.config.waitMs)) / 1000.0),
                     max(0.30, self.config.timeoutSec * 0.25)
@@ -2106,7 +2161,9 @@ final class ProbeRunner: NSObject, WebFrameLoadDelegate, WebResourceLoadDelegate
                 self.attemptClickText(
                     target: target,
                     generation: generation,
-                    findDeadline: Date().addingTimeInterval(findBudget)
+                    networkIdleDeadline: Date().addingTimeInterval(networkIdleBudget),
+                    findBudget: findBudget,
+                    findDeadline: nil
                 )
             }} else {{
                 self.scheduleCollect(generation: generation)
@@ -2119,23 +2176,32 @@ final class ProbeRunner: NSObject, WebFrameLoadDelegate, WebResourceLoadDelegate
     private func attemptClickText(
         target: String,
         generation: Int,
-        findDeadline: Date
+        networkIdleDeadline: Date,
+        findBudget: TimeInterval,
+        findDeadline: Date?
     ) {{
         guard !finished, generation == loadGeneration else {{ return }}
-        let ready = webView.stringByEvaluatingJavaScript(from: "String(document.readyState || '')") == "complete"
-        if !ready && Date() < findDeadline {{
-            interactionTask?.cancel()
-            let pollTask = DispatchWorkItem {{ [weak self] in
-                self?.attemptClickText(
-                    target: target,
-                    generation: generation,
-                    findDeadline: findDeadline
-                )
+        let now = Date()
+        if findDeadline == nil {{
+            let ready = webView.stringByEvaluatingJavaScript(from: "String(document.readyState || '')") == "complete"
+            let networkQuiet = activeResourceIds.isEmpty && now.timeIntervalSince(lastResourceActivityAt) >= 0.08
+            if (!ready || !networkQuiet) && now < networkIdleDeadline {{
+                interactionTask?.cancel()
+                let pollTask = DispatchWorkItem {{ [weak self] in
+                    self?.attemptClickText(
+                        target: target,
+                        generation: generation,
+                        networkIdleDeadline: networkIdleDeadline,
+                        findBudget: findBudget,
+                        findDeadline: nil
+                    )
+                }}
+                interactionTask = pollTask
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: pollTask)
+                return
             }}
-            interactionTask = pollTask
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: pollTask)
-            return
         }}
+        let effectiveFindDeadline = findDeadline ?? now.addingTimeInterval(findBudget)
         let clicked = tryClickText(target)
         if clicked {{
             clickTextMatched = true
@@ -2145,13 +2211,15 @@ final class ProbeRunner: NSObject, WebFrameLoadDelegate, WebResourceLoadDelegate
             scheduleCollect(generation: generation)
             return
         }}
-        if Date() < findDeadline {{
+        if Date() < effectiveFindDeadline {{
             interactionTask?.cancel()
             let pollTask = DispatchWorkItem {{ [weak self] in
                 self?.attemptClickText(
                     target: target,
                     generation: generation,
-                    findDeadline: findDeadline
+                    networkIdleDeadline: networkIdleDeadline,
+                    findBudget: findBudget,
+                    findDeadline: effectiveFindDeadline
                 )
             }}
             interactionTask = pollTask

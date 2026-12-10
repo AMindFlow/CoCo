@@ -98,6 +98,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socketserver
 import stat
 import subprocess
 import sys
@@ -430,7 +431,12 @@ def _esm_spa_server(*, boot_delay_sec: float = 0.05):
         def log_message(self, format, *args):
             pass
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    class _FastThreadingHTTPServer(http.server.ThreadingHTTPServer):
+        def server_bind(self):
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address[:2]
+
+    server = _FastThreadingHTTPServer(("127.0.0.1", 0), Handler)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
     thread.start()
@@ -1566,6 +1572,34 @@ def test_r72_ui_probe_esm_safe_click_text_match_telemetry_and_local_verification
     assert any("NonExistentTab" in d or "click_text" in d.lower() for d in combined_diags), (
         f"Unmatched click_text must emit explicit diagnostic/warning, got receipt={receipt!r}"
     )
+
+
+def test_r72_ui_probe_click_text_waits_for_slow_esm_async_boot_fetch():
+    if not (sys.platform == "darwin" and shutil.which("swiftc")):
+        pytest.skip("macOS with swiftc required for live coco-ui-probe WebKit verification")
+
+    # Boot fetch exceeds the initial 200ms pre-click delay; ProbeRunner must still wait
+    # for the in-flight ES module fetch to settle before clicking `Templates`.
+    with _esm_spa_server(boot_delay_sec=0.35) as base_url:
+        rc, res = ui_probe.run_probe(
+            [
+                "--url",
+                base_url,
+                "--viewport",
+                "1440x900",
+                "--click-text",
+                "Templates",
+                "--wait-ms",
+                "300",
+                "--audit",
+                "--eval-js",
+                "document.getElementById('view').innerText",
+            ]
+        )
+        assert rc == 0 and res["ok"] is True, res
+        assert res.get("click_text_matched") is True, res
+        assert "Templates Catalog" in str(res.get("eval_result") or ""), res
+        assert res["dom_metrics"].get("title") == "Templates View", res
 
 
 def test_r72_ui_probe_mobile_multi_control_form_a4_focal_count_and_boundaries(tmp_path):
