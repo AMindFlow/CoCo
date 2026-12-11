@@ -12,13 +12,13 @@ read_when:
 
 ## 基线状态
 
-- **默认分支**：`main`（远端仍停留在初始化基线 `6e0c55912ced9e658480e749fce981a1451d932e`，尚无已批准的 CI workflow 基线，禁止直推或未经授权合入）。
-- **活跃开发主分支**：`feature/controller-v1`，已合并 G0（`8202242`）、M0–M20（`28c4fc0`～`c954340`）与 **M21（Beta 18）技术完成候选 `00afc96`**（冻结 `COCO-BETA-R79`～`R82` 与 5 项独立红测 Oracle `cd52b3c` → Track A `gpt-6.2-sol high` + `gemini-4-neon-high` R2 `PASS` 与 Track B Gemini 4 + `gpt-6-astra medium` R2 `PASS` 双轨集成 `00afc96`：Runner 代理/CA 环境变量安全透传、`agy_exec` 档位后缀去重与脱敏错误摘要、`ui_probe` `[hidden]` CSS 暴露硬门禁 `H4_HIDDEN_ATTR_OVERRIDDEN`、`perceived_responsiveness` 感知响应哲学与技能收敛），并已完成 **`v0.2.0` 发版前置工程收口**（版本号升至 `0.2.0`、新增 `.github/workflows/release.yml`、`.github/workflows/test.yml` 启用 `pytest -n auto` 并行回归并修复 Ubuntu/macOS 全部 CI 根因），关联 draft [PR #1](https://github.com/AMindFlow/CoCo/pull/1)（状态 `approved / complete`，待人类授权合入 `main` 与打 `v0.2.0` Tag）。
+- **默认分支与发版基线**：`main`（`v0.2.0` 交付由 `feature/controller-v1` / [PR #1](https://github.com/AMindFlow/CoCo/pull/1) 经远端检查与合入队列推进；禁止直推或未经授权修改分支保护）。
+- **交付版本基线（`v0.2.0` / Milestone #1）**：已整合 G0（`8202242`）、M0–M21（`COCO-BETA-R1`～`R82`，代码候选 `00afc96`）、根 [README.md](../../README.md) 6 步 Agent 可执行接入与人工 GitHub 配置指引（`534d106`）、双平台 CI 并行修复（`27c95eb` / `1814db8` / `8f213d2`，本地全量并行回归 `1,219 passed, 13 skipped, 52 subtests passed`，GitHub Actions `controller-tests` 3/3 绿）与确定性发版流水线 `.github/workflows/release.yml`（`9ed2aa9`，`SOURCE_DATE_EPOCH` wheel/sdist/`coco-skills.tar.gz`/`SHA256SUMS`）；独立上游治理工具 `AMindFlow/managit` 已同步发布 `v0.2.0`。
 - **治理迁移基线（G0）**：已完成 `AMindFlow/managit@9f44dbed89dcd2e51c9badc4871d02ef26b5f4f6`（CLI `0.1.0`）迁移、`managit check --root .` 零错误核验及独立 `GPT-6 Astra (medium)` 静态复核（`PASS_WITH_MINOR_NOTES`，0 P0/P1/P2），已合入 `feature/controller-v1`（技术完成，待最终人审）。
 
 ## 阶段焦点
 
-- **当前聚焦（Milestone #1 `v0.2-beta18` 收口交接，准备进入 M22 `dsh` & `agy` 深度适配）**：G0 与 **M0–M21（`COCO-BETA-R1`～`R82`）** 已全部达成技术完成（`approved / complete`，代码候选 **`00afc96`**，关联 [Milestone #1](https://github.com/AMindFlow/CoCo/milestone/1) 与 [PR #1](https://github.com/AMindFlow/CoCo/pull/1)）；下一阶段 **M22（`dsh` & `agy` 宿主深度适配与防滞后唤醒）** 已建档于 [Milestone #2](https://github.com/AMindFlow/CoCo/milestone/2) 与 [Issue #3](https://github.com/AMindFlow/CoCo/issues/3)：
+- **当前聚焦（`v0.2.0` 交付收口，下一会话启动 M22 `dsh` & `agy` 深度适配）**：G0 与 **M0–M21（`COCO-BETA-R1`～`R82`）** 已全部达成技术完成并完成 `v0.2.0` 发版工程收口（归口 [Milestone #1](https://github.com/AMindFlow/CoCo/milestone/1) 与 [PR #1](https://github.com/AMindFlow/CoCo/pull/1)）；下一阶段 **M22（`dsh` & `agy` 宿主深度适配与防滞后唤醒）** 已建档于 [Milestone #2](https://github.com/AMindFlow/CoCo/milestone/2) 与 [Issue #3](https://github.com/AMindFlow/CoCo/issues/3)，后续 Backlog 增强项追踪于 [Issue #4](https://github.com/AMindFlow/CoCo/issues/4)（独立审美复核槽位）、[Issue #5](https://github.com/AMindFlow/CoCo/issues/5)（受限参数化外部 Harness 代派发接口）与 [Issue #6](https://github.com/AMindFlow/CoCo/issues/6)（仓库纳管定期更新的静态 HCI 哲学与参考库）：
   - **A/B #12（`Release Inspector · 发布候选体检台`，口语化首轮提示词 + OpenAI Sites 私有部署 + iPhone 15 Pro 自然语言追改，双臂验收与全量取证完成）**：
     - **首轮建项 + 验证 + OpenAI Sites 部署**：CoCo Beta 18 墙钟 **`17m04s`**（对比 `managit` `20m47s`，快 **17.8%**），总加权算力 **`3.288M`**（去僵尸唤醒 `3.249M` vs `managit` `3.292M`，基本打平）；R79 代理透传使 5 次 `agy_exec` 0 次挂死，三路（Hydrogen 前端 + GPT 核心 + GPT 独立测试）实现真并发，产出的 Master–Detail 工作台在 `coco-ui-probe --strict-ergonomics` 双视口（`1440x900` & `393x852`）均 **`audit_passed: True` / 0 告警**（`hidden_overridden_count = 0`）。
     - **二轮自然语言追改（iPhone 15 Pro 适配 + 线上更新）**：CoCo 组 `13m30s` / `3.135M` weighted 冻结 `rc2-mobile` 并更新线上；全程总墙钟 CoCo **`30m34s`** 优于 `managit` **`32m14s`**（-5.2%），总加权算力 `6.423M` vs `5.920M`（+8.5%，去 5 次滞后僵尸唤醒后 +6.5%）。
@@ -32,7 +32,7 @@ read_when:
 ## 未决决策与已知风险
 
 - **严格保留既有授权边界**（详见 [接续交接](Continuation_Handoff.md) 与 [权限与人工硬门槛](../workflow/security.md)）：
-  - 无 `main` 合并、tag、Release、分支保护或凭据权限变更授权；`verified` 仅由人类设置。
+  - 无未经显式授权的分支保护或凭据权限变更权限；`verified` 与正式发版仍由人类拍板（`v0.2.0` 交付已获 2026-12-12 显式授权，仍严格遵守远端保护门禁）。
   - `CoCo-demo-codex` PR #2 存在 1 个 `UNKNOWN` 推送作业，补偿推送仍待明确批准，**严禁重推或清空 `UNKNOWN`**。
   - `CoCo-demo-dsh` Candidate PR #3 可继续既定只读/冻结准备，晋升 `main` 与发布需另行授权；历史已消费的一次性恢复批准不可重放。
   - AC-010 结构化 Codex Review 机器块与固定 Prompt 平台能力尚未在真实服务确认，结构化模式继续阻断；触发评论仅发 `@codex review` 与操作标记。

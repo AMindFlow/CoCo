@@ -44,12 +44,12 @@ read_when:
 
 ## 当前聚焦阶段
 
-- **里程碑收口基线**：**G0 + M0–M21（Beta 18，`COCO-BETA-R1`～`R82`）技术完成（`approved / complete`，代码候选 `00afc96`）** — 归口 [Milestone #1 · v0.2-beta18](https://github.com/AMindFlow/CoCo/milestone/1) 与 [PR #1](https://github.com/AMindFlow/CoCo/pull/1)，全量并行回归 `1,216 passed, 13 skipped`、Beta 18 洁净包真机自检 `6/6 PASS`、A/B #12 实证 CoCo 首轮更快且双视口 0 告警、支持自然语言二轮追改；是否合入 `main` 或打预发布/正式版本 Tag 留待人类决策。
-- **下一接续阶段**：**M22（`dsh` & `agy` 深度适配与防滞后唤醒）**，由 [Milestone #2](https://github.com/AMindFlow/CoCo/milestone/2) 与 [Issue #3](https://github.com/AMindFlow/CoCo/issues/3) 追踪，交接给下一会话启动。
+- **里程碑收口基线（`v0.2.0`）**：**G0 + M0–M21（Beta 18，`COCO-BETA-R1`～`R82`）及 `v0.2.0` 发版工程收口已完成** — 归口 [Milestone #1 · v0.2-beta18](https://github.com/AMindFlow/CoCo/milestone/1) 与 [PR #1](https://github.com/AMindFlow/CoCo/pull/1)，本地全量并行回归 `1,219 passed, 13 skipped, 52 subtests passed`，GitHub Actions 双平台 CI `3/3 PASS`，新增 `.github/workflows/release.yml` 与 6 步 Agent 可执行 [README.md](../../README.md)，已获人类 `v0.2.0` 交付授权。
+- **下一接续阶段**：**M22（`dsh` & `agy` 深度适配与防滞后唤醒）**，由 [Milestone #2](https://github.com/AMindFlow/CoCo/milestone/2) 与 [Issue #3](https://github.com/AMindFlow/CoCo/issues/3) 追踪；后续增强项建档于 [Issue #4](https://github.com/AMindFlow/CoCo/issues/4)（独立审美复核槽位）、[Issue #5](https://github.com/AMindFlow/CoCo/issues/5)（受限参数化外部 Harness 代派发接口）与 [Issue #6](https://github.com/AMindFlow/CoCo/issues/6)（仓库纳管定期更新的静态 HCI 哲学/参考库），交接给下一会话启动。
 - **规划边界**：每次聚焦 1～3 个高内聚工作包，实质产品改动须在 `docs/specs/spike/` 明确验收条款并经独立 Test 先行编写 Oracle/Tests、Leader 复核后再启动实现。
 - **阶段同步**：阶段切换后同步更新 [当前状态](current-state.md) 与 [需求总览](../requirements/overview.md)；规格生命周期遵循 [SDD 流程](../workflow/sdd.md)。
 
 ## 未决规划决策
 
-- **主分支合并与发版策略**：`feature/controller-v1`（[PR #1](https://github.com/AMindFlow/CoCo/pull/1)）合入 `main` 的具体 Merge Policy 档位及是否发布 `v0.2.0-beta.18` 预发布版本或等待 M22 完成后合入发版，须待人工拍板（当前无 `main` 合并与发版授权）。
+- **`AMindFlow/CoCo` 自举期主分支保护门禁**：`main` 经典保护含历史配置的 `CoCo promotion gate [refs/heads/main]`（App `5993706`）且开启 `enforce_admins: true` 与 Ruleset `CoCo native merge queue main`；自举期调整保护规则须由人类显式确认或直接操作。
 - **既有演示仓遗留项**：Codex 演示仓 PR #2 的 `UNKNOWN` 补偿推送、DSH Candidate 冻结后的晋升与 AC-010 固定 Prompt 平台能力核验，仍需人类在具体证据与权限确认后拍板。
