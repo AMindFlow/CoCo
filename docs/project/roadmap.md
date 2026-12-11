@@ -44,7 +44,7 @@ read_when:
 
 ## 当前聚焦阶段
 
-- **里程碑收口基线（`v0.2.0`）**：**G0 + M0–M21（Beta 18，`COCO-BETA-R1`～`R82`）及 `v0.2.0` 发版工程收口已完成** — 归口 [Milestone #1 · v0.2-beta18](https://github.com/AMindFlow/CoCo/milestone/1) 与 [PR #1](https://github.com/AMindFlow/CoCo/pull/1)，本地全量并行回归 `1,219 passed, 13 skipped, 52 subtests passed`，GitHub Actions 双平台 CI `3/3 PASS`，新增 `.github/workflows/release.yml` 与 6 步 Agent 可执行 [README.md](../../README.md)，已获人类 `v0.2.0` 交付授权。
+- **里程碑收口基线（`v0.2.0`）**：**G0 + M0–M21（Beta 18，`COCO-BETA-R1`～`R82`）及 `v0.2.0` 发版工程收口已完成** — 归口 [Milestone #1 · v0.2-beta18](https://github.com/AMindFlow/CoCo/milestone/1) 与 [PR #1](https://github.com/AMindFlow/CoCo/pull/1)，提交 `176a484` 本地全量并行回归 `1,219 passed, 13 skipped, 52 subtests passed` 且 GitHub Actions 双平台 CI（[Run 48583498254](https://github.com/AMindFlow/CoCo/actions/runs/48583498254)）`3/3 PASS`（收口文档提交随 PR #1 复跑 CI），新增 `.github/workflows/release.yml` 与 6 步 Agent 可执行 [README.md](../../README.md)，已获人类 `v0.2.0` 交付授权，待 PR #1 合入 `main` 与打 Tag。
 - **下一接续阶段**：**M22（`dsh` & `agy` 深度适配与防滞后唤醒）**，由 [Milestone #2](https://github.com/AMindFlow/CoCo/milestone/2) 与 [Issue #3](https://github.com/AMindFlow/CoCo/issues/3) 追踪；后续增强项建档于 [Issue #4](https://github.com/AMindFlow/CoCo/issues/4)（独立审美复核槽位）、[Issue #5](https://github.com/AMindFlow/CoCo/issues/5)（受限参数化外部 Harness 代派发接口）与 [Issue #6](https://github.com/AMindFlow/CoCo/issues/6)（仓库纳管定期更新的静态 HCI 哲学/参考库），交接给下一会话启动。
 - **规划边界**：每次聚焦 1～3 个高内聚工作包，实质产品改动须在 `docs/specs/spike/` 明确验收条款并经独立 Test 先行编写 Oracle/Tests、Leader 复核后再启动实现。
 - **阶段同步**：阶段切换后同步更新 [当前状态](current-state.md) 与 [需求总览](../requirements/overview.md)；规格生命周期遵循 [SDD 流程](../workflow/sdd.md)。

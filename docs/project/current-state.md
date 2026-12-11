@@ -13,7 +13,7 @@ read_when:
 ## 基线状态
 
 - **默认分支与发版基线**：`main`（`v0.2.0` 交付由 `feature/controller-v1` / [PR #1](https://github.com/AMindFlow/CoCo/pull/1) 经远端检查与合入队列推进；禁止直推或未经授权修改分支保护）。
-- **交付版本基线（`v0.2.0` / Milestone #1）**：已整合 G0（`8202242`）、M0–M21（`COCO-BETA-R1`～`R82`，代码候选 `00afc96`）、根 [README.md](../../README.md) 6 步 Agent 可执行接入与人工 GitHub 配置指引（`534d106`）、双平台 CI 并行修复（`27c95eb` / `1814db8` / `8f213d2`，本地全量并行回归 `1,219 passed, 13 skipped, 52 subtests passed`，GitHub Actions `controller-tests` 3/3 绿）与确定性发版流水线 `.github/workflows/release.yml`（`9ed2aa9`，`SOURCE_DATE_EPOCH` wheel/sdist/`coco-skills.tar.gz`/`SHA256SUMS`）；独立上游治理工具 `AMindFlow/managit` 已同步发布 `v0.2.0`。
+- **交付版本基线（`v0.2.0` / Milestone #1）**：已整合 G0（`8202242`）、M0–M21（`COCO-BETA-R1`～`R82`，代码候选 `00afc96`）、根 [README.md](../../README.md) 6 步 Agent 可执行接入与人工 GitHub 配置指引（`534d106`）、双平台 CI 并行修复（`27c95eb` / `1814db8` / `8f213d2`，提交 `176a484` 本地全量并行回归 `1,219 passed, 13 skipped, 52 subtests passed`，GitHub Actions `controller-tests` [Run 48583498254](https://github.com/AMindFlow/CoCo/actions/runs/48583498254) 3/3 绿；收口文档提交随 PR #1 复跑 CI）与确定性发版流水线 `.github/workflows/release.yml`（`9ed2aa9`，`SOURCE_DATE_EPOCH` wheel/sdist/`coco-skills.tar.gz`/`SHA256SUMS`）；独立上游治理工具 `AMindFlow/managit` 已同步发布 `v0.2.0`。
 - **治理迁移基线（G0）**：已完成 `AMindFlow/managit@9f44dbed89dcd2e51c9badc4871d02ef26b5f4f6`（CLI `0.1.0`）迁移、`managit check --root .` 零错误核验及独立 `GPT-6 Astra (medium)` 静态复核（`PASS_WITH_MINOR_NOTES`，0 P0/P1/P2），已合入 `feature/controller-v1`（技术完成，待最终人审）。
 
 ## 阶段焦点
