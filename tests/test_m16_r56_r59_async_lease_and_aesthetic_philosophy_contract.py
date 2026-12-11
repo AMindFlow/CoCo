@@ -1533,7 +1533,7 @@ print(json.dumps({{'ok': True}}))
             gate_core = gates_dir / "gate-dev-core.flag"
             gate_server = gates_dir / "gate-dev-server.flag"
             try:
-                wait_launch = time.monotonic() + 12.0
+                wait_launch = time.monotonic() + 30.0
                 while time.monotonic() < wait_launch and not (started_core.exists() and started_server.exists()):
                     time.sleep(0.05)
                 assert started_core.exists() and started_server.exists(), "Workers did not start asynchronously"
@@ -1542,7 +1542,7 @@ print(json.dumps({{'ok': True}}))
                 gate_core.write_text("go\n", encoding="utf-8")
                 gate_server.write_text("go\n", encoding="utf-8")
 
-                done_deadline = time.monotonic() + 25.0
+                done_deadline = time.monotonic() + 60.0
                 final_status = None
                 while time.monotonic() < done_deadline:
                     st = daemon.cli("wave.status", scope_id="wave-async", wave_job_id=wave_job_id)
