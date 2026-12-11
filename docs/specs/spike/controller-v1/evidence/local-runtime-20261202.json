@@ -1,0 +1,355 @@
+{
+  "source_commit": "b321e21",
+  "command": "python -m pytest -q -s tests/measure_local_performance.py --tb=short",
+  "result": "4 passed in 5.75s",
+  "measurements": [
+    {
+      "measurement": "NFR-01 latency",
+      "result": {
+        "cli_full_process": {
+          "events.read": {
+            "max_ms": 80.38375,
+            "n": 5,
+            "p50_ms": 75.182458,
+            "p95_ms": 80.38375
+          },
+          "project.status": {
+            "max_ms": 85.586791,
+            "n": 5,
+            "p50_ms": 75.131791,
+            "p95_ms": 85.586791
+          },
+          "task.submit_result": {
+            "max_ms": 76.885,
+            "n": 5,
+            "p50_ms": 75.695041,
+            "p95_ms": 76.885
+          }
+        },
+        "failed_requests": 0,
+        "in_flight_requests": 1,
+        "platform": "macOS-27.2-arm64-arm-64bit",
+        "projects": 1,
+        "python": "3.12.16",
+        "registered_tasks": 1,
+        "socket_round_trip": {
+          "events.read": {
+            "max_ms": 0.313625,
+            "n": 100,
+            "p50_ms": 0.255167,
+            "p95_ms": 0.290292
+          },
+          "project.status": {
+            "max_ms": 0.323541,
+            "n": 100,
+            "p50_ms": 0.239292,
+            "p95_ms": 0.275583
+          },
+          "task.submit_result": {
+            "max_ms": 1.2715,
+            "n": 100,
+            "p50_ms": 0.8565,
+            "p95_ms": 1.152833
+          }
+        },
+        "sqlite": "3.53.1",
+        "warmup_rounds": 10
+      }
+    },
+    {
+      "measurement": "NFR-01 latency",
+      "result": {
+        "cli_full_process": {
+          "events.read": {
+            "max_ms": 76.265209,
+            "n": 5,
+            "p50_ms": 75.1995,
+            "p95_ms": 76.265209
+          },
+          "project.status": {
+            "max_ms": 77.955,
+            "n": 5,
+            "p50_ms": 75.370292,
+            "p95_ms": 77.955
+          },
+          "task.submit_result": {
+            "max_ms": 78.050708,
+            "n": 5,
+            "p50_ms": 76.05275,
+            "p95_ms": 78.050708
+          }
+        },
+        "failed_requests": 0,
+        "in_flight_requests": 1,
+        "platform": "macOS-27.2-arm64-arm-64bit",
+        "projects": 20,
+        "python": "3.12.16",
+        "registered_tasks": 100,
+        "socket_round_trip": {
+          "events.read": {
+            "max_ms": 0.333667,
+            "n": 100,
+            "p50_ms": 0.230208,
+            "p95_ms": 0.273417
+          },
+          "project.status": {
+            "max_ms": 0.457583,
+            "n": 100,
+            "p50_ms": 0.253291,
+            "p95_ms": 0.290542
+          },
+          "task.submit_result": {
+            "max_ms": 1.298208,
+            "n": 100,
+            "p50_ms": 0.851833,
+            "p95_ms": 1.090791
+          }
+        },
+        "sqlite": "3.53.1",
+        "warmup_rounds": 10
+      }
+    },
+    {
+      "measurement": "NFR-02 write transaction",
+      "result": {
+        "after_lock_through_commit": {
+          "at_or_above_goal": 0,
+          "max_ms": 0.903084,
+          "n": 100,
+          "p50_ms": 0.618375,
+          "p95_ms": 0.791375
+        },
+        "begin_immediate_call": {
+          "max_ms": 0.002041,
+          "n": 100,
+          "p50_ms": 0.0015,
+          "p95_ms": 0.001875
+        },
+        "command": "task.submit_result",
+        "failed_transactions": 0,
+        "projects": 20,
+        "registered_tasks": 100
+      }
+    },
+    {
+      "measurement": "NFR-01 asynchronous handles",
+      "result": {
+        "doctor": {
+          "cli_submit_ms": 78.84075,
+          "handle_while_blocked": true,
+          "terminal": "SUCCEEDED"
+        },
+        "handoff.export": {
+          "cli_submit_ms": 75.167541,
+          "handle_while_blocked": true,
+          "terminal": "SUCCEEDED"
+        },
+        "recover.github": {
+          "cli_submit_ms": 78.942834,
+          "handle_while_blocked": true,
+          "terminal": "SUCCEEDED"
+        }
+      }
+    }
+  ],
+  "scope": "Actual local daemon and socket; synthetic native handles, no paid models; GitHub uses controlled responses. Sequential requests; not saturation testing. External-wait evidence is recorded separately below.",
+  "cross_boot": {
+    "production_source": "e8e97e95fe33adbb0b29466c33360931a00b11c4",
+    "independent_tests": "608ff8e32f97a4cba0c6c89da29fa9255f480646",
+    "baseline": "7129ba3: valid-proof case FAILED because recovered state was SUSPECT",
+    "candidate": "4 passed in 12.71s",
+    "integrated": "35ca418: 33 passed; one scheduler setup error (missing deliveryctl), then that case passed in 1.55s after installing CLI",
+    "physical_reboot": false,
+    "proof": "Real persisted kernel zero-member proof with synthetic boot observation change"
+  },
+  "source_log_sha256": {
+    "coco-macos-crossboot-red-7129ba3-final.log": "9516522661ddf08e62ae758a2120b6c5cf5f509c95fe624f665cee331af5734d",
+    "coco-macos-crossboot-green-e8e97e9-final.log": "f432fb461d9f777dd5d6abaad6205922577b159341a8b0e8b3be241a6122506c",
+    "coco-nfr-integrated-1202.log": "71386dfb150e1768d0be760141ec968f157aef07363ea54c2d44765a15bb8f92",
+    "coco-adapter-waits-integrated-1202.log": "573f578b6eb43904a5fcf9ba33c54858f8def4af1b8fbdeadd0b75ecccfb0848",
+    "coco-waits-final-integrated-1202.log": "41104306ce613149266a9edeee52659fb3774f0479b2c9dacd1fbbe541664628",
+    "coco-nfr-cancel-ece6544-installed.log": "165322095d4f5a86f9f8c9df36b85bcf671cc769c105222d70fb1f3f87d58c1d",
+    "coco-cli-extensions-integrated-1202.log": "1988404a674ccb4e6aafb69f9d2780394e00bd1a788855ca0a8fd1d228ffb6d4",
+    "coco-db-migration-01a-red.log": "2914e9b2e5e0dd89961fd7096669edeabb16e6b03685874911eb4c73ebcfbb0d",
+    "coco-db-migration-0699-candidate.log": "bc93b013bfe1488896cd0ee1fe30f770eb0c5b6520787a14c674d8188dcf5174",
+    "coco-db-migration-integrated-1202.log": "efbf9cf464902d9cbf8229365a514c2da13b1893db3af571b6f9df35c54c6f61",
+    "coco-install-upgrade-integrated-1202.log": "a30bee729cb9b246747bb4206886ca7673a6e32f199e43454a1d2be2b10880b7",
+    "coco-nfr07-upgrade-440faee-regression.log": "0a90f865b519c762471b372a8126c4e49d41f90795f2747c492a2c119a58b235",
+    "coco-nfr08-integrated-1202.log": "27eb5ae8749462bee4fc1349efc0be2576d5b5585c8e974541e7128c15164326",
+    "coco-resource-lock-ee4-red.log": "7aadf611bbea7831946d5469f956f433bde92ed51737fedc47447f8e605783b0",
+    "coco-resource-lock-5125-green.log": "dc81f1f9159396ebad654d422eed694871d9140c11b6b8f5a37202a557c492d4",
+    "coco-resource-lock-integrated-1202.log": "0fca8401a5d0df95d8b8c337a45bf26c51e291eb6d9810479bda079542c11df3",
+    "coco-ci-0e27-linux-job.log": "cf0f8f6f97d34092467afd2e4401b0f777f0de223de4f4a03d556de5e41b786d",
+    "coco-ci-0e27-macos-job.log": "9c68c1ef7fe6e7b6373bd4dee77a5ef4fa4d230f8b48813861d1b1d90faf010b"
+  },
+  "external_waits": {
+    "source_commit": "01a89056100615a375b7d89c7e007dc5069c71a9",
+    "independent_tests": "d4ed16eb389c21b914426a9c081072b06efa8315",
+    "cancellation_test_fix": "ece6544c126d0def488c58127b1c126a70ea5c4a",
+    "command": "python -m pytest -q tests/test_execution_contract.py tests/test_input_wait_contract.py tests/measure_local_performance.py",
+    "integrated_result": "11 passed in 18.66s",
+    "independent_installed_result": "20 passed in 20.66s, including DSH protocol and installed absolute Runner entry",
+    "observations": [
+      "Three controlled GitHub HTTP calls observe actual Store connections outside transactions.",
+      "A second project commits while a CLI descendant acknowledges cancellation but is explicitly held alive.",
+      "A second project commits and reads during native STARTING and persisted WAITING_INPUT approval states."
+    ],
+    "limits": "Native/model and human approval waits are controlled lifecycle fixtures. No real model, human approval, physical reboot or third-party Harness acceptance is claimed."
+  },
+  "cli_protocol": {
+    "production_source": "3b7778c0d95032b847ddc102ab32b938884f9a69",
+    "installed_runner_test_source": "18d3e17bfcc55da4add09c9ca03d92668aed66d7",
+    "integrated_source": "d13c3d7b82e4b12e638c7a9cda4fd4855aff3d86",
+    "result": "Installed absolute Runner and DSH unit checks passed on macOS; Linux exchange and bubblewrap require the new CI run.",
+    "independent_static_review": "Separate GPT-6.2 Sol session found no actionable regression in c454ad8..d13c3d7."
+  },
+  "full_ci": {
+    "source_commit": "da5894bcb03e4655e8d9c656782a17eced87a652",
+    "url": "https://github.com/AMindFlow/CoCo/actions/runs/46810765731",
+    "linux": "469 passed, 20 skipped, 52 subtests passed",
+    "macos": "476 passed, 13 skipped, 52 subtests passed",
+    "result": "Both behavior jobs, wheel builds and checkout-evidence succeeded. Predates the subsequent Review fixes and reboot witness implementation."
+  },
+  "generic_cli_example": {
+    "source_commit": "8c49a26326742198c0be3962b98fedf9ff958e3a",
+    "example_source": "b1caac8c08f40baf27b9babad17dd158a063084d",
+    "independent_tests": "1c3f25f79e952e1fc2aae0628092a73b5e243860",
+    "command": "python -m pytest -q tests/test_generic_cli_wrapper_contract.py tests/test_dsh_packaged_runner_contract.py tests/test_dsh_terminal_dev.py",
+    "integrated_result": "11 passed in 7.64s",
+    "independent_result": "Two sample cases passed in 5.77s; three combined installed Runner/sample cases also passed.",
+    "observations": [
+      "Fresh wheel daemon outside checkout persists real tr stdout through the task token, accepts its manifest and releases capacity after proven exit.",
+      "Third-party command receives no COCO_* environment values; exit 7 remains EXECUTION_FAILED without an output manifest or fallback."
+    ],
+    "limits": "Runtime dependencies reused from the test environment through a .pth file; daemon import is asserted to come from the fresh wheel. No model, account authentication or real third Harness delivery."
+  },
+  "database_migration_backup": {
+    "source_commit": "d260f20e45fcb7f86078ad89d955784b9bd69643",
+    "production_source": "069969a1d11f20c8f92a3bf06766cd5bc6561506",
+    "independent_tests": "d8579d7343cbfd093a0dabe5070e17ba97b4b5ed",
+    "baseline": "01a8905: five expected failures; v2 transitions had no pre-upgrade backup or receipt.",
+    "independent_result": "24 passed in 72.09s",
+    "integrated_result": "7 passed in 27.84s",
+    "integrated_command": "python -m pytest -q tests/test_database_contract.py tests/test_project_policy_contract.py::test_policy_adoption_is_versioned_and_only_changes_future_eligible_work tests/test_stage_lifecycle_contract.py::test_next_stage_reads_current_protection_and_preserves_old_task_history --tb=short",
+    "observations": [
+      "Policy adoption, stage creation and versioned handoff import retain a private, verified v1 SQLite snapshot before the first v2 write.",
+      "Backup failure and process exit inside the migration transaction preserve v1 and original project state.",
+      "Other-project writes remain possible during backup. A confirmed write after the snapshot makes that snapshot stale; an explicit new request backs up the new state.",
+      "Exact replay and subsequent v2 changes do not repeat the migration backup."
+    ],
+    "limits": "Isolated test homes only; actual running user databases were not upgraded. Installed old/new wheel verification is recorded in installed_upgrade.",
+    "independent_static_review": "Separate GPT-6 Luna session reviewed fixed production source 069969a and found no actionable defect."
+  },
+  "deployment_storage_observation": {
+    "date": "2026-12-02",
+    "deployments": [
+      "Codex demo",
+      "DSH demo"
+    ],
+    "method": "Read-only resolved path metadata and df -P",
+    "filesystem": "/dev/disk3s5",
+    "mount": "/System/Volumes/Data",
+    "database_and_wal": "Both state.sqlite and state.sqlite-wal exist directly in each local state directory; neither is a symlink.",
+    "limits": "This is a deployment-location observation, not a physical multi-device or continuous-write snapshot acceptance run."
+  },
+  "installed_upgrade": {
+    "independent_tests": "440faeec8ce4209cd86238239162dd6e58b18f6d",
+    "independent_result": "4 passed in 10.99s including shared installed Runner and generic CLI fixtures",
+    "integrated_command": "python -m pytest -q -s tests/test_installed_upgrade_contract.py tests/test_generic_cli_wrapper_contract.py tests/test_dsh_packaged_runner_contract.py --tb=short",
+    "integrated_result": "4 passed in 10.69s",
+    "observations": {
+      "baseline_ref": "098706153cec497324ee8b429ee440e16198153d73c6458af1a04f3a6b738d4d",
+      "current_checkout": "fcd260a035276f2831cb070e3ce795ab19aab36f",
+      "installed_current_source_sha256": {
+        "daemon": "9a908e3ce483aad2a10449afe47803572b1af43cc3071efcabb07ccf71f67808",
+        "storage": "e6eb39756e375cd29d5be3de6392f64137833f187f32819951204520baf4df4d"
+      },
+      "installed_legacy_source_sha256": {
+        "daemon": "78da0be4b4cd7769bc5984e6a8403a19ff5e405f93338e6461fd4f6f7c6df725",
+        "storage": "07fae490387c728b36e1d2210f113a0ca78db98dcfcd1dcb80ba3f4774d3ad79"
+      },
+      "legacy_commit": "c454ad8c780793f095c3f7e1978612162de9b1a8",
+      "orchestrator_sha256": "1d0a49dd7408e822ef5b859d2eee542afa2e11bc6e06e5ca7e1940f0eea8003b",
+      "same_private_home_and_venv": true,
+      "spec_object_ref": "7b0360144838a6767ba782a1c428c146a00db7440ef2bfe8c990b602dfe494bf",
+      "wheel_sha256": [
+        "71102e74128f192314ffc3b447b5a4bf0690b1538145776ad18e3f222e90c833",
+        "95139d61747ed9a11c594f0be87956a41fdf0a799efbcc743d2e1b1fbdb75597"
+      ]
+    },
+    "limits": "Both package versions are 0.1.0; actual installed module paths and source bytes distinguish the old and new builds. Only temporary environments were upgraded."
+  },
+  "snapshot_concurrency": {
+    "source_commit": "ee4df19b8d78e3ed2ff81c2d5a475e688a40c335",
+    "independent_tests": "5fd9150d99f92456d6d01ab9585f76cab55a6543",
+    "integrated_command": "python -m pytest -q tests/test_recovery_dev.py",
+    "integrated_result": "10 passed in 0.12s",
+    "observations": "During one real encrypted export read transaction, a second SQLite connection commits three generations of related records and outbox state. The export contains generation 0 on both sides; the source contains generation 3.",
+    "limits": "Exercises the actual recovery export layer directly; public CLI export transport is covered by existing handoff contracts."
+  },
+  "resource_alias_migration": {
+    "source_commit": "b58965432e09dc3e43b0109838d4a7126f112342",
+    "production_source": "51250695a705cb155a23c72a1200cdb847367e4d",
+    "independent_tests": "16e7ae04dc07ad6aa3af9ec148360c92e3461531",
+    "baseline": "ee4df19: alias case failed deterministically with two acquired locks and two successful replacements; distinct-file case passed.",
+    "independent_result": "15 passed, 8 subtests passed in 3.04s",
+    "integrated_result": "15 passed, 8 subtests passed in 2.87s",
+    "command": "python -m pytest -q tests/test_resources_dev.py tests/test_resource_selection_contract.py --tb=short",
+    "observations": "A real nonblocking flock probe demonstrates the alias is locked; only one replacement succeeds. Distinct files can complete independently. Original bytes remain in private verified backups.",
+    "limits": "macOS case-insensitive filesystem; Linux case-sensitive behavior requires CI. Scope is one Controller; hard-link names designate distinct atomic replacement targets."
+  },
+  "ci_build_prerequisite": {
+    "source_commit": "0e27a8f91df216b7f0355e5bc661addd013972ad",
+    "url": "https://github.com/AMindFlow/CoCo/actions/runs/46807968553",
+    "linux": "464 passed, 19 skipped, 3 setup errors, 52 subtests passed",
+    "macos": "470 passed, 13 skipped, 3 setup errors, 52 subtests passed",
+    "cause": "Offline package-test fixtures require the declared build backend in the test environment; setuptools was absent on both runners.",
+    "fix_source": "13426751b5057794f1aab7929f5a010d4fae108b",
+    "fix": "CI installs build-system.requires read directly from pyproject.toml together with locked runtime/test dependencies; verified by full_ci."
+  },
+  "release_crash_window": {
+    "independent_tests": "8cd5d1327a55bc94c46fa9fb7f6cf64e68c9af78",
+    "integrated_test_commit": "40fd0fc",
+    "independent_result": "10 passed in 1.67s",
+    "integrated_result": "10 passed in 1.94s",
+    "command": "python -m pytest -q tests/test_release_recovery_contract.py tests/test_release_flow_dev.py --tb=short",
+    "observation": "Persistent remote fixture records one draft before SIGKILL of the actual daemon while local outbox/job remain PREPARED/RUNNING. Restart preserves UNKNOWN; exact replay does not write. Read-only reconciliation settles both jobs with the same release ID; exactly one create and one lookup.",
+    "limits": "Private local daemon and durable GitHub substitute; no real remote write, credential or release."
+  },
+  "review_da5894b": {
+    "head_sha": "da5894bcb03e4655e8d9c656782a17eced87a652",
+    "trigger_url": "https://github.com/AMindFlow/CoCo/pull/1#issuecomment-7335331557",
+    "review_url": "https://github.com/AMindFlow/CoCo/pull/1#pullrequestreview-6144988613",
+    "summary_id": 7300176775,
+    "trusted_user_id": 199175422,
+    "trusted_app_id": 1144995,
+    "status": "completed",
+    "has_any_findings": true,
+    "has_unresolved_findings": true,
+    "new_finding_ids": [
+      4764933416,
+      4764933425
+    ],
+    "snapshot_sha256": "194c50cdf78867f58789f21fdff1ecf392fa082abd2641c65068a198e9e2fcf2",
+    "structured_service_report": false,
+    "limits": "All three source collections fully paginated; historical user-authored prompt/example is excluded. Findings and missing structured report prevent adopting this round as PASS."
+  },
+  "review_fix_validation": {
+    "source_commit": "03587f2b24b3c597729d7435c1affc14f854c40c",
+    "resource_production": "e10d924c4202dfff967342a798915fd50548c9e6",
+    "resource_tests": [
+      "65541cee99eda10fb0d071609333cf9433890397",
+      "9f00b41bc7b368712dbe2afb3e068a868b18825f",
+      "ff349712798647deace5da73b32d7c28b35a163c"
+    ],
+    "resource_baseline": "6 new cases EXPECTED_RED on da5894b; 2 existing comparisons passed",
+    "resource_independent": "22 passed, 8 subtests passed",
+    "optional_oracle_production": "787cc2a253a01e1c9bfa077b182e3b5c2798c983",
+    "optional_oracle_tests": "e66581aac3dc9194b920aacc8e3831f6d110c26c",
+    "optional_oracle_baseline": "Final fixture on da5894b: 2 product-gate failures, 1 existing default-required case passed",
+    "optional_oracle_independent": "3 focused cases passed; related controller/spec regression 31 passed, 1 daemon case deselected due local socket restrictions",
+    "integrated_result": "53 passed, 8 subtests passed in 42.76s",
+    "command": "python -m pytest -q tests/test_resource_failure_recheck_contract.py tests/test_resources_dev.py tests/test_resource_probe_contract.py tests/test_controller_contract.py tests/test_project_policy_contract.py --tb=short",
+    "limits": "Isolated Controller/real local daemon and synthetic resource service; no model calls. Frozen-profile selection reuses task_profile; optional-Oracle fixture does not vary the current project profile after planning. CI and service Review must still validate the new commit."
+  }
+}

@@ -1,89 +1,95 @@
 ---
-summary: Defines metadata structure, discovery matching, authoring rules, and exceptions for governed Markdown documents.
+summary: 定义受管 Markdown 文档的 frontmatter 结构、按需发现流程、安全预览方式、编写规则与例外范围。
 read_when:
-  - creating or changing a governed Markdown document
-  - resolving missing, malformed, ambiguous, or stale document metadata
-  - changing metadata discovery behavior or governed-document scope
+  - 创建或修改受管 Markdown 文档 frontmatter
+  - 处理缺失、格式错误、歧义或过期的文档元数据
+  - 调整文档发现协议、受管范围或安全预览方式
 ---
 
-# Metadata Convention
+# 元数据规范
 
-## Purpose
+## 目的
 
-Metadata is the compact discovery surface used before an agent loads or edits a document body. Filenames and directory names identify candidates; metadata confirms which candidates can answer the current task.
+元数据是代理加载或编辑文档正文前的精简发现界面。目录名与文件名用于筛选少量候选文档，frontmatter 用于确认哪些候选文档能够回答当前任务，避免默认全量读取正文。
 
-## Format
+## 格式要求
 
-Governed documents start with exactly these discovery fields:
+受管文档开头必须且仅包含以下两个发现字段：
 
 ```yaml
 ---
-summary: Defines required test levels, regression coverage, and evidence for behavior changes.
+summary: 定义变更风险分级、独立验证角色、隔离披露边界与完成证据要求。
 read_when:
-  - adding or changing externally observable behavior
-  - fixing a regression
-  - changing concurrency, retry, or failure-handling logic
+  - 规划或实施实质变更或高风险变更
+  - 修改行为、构建、依赖、测试、交付流程或验证门禁
+  - 分配测试、代码审查或最终验证职责
 ---
 ```
 
-- `summary` is one declarative sentence, on one line, no more than 160 characters. State what useful rules, facts, or decisions the body contains.
-- `read_when` is a YAML list of one to five concrete task conditions. Keep each item to one line and no more than 120 characters.
-- Use action or condition phrases that can be matched against task intent, touched paths, planned operations, or risk.
-- Do not add `name`; the path and first heading already identify the document.
-- Do not put policy detail, procedures, or mini-summaries of each section in frontmatter.
+- `summary`：单行陈述句，不超过 160 字符，说明正文包含哪些有用的规则、事实或决策。
+- `read_when`：包含 1 至 5 条具体任务触发条件的 YAML 列表；每条单行且不超过 120 字符。
+- 使用可与任务意图、涉及路径、计划操作或风险等级直接匹配的动作/条件短语。
+- 不添加 `name` 字段；路径与一级标题已足够标识文档。
+- 不在 frontmatter 中塞入细则、操作步骤或各章节摘要。
 
-## Governed Documents
+## 受管文档范围
 
-Apply this format to maintained Markdown documents intended for manual agent discovery, including:
+以下面向代理手动按需发现的受维护 Markdown 文档必须遵循本格式：
 
-- scoped `AGENTS.md` files
-- agent conventions and operational references
-- shared project and workflow documents
-- reusable document templates
+- 目录级 `AGENTS.md`（scoped `AGENTS.md`）
+- 代理执行规范、交接文档与操作参考（`docs/.agent/`，含 `docs/.agent/handoff.md` 与 `docs/.agent/handoffs/*.md`）
+- 项目与流程共享文档（`docs/project/`、`docs/requirements/`、`docs/workflow/`）
+- 可复用文档模板（`docs/templates/`）
 
-Exceptions:
+例外范围：
 
-- repository-root `AGENTS.md`, because the runtime loads it before manual discovery
-- `SKILL.md` and other platform files with a required metadata schema
-- thin platform aliases such as `CLAUDE.md` and `GEMINI.md`
-- standard SDD artifacts under `docs/specs/<lifecycle>/<feature-slice-name>/`, whose scoped contract defines stable roles
-- generated or archived documents that are not active discovery targets
-- immutable user-supplied requirement snapshots under `docs/requirements/sources/`, routed by their maintained index rather than loaded by default
+- 仓库根级 `AGENTS.md`（由运行时自动加载，不经手动发现）
+- `SKILL.md` 及其他平台强制元数据结构的配置文件
+- 薄平台别名文件（如 `CLAUDE.md`、`GEMINI.md`）
+- `docs/specs/{spike,official,superseded}/<维度>.md` 下的按维度规格文档（由 [docs/specs/AGENTS.md](../../specs/AGENTS.md) 定义生命周期与文件名结构化路由）
+- 生成产物或归档文档（非活跃发现目标）
+- `docs/requirements/sources/` 下的不可变原始需求快照（由 [docs/requirements/overview.md](../../requirements/overview.md) 维护索引按需定位，默认不整目录读取）
 
-## Discovery Process
+## 按需发现流程
 
-1. Decompose the task into domains, artifacts, operations, and risks.
-2. Use visible names to select a small set of candidate directories and files.
-3. Along each candidate path, preview scoped `AGENTS.md` metadata from the outermost directory to the nearest. Load matching bodies only; absence of a scoped file is valid.
-4. Preview candidate document metadata, including before editing an existing document, unless its scoped contract defines metadata-free structural routing.
-5. Load only bodies with a matching `read_when`, then follow their canonical rules. Re-run discovery if task scope changes.
+1. 将当前任务拆解为领域、产物、计划操作与风险等级（分级标准见 [validation.md](validation.md)）。
+2. 根据可见目录名和文件名，先圈定少量候选目录与候选文件。
+3. 沿候选路径由外向内预览目录级 `AGENTS.md` 的 frontmatter，仅加载命中的正文；目录不存在 `AGENTS.md` 属正常情况。
+4. 预览候选文档的 frontmatter，结构化路由豁免的规格文档除外；若当前任务已明确以某份既有受管文档为编辑目标且须按规则先通读全文，可直接读取正文，无需额外预览步骤。
+5. 仅加载 `read_when` 命中的正文并遵循其权威规则；若任务范围扩大或变更，重新执行发现流程。
 
-An explicit user reference is a direct match. A directory map, metadata result, or link identifies another candidate only; it never authorizes loading the target body or family automatically.
+用户显式点名的文件视为直接命中。目录索引、元数据预览结果或正文中的链接仅用于识别下一批候选文档，绝不自动授权批量加载整组关联正文；单次发现应仅沿直接依赖展开，未命中 `read_when` 立即停止。
 
-## Matching And Failure Rules
+派发子代理或外部代理时，须在按需发现基础上进一步执行按角色裁剪的最小上下文披露，详见 [validation.md](validation.md) 中的隔离披露规范。
 
-- Match triggers against the actual task and planned work, not topical word overlap alone.
-- One concrete trigger match is enough to load that document; no match means stop after metadata preview.
-- Treat malformed or missing metadata on a metadata-governed document as a gap, not permission to read broadly.
-- For material or high-risk ambiguity, read the narrowest plausible body and report the gap. For lower-risk work, continue without widening the scan.
-- If selected metadata and body disagree, follow the body for the current task and update both in the same documentation change.
+## 匹配与异常处理
 
-## Authoring Rules
+- 按真实任务意图与计划操作匹配 `read_when`，不得仅凭局部关键词重合就加载正文。
+- 命中任一条具体触发条件即可加载该文档；全部未命中则在预览元数据后立即停止。
+- 受管文档缺失或损坏 frontmatter 视为文档缺口，不得借此放宽为大范围通读。
+- 涉及实质变更或高风险变更且存在歧义时，仅读取范围最窄的疑似正文并在交付中报告该缺口；机械小改则无需扩大扫描范围。
+- 若元数据与正文口径冲突，当前任务以正文为准，并在同一次文档改动中同步修正两者。
 
-- Write or revise metadata before drafting or changing the body so the intended audience and trigger are explicit.
-- Make `summary` distinguish the document from neighboring files; do not merely restate its title.
-- Make every `read_when` item independently actionable; avoid phrases such as "when relevant", "when needed", or "when working in this directory".
-- Describe why the body is needed, not where the file lives or which other files it links.
-- Update metadata whenever the document's canonical responsibility or read triggers change.
-- Do not create a scoped `AGENTS.md` only to route files whose names and metadata are sufficient.
-- Do not add metadata to a standardized artifact family when its scoped contract already defines path and filename roles.
+## 编写规则
 
-## Fast Preview
+- 起草或修改正文前先写好或修订 frontmatter，使目标读者与触发时机清晰。
+- `summary` 必须区分同目录相邻文档的职责，不能只是复述标题。
+- 每条 `read_when` 须独立可判定，避免“相关时”“需要时”“在该目录工作时”等空泛措辞。
+- 写清“为什么需要读正文”，而不是复述文件路径或列出它链接了哪些其他文件。
+- 当文档的权威职责或触发条件变化时，同步更新 frontmatter。
+- 不要仅为罗列文件或复述元数据而创建目录级 `AGENTS.md`。
+- 不为已有结构化路由约定的标准规格文档添加冗余 frontmatter。
 
-Preview only the opening frontmatter of a known candidate:
+## 安全快速预览
+
+预览已知候选文档的 frontmatter 时，必须校验首行是否为 `---` 并施加上限截断（仅读取前 15 至 20 行且遇到闭合 `---` 即停），防止对缺失 frontmatter 或未闭合 `---` 的文件造成正文泄漏：
+
+- 优先使用当前代理原生的有界行读取能力（例如限定读取第 1 至 20 行）检查首行与闭合 `---`。
+- 使用 Shell 预览时，统一采用以下兼容 CRLF 且带行数上限的安全命令：
 
 ```bash
-sed -n '1,/^---$/p' docs/<candidate>.md
+awk '{ sub(/\r$/, "") } NR==1 && $0 != "---" { exit } NR<=20 { print } NR>1 && $0 == "---" { exit }' docs/<candidate>.md
 ```
 
-Do not recursively preview every document by default.
+- 严禁默认全仓递归扫描所有文档正文。
+- 需要对比少量已筛选候选文档时，仅对该候选列表逐个执行上述有界预览；若首行非 `---` 或输出为空，判定为“无 frontmatter”，按“匹配与异常处理”中的缺口规则处理，不得直接读取全文。

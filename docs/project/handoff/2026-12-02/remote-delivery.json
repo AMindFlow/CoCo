@@ -1,0 +1,185 @@
+{
+  "observed_at_utc": "2026-12-01T16:00:10.033806+00:00",
+  "scope": "Previously retrieved GitHub facts and fresh read-only local state. No new runs or changes.",
+  "dsh": {
+    "build_input": {
+      "archive_sha256": "508fd5be34af471f9a6b06fe746cba074aad97f147d55de9894895c987a9559c",
+      "id": 15484722697,
+      "name": "build-input.json",
+      "sha256": "a0d0db66ca034e69a638f19e501bb2279bb2c47ee76e0f9cb923c0373729152c",
+      "size": 881
+    },
+    "build_manifest": {
+      "inputs": {
+        "files": {
+          ".github/workflows/demo-candidate.yml": "f581da6f24a5f3bf00a33466e4ad08753e6f65e3fcf54efd1f5ada97d49770a1",
+          "coco_add.py": "e299be2d9c2e8e57354f590b49808dfe61422345a888d0ae2f6e4552025479b8",
+          "pyproject.toml": "5b38dea08257d7a6995763a1e4e45d9e745efbba91d9158bc39c8fb175bfe44c",
+          "scripts/check_wheel.py": "93aa994a8159b7c4311ea102b6bcc631e2d9727e221fecb0d82195ab6bf7fa97"
+        },
+        "installer_python": "3.12.10",
+        "python": "3.12.10",
+        "setuptools": "80.9.0"
+      },
+      "installation_artifacts": [
+        {
+          "artifact_id": 15484054494,
+          "check_id": 142621278697,
+          "file_name": "coco_add_fixture-0.0.0-py3-none-any.whl",
+          "platform": "macos",
+          "sha256": "0bf8deb27b764cc632650461b356b3990453bae5fcd79529eeff1f9faacfe918"
+        }
+      ],
+      "main_base_sha": "e43da35a52434a1aed6805c98370e72f9248ee63",
+      "run_attempt": 1,
+      "source_commit": "5e0ff1b43fbe5478252cc1127ddef6e4fa22c4f8",
+      "workflow_run_id": 46641375489
+    },
+    "checkout_artifact": {
+      "archive_sha256": "70b830e7deef8cc59fbc781c4ae1414bbed4d2f64f877f20c864c48e19a700b0",
+      "id": 15486455235,
+      "name": "coco-checkout.json",
+      "sha256": "7e17553bf2b773bbe070c6ee3be70f6ad320e8cc21551b7495eff41283ed2fe5",
+      "size": 526
+    },
+    "checkout_receipt": {
+      "jobs": {
+        "142624540155": {
+          "artifact_digest": "sha256:60f4c54cf504cc9e1ac6afd0aa381f6d56f2343696d955bb001ea4a8e9293165",
+          "artifact_id": 15484823741,
+          "checked_out_sha": "5e0ff1b43fbe5478252cc1127ddef6e4fa22c4f8"
+        },
+        "142624540697": {
+          "artifact_digest": "sha256:33eebc9f4b7d34c2cd07be4c8c9dc12f1b75b3314dbe9a5a3dd59732eca997c5",
+          "artifact_id": 15486520118,
+          "checked_out_sha": "5e0ff1b43fbe5478252cc1127ddef6e4fa22c4f8"
+        }
+      },
+      "producer_check_run_id": 142624711279,
+      "run_attempt": 1,
+      "schema_version": 2,
+      "workflow_run_id": 46642360257
+    },
+    "checks": {
+      "142621121091": {
+        "app_id": 15368,
+        "conclusion": "success",
+        "head_sha": "5e0ff1b43fbe5478252cc1127ddef6e4fa22c4f8",
+        "name": "demo-candidate-build-macOS",
+        "status": "completed"
+      },
+      "142621278697": {
+        "app_id": 15368,
+        "conclusion": "success",
+        "head_sha": "5e0ff1b43fbe5478252cc1127ddef6e4fa22c4f8",
+        "name": "demo-candidate-install-macOS",
+        "status": "completed"
+      },
+      "142624540155": {
+        "app_id": 15368,
+        "conclusion": "success",
+        "head_sha": "5e0ff1b43fbe5478252cc1127ddef6e4fa22c4f8",
+        "name": "demo-ci-Linux",
+        "status": "completed"
+      },
+      "142624540697": {
+        "app_id": 15368,
+        "conclusion": "success",
+        "head_sha": "5e0ff1b43fbe5478252cc1127ddef6e4fa22c4f8",
+        "name": "demo-ci-macOS",
+        "status": "completed"
+      },
+      "142624711279": {
+        "app_id": 15368,
+        "conclusion": "success",
+        "head_sha": "5e0ff1b43fbe5478252cc1127ddef6e4fa22c4f8",
+        "name": "checkout-evidence",
+        "status": "completed"
+      }
+    },
+    "controller": {
+      "contract_ref": null,
+      "object_bytes_present": {
+        "build_input": false,
+        "wheel": false
+      },
+      "project_revision": 7,
+      "records": [
+        {
+          "id": "cand-5e0ff1b4",
+          "kind": "candidate_review",
+          "revision": 2,
+          "status": null
+        }
+      ],
+      "review_policy_revision": "demo-dsh-codex-user-review-v2"
+    },
+    "pr": {
+      "base": "e43da35a52434a1aed6805c98370e72f9248ee63",
+      "draft": false,
+      "head": "5e0ff1b43fbe5478252cc1127ddef6e4fa22c4f8",
+      "merge_base": "e43da35a52434a1aed6805c98370e72f9248ee63",
+      "merged": false,
+      "protection": {
+        "main": {
+          "allowsDeletions": false,
+          "allowsForcePushes": false,
+          "isAdminEnforced": true
+        },
+        "phase": {
+          "allowsDeletions": false,
+          "allowsForcePushes": false,
+          "isAdminEnforced": true
+        }
+      },
+      "state": "open",
+      "url": "https://github.com/AMindFlow/CoCo-demo-dsh/pull/3"
+    },
+    "review": {
+      "actor_login": "chatgpt-codex-connector[bot]",
+      "app_id": 1144995,
+      "code_review": {
+        "commit_sha": "5e0ff1b43fbe5478252cc1127ddef6e4fa22c4f8",
+        "has_any_findings": false,
+        "has_unresolved_findings": false,
+        "status": "completed"
+      },
+      "inline_count": 0,
+      "native_review_count": 0,
+      "summary_id": 7310638195,
+      "trigger_comment_id": 7310632809,
+      "user_id": 199175422
+    },
+    "wheel": {
+      "archive_sha256": "933d7228b945706e9d9042ad240918e07f837d5a067b0a90d4a9fb14578a8e07",
+      "id": 15484054494,
+      "name": "coco_add_fixture-0.0.0-py3-none-any.whl",
+      "sha256": "0bf8deb27b764cc632650461b356b3990453bae5fcd79529eeff1f9faacfe918",
+      "size": 1865
+    },
+    "workflow_runs": {
+      "candidate_run": {
+        "conclusion": "success",
+        "event": "workflow_dispatch",
+        "head_sha": "5e0ff1b43fbe5478252cc1127ddef6e4fa22c4f8",
+        "id": 46641375489,
+        "run_attempt": 1,
+        "workflow_id": 436321199
+      },
+      "integration_run": {
+        "conclusion": "success",
+        "event": "workflow_dispatch",
+        "head_sha": "5e0ff1b43fbe5478252cc1127ddef6e4fa22c4f8",
+        "id": 46642360257,
+        "run_attempt": 1,
+        "workflow_id": 436321200
+      }
+    }
+  },
+  "codex": {
+    "pr2_head": "786f5f69eefe1e485baa8cf3fd54f2eaab558ab7",
+    "pr2_observed": "open draft unmerged from GitHub connector",
+    "push_status": "UNKNOWN",
+    "approval_for_compensating_push": "pending"
+  }
+}

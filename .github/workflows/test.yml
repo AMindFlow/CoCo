@@ -1,0 +1,154 @@
+name: controller-tests
+on:
+  pull_request:
+  push:
+    branches: [verification/**]
+  merge_group:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  behavior:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ['3.12']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          # Recovery contracts replay historical runtimes without network calls in tests.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Record actual checkout
+        shell: bash
+        env:
+          CHECK_RUN_ID: ${{ job.check_run_id }}
+        run: |
+          python3 - <<'PYTHON'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+
+          check = int(os.environ["CHECK_RUN_ID"])
+          checkout = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          receipt = Path(os.environ["RUNNER_TEMP"]) / "checkout.json"
+          receipt.write_text(json.dumps({"check_run_id": check, "checked_out_sha": checkout}))
+          PYTHON
+      - name: Save checkout before testing
+        uses: actions/upload-artifact@v4
+        with:
+          name: coco-job-checkout-${{ github.run_attempt }}-${{ job.check_run_id }}
+          path: ${{ runner.temp }}/checkout.json
+          if-no-files-found: error
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@v4
+        if: runner.os == 'Linux'
+        with:
+          node-version: '24.9.0'
+      # GitHub exposes artifact and job step times at one-second granularity.
+      # Keep the recorded upload strictly earlier than the first project-controlled step.
+      - name: Separate checkout upload from project execution
+        run: sleep 2
+      - name: Install workflow dependencies
+        run: |
+          python - <<'PYTHON'
+          import subprocess
+          import sys
+          import tomllib
+
+          with open("pyproject.toml", "rb") as project:
+              build_requires = tomllib.load(project)["build-system"]["requires"]
+          subprocess.run([sys.executable, "-m", "pip", "install", "-r", "requirements.lock", *build_requires], check=True)
+          PYTHON
+          if [ "${RUNNER_OS}" = Linux ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends bubblewrap
+            if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+              sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            fi
+            bwrap --ro-bind / / --dev /dev --unshare-pid --proc /proc --die-with-parent -- true
+            npm install --global --ignore-scripts @deepseek-ai/dsh@0.2.2-rc.5
+          fi
+      - run: python -m pip install --no-deps -e .
+      - name: Run tests
+        env:
+          COCO_DSH_CLI_ACCEPTANCE: ${{ runner.os == 'Linux' && '1' || '0' }}
+          COCO_DSH_BWRAP_ACCEPTANCE: ${{ runner.os == 'Linux' && '1' || '0' }}
+        run: python -m pytest -n auto -q -p no:cacheprovider
+      - run: python -m pip wheel --no-deps --wheel-dir dist .
+
+  checkout-evidence:
+    name: checkout-evidence
+    if: ${{ always() && !cancelled() }}
+    needs: behavior
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    steps:
+      - name: Read checkout records
+        uses: actions/download-artifact@v4
+        with:
+          pattern: coco-job-checkout-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/checkout-records
+      - name: Collect checkout evidence
+        shell: bash
+        env:
+          CHECK_RUN_ID: ${{ job.check_run_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PYTHON'
+          import json
+          import os
+          from pathlib import Path
+          import re
+          from urllib.request import Request, urlopen
+
+          root = Path(os.environ["RUNNER_TEMP"])
+          attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
+          run_id = int(os.environ["GITHUB_RUN_ID"])
+          api = os.environ["GITHUB_API_URL"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          headers = {"Accept": "application/vnd.github+json", "Authorization": "Bearer " + os.environ["GH_TOKEN"]}
+          artifacts = {}
+          page = 1
+          while True:
+              url = f"{api}/repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100&page={page}"
+              with urlopen(Request(url, headers=headers), timeout=15) as response:
+                  listed = json.load(response)["artifacts"]
+              for item in listed:
+                  name = item["name"]
+                  if name.startswith(f"coco-job-checkout-{attempt}-"):
+                      if name in artifacts:
+                          raise ValueError("Ambiguous checkout artifact name")
+                      artifacts[name] = {"artifact_id": item["id"], "artifact_digest": item["digest"]}
+              if len(listed) < 100:
+                  break
+              page += 1
+          jobs = {}
+          for path in (root / "checkout-records").glob("*/checkout.json"):
+              row = json.loads(path.read_text())
+              check, checkout = row["check_run_id"], row["checked_out_sha"]
+              if (type(check) is not int or check < 1 or str(check) in jobs
+                      or path.parent.name != f"coco-job-checkout-{attempt}-{check}"
+                      or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", checkout)):
+                  raise ValueError("Invalid checkout record")
+              jobs[str(check)] = {"checked_out_sha": checkout, **artifacts[path.parent.name]}
+          if not jobs:
+              raise ValueError("No job recorded a checkout")
+          (root / "coco-checkout.json").write_text(json.dumps({
+              "schema_version": 2, "workflow_run_id": run_id,
+              "run_attempt": attempt, "producer_check_run_id": int(os.environ["CHECK_RUN_ID"]), "jobs": jobs,
+          }))
+          PYTHON
+      - name: Save checkout evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: coco-checkout-${{ github.run_attempt }}-${{ job.check_run_id }}
+          path: ${{ runner.temp }}/coco-checkout.json
+          if-no-files-found: error
