@@ -1343,6 +1343,8 @@ class Daemon:
                 pass
 
     def quarantine(self, scope, attempt, reason):
+        if attempt.get("auxiliary"):
+            self._scrub_auxiliary_spool(attempt, self.home / "spool" / attempt["attempt_id"])
         if attempt["state"] == "SUSPECT" and attempt.get("reconciliation_error") == reason:
             return
         self.core.store.db.execute("BEGIN IMMEDIATE")
@@ -1431,7 +1433,7 @@ class Daemon:
             attempt = self.core.execute("subagent.bind", {"scope_id": scope, **stage, "request_id": "bind-" + attempt["attempt_id"],
                 "attempt_id": attempt["attempt_id"], "expected_revision": attempt["revision"], "handle": {"spool": attempt["attempt_id"]}}, caller)["result"]
         if attempt.get("auxiliary"):
-            self._scrub_auxiliary_spool(attempt, folder)
+            self._scrub_auxiliary_spool(attempt, folder, names=("progress.json",))
         exit_path = folder / "exit.json"
         if not exit_path.exists():
             scope_bound = (folder / macos_runner.SCOPE).exists()
@@ -1482,8 +1484,6 @@ class Daemon:
                                  "CANCELLED_BEFORE_START", "EXECUTION_FAILED", "START_NOT_CREATED", "CONTEXT_INPUT_INVALID",
                              })
         if not confirmed:
-            if attempt.get("auxiliary"):
-                self._scrub_auxiliary_spool(attempt, folder)
             self.quarantine(scope, attempt, "Process tree termination remains unconfirmed")
             return
         if attempt.get("auxiliary"):
@@ -1559,10 +1559,10 @@ class Daemon:
                 os.fsync(out.fileno())
             os.replace(tmp, path)
 
-    def _scrub_auxiliary_spool(self, attempt, folder):
+    def _scrub_auxiliary_spool(self, attempt, folder, *, names=("stdout.log", "stderr.log", "progress.json")):
         extra_sensitive = self._harness_redactions.get(attempt["attempt_id"], ())
         spool_sensitive = (*runner.environment_secrets(), *extra_sensitive)
-        for spool_name in ("stdout.log", "stderr.log", "progress.json"):
+        for spool_name in names:
             self._scrub_spool_file(folder / spool_name, spool_sensitive)
 
     def _finish_harness_attempt(self, scope, attempt, folder, exit_info, missing_receipt):
