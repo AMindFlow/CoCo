@@ -38,7 +38,7 @@
 1. **Adapter 层统一安全参数合成（`adapters/cli_harnesses.py`）**：
    - 在 `adapters/cli_harnesses.py` 提供统一的只读辅助执行 / 参数合成路径（如 `build_managed_invocation_args(...)` 与辅助上下文支持），禁止调用方自行拼装 CLI flag 字符串：
      - 所有 `model` / `effort` / 参数值若以 `"-"` 开头或含 NUL/换行，必须直接失败拒绝（防 CLI flag 注入）；
-     - 针对只读附件（如 PNG 截图或只读文档），按各 Harness 原生受控只读接口合成参数：`codex_exec` 使用 `-i <attachment_path>`（只读沙箱 `-s read-only`），`agy_exec` 使用 `--mode plan --sandbox --add-dir <attachment_parent_dir>`，`dsh_headless` 使用 `--permission-mode read-only --approval-policy never --add-dir <attachment_parent_dir>`；
+     - 针对只读附件（如 PNG 截图或只读文档），按各 Harness 原生受控只读接口合成参数：`codex_exec` 使用 `--skip-git-repo-check` 与 `-i <attachment_path>`（只读沙箱 `-s read-only`，确保在非 Git 的隔离截图目录如 `spool/<attempt_id>/attachments` 下正常执行），`agy_exec` 使用 `--mode plan --sandbox --add-dir <attachment_parent_dir>`，`dsh_headless` 使用 `--permission-mode read-only --approval-policy never --add-dir <attachment_parent_dir>`；
      - 辅助派发的 `prompt` 内自动注入只读 `input_refs` 内容与校验后的附件相对路径说明，且在 `read_only` 模式下严禁以 `workspace-write` / `danger-full-access` / `--dangerously-skip-permissions` 启动子进程。
 2. **`task.dispatch` `invocation` 白名单收紧与既有冻结契约兼容**：
    - 在 `controller/intent.py`（`prepare_dispatch`）收紧 `task.dispatch` 传入的 `invocation` 校验：

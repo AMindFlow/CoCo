@@ -716,8 +716,14 @@ if args == ["--version"]:
     print("codex-cli 0.175.0")
     raise SystemExit(0)
 if args in (["--help"], ["exec", "--help"]):
-    print("exec --json --sandbox -s -i -C -m --add-dir")
+    print("exec --skip-git-repo-check --json --sandbox -s -i -C -m --add-dir")
     raise SystemExit(0)
+
+if args and args[0] == "exec":
+    workdir = Path(args[args.index("-C") + 1] if "-C" in args else os.getcwd()).resolve()
+    if "--skip-git-repo-check" not in args and not any((p / ".git").exists() for p in (workdir, *workdir.parents)):
+        print("Not inside a trusted directory and --skip-git-repo-check was not specified", file=sys.stderr)
+        raise SystemExit(1)
 
 cfg = json.loads(Path({str(scenario_path)!r}).read_text(encoding="utf-8"))
 stdin_text = sys.stdin.read() if args and args[-1] == "-" else ""

@@ -649,8 +649,8 @@ def build_managed_invocation_args(
     if adapter == "codex_app_server":
         return [binary, "app-server", "--stdio"]
     if adapter == "codex_exec":
-        args = [binary, "exec", "--json", "--disable", "multi_agent", "--sandbox", sandbox, "-C", workspace,
-                "-c", 'approval_policy="never"']
+        args = [binary, "exec", "--skip-git-repo-check", "--json", "--disable", "multi_agent",
+                "--sandbox", sandbox, "-C", workspace, "-c", 'approval_policy="never"']
         if model:
             args.extend(["-m", model])
         if normalized := _normalize_codex_effort(effort):

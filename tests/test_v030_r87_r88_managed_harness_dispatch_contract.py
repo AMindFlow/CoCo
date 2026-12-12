@@ -1524,6 +1524,18 @@ def test_r88_1_safe_adapter_flag_synthesis_and_readonly_attachments_e2e(tmp_path
                     call_kwargs[pname] = [str(sample_png)]
             with pytest.raises((DeliveryError, ValueError)):
                 builder(**call_kwargs)
+        valid_kwargs = {
+            "adapter": "codex_exec",
+            "binary": "codex",
+            "model": "gpt-6-astra",
+            "effort": "medium",
+            "workspace": sample_workspace,
+            "prompt": "Inspect shot.",
+            "sandbox_mode": "read_only",
+            "attachment_paths": [str(sample_png)],
+        }
+        valid_args = builder(**{k: v for k, v in valid_kwargs.items() if k in sig.parameters})
+        assert "--skip-git-repo-check" in valid_args, valid_args
 
     # 2) Real `LocalDelivery` Runner E2E across `codex_exec`, `agy_exec`, and `dsh_headless`
     #    with real PNG attachment (`shots/desktop.png`), stored `input_refs`, and default role fallback!
@@ -1615,6 +1627,7 @@ def test_r88_1_safe_adapter_flag_synthesis_and_readonly_attachments_e2e(tmp_path
             assert len(codex_calls) == 1, codex_calls
             c_argv = codex_calls[0]["argv"]
             assert "exec" in c_argv, c_argv
+            assert "--skip-git-repo-check" in c_argv, c_argv
             c_sandboxes = _flag_values(c_argv, ("-s", "--sandbox"))
             assert c_sandboxes == ["read-only"], c_argv
             assert "workspace-write" not in c_argv and "danger-full-access" not in c_argv, c_argv

@@ -20,7 +20,7 @@ read_when:
   - WP4（Issue #6，`COCO-BETA-R91`～`R92`）：`2adae44` / `89cb65d` / `636bbb6` / `ea967ed`
   - `v0.3.0` 全量回归兼容修复、版本/文档/技能同步与主线收口：本批提交
 - **关联 Issue / PR / Milestone**：
-  - `v0.3.0` 覆盖：[Milestone #2 · M22](https://github.com/AMindFlow/CoCo/milestone/2)、[Issue #3](https://github.com/AMindFlow/CoCo/issues/3)、[Issue #4](https://github.com/AMindFlow/CoCo/issues/4)、[Issue #5](https://github.com/AMindFlow/CoCo/issues/5)、[Issue #6](https://github.com/AMindFlow/CoCo/issues/6)
+  - `v0.3.0` 覆盖：[PR #13](https://github.com/AMindFlow/CoCo/pull/13)、[Milestone #2 · M22](https://github.com/AMindFlow/CoCo/milestone/2)、[Issue #3](https://github.com/AMindFlow/CoCo/issues/3)、[Issue #4](https://github.com/AMindFlow/CoCo/issues/4)、[Issue #5](https://github.com/AMindFlow/CoCo/issues/5)、[Issue #6](https://github.com/AMindFlow/CoCo/issues/6)
   - 后续 Backlog：[Issue #7](https://github.com/AMindFlow/CoCo/issues/7)（跨设备/新成员零原机接手方案，本期已保持便携状态模型兼容）
 - **Checkpoint 来源**：手工提炼（`v0.3.0` 发版准备与 PR 提交前收口）
 - **更新时间**：`2026-12-12 20:10`
@@ -32,7 +32,7 @@ read_when:
   - **WP2（Issue #5）**：落地 `harness.dispatch`/`harness.status`（CLI + MCP）受限参数代派发、auxiliary attempt 并发/租约控流且零 DAG 污染、私有 `0700` spool 不可变附件快照与脱敏可移植 `output_ref`，并收紧 `task.dispatch` `invocation` 白名单（`leader`/受托调用方禁替换任意二进制，非受托 `operator` 保留本地测试兼容）。
   - **WP3（Issue #4）**：支持 `resources.json` 可选 `visual_review` 角色与 `infer_model_family`、`review.evaluate_visual` 异家优先上下文隔离只读复核与双轴 JSON 解析、溯源回执与独立/异家策略门禁、`visual_review`/`local_candidate` 纳入便携交接，以及 `coco-console` 视觉复核卡片（Claude Opus 5.5 UI + Node VM DOM 验证）。
   - **WP4（Issue #6）**：将 HCI 设计哲学与参考库抽离为 `controller/data/design_references/` 6 份静态资产与 JSON Schema 校验，随 `wheel`/`sdist` 打包分发并懒加载 `jsonschema`（保持 macOS `launchd` pre-pipe 启动兼容），扩充至 13 项纯 HCI 哲学维度（覆盖 7 视角）与 8 类原型权威样例，支持按原型/视角渐进过滤并严守零过拟合与 M16 Opt-out 隔离。
-  - **全量验证与发版同步**：`pyproject.toml` 与 `controller/__init__.py` 已同步至 `0.3.0`，`README.md` 与 `skills/{SKILL.md,roles/leader.md}`（合计 `21,878 B <= 22,000 B`）已同步；全量并行回归 `1,282 passed, 13 skipped, 52 subtests passed`（0 失败），隔离 `/tmp` 离线 `0.3.0` wheel/sdist 验证通过，`managit check --root .` 0 错误。
+  - **全量验证与发版同步**：`pyproject.toml` 与 `controller/__init__.py` 已同步至 `0.3.0`，`README.md` 与 `skills/{SKILL.md,roles/leader.md}`（合计 `21,878 B <= 22,000 B`）已同步；全量并行回归 `1,283 passed, 13 skipped, 52 subtests passed`（0 失败），隔离 `/tmp` 离线 `0.3.0` wheel/sdist 验证通过，`managit check --root .` 0 错误。
 - **已确认决策（无需重复讨论）**：
   - 根 [AGENTS.md](../../AGENTS.md) 保持英文，项目自有文档使用中文；`managit check --root .` 须 0 错误；PR 合入前移除分支临时交接文件（仅保留 `docs/.agent/handoffs/.gitkeep`）。
   - 坚守 Oracle-first SDD 与异家独立只读复核（Gemini/Claude → `GPT-6 Astra medium`，GPT → `Gemini 4 Neon high`）；代理技术完成最多到 `complete`，仅人类可标记 `verified` 或批准 `main` 合入、`v0.3.0` Tag、Release 发布与远端保护规则变更。
@@ -43,7 +43,7 @@ read_when:
   3. 下一阶段按需排期 [Issue #7](https://github.com/AMindFlow/CoCo/issues/7)（零原机跨设备接手方案）。
 - **验证入口**：
   - 文档治理：`managit check --root .`（须 0 error）
-  - 全量并行回归：`.venv/bin/python -m pytest -n auto -q -p no:cacheprovider`（基线 `1,282 passed, 13 skipped, 52 subtests passed`）
+  - 全量并行回归：`.venv/bin/python -m pytest -n auto -q -p no:cacheprovider`（基线 `1,283 passed, 13 skipped, 52 subtests passed`）
   - 本地控制台预览：`.venv/bin/coco-console --home <COCO_HOME> --project <PROJECT_ID>`（仅 `127.0.0.1` 回环）
 
 ## 未决风险与阻塞
