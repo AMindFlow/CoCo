@@ -42,7 +42,7 @@ async def delivery_command(command: str, payload: dict) -> dict:
     try:
         if not os.environ.get("COCO_TOKEN"):
             raise DeliveryError("AUTH_REQUIRED", "MCP requires an explicitly scoped COCO_TOKEN")
-        if command in {"wave.start", "wave.advance"} and isinstance(callback := payload.get("callback"), dict):
+        if command in {"wave.start", "wave.advance", "harness.dispatch"} and isinstance(callback := payload.get("callback"), dict):
             resolver = getattr(wakeup_harnesses, "resolve_wakeup_callback", None)
             if resolver is not None:
                 callback = callback.copy()
@@ -166,6 +166,29 @@ async def delivery_wave_collect_and_verify(project_id: str, request_id: str, run
     """Collect completed attempts and run combined local verification."""
     payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
     return await delivery_command("wave.collect_and_verify", {"scope_id": project_id, **payload})
+
+
+@server.tool()
+async def delivery_harness_dispatch(
+    project_id: str, request_id: str, purpose: Literal["cross_review", "visual_review", "analysis"],
+    config_groups: list[str], prompt: str, run_id: str | None = None,
+    role: Literal["review", "visual_review", "test", "develop"] | None = None,
+    sandbox_mode: Literal["read_only", "workspace_write"] | None = None,
+    constraints: dict | None = None, ordered_option_ids: list[str] | None = None,
+    input_refs: list[str] | None = None, verification_id: str | None = None,
+    attachment_relpaths: list[str] | None = None, cwd_relpath: str | None = None,
+    timeout_seconds: float | None = None, wait: bool | None = None, callback: dict | None = None,
+    notify_on: Literal["wave_terminal", "any_terminal", "failed_only", "none"] | None = None,
+) -> dict:
+    """Run a managed auxiliary review or analysis."""
+    payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
+    return await delivery_command("harness.dispatch", {"scope_id": project_id, **payload})
+
+
+@server.tool()
+async def delivery_harness_status(project_id: str, dispatch_id: str) -> dict:
+    """Read progress and results for an auxiliary harness dispatch."""
+    return await delivery_command("harness.status", {"scope_id": project_id, "dispatch_id": dispatch_id})
 
 
 @server.tool()

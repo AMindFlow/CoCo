@@ -41,7 +41,7 @@ from .storage import Store, canonical, digest
 from .specs import ACTIVATION_OBSERVATION, validate_profile, validate_oracle
 from .schemas import DEFAULT_CLI_WALL_SECONDS, RESULT, execution_wall_limit, validate_task
 from .workspaces import prepare_workspace, registered_checkout_digest, validate_workspace
-from . import candidate_gate, changes, intent, local_verification, macos_runner, project_policy, stages
+from . import candidate_gate, changes, harness_dispatch, intent, local_verification, macos_runner, project_policy, stages
 from .planned_handoff import assert_authority, authority_identity
 from .verification import (
     RETRY_DECISION, read_retry_proxy, retry_decision_binding, retry_exit_evidence, retry_transport_digest,
@@ -302,6 +302,7 @@ class Controller:
         self.handlers["project.policy.apply"] = self.project_policy_apply
         self.handlers["verification.local"] = self.verification_local
         self.handlers["task.dispatch"] = self.task_dispatch
+        self.handlers["harness.dispatch"] = self.harness_dispatch
         self.handlers["review.record_local"] = self.review_record_local
         self.handlers["review.record_visual"] = self.review_record_visual
 
@@ -347,6 +348,14 @@ class Controller:
     def authorize(self, caller, scope, command):
         require(caller.role == "operator" or caller.role in ROLES, "PERMISSION_REQUIRED", "Unknown connection role")
         require(caller.role == "operator" or caller.project_id == scope, "PERMISSION_REQUIRED", "Connection is scoped to another project")
+        if command in {"harness.dispatch", "harness.status"}:
+            require(scope != "authority" and not caller.delegated and caller.role in {"operator", "leader"}
+                    and (caller.project_id is None or caller.project_id == scope),
+                    "PERMISSION_REQUIRED", "Managed harness dispatch requires a project leader or operator")
+            if caller.run_id is not None:
+                require(caller.run_id == stages.run_id(self.project(scope)), "PERMISSION_REQUIRED",
+                        "Credential belongs to an old stage run")
+            return
         if command.startswith(("wave.", "lease.")):
             require(scope != "authority" and not caller.delegated and caller.role in {"operator", "leader"},
                     "PERMISSION_REQUIRED", "Wave advancement requires a project leader or operator")
@@ -499,7 +508,7 @@ class Controller:
             return self.query(command, payload, caller)
         validate_command_payload(command, payload)
         if command in {"lease.release", "lease.renew", "subagent.status", "wave.status", "task.dispatch",
-                       "subagent.reserve", "subagent.begin", "subagent.start", "resources.candidates"}:
+                       "subagent.reserve", "subagent.begin", "subagent.start", "resources.candidates", "harness.dispatch"}:
             self.reclaim_expired_leases()
         if command == "command.contract":
             return inspect_command_contract(payload["command"])
@@ -509,7 +518,7 @@ class Controller:
         if command == "credential.issue":
             require_supported_permission(self.project(scope))
         refresh = self.resources is not None and (command.startswith(("resources.", "subagent."))
-                  or command in {"session.yield", "task.dispatch", "project.brief", "daemon.health", "lease.release"})
+                  or command in {"session.yield", "task.dispatch", "harness.dispatch", "project.brief", "daemon.health", "lease.release"})
         if command not in self.handlers and command != "workspace.prepare":
             if refresh:
                 self.refresh_resources()
@@ -539,7 +548,10 @@ class Controller:
             )
         request = payload.get("request_id")
         require(isinstance(request, str) and bool(request), "INPUT_INVALID", "request_id is required")
-        fingerprint = digest({"command": command, "payload": payload})
+        try:
+            fingerprint = digest({"command": command, "payload": payload})
+        except UnicodeEncodeError:
+            raise DeliveryError("INPUT_INVALID", "Command payload must contain valid UTF-8 text") from None
         db = self.store.db
         if scope != "authority" and stages.worker_credential(caller):
             stages.require_current_run(self.project(scope), payload.get("run_id"))
@@ -605,7 +617,7 @@ class Controller:
             intent.require_ready(task, payload)
             prepared_context = intent.prepare_context(self, project, task, payload)
         elif command == "task.dispatch":
-            prepared = intent.prepare_dispatch(self, scope, payload, daemon_managed, batch_member=batch_member, lease=lease)
+            prepared = intent.prepare_dispatch(self, scope, payload, daemon_managed, caller=caller, batch_member=batch_member, lease=lease)
             workspace_version = prepared[5]
         elif command == "lease.release":
             prepared = self._prepare_lease_release(scope, payload, caller)
@@ -614,6 +626,11 @@ class Controller:
             _require_command_fields(payload, **{flag: "boolean" for flag in flags if flag in payload})
             if not payload.get("fresh_workspace"):
                 prepared = self._prepare_retry_conversation(scope, payload)
+        if command in {"subagent.begin", "subagent.start", "subagent.report_start_failure", "subagent.confirm_exit",
+                       "subagent.waiting", "subagent.resume", "subagent.next_fallback", "task.submit_result"}:
+            if "attempt_id" in payload:
+                require(not self.attempt(scope, payload["attempt_id"]).get("auxiliary"), "STATE_CONFLICT",
+                        "Managed harness execution has no task lifecycle")
         if command == "task.submit_result" and RESULT.is_valid(payload.get("manifest")):
             manifest = payload["manifest"]
             outputs = manifest["outputs"]
@@ -1396,7 +1413,8 @@ class Controller:
     def _eligible_waiters(self, group):
         waiting = []
         for scope, attempt in self.store.all("attempt"):
-            if attempt["config_group"] != group or attempt["state"] not in {"QUEUED", "RESERVED"}:
+            if (attempt["config_group"] != group or attempt["state"] not in {"QUEUED", "RESERVED"}
+                    or attempt.get("auxiliary")):
                 continue
             task = self.task(scope, attempt["task_id"])
             try:
@@ -1549,6 +1567,14 @@ class Controller:
                             "Attempt descendants are still active in its macOS coalition")
 
         not_started = resolution == "confirmed_not_started"
+        if attempt.get("auxiliary"):
+            attempt.update(not_started=not_started, exit_evidence=p["evidence_ref"],
+                           suspect_resolution={"resolution": resolution, "isolation_attestation": p["isolation_attestation"],
+                                               "evidence_ref": p["evidence_ref"], "resolved_by": caller.identity})
+            cancelled = attempt.get("cancel_requested") is True
+            return harness_dispatch.finish(self, scope, attempt, status="CANCELLED" if cancelled else "FAILED",
+                error=None if cancelled else "Runner execution reconciled by operator",
+                failure_class="CANCELLED" if cancelled else "EXECUTION_FAILED")
         attempt.update(state="FAILED" if not_started else "LOST", terminal_confirmed=True, exit_evidence=p["evidence_ref"],
                        suspect_resolution={"resolution": resolution, "isolation_attestation": p["isolation_attestation"],
                                            "evidence_ref": p["evidence_ref"], "resolved_by": caller.identity})
@@ -1577,6 +1603,8 @@ class Controller:
         require(stages.attempt_open(attempt), "STATE_CONFLICT", "Attempt is terminal")
         if attempt["state"] in {"QUEUED", "RESERVED"}:
             attempt.update(state="CANCELLED", terminal_confirmed=True)
+            if attempt.get("auxiliary"):
+                return harness_dispatch.finish(self, scope, attempt, status="CANCELLED")
             task = self.task(scope, attempt["task_id"])
             task["state"] = "READY"
             self.save(scope, "task", task["task_id"], task)
@@ -2358,7 +2386,7 @@ class Controller:
         open_attempt_tasks = {
             attempt["task_id"]
             for attempt in self.store.find(scope, "attempt")
-            if "task_id" in attempt and "state" in attempt and stages.attempt_open(attempt)
+            if attempt.get("task_id") is not None and stages.attempt_open(attempt)
         }
         tasks = [self.task(scope, task_id) for task_id in target_ids]
         for task in tasks:
@@ -2421,7 +2449,7 @@ class Controller:
         session = self._owned_session(scope, p["session_id"], caller)
         self.current(session, p)
         tasks = {task["task_id"]: task for task in self.store.find(scope, "task")}
-        attempts = self.store.find(scope, "attempt")
+        attempts = [a for a in self.store.find(scope, "attempt") if not a.get("auxiliary")]
         attempts_by_id = {a["attempt_id"]: a for a in attempts}
         project = self.project(scope)
         stage = stages.run_id(project)
@@ -2571,6 +2599,9 @@ class Controller:
             snapshot["run_id"] = stages.run_id(project)
         return self.store.put(scope, "checkpoint", key, {"checkpoint_id": key, "manifest": snapshot,
             "portable_manifest_digest": digest(snapshot)}, None)
+
+    def harness_dispatch(self, scope, p, caller):
+        return harness_dispatch.dispatch(self, scope, p)
 
     def task_dispatch(self, scope, p, caller, *, prepared, lease=None):
         return intent.task_dispatch(self, scope, p, caller, prepared, lease=lease)
@@ -2968,7 +2999,7 @@ class Controller:
             signal_path = Path(callback["signal_path"]).resolve()
             require(not signal_path.is_relative_to(self.store.root.resolve()), "INPUT_INVALID",
                     "signal_path must be outside Controller state")
-        attempts = self.store.find(scope, "attempt")
+        attempts = [a for a in self.store.find(scope, "attempt") if not a.get("auxiliary")]
         tasks = self.store.find(scope, "task")
         ready, _ = intent._ready_dispatch_tasks(self.store, project, tasks,
                                                 self.store.find(scope, "oracle"), attempts)
@@ -3283,6 +3314,16 @@ class Controller:
         scope = p["scope_id"]
         if command == "home.paths.get":
             return inspect_home_path_policy(self.store.root)
+        if command == "harness.status":
+            record = self.store.get(scope, harness_dispatch.KIND, p["dispatch_id"])
+            view = harness_dispatch.view(record)
+            if view["status"] not in harness_dispatch.TERMINAL:
+                attempt = self.attempt(scope, record["attempt_id"])
+                if progress := _attempt_live_progress(self.store.root, record["attempt_id"]):
+                    view["live_progress"] = progress
+                if attempt["state"] == "SUSPECT":
+                    view["error"] = "Runner termination is unconfirmed"
+            return view
         if command == "wave.status":
             job_id = p["wave_job_id"]
             with _transaction(self.store.db, write=True):
@@ -3368,7 +3409,9 @@ class Controller:
             attempt = self.attempt(scope, attempt_id)
             require("task_id" not in p or p["task_id"] == attempt["task_id"],
                     "INPUT_INVALID", "attempt_id does not belong to task_id")
-            require((not caller.delegated and caller.role in {"operator", "leader"}) or caller.task_id == attempt["task_id"], "PERMISSION_REQUIRED", "Attempt is outside connection scope")
+            require((not caller.delegated and caller.role in {"operator", "leader"})
+                    or (not attempt.get("auxiliary") and caller.task_id == attempt["task_id"]),
+                    "PERMISSION_REQUIRED", "Attempt is outside connection scope")
             return _attempt_view(attempt, store_root=self.store.root)
         if command in {"resources.candidates", "resources.diagnose"}:
             diagnostic = command == "resources.diagnose"

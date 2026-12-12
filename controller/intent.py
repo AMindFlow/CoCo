@@ -12,7 +12,10 @@ import time
 from urllib.parse import quote
 import uuid
 
-from adapters.cli_harnesses import _ADAPTER_BY_HARNESS, _build_prompt, resolve_cli_invocation
+from adapters.cli_harnesses import (
+    ADAPTERS, _ADAPTER_BY_HARNESS, _DEFAULT_BINARY_BY_ADAPTER, _build_prompt, _resolve_executable,
+    resolve_cli_invocation, safe_flag_value,
+)
 from . import changes, local_verification, stages
 from .candidate_gate import evaluate_candidate_in_store
 from .command_contracts import SENSITIVE_FIELD_NAMES, project_delivery_mode
@@ -127,7 +130,7 @@ def _lease_family(core, option, lease):
     return family, same_family
 
 
-def prepare_dispatch(core, scope, payload, daemon_managed, *, batch_member=False, lease=None):
+def prepare_dispatch(core, scope, payload, daemon_managed, *, caller, batch_member=False, lease=None):
     task, project = core.task(scope, payload["task_id"]), core.project(scope)
     wp = payload.get("workspace_prepare")
     if wp is not None:
@@ -162,6 +165,28 @@ def prepare_dispatch(core, scope, payload, daemon_managed, *, batch_member=False
     require(not any(a["task_id"] == task["task_id"] and stages.attempt_open(a)
                     for a in core.store.find(scope, "attempt")), "STATE_CONFLICT", "Task already has an unresolved attempt")
     require_private_home(core.store.root)
+    invocation = payload.get("invocation")
+    if isinstance(invocation, dict) and invocation.get("mode") == "cli":
+        allowed = {"mode", "adapter", "harness_family", "allow_nested_subagents", "binary"}
+        adapter = invocation.get("adapter")
+        raw_allowed = project["policy"].get("allow_raw_cli_invocation") is True
+        if raw_allowed and "argv" in invocation and "adapter" not in invocation:
+            allowed.add("argv")
+        else:
+            require(isinstance(adapter, str) and adapter in ADAPTERS, "LAUNCH_PLAN_INVALID",
+                    "Select a known managed CLI adapter")
+            # The legacy stdio wrapper is an explicit local operator execution path.
+            if adapter == "stdio_file" and caller.role == "operator" and invocation.get("harness_family") == "stdio":
+                allowed.add("command")
+        require(invocation.keys() <= allowed, "LAUNCH_PLAN_INVALID", "Unknown CLI invocation fields")
+        if invocation.get("binary") is not None:
+            binary = invocation["binary"]
+            require(safe_flag_value(binary) and adapter in _DEFAULT_BINARY_BY_ADAPTER,
+                    "LAUNCH_PLAN_INVALID", "Use the managed adapter executable")
+            default = _DEFAULT_BINARY_BY_ADAPTER[adapter]
+            resolved = _resolve_executable(default, adapter, None)
+            require(binary.strip() == default or (resolved is not None and Path(binary).is_absolute()
+                    and Path(binary).resolve() == resolved), "LAUNCH_PLAN_INVALID", "Use the managed adapter executable")
     candidates = core.candidates(task["role"], payload["config_groups"], project=project, task=task,
                                  constraints=payload.get("constraints"))
     cross = len(candidates["config_groups"]) > 1
@@ -185,7 +210,6 @@ def prepare_dispatch(core, scope, payload, daemon_managed, *, batch_member=False
     maximum = min(chain_limit, requested_limit)
     option = options[option_ids[0]]
     entry = option["entry"]
-    invocation = payload.get("invocation")
     if lease is not None:
         harness = entry["harness"]
         family, same_family = _lease_family(core, option, lease)
@@ -571,6 +595,8 @@ def project_wait(core, scope, payload, caller):
                 if event_filter is not None and row["kind"] not in event_filter:
                     continue
                 data = json.loads(row["data"])
+                if terminal and data.get("auxiliary") is True:
+                    continue
                 if ((not tasks or data.get("task_id") in tasks)
                         and (not attempts or (data.get("attempt_id") or data.get("operation_id")) in attempts)):
                     if len(events) < limit:
@@ -582,7 +608,7 @@ def project_wait(core, scope, payload, caller):
         next_cursor = events[-1]["seq"] if events else (latest if gap else cursor)
         in_flight = stages.attempt_open if wave else lambda attempt: attempt["state"] in _IN_FLIGHT_ATTEMPTS
         idle = terminal and (wave or not events) and not gap and not any(
-            in_flight(attempt) for attempt in core.store.find(scope, "attempt"))
+            not attempt.get("auxiliary") and in_flight(attempt) for attempt in core.store.find(scope, "attempt"))
     if events and session_id and ack_consumed:
         with _transaction(db, write=True):
             latest_session = core._owned_session(scope, session_id, caller)
@@ -954,7 +980,8 @@ def _ready_dispatch_tasks(store, project, tasks, oracles, attempts):
         return eligible, unpinned
     task_by_id = {task["task_id"]: task for task in tasks}
     oracles_by_id = {oracle["oracle_id"]: oracle for oracle in oracles}
-    open_tasks = {attempt["task_id"] for attempt in attempts if "task_id" in attempt and stages.attempt_open(attempt)}
+    open_tasks = {attempt["task_id"] for attempt in attempts
+                  if attempt.get("task_id") is not None and stages.attempt_open(attempt)}
     for task in tasks:
         if (task["state"] != "READY" or task.get("pending_change_id") or task.get("policy_revalidation")
                 or task["task_id"] in open_tasks):
@@ -1868,8 +1895,8 @@ def _project_brief(core, scope, payload):
         project = core.project(scope)
         tasks = store.find(scope, "task")
         oracles = store.find(scope, "oracle")
-        attempts = store.find(scope, "attempt")
-        historical_attempts = store.find(scope, "historical_attempt")
+        attempts = [a for a in store.find(scope, "attempt") if not a.get("auxiliary")]
+        historical_attempts = [a for a in store.find(scope, "historical_attempt") if not a.get("auxiliary")]
         verifications = store.find(scope, "local_verification")
         local_candidates = store.find(scope, "local_candidate")
         reviews = store.find(scope, "local_review")

@@ -548,6 +548,8 @@ def _sanitize_attempt(attempt, *, store_root):
         "wait_reason": attempt.get("wait_reason"),
         "cancel_requested": bool(attempt.get("cancel_requested", False)),
     }
+    if attempt.get("auxiliary") is True:
+        view.update(auxiliary=True, dispatch_id=attempt["dispatch_id"])
     if progress := _attempt_live_progress(store_root, attempt.get("attempt_id")):
         view["live_progress"] = progress
     return view

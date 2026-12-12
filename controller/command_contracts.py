@@ -621,6 +621,21 @@ COMMAND_CONTRACTS.update({
                          "expected_revision": 1, "author_attempt_id": "attempt-1", "oracle_id": "oracle-1",
                          "content_ref": _DEMO_DIGEST, "review_ref": "c" * 64, "actor_id": "owner",
                          "raw_message": "Approve the workpacks."}),
+    "harness.dispatch": _contract(
+        _WRITE | {"purpose": "string", "config_groups": "array", "prompt": "string"},
+        {"run_id": "string", "role": "string", "sandbox_mode": "string", "constraints": "object",
+         "ordered_option_ids": "array", "input_refs": "array", "verification_id": "string",
+         "attachment_relpaths": "array", "cwd_relpath": "string", "timeout_seconds": "number",
+         "wait": "boolean", **_ASYNC_WAVE_SETTINGS},
+        reject_unknown=True, category="execution", scope_kind="project", domain_validated=True,
+        summary="Run an auxiliary review or analysis through a managed harness.",
+        example_payload={"scope_id": "demo", "request_id": "review-diff", "purpose": "cross_review",
+                         "config_groups": ["local"], "prompt": "Review the current diff."}),
+    "harness.status": _contract(
+        _SCOPE | {"dispatch_id": "string"}, reject_unknown=True, category="execution",
+        scope_kind="project", domain_validated=True,
+        summary="Read auxiliary harness progress, output and wakeup receipt.",
+        example_payload={"scope_id": "demo", "dispatch_id": "dispatch-1"}),
     "task.dispatch": _contract(
         {"scope_id": "string", "request_id": "string", "task_id": "string",
          "expected_revision": "integer", "config_groups": "array"},
@@ -769,6 +784,14 @@ for _name, _values in (
         if _name in _command["fields"]:
             _command["fields"][_name]["enum"] = list(_values)
 
+for _name, _values in (
+    ("purpose", ("cross_review", "visual_review", "analysis")),
+    ("role", ("review", "visual_review", "test", "develop")),
+    ("sandbox_mode", ("read_only", "workspace_write")),
+):
+    COMMAND_CONTRACTS["harness.dispatch"]["fields"][_name]["enum"] = list(_values)
+
+
 for _name in ("verification.local", "wave.advance", "wave.start", "wave.collect_and_verify"):
     for _field in ("python_executable", "node_executable"):
         COMMAND_CONTRACTS[_name]["fields"][_field]["nullable"] = True
@@ -789,7 +812,7 @@ def validate_command_payload(command, payload):
                                 details={"field_path": "/effort"})
     # These legacy handlers own validation order and result semantics (including
     # failed result adoption and registration's expected_absent permission check).
-    if contract is None or contract["domain_validated"]:
+    if contract is None or (contract["domain_validated"] and command not in {"harness.dispatch", "harness.status"}):
         return
     aliases = contract["legacy_fields"]
     legacy = [{"field_path": _pointer(old), "replacement": _pointer(new)}
@@ -908,7 +931,10 @@ _JOB_SUBMISSIONS = frozenset("""
     promotion.apply promotion.apply.reconcile release.approve release.request release.advance
     release.smoke.observe release.finalize workspace.prepare
 """.split())
+_HARNESS_DISPATCH_KEYS = ("dispatch_id", "status", "purpose", "sandbox_mode", "attempt_id", "selected_option",
+                          "live_progress", "output_ref", "output_excerpt", "error", "wakeup_receipt")
 _OBJECT_KEYS = {
+    "harness.status": _HARNESS_DISPATCH_KEYS,
     "candidate.evaluate": ("candidate_id", "target", "eligible", "verdict", "hold", "binding",
                            "asset_digests_verified", "effective_decision_ids", "blocking_reasons"),
     "change.get": ("change_id", "state", "revision"),
@@ -991,6 +1017,7 @@ _ARRAY_ITEM_KEYS = {
     "events.read": ("seq", "kind", "data"),
 }
 _RESULT_KEYS = {
+    "harness.dispatch": _HARNESS_DISPATCH_KEYS,
     "baseline.confirm": ("project_id", "state", "baseline_ref", "baseline_revision", "delivery_mode", "revision"),
     "candidate.freeze_local": ("candidate_id", "run_id", "verification_id", "combined_tree", "oracle_id", "test_commit",
                                "develop_commits", "bundle_sha256", "notes", "revision"),

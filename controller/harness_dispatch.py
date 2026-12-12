@@ -1,0 +1,235 @@
+"""Admission and durable results for task-independent managed harness execution."""
+
+import os
+from pathlib import Path
+import re
+import stat
+import time
+import uuid
+
+from adapters.cli_harnesses import _ADAPTER_BY_HARNESS, MANAGED_ADAPTERS, resolve_cli_invocation, safe_flag_value
+from adapters.wakeup_harnesses import validate_wakeup
+
+from . import stages
+from .errors import DeliveryError, require
+from .home_security import require_private_home
+from .observability import request_secrets
+from .recovery import _machine_path, _OMIT, _portable, _sha
+from .runner import environment_secrets, redact_text
+from .storage import canonical, digest
+
+KIND = "harness_dispatch"
+TERMINAL = {"SUCCEEDED", "FAILED", "CANCELLED"}
+_PROBE_PREFIX = ("artifacts", "ui-probe")
+_MACHINE_PATH_TOKEN = re.compile(r"""(?i)(?<![\w:/])(?:file:|~/|~\\|[a-z]:[\\/]|\\\\|/(?!/))[^\s<>"'`]*""")
+
+
+def _parts(value, field):
+    require(isinstance(value, str) and value.strip() and not _machine_path(value)
+            and not any(ord(ch) < 32 or 127 <= ord(ch) <= 159 or ch == "\\" for ch in value)
+            and ".." not in value.split("/"), "INPUT_INVALID", f"{field} requires a relative POSIX path")
+    return tuple(segment for segment in value.split("/") if segment not in {"", "."})
+
+
+def _open_path(root, parts, *, directory):
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    current = os.open(root.anchor, dir_flags)
+    segments = (*root.parts[1:], *parts)
+    try:
+        for i, part in enumerate(segments):
+            flags = dir_flags if directory or i + 1 < len(segments) else os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            child = os.open(part, flags, dir_fd=current)
+            os.close(current)
+            current = child
+        if not directory and not stat.S_ISREG(os.fstat(current).st_mode):
+            raise OSError("Attachment is not a regular file")
+        return str(root.joinpath(*parts))
+    finally:
+        os.close(current)
+
+
+def resolve_paths(home, scope, workspace, cwd_relpath, relpaths):
+    """Check each descendant via its parent descriptor, without following symlinks."""
+    root = Path(workspace)
+    try:
+        cwd = _open_path(root, _parts(cwd_relpath, "cwd_relpath"), directory=True)
+        attachments = []
+        for value in relpaths:
+            parts = _parts(value, "attachment_relpaths")
+            require(parts, "INPUT_INVALID", "Attachment must name a file")
+            try:
+                path = _open_path(root, parts, directory=False)
+            except FileNotFoundError:
+                if parts[:2] != _PROBE_PREFIX:
+                    raise
+                path = _open_path(Path(home).resolve(), ("projects", digest(scope), *parts), directory=False)
+            attachments.append(path)
+    except OSError as exc:
+        raise DeliveryError("INPUT_INVALID", "Working directory and attachments must exist inside their registered roots without symlinks") from exc
+    return cwd, attachments
+
+
+def _select(core, scope, p, project, constraints):
+    groups = p["config_groups"]
+    require(groups and all(isinstance(g, str) and g.strip() for g in groups),
+            "INPUT_INVALID", "Provide nonempty configuration groups")
+    ordered = p.get("ordered_option_ids")
+    if ordered is not None:
+        require(ordered and all(isinstance(key, str) and key.strip() for key in ordered)
+                and len(set(ordered)) == len(ordered), "INPUT_INVALID", "Provide distinct, nonempty option IDs")
+    roles = [p["role"]] if "role" in p else (
+        ["visual_review", "review"] if p["purpose"] == "visual_review" else ["review", "test"])
+    eligible_options = False
+    for role in roles:
+        candidates = core.candidates(role, groups, project=project, constraints=constraints)
+        options = {}
+        for option in candidates["candidates"]:
+            harness = option["entry"]["harness"]
+            adapter = _ADAPTER_BY_HARNESS.get(harness) or _ADAPTER_BY_HARNESS.get(core.harness_family(option))
+            if adapter in MANAGED_ADAPTERS:
+                options[option["option_id"]] = (option, adapter)
+        for key in ordered if ordered is not None else options:
+            if key not in options:
+                continue
+            eligible_options = True
+            option, adapter = options[key]
+            group = option["config_group"]
+            if (candidates["capacity_by_group"][group]["available_for_admission"] > 0
+                    and not any(a["state"] == "QUEUED" for _, a in core._eligible_waiters(group))):
+                return option, adapter, candidates
+    if eligible_options:
+        raise DeliveryError("RESOURCE_CAPACITY_FULL", "Managed harness slots are occupied",
+                            details={"recoverable_action": "Retry after an active attempt finishes."})
+    raise DeliveryError("RESOURCE_UNAVAILABLE", "No available managed harness for the requested roles and constraints",
+                        details={"recoverable_action": "Configure and observe a managed harness for one of the requested roles.",
+                                 "roles": roles})
+
+
+def dispatch(core, scope, p):
+    project = core.project(scope)
+    require(project["control_status"] == "RUNNING" and project["state"] != "CANCELLED",
+            "STATE_CONFLICT", "Project is not dispatching")
+    require_private_home(core.store.root)
+    sandbox_mode = p.get("sandbox_mode", "read_only")
+    purpose = p["purpose"]
+    require(sandbox_mode == "read_only" or purpose == "analysis",
+            "INPUT_INVALID", "Review dispatches require a read-only sandbox")
+    timeout = p.get("timeout_seconds", 300)
+    require(10 <= timeout <= 3600, "INPUT_INVALID", "timeout_seconds must be within 10..3600")
+    prompt = p["prompt"]
+    require(len(prompt.encode("utf-8")) <= 131072 and "\x00" not in prompt, "INPUT_INVALID",
+            "Prompt must be at most 131072 UTF-8 bytes and contain no NUL")
+
+    constraints = p.get("constraints", {})
+    require(constraints.keys() <= {"harness", "model", "effort"}, "INPUT_INVALID", "Unknown resource constraint")
+    for key, value in constraints.items():
+        values = value if isinstance(value, list) else [value]
+        require(values and all(safe_flag_value(item) and item.strip() for item in values),
+                "INPUT_INVALID", f"Invalid resource constraint: {key}")
+
+    relpaths, refs = p.get("attachment_relpaths", []), p.get("input_refs", [])
+    require(len(relpaths) <= 16, "INPUT_INVALID", "At most 16 attachments are supported")
+    require(len(refs) <= 16 and all(_sha(ref) for ref in refs), "INPUT_INVALID",
+            "Provide at most 16 lowercase object digests")
+    cwd_relpath = p.get("cwd_relpath", ".")
+    cwd, attachments = resolve_paths(core.store.root, scope, project["workspace"], cwd_relpath, relpaths)
+    sensitive = (*request_secrets.get(), *environment_secrets())
+    require(all(redact_text(path, sensitive) == path for path in [cwd, *attachments, *relpaths]),
+            "INPUT_INVALID", "Working directory and attachments must not contain credential values")
+    sections = [f"Purpose: {purpose}", redact_text(prompt, sensitive)]
+    for ref in refs:
+        try:
+            content = core.store.object_get(scope, ref).decode("utf-8")
+        except DeliveryError as exc:
+            if exc.code != "RECOVERY_INCOMPLETE":
+                raise
+            raise DeliveryError("NOT_FOUND", "Input object is missing from this project") from exc
+        except UnicodeDecodeError:
+            raise DeliveryError("INPUT_INVALID", "Input objects must contain UTF-8 text") from None
+        content = redact_text(content, sensitive).replace("\x00", "\\0")
+        sections.append(f"Read-only input {ref}:\n{content}")
+    if attachments:
+        entries = [f"- {relpath} ({os.path.relpath(path, cwd)})" for relpath, path in zip(relpaths, attachments)]
+        sections.append("Read-only attachments (path relative to the working directory in parentheses):\n" + "\n".join(entries))
+
+    callback = validate_wakeup(p["callback"]) if "callback" in p else None
+    if callback and callback["harness"] == "file_signal":
+        require(not Path(callback["signal_path"]).resolve().is_relative_to(core.store.root.resolve()),
+                "INPUT_INVALID", "signal_path must be outside Controller state")
+
+    option, adapter, candidates = _select(core, scope, p, project, constraints)
+    selected = {key: option[key] for key in ("option_id", "config_group")}
+    selected.update({key: option["entry"].get(key) for key in ("model", "effort", "harness")})
+    require(all(value is None or redact_text(value, sensitive) == value for value in selected.values()),
+            "LAUNCH_PLAN_INVALID", "Resource option metadata must not contain credential values")
+    invocation = resolve_cli_invocation({"mode": "cli", "adapter": adapter},
+                                        requested_model=selected["model"], requested_effort=selected["effort"])
+    dispatch_id, attempt_id = str(uuid.uuid4()), str(uuid.uuid4())
+    run_id = stages.run_id(project)
+    context = {"auxiliary": True, "sandbox_mode": sandbox_mode, "workspace": cwd,
+               "prompt": "\n\n".join(sections), "attachment_paths": attachments}
+    now = time.time()
+    core.store.put(scope, "attempt", attempt_id, {
+        "attempt_id": attempt_id, "project_id": scope, "task_id": None, "auxiliary": True,
+        "dispatch_id": dispatch_id, "run_id": run_id, "epoch": project["epoch"],
+        "option": option, "option_id": selected["option_id"], "config_group": selected["config_group"],
+        "configuration_revision": candidates["configuration_revision"],
+        "policy_revision": candidates["policy_revision"], "probe_revision": candidates["probe_revision"],
+        "requested_model": selected["model"], "requested_effort": selected["effort"],
+        "state": "STARTING", "created_at": now, "began_at": now, "invocation": invocation,
+        "workspace": cwd, "context_ref": core.store.object_put(scope, canonical(context)),
+        "context_transport": "env_path", "delegated_start": True, "max_execution_wall_seconds": timeout,
+    }, None)
+    record = core.store.put(scope, KIND, dispatch_id, {
+        "dispatch_id": dispatch_id, "attempt_id": attempt_id, "run_id": run_id, "purpose": purpose,
+        "sandbox_mode": sandbox_mode, "selected_option": selected, "status": "RUNNING",
+        "deadline": now + timeout, "cwd_relpath": cwd_relpath, "attachment_relpaths": relpaths,
+        "verification_id": p.get("verification_id"), "callback": callback,
+        "notify_on": p.get("notify_on", "wave_terminal"), "wakeup_receipt": None,
+        "output_ref": None, "output_excerpt": None, "error": None,
+    }, None)
+    return view(record)
+
+
+def view(record):
+    return {key: record[key] for key in ("dispatch_id", "attempt_id", "purpose", "sandbox_mode", "status",
+                                        "selected_option", "output_ref", "output_excerpt", "error", "wakeup_receipt")}
+
+
+def portable_text(value, sensitive):
+    text = _MACHINE_PATH_TOKEN.sub("[REDACTED PATH]", redact_text(value, sensitive)).strip()
+    text = "[REDACTED PATH]" if _machine_path(text) else text
+    portable = _portable(text, ())
+    return "[REDACTED]" if portable is _OMIT else portable
+
+
+def finish(core, scope, attempt, *, status, output="", error=None, failure_class=None):
+    """Persist output and release capacity in the same SQLite transaction."""
+    store = core.store
+    dispatch_id = attempt["dispatch_id"]
+    record = store.get(scope, KIND, dispatch_id)
+    if record["status"] in TERMINAL:
+        return
+    sensitive = (*request_secrets.get(), *environment_secrets())
+    output = portable_text(output, sensitive)
+    option = record["selected_option"]
+    evidence = {"dispatch_id": dispatch_id, "purpose": record["purpose"], "status": status, "output_text": output}
+    for field in ("model", "harness", "effort"):
+        value = option[field]
+        evidence["selected_" + field] = None if value is None else portable_text(value, sensitive)
+
+    output_ref = store.object_put(scope, canonical(evidence))
+    store.put(scope, "evidence", output_ref, {"evidence_ref": output_ref, "run_id": record["run_id"]}, None)
+    attempt.update(state=status, terminal_confirmed=True, ended_at=time.time(), output_ref=output_ref)
+    attempt.pop("suspect_diagnostics", None)
+    if failure_class:
+        attempt["failure_class"] = failure_class
+    if error:
+        attempt["error"] = portable_text(error, sensitive)[:1200]
+    result = core.save(scope, "attempt", attempt["attempt_id"], attempt)
+    record.update(status=status, output_ref=output_ref, output_excerpt=output[:1200], error=result.get("error"))
+    store.put(scope, KIND, dispatch_id, record, record["revision"])
+    store.event(scope, "harness.terminal", {"dispatch_id": dispatch_id, "attempt_id": attempt["attempt_id"],
+                                            "run_id": record["run_id"], "status": status})
+    core._finish_cancel(scope)
+    return result

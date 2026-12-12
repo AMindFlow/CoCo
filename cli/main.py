@@ -32,7 +32,7 @@ Project & Plan
   deliveryctl project.status --payload '{"scope_id":"demo"}'
 
 Resources & Execution
-  resources.bootstrap_local, resources.diagnose, harness.probe, task.dispatch, project.wait
+  resources.bootstrap_local, resources.diagnose, harness.probe, harness.dispatch, harness.status, task.dispatch, project.wait
   wave.acquire, lease.release, lease.renew, wave.collect_and_verify, wave.start, wave.status
   deliveryctl resources.bootstrap_local --payload '{"scope_id":"authority","request_id":"bootstrap-local"}'
   deliveryctl resources.diagnose --payload '{"scope_id":"authority","role":"develop"}'
@@ -172,7 +172,7 @@ def main():
             payload = json.loads(raw)
             if args.compact and command == "project.brief" and isinstance(payload, dict) and "compact" not in payload:
                 payload["compact"] = True
-            if isinstance(payload, dict) and command in {"wave.start", "wave.advance"}:
+            if isinstance(payload, dict) and command in {"wave.start", "wave.advance", "harness.dispatch"}:
                 callback = payload.get("callback")
                 if isinstance(callback, dict):
                     payload["callback"] = _resolve_wakeup_callback(callback)

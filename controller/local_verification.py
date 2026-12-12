@@ -375,7 +375,8 @@ def _find(store, scope, kind, key):
 def _output(core, scope, task, expected):
     store = core.store
     attempt = _find(store, scope, "attempt", task.get("current_attempt_id"))
-    require(attempt and attempt["state"] == "SUCCEEDED" and attempt.get("terminal_confirmed") is True
+    require(attempt and not attempt.get("auxiliary") and attempt["state"] == "SUCCEEDED"
+            and attempt.get("terminal_confirmed") is True
             and attempt["task_id"] == task["task_id"] and attempt["task_revision"] == task["task_revision"],
             "DEPENDENCY_UNSATISFIED", "Each task needs a confirmed successful current attempt")
     commits = task.get("verified_git_commits", [])
