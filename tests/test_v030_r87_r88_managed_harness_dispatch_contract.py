@@ -1094,6 +1094,26 @@ def test_r87_3_wait_true_runner_spool_portable_evidence_secret_scrubbing_and_fai
                 _ipc(daemon.home, "harness.dispatch", {**dispatch_payload, "prompt": "Mutated prompt!"})
             assert err_conflict.value.code == "STATE_CONFLICT", err_conflict.value.as_dict()
 
+            # Verify `_progress_at` filters opaque host `*_SECRET` from live_progress even mid-flight.
+            from controller.core import _attempt_live_progress
+
+            secret_prog_spool = daemon.home / "spool" / "att-live-secret-check"
+            secret_prog_spool.mkdir(parents=True, mode=0o700)
+            (secret_prog_spool / "progress.json").write_text(
+                json.dumps(
+                    {
+                        "adapter": "codex_exec",
+                        "conversation_id": f"conv-{opaque_secret}",
+                        "step_type": "turn.started",
+                        "step_state": "RUNNING",
+                        "step_index": 1,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            live_prog = _attempt_live_progress(daemon.home, "att-live-secret-check")
+            assert live_prog is not None and "conversation_id" not in live_prog, live_prog
+
             # Verify `harness.status` matches terminal `wait=True` result.
             queried = _ipc(daemon.home, "harness.status", {"scope_id": scope, "dispatch_id": view["dispatch_id"]})
             assert queried["status"] == "SUCCEEDED", queried

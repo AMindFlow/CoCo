@@ -36,7 +36,7 @@ from .observability import correlation, identifier, request_secrets
 from .permissions import permission_view, require_supported_permission
 from .recovery import _machine_path, _transaction
 from .resources import RESOURCE_FAILURES, ResourceError, resource_selection
-from .runner import redact_text
+from .runner import environment_secrets, redact_text
 from .storage import Store, canonical, digest
 from .specs import ACTIVATION_OBSERVATION, validate_profile, validate_oracle
 from .schemas import DEFAULT_CLI_WALL_SECONDS, RESULT, execution_wall_limit, validate_task
@@ -178,11 +178,12 @@ def _progress_at(dir_fd):
     if not isinstance(adapter, str) or adapter not in _PROGRESS_ADAPTERS:
         return None
     result = {}
+    sensitive = (*request_secrets.get(), *environment_secrets())
     for field in ("adapter", "conversation_id", "step_type", "step_state", "requested_model", "requested_effort"):
         value = progress.get(field)
         pattern = _PROGRESS_MODEL if field == "requested_model" else _PROGRESS_IDENTIFIER
         if (isinstance(value, str) and pattern.fullmatch(value)
-                and redact_text(value, request_secrets.get()) == value):
+                and redact_text(value, sensitive) == value):
             result[field] = value
     index = progress.get("step_index")
     if type(index) is int and 0 <= index <= sys.maxsize:

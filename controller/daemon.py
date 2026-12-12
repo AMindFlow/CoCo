@@ -1430,6 +1430,8 @@ class Daemon:
         if can_bind and awaiting_bind and (folder / "child.json").exists():
             attempt = self.core.execute("subagent.bind", {"scope_id": scope, **stage, "request_id": "bind-" + attempt["attempt_id"],
                 "attempt_id": attempt["attempt_id"], "expected_revision": attempt["revision"], "handle": {"spool": attempt["attempt_id"]}}, caller)["result"]
+        if attempt.get("auxiliary"):
+            self._scrub_auxiliary_spool(attempt, folder)
         exit_path = folder / "exit.json"
         if not exit_path.exists():
             scope_bound = (folder / macos_runner.SCOPE).exists()
@@ -1480,6 +1482,8 @@ class Daemon:
                                  "CANCELLED_BEFORE_START", "EXECUTION_FAILED", "START_NOT_CREATED", "CONTEXT_INPUT_INVALID",
                              })
         if not confirmed:
+            if attempt.get("auxiliary"):
+                self._scrub_auxiliary_spool(attempt, folder)
             self.quarantine(scope, attempt, "Process tree termination remains unconfirmed")
             return
         if attempt.get("auxiliary"):
@@ -1537,7 +1541,7 @@ class Daemon:
                 info = os.fstat(stream.fileno())
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     return
-                raw = stream.read(1024 * 1024 + 65536)
+                raw = stream.read(max(1024 * 1024 + 65536, min(info.st_size, 8 * 1024 * 1024)))
         except OSError:
             return
         redacted = runner.redact(raw, sensitive)
@@ -1555,15 +1559,19 @@ class Daemon:
                 os.fsync(out.fileno())
             os.replace(tmp, path)
 
+    def _scrub_auxiliary_spool(self, attempt, folder):
+        extra_sensitive = self._harness_redactions.get(attempt["attempt_id"], ())
+        spool_sensitive = (*runner.environment_secrets(), *extra_sensitive)
+        for spool_name in ("stdout.log", "stderr.log", "progress.json"):
+            self._scrub_spool_file(folder / spool_name, spool_sensitive)
+
     def _finish_harness_attempt(self, scope, attempt, folder, exit_info, missing_receipt):
         cancelled = (attempt.get("cancel_requested") or attempt["state"] == "CANCEL_REQUESTED"
                      or exit_info.get("failure_class") in {"CANCELLED", "CANCELLED_BEFORE_START"})
         failure = exit_info.get("failure_class")
         output = ""
         extra_sensitive = self._harness_redactions.get(attempt["attempt_id"], ())
-        spool_sensitive = (*runner.environment_secrets(), *extra_sensitive)
-        for spool_name in ("stdout.log", "stderr.log", "progress.json"):
-            self._scrub_spool_file(folder / spool_name, spool_sensitive)
+        self._scrub_auxiliary_spool(attempt, folder)
         if cancelled:
             status, error, failure = "CANCELLED", None, "CANCELLED"
         elif not missing_receipt and exit_info["exit_code"] == 0 and not failure:
