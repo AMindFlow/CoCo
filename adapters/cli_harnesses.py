@@ -35,7 +35,6 @@ from controller.errors import DeliveryError, require
 
 ADAPTERS = frozenset({"codex_exec", "codex_app_server", "dsh_headless", "agy_exec", "stdio_file"})
 MANAGED_ADAPTERS = ADAPTERS - {"stdio_file"}
-_AUX_REDACTIONS_ENV = "COCO_RUNNER_REDACTIONS"
 ADAPTER_FAILURE_CLASSES = frozenset({
     "RESOURCE_AUTH",
     "RESOURCE_TRANSIENT",
@@ -640,8 +639,10 @@ def build_managed_invocation_args(
     _validate_model_effort(model, effort)
     require(adapter in MANAGED_ADAPTERS and sandbox_mode in {"read_only", "workspace_write"}
             and safe_flag_value(binary) and bool(binary.strip())
+            and isinstance(prompt, str) and "\x00" not in prompt
             and all(Path(path).is_absolute() and safe_flag_value(path) for path in [workspace, *attachment_paths]),
             "LAUNCH_PLAN_INVALID", "Invalid managed adapter inputs")
+    binary = binary.strip()
     readonly = sandbox_mode == "read_only"
     sandbox = "read-only" if readonly else "workspace-write"
     model, effort = (model or "").strip(), (effort or "").strip()
@@ -3118,9 +3119,6 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         context = json.loads(context_path.read_text(encoding="utf-8"))
-        if context.get("auxiliary") is True:
-            context["_redactions"] = tuple(bytes.fromhex(secret) for secret in
-                                           os.environ.pop(_AUX_REDACTIONS_ENV, "").split(",") if secret)
         if args.adapter == "codex_exec":
             return _run_codex_exec(
                 context,

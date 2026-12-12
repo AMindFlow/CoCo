@@ -21,7 +21,11 @@ from .storage import canonical, digest
 KIND = "harness_dispatch"
 TERMINAL = {"SUCCEEDED", "FAILED", "CANCELLED"}
 _PROBE_PREFIX = ("artifacts", "ui-probe")
-_MACHINE_PATH_TOKEN = re.compile(r"""(?i)(?<![\w:/])(?:file:|~/|~\\|[a-z]:[\\/]|\\\\|/(?!/))[^\s<>"'`]*""")
+_MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+_MACHINE_PATH_TOKEN = re.compile(
+    r"""(?i)(?:(?<![\w/])(?:file://?|~/|~\\|[a-z]:[\\/]|\\\\)[^\s<>"'`]+"""
+    r"""|(?<![\w/])(?<!://)/(?:(?:Users|home|tmp|var|private|etc|opt|usr|Library|System|Volumes|root|proc|sys|dev|mnt|srv|Applications)\b[^\s<>"'`]*|[A-Za-z0-9._-]+/[^\s<>"'`]+))"""
+)
 
 
 def _parts(value, field):
@@ -31,7 +35,7 @@ def _parts(value, field):
     return tuple(segment for segment in value.split("/") if segment not in {"", "."})
 
 
-def _open_path(root, parts, *, directory):
+def _open_fd(root, parts, *, directory):
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     current = os.open(root.anchor, dir_flags)
     segments = (*root.parts[1:], *parts)
@@ -41,16 +45,28 @@ def _open_path(root, parts, *, directory):
             child = os.open(part, flags, dir_fd=current)
             os.close(current)
             current = child
-        if not directory and not stat.S_ISREG(os.fstat(current).st_mode):
-            raise OSError("Attachment is not a regular file")
-        return str(root.joinpath(*parts))
-    finally:
+        info = os.fstat(current)
+        if not directory:
+            if not stat.S_ISREG(info.st_mode):
+                raise OSError("Attachment is not a regular file")
+            if info.st_size > _MAX_ATTACHMENT_BYTES:
+                raise OSError("Attachment exceeds maximum allowed size")
+        return current, str(root.joinpath(*parts))
+    except BaseException:
         os.close(current)
+        raise
+
+
+def _open_path(root, parts, *, directory):
+    fd, path = _open_fd(root, parts, directory=directory)
+    os.close(fd)
+    return path
 
 
 def resolve_paths(home, scope, workspace, cwd_relpath, relpaths):
     """Check each descendant via its parent descriptor, without following symlinks."""
-    root = Path(workspace)
+    root = Path(workspace).resolve()
+    home_root = Path(home).resolve()
     try:
         cwd = _open_path(root, _parts(cwd_relpath, "cwd_relpath"), directory=True)
         attachments = []
@@ -62,11 +78,53 @@ def resolve_paths(home, scope, workspace, cwd_relpath, relpaths):
             except FileNotFoundError:
                 if parts[:2] != _PROBE_PREFIX:
                     raise
-                path = _open_path(Path(home).resolve(), ("projects", digest(scope), *parts), directory=False)
+                path = _open_path(home_root, ("projects", digest(scope), *parts), directory=False)
             attachments.append(path)
     except OSError as exc:
         raise DeliveryError("INPUT_INVALID", "Working directory and attachments must exist inside their registered roots without symlinks") from exc
     return cwd, attachments
+
+
+def stage_attachments(stage_dir, home, scope, workspace, cwd_relpath, relpaths):
+    """Verify paths via O_NOFOLLOW descriptors and copy attachments into a private immutable spool directory."""
+    root = Path(workspace).resolve()
+    home_root = Path(home).resolve()
+    try:
+        cwd = _open_path(root, _parts(cwd_relpath, "cwd_relpath"), directory=True)
+        if not relpaths:
+            return cwd, []
+        stage_root = Path(stage_dir)
+        stage_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(stage_root, 0o700)
+        staged = []
+        for idx, value in enumerate(relpaths):
+            parts = _parts(value, "attachment_relpaths")
+            require(parts, "INPUT_INVALID", "Attachment must name a file")
+            try:
+                fd, _ = _open_fd(root, parts, directory=False)
+            except FileNotFoundError:
+                if parts[:2] != _PROBE_PREFIX:
+                    raise
+                fd, _ = _open_fd(home_root, ("projects", digest(scope), *parts), directory=False)
+            try:
+                with os.fdopen(fd, "rb") as src:
+                    data = src.read(_MAX_ATTACHMENT_BYTES + 1)
+                if len(data) > _MAX_ATTACHMENT_BYTES:
+                    raise OSError("Attachment exceeds maximum allowed size")
+            except BaseException:
+                raise
+            safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", parts[-1]) or "attachment"
+            dst = stage_root / f"{idx:02d}-{safe_name}"
+            dst_fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            try:
+                with os.fdopen(dst_fd, "wb") as out:
+                    out.write(data)
+            except BaseException:
+                raise
+            staged.append(str(dst.resolve()))
+    except OSError as exc:
+        raise DeliveryError("INPUT_INVALID", "Working directory and attachments must exist inside their registered roots without symlinks") from exc
+    return cwd, staged
 
 
 def _select(core, scope, p, project, constraints):
@@ -117,8 +175,8 @@ def dispatch(core, scope, p):
     timeout = p.get("timeout_seconds", 300)
     require(10 <= timeout <= 3600, "INPUT_INVALID", "timeout_seconds must be within 10..3600")
     prompt = p["prompt"]
-    require(len(prompt.encode("utf-8")) <= 131072 and "\x00" not in prompt, "INPUT_INVALID",
-            "Prompt must be at most 131072 UTF-8 bytes and contain no NUL")
+    require(bool(prompt.strip()) and len(prompt.encode("utf-8")) <= 131072 and "\x00" not in prompt, "INPUT_INVALID",
+            "Prompt must be non-empty, at most 131072 UTF-8 bytes, and contain no NUL")
 
     constraints = p.get("constraints", {})
     require(constraints.keys() <= {"harness", "model", "effort"}, "INPUT_INVALID", "Unknown resource constraint")
@@ -203,14 +261,14 @@ def portable_text(value, sensitive):
     return "[REDACTED]" if portable is _OMIT else portable
 
 
-def finish(core, scope, attempt, *, status, output="", error=None, failure_class=None):
+def finish(core, scope, attempt, *, status, output="", error=None, failure_class=None, extra_sensitive=()):
     """Persist output and release capacity in the same SQLite transaction."""
     store = core.store
     dispatch_id = attempt["dispatch_id"]
     record = store.get(scope, KIND, dispatch_id)
     if record["status"] in TERMINAL:
         return
-    sensitive = (*request_secrets.get(), *environment_secrets())
+    sensitive = (*request_secrets.get(), *environment_secrets(), *extra_sensitive)
     output = portable_text(output, sensitive)
     option = record["selected_option"]
     evidence = {"dispatch_id": dispatch_id, "purpose": record["purpose"], "status": status, "output_text": output}

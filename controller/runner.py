@@ -18,14 +18,16 @@ import time
 if __package__:
     from . import macos_runner
     from .cli_protocol import terminal_protocol
-    from adapters.cli_harnesses import ADAPTERS, ADAPTER_FAILURE_CLASSES, _AUX_REDACTIONS_ENV
+    from .errors import DeliveryError
+    from adapters.cli_harnesses import ADAPTERS, ADAPTER_FAILURE_CLASSES
 else:
     _ROOT = str(Path(__file__).resolve().parent.parent)
     if not sys.path or sys.path[0] != _ROOT:
         sys.path.insert(0, _ROOT)
     import macos_runner
     from cli_protocol import terminal_protocol
-    from adapters.cli_harnesses import ADAPTERS, ADAPTER_FAILURE_CLASSES, _AUX_REDACTIONS_ENV
+    from controller.errors import DeliveryError
+    from adapters.cli_harnesses import ADAPTERS, ADAPTER_FAILURE_CLASSES
 
 
 _REDACTED = b"[REDACTED]"
@@ -473,10 +475,8 @@ async def _run_locked(folder, *, launchd):
         plan = json.loads((folder / "plan.json").read_text())
         argv = plan["argv"]
         auxiliary = plan.get("auxiliary") is True
-        if auxiliary:
-            sensitive += tuple(bytes.fromhex(secret) for secret in
-                               os.environ.get(_AUX_REDACTIONS_ENV, "").split(",") if secret)
         raw_context = None
+        runtime_context_path = None
 
         def record_exit(outcome):
             set_stage("record_exit")
@@ -494,16 +494,32 @@ async def _run_locked(folder, *, launchd):
                 if sha256(raw_context).hexdigest() != plan["context_ref"]:
                     raise ValueError("Task context differs from the approved launch plan")
                 if auxiliary:
-                    from controller.harness_dispatch import resolve_paths
+                    from controller.harness_dispatch import stage_attachments
 
                     context = json.loads(raw_context)
-                    cwd, paths = resolve_paths(folder.parent.parent, plan["project_id"], plan["workspace_root"],
-                                               plan["cwd_relpath"], plan["attachment_relpaths"])
-                    if cwd != plan["cwd"] or paths != context["attachment_paths"]:
+                    cwd, staged_paths = stage_attachments(
+                        folder / "attachments", folder.parent.parent, plan["project_id"], plan["workspace_root"],
+                        plan["cwd_relpath"], plan["attachment_relpaths"],
+                    )
+                    if cwd != plan["cwd"] or len(staged_paths) != len(context["attachment_paths"]):
                         raise ValueError("Managed harness paths differ from the approved launch plan")
+                    runtime_prompt = context["prompt"]
+                    if staged_paths:
+                        staged_lines = [
+                            f"- {relpath}: {staged}"
+                            for relpath, staged in zip(plan["attachment_relpaths"], staged_paths)
+                        ]
+                        runtime_prompt = (
+                            runtime_prompt
+                            + "\n\nVerified read-only attachment snapshots (use these immutable files):\n"
+                            + "\n".join(staged_lines)
+                        )
+                    runtime_context = {**context, "prompt": runtime_prompt, "attachment_paths": staged_paths}
+                    runtime_context_path = folder / "runtime-context.json"
+                    write_json(runtime_context_path, runtime_context)
                 if marker := plan.get("context_placeholder"):
                     argv = [raw_context.decode("utf-8") if arg == marker else arg for arg in argv]
-            except (OSError, ValueError) as exc:
+            except (OSError, ValueError, DeliveryError) as exc:
                 record_exit({"attempt_id": plan["attempt_id"], "terminal_proof": PROOF_NOT_STARTED,
                     "exit_code": 1, "failure_class": "CONTEXT_INPUT_INVALID",
                     "error": redact_text(exc, sensitive), "terminal_confirmed": True})
@@ -544,7 +560,7 @@ async def _run_locked(folder, *, launchd):
             io_folder = exchange[0]
             argv = protocol.with_exchange(argv, io_folder)
         env = {**os.environ, "COCO_RESULT_PATH": str(io_folder / "result.json"),
-               "COCO_CONTEXT_PATH": str(io_folder / "context.json")}
+               "COCO_CONTEXT_PATH": str(runtime_context_path or (io_folder / "context.json"))}
         stage = "spawn_child"
         try:
             process = await asyncio.create_subprocess_exec(*argv, cwd=plan["cwd"], env=env,

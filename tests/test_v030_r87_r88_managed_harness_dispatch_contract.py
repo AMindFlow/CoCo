@@ -797,6 +797,7 @@ def test_r87_2_strict_whitelist_validation_and_injection_rejection(tmp_path):
             {"purpose": "shell_exec"},
             {"purpose": ""},
             {"sandbox_mode": "danger_full_access"},
+            {"prompt": ""},
             {"prompt": "   "},
             {"prompt": "x" * 131073},
             {"timeout_seconds": 5},
@@ -975,10 +976,20 @@ def test_r87_3_wait_true_runner_spool_portable_evidence_secret_scrubbing_and_fai
             scope = "r87-spool"
             _register_daemon_project(daemon, repo, scope=scope, observe_harnesses=("codex",))
 
-            # 1) `wait=True` with long secret-tainted output + valid `cwd_relpath="subproj"`
+            # 1) `wait=True` with long secret- & path-tainted output + normal prose + valid `cwd_relpath="subproj"`
+            path_sentinels = (
+                "/etc/passwd",
+                "/Users/alice/secret.txt",
+                "~/private.txt",
+                "file:///tmp/leak.txt",
+                r"C:\Users\bob\secret.txt",
+            )
+            prose_sentinels = ("PASS / FAIL", "P0 / P1", "</div>", "https://example.com/a/b")
             long_response = (
                 "Cross-review VERDICT: PASS. "
+                "Prose check: PASS / FAIL and P0 / P1 with </div> and https://example.com/a/b. "
                 + ("Details: verified invariants cleanly. " * 45)
+                + f" path:/Users/alice/secret.txt /etc/passwd ~/private.txt file:///tmp/leak.txt C:\\Users\\bob\\secret.txt"
                 + f" leaked COCO_TOKEN={coco_tok_literal}"
                 + f" ANTIGRAVITY_CSRF_TOKEN={csrf_secret}"
                 + f" OPENAI_API_KEY={openai_secret}"
@@ -1033,8 +1044,13 @@ def test_r87_3_wait_true_runner_spool_portable_evidence_secret_scrubbing_and_fai
             invocations = _read_jsonl(codex_log)
             assert len(invocations) == 1, invocations
             child_env = invocations[0]["env"]
-            for forbidden_env in ("COCO_TOKEN", "ANTIGRAVITY_CSRF_TOKEN", "OPENAI_API_KEY"):
+            for forbidden_env in ("COCO_TOKEN", "ANTIGRAVITY_CSRF_TOKEN", "OPENAI_API_KEY", "COCO_RUNNER_REDACTIONS"):
                 assert forbidden_env not in child_env, (forbidden_env, child_env)
+            for spool_file in spool_dir.iterdir():
+                if spool_file.is_file():
+                    spool_text = spool_file.read_text(encoding="utf-8", errors="replace")
+                    for secret in (csrf_secret, openai_secret, gh_secret):
+                        assert secret not in spool_text and secret.encode().hex() not in spool_text, (spool_file.name, secret)
             effective_cwd = invocations[0].get("cd_arg") or invocations[0]["cwd"]
             assert Path(effective_cwd).resolve() == (repo / "subproj").resolve(), invocations[0]
 
@@ -1053,6 +1069,11 @@ def test_r87_3_wait_true_runner_spool_portable_evidence_secret_scrubbing_and_fai
             for secret in (csrf_secret, openai_secret, gh_secret, coco_tok_literal):
                 assert secret not in raw_content, f"Secret leaked into output_ref object: {secret}"
             assert "Cross-review VERDICT: PASS." in raw_content, raw_content
+            for prose in prose_sentinels:
+                assert prose in raw_content, f"Normal prose corrupted by path scrubber: {prose} not in {raw_content}"
+            for sentinel_path in path_sentinels:
+                assert sentinel_path not in raw_content, f"Machine path leaked into output_ref: {sentinel_path}"
+                assert sentinel_path not in excerpt, f"Machine path leaked into output_excerpt: {sentinel_path}"
             assert recovery._portable_object([scope], raw_content.encode("utf-8"), "evidence") is True, raw_content
             parsed_evidence = json.loads(raw_content)
             assert isinstance(parsed_evidence, dict), parsed_evidence
@@ -1574,7 +1595,11 @@ def test_r88_1_safe_adapter_flag_synthesis_and_readonly_attachments_e2e(tmp_path
             assert "workspace-write" not in c_argv and "danger-full-access" not in c_argv, c_argv
             assert "--dangerously-bypass-approvals-and-sandbox" not in c_argv, c_argv
             c_images = _flag_values(c_argv, ("-i", "--image"))
-            assert any(Path(img).resolve() == png_path.resolve() for img in c_images), (c_images, c_argv)
+            staged_root = (daemon.home / "spool" / codex_res["attempt_id"] / "attachments").resolve()
+            assert len(c_images) == 1, (c_images, c_argv)
+            staged_img = Path(c_images[0]).resolve()
+            assert staged_img.is_relative_to(staged_root), (staged_img, staged_root)
+            assert staged_img.read_bytes() == TINY_PNG_BYTES
             c_prompt = codex_calls[0]["stdin"] if c_argv[-1] == "-" else c_argv[-1]
             assert sentinel_text in c_prompt and png_rel in c_prompt, c_prompt
 
@@ -1601,7 +1626,8 @@ def test_r88_1_safe_adapter_flag_synthesis_and_readonly_attachments_e2e(tmp_path
             assert "--sandbox" in a_argv, a_argv
             assert "--dangerously-skip-permissions" not in a_argv, a_argv
             a_add_dirs = _flag_values(a_argv, ("--add-dir",))
-            assert any(Path(d).resolve() == png_path.parent.resolve() for d in a_add_dirs), (a_add_dirs, a_argv)
+            agy_staged_root = (daemon.home / "spool" / agy_res["attempt_id"] / "attachments").resolve()
+            assert any(Path(d).resolve() == agy_staged_root for d in a_add_dirs), (a_add_dirs, agy_staged_root)
             a_prompts = _flag_values(a_argv, ("-p", "--prompt"))
             assert a_prompts and sentinel_text in a_prompts[-1] and png_rel in a_prompts[-1], a_argv
 
@@ -1630,7 +1656,8 @@ def test_r88_1_safe_adapter_flag_synthesis_and_readonly_attachments_e2e(tmp_path
             assert _flag_values(d_argv, ("--approval-policy",)) == ["never"], d_argv
             assert "workspace-write" not in d_argv, d_argv
             d_add_dirs = _flag_values(d_argv, ("--add-dir",))
-            assert any(Path(d).resolve() == png_path.parent.resolve() for d in d_add_dirs), (d_add_dirs, d_argv)
+            dsh_staged_root = (daemon.home / "spool" / dsh_res["attempt_id"] / "attachments").resolve()
+            assert any(Path(d).resolve() == dsh_staged_root for d in d_add_dirs), (d_add_dirs, dsh_staged_root)
             d_prompt = d_argv[-1]
             assert sentinel_text in d_prompt and png_rel in d_prompt, d_prompt
         finally:
@@ -1651,6 +1678,8 @@ def test_r88_2_task_dispatch_invocation_allowlist_and_opt_in_compatibility(tmp_p
             {"mode": "cli", "argv": ["echo", "hi"]},
             {"mode": "cli", "adapter": "codex_exec", "extra_flags": ["--yolo"]},
             {"mode": "cli", "adapter": "codex_exec", "raw_command": "id"},
+            {"mode": "cli", "adapter": "codex_exec", "command": ["echo", "no"]},
+            {"mode": "cli", "adapter": "stdio_file", "harness_family": "stdio", "command": [sys.executable, "-c", "pass"]},
             {"mode": "cli", "adapter": "codex_exec", "argv": ["codex", "exec"]},
             {"mode": "cli", "adapter": "nonexistent_adapter"},
         ]
@@ -1757,3 +1786,456 @@ def test_r88_2_task_dispatch_invocation_allowlist_and_opt_in_compatibility(tmp_p
         assert optin_disp["attempt"]["invocation"]["argv"] == optin_argv, optin_disp
     finally:
         core_optin.close()
+
+    # 4) Frozen M3 exception: `operator` with `adapter="stdio_file", harness_family="stdio", command=[...]` is permitted
+    #    on default `policy={}`, while `operator` with `command` on `codex_exec` is still rejected.
+    core_op, _, _, _, operator_op, _ = _setup_controller_project(
+        tmp_path,
+        scope="inv-stdio-op",
+        policy={},
+        groups={
+            "local": {
+                "maxConcurrent": 2,
+                "pool": {
+                    "test": [{"model": "stdio-model", "effort": "medium", "harness": "stdio"}],
+                },
+            }
+        },
+        observe_harnesses=("stdio",),
+    )
+    try:
+        with pytest.raises(DeliveryError) as err_op_bad:
+            core_op.execute(
+                "task.dispatch",
+                {
+                    "scope_id": "inv-stdio-op",
+                    "request_id": "td-op-codex-cmd",
+                    "task_id": "work",
+                    "expected_revision": 1,
+                    "config_groups": ["local"],
+                    "invocation": {"mode": "cli", "adapter": "codex_exec", "command": [sys.executable, "-c", "pass"]},
+                },
+                operator_op,
+            )
+        assert err_op_bad.value.code == "LAUNCH_PLAN_INVALID", err_op_bad.value.as_dict()
+        stdio_disp = core_op.execute(
+            "task.dispatch",
+            {
+                "scope_id": "inv-stdio-op",
+                "request_id": "td-op-stdio-ok",
+                "task_id": "work",
+                "expected_revision": 1,
+                "config_groups": ["local"],
+                "invocation": {
+                    "mode": "cli",
+                    "adapter": "stdio_file",
+                    "harness_family": "stdio",
+                    "command": [sys.executable, "-c", "pass"],
+                },
+            },
+            operator_op,
+        )["result"]
+        assert stdio_disp["dispatch_state"] == "STARTING", stdio_disp
+        assert stdio_disp["attempt"]["invocation"]["adapter"] == "stdio_file", stdio_disp
+    finally:
+        core_op.close()
+
+
+def test_r87_r88_codex_app_server_auxiliary_toctou_timeout_and_verification_isolation(tmp_path, monkeypatch):
+    """Cover `codex_app_server` auxiliary JSON-RPC, attachment TOCTOU staging, real timeout, and verification isolation."""
+    repo = tmp_path / "repo-extra"
+    repo.mkdir()
+    git(repo, "init", "--initial-branch=main")
+    commit_files(
+        repo,
+        {
+            "package.json": json.dumps({"name": "extra", "version": "1.0.0", "type": "module"}) + "\n",
+            "src/app.mjs": "export const value = 1;\n",
+            "tests/app.test.mjs": "import test from 'node:test'; import assert from 'node:assert/strict'; import { value } from '../src/app.mjs'; test('ok', () => assert.equal(value, 1));\n",
+        },
+    )
+    shot_rel = "shots/ui.png"
+    shot_path = repo / shot_rel
+    shot_path.parent.mkdir(parents=True, exist_ok=True)
+    shot_path.write_bytes(TINY_PNG_BYTES)
+    outside_secret = tmp_path / "outside-secret.txt"
+    outside_secret.write_text("OUTSIDE-TOCTOU-SECRET-DO-NOT-READ", encoding="utf-8")
+
+    bin_dir = tmp_path / "bin-extra"
+    rpc_log = tmp_path / "app-server-aux.jsonl"
+    block_pid_file = tmp_path / "blocking-child.pid"
+    swap_gate_ready = tmp_path / "swap-ready.flag"
+    swap_gate_go = tmp_path / "swap-go.flag"
+    mode_file = tmp_path / "extra-mode.json"
+
+    _make_executable(
+        bin_dir / "codex",
+        f"""
+import json, os, sys, time
+from pathlib import Path
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("codex-cli 0.175.0")
+    raise SystemExit(0)
+if args in (["--help"], ["exec", "--help"]):
+    print("exec --json --sandbox -C -m -i")
+    raise SystemExit(0)
+
+cfg = json.loads(Path({str(mode_file)!r}).read_text(encoding="utf-8"))
+mode = cfg["mode"]
+if mode == "block":
+    Path({str(block_pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+    time.sleep(60)
+    raise SystemExit(0)
+
+if mode == "toctou_read":
+    img_path = args[args.index("-i") + 1]
+    Path({str(swap_gate_ready)!r}).write_text("ready", encoding="utf-8")
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline and not Path({str(swap_gate_go)!r}).exists():
+        time.sleep(0.02)
+    raw = Path(img_path).read_bytes()
+    text = f"READ_BYTES_LEN={{len(raw)}} HAS_PNG={{raw[:4] == bytes([137, 80, 78, 71])}} HAS_SECRET={{b'OUTSIDE-TOCTOU-SECRET' in raw}}"
+    print(json.dumps({{"type": "thread.started", "thread_id": "thr-toctou"}}), flush=True)
+    print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": text}}}}), flush=True)
+    print(json.dumps({{"type": "turn.completed"}}), flush=True)
+    raise SystemExit(0)
+
+assert "app-server" in args and "--stdio" in args, args
+log_path = Path({str(rpc_log)!r})
+for raw_line in sys.stdin:
+    line = raw_line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    with log_path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps({{"msg": msg, "env_keys": sorted(os.environ.keys())}}) + "\\n")
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"userAgent": "mock/0.175"}}}}), flush=True)
+    elif method == "initialized":
+        continue
+    elif method == "thread/start":
+        print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"thread": {{"id": "thr-aux-cas-1"}}}}}}), flush=True)
+    elif method == "turn/start":
+        print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"turn": {{"id": "turn-aux-1", "status": "inProgress"}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "method": "item/completed", "params": {{"threadId": "thr-aux-cas-1", "turnId": "turn-aux-1", "item": {{"type": "agentMessage", "text": "App-server auxiliary verdict PASS / OK"}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "method": "turn/completed", "params": {{"threadId": "thr-aux-cas-1", "turn": {{"id": "turn-aux-1", "status": "completed"}}}}}}), flush=True)
+        break
+raise SystemExit(0)
+""",
+    )
+
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-extra-secret-must-not-leak-999")
+    monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "csrf-extra-secret-must-not-leak-999")
+    res_file = tmp_path / "extra-resources.json"
+    res_file.write_text(
+        json.dumps(
+            {
+                "schemaVersion": 1,
+                "groups": {
+                    "cas": {
+                        "maxConcurrent": 1,
+                        "pool": {
+                            "review": [{"model": "gpt-6-astra", "effort": "medium", "harness": "codex_app_server"}],
+                            "test": [{"model": "gpt-6-astra", "effort": "medium", "harness": "codex_app_server"}],
+                        },
+                    },
+                    "exec": {
+                        "maxConcurrent": 1,
+                        "pool": {
+                            "review": [{"model": "gpt-6-astra", "effort": "medium", "harness": "codex_exec"}],
+                            "test": [{"model": "gpt-6-astra", "effort": "medium", "harness": "codex_exec"}],
+                        },
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with TemporaryDirectory(prefix="cc-v030-extra-") as home_dir:
+        daemon = LocalDelivery(Path(home_dir), repo, res_file)
+        try:
+            daemon.start()
+            scope = "extra-aux"
+            _register_daemon_project(daemon, repo, scope=scope, observe_harnesses=("codex_app_server", "codex_exec"))
+
+            # 1) `codex_app_server` auxiliary dispatch via JSON-RPC with staged image attachment
+            mode_file.write_text(json.dumps({"mode": "app_server"}), encoding="utf-8")
+            cas_res = _ipc(
+                daemon.home,
+                "harness.dispatch",
+                {
+                    "scope_id": scope,
+                    "request_id": "aux-cas-1",
+                    "purpose": "visual_review",
+                    "config_groups": ["cas"],
+                    "prompt": "Review screenshot over app-server.",
+                    "attachment_relpaths": [shot_rel],
+                    "wait": True,
+                },
+            )["result"]
+            assert cas_res["status"] == "SUCCEEDED", cas_res
+            assert "App-server auxiliary verdict PASS / OK" in cas_res["output_excerpt"], cas_res
+            rpc_entries = _read_jsonl(rpc_log)
+            for entry in rpc_entries:
+                for forbidden in ("COCO_TOKEN", "OPENAI_API_KEY", "ANTIGRAVITY_CSRF_TOKEN", "COCO_RUNNER_REDACTIONS"):
+                    assert forbidden not in entry["env_keys"], entry
+            ts_req = next(e["msg"] for e in rpc_entries if e["msg"].get("method") == "thread/start")
+            assert ts_req["params"]["sandbox"] == "read-only", ts_req
+            assert ts_req["params"]["approvalPolicy"] == "never", ts_req
+            turn_req = next(e["msg"] for e in rpc_entries if e["msg"].get("method") == "turn/start")
+            img_inputs = [item for item in turn_req["params"]["input"] if item.get("type") == "localImage"]
+            assert len(img_inputs) == 1, turn_req
+            cas_staged_root = (daemon.home / "spool" / cas_res["attempt_id"] / "attachments").resolve()
+            assert Path(img_inputs[0]["path"]).resolve().is_relative_to(cas_staged_root), img_inputs
+            stored_cas = _ipc(daemon.home, "object.get", {"scope_id": scope, "object_ref": cas_res["output_ref"]})
+            assert recovery._portable_object([scope], stored_cas["content"].encode("utf-8"), "evidence") is True
+
+            # 2) Post-staging symlink swap TOCTOU: child consumes immutable staged snapshot, NEVER outside secret!
+            mode_file.write_text(json.dumps({"mode": "toctou_read"}), encoding="utf-8")
+            toctou_async = _ipc(
+                daemon.home,
+                "harness.dispatch",
+                {
+                    "scope_id": scope,
+                    "request_id": "aux-toctou-1",
+                    "purpose": "visual_review",
+                    "config_groups": ["exec"],
+                    "prompt": "Read staged screenshot.",
+                    "attachment_relpaths": [shot_rel],
+                    "wait": False,
+                },
+            )["result"]
+            deadline = time.monotonic() + POLL_DEADLINE_SECONDS
+            while time.monotonic() < deadline and not swap_gate_ready.exists():
+                time.sleep(0.02)
+            assert swap_gate_ready.exists(), "Child did not reach TOCTOU swap gate"
+            shot_path.unlink()
+            shot_path.symlink_to(outside_secret)
+            swap_gate_go.write_text("go", encoding="utf-8")
+            deadline = time.monotonic() + POLL_DEADLINE_SECONDS
+            while time.monotonic() < deadline:
+                st = _ipc(daemon.home, "harness.status", {"scope_id": scope, "dispatch_id": toctou_async["dispatch_id"]})
+                if st["status"] in TERMINAL_DISPATCH_STATES:
+                    break
+                time.sleep(0.05)
+            assert st["status"] == "SUCCEEDED", st
+            assert "HAS_PNG=True" in st["output_excerpt"] and "HAS_SECRET=False" in st["output_excerpt"], st
+            shot_path.unlink()
+            shot_path.write_bytes(TINY_PNG_BYTES)
+
+            # 3) Real blocking-child `wait=True` timeout returns confirmed terminal FAILED (`EXECUTION_TIMEOUT`), kills child, frees slot
+            mode_file.write_text(json.dumps({"mode": "block"}), encoding="utf-8")
+            timed_out = _ipc(
+                daemon.home,
+                "harness.dispatch",
+                {
+                    "scope_id": scope,
+                    "request_id": "aux-timeout-1",
+                    "purpose": "cross_review",
+                    "config_groups": ["exec"],
+                    "prompt": "Block past timeout.",
+                    "timeout_seconds": 10,
+                    "wait": True,
+                },
+            )["result"]
+            assert timed_out["status"] == "FAILED", timed_out
+            assert timed_out.get("error") == "EXECUTION_TIMEOUT", timed_out
+            if block_pid_file.exists():
+                blocked_pid = int(block_pid_file.read_text(encoding="utf-8").strip())
+                with pytest.raises(ProcessLookupError):
+                    os.kill(blocked_pid, 0)
+            cands_after = _ipc(daemon.home, "resources.candidates", {"scope_id": scope, "role": "review", "config_groups": ["exec"]})
+            assert cands_after["capacity_by_group"]["exec"]["available_for_admission"] == 1, cands_after
+
+            # 4) Auxiliary isolation from `verification.local` & `candidate.freeze_local`:
+            #    auxiliary success CANNOT satisfy missing task evidence.
+            with pytest.raises(DeliveryError) as err_verif:
+                _ipc(
+                    daemon.home,
+                    "verification.local",
+                    {
+                        "scope_id": scope,
+                        "request_id": "verif-missing-output",
+                        "test_task_id": "work",
+                        "develop_task_ids": ["work"],
+                        "test_runner": "node_test",
+                    },
+                )
+            assert err_verif.value.code == "DEPENDENCY_UNSATISFIED", err_verif.value.as_dict()
+            with pytest.raises(DeliveryError) as err_freeze:
+                _ipc(
+                    daemon.home,
+                    "candidate.freeze_local",
+                    {"scope_id": scope, "request_id": "freeze-no-verif", "candidate_id": "cand-should-fail"},
+                )
+            assert err_freeze.value.code in {"CANDIDATE_PHASE_INCOMPLETE", "STATE_CONFLICT", "NOT_FOUND"}, err_freeze.value.as_dict()
+
+            # 5) Pre-staging TOCTOU failure: if attachment is replaced by symlink before Runner stages it,
+            #    Runner catches `DeliveryError`, writes `exit.json` (`CONTEXT_INPUT_INVALID`), and never leaves SUSPECT.
+            from controller import runner as runner_mod
+            from controller.storage import canonical as store_canonical
+
+            pre_spool = tmp_path / "pre-toctou-home" / "spool" / "att-pre-toctou"
+            pre_spool.mkdir(parents=True, mode=0o700)
+            pre_ctx = {
+                "auxiliary": True,
+                "sandbox_mode": "read_only",
+                "workspace": str(repo.resolve()),
+                "prompt": "pre-staging toctou check",
+                "attachment_paths": [str(shot_path.resolve())],
+            }
+            pre_ctx_bytes = store_canonical(pre_ctx).encode("utf-8")
+            (pre_spool / "context.json").write_bytes(pre_ctx_bytes)
+            (pre_spool / "plan.json").write_text(
+                json.dumps(
+                    {
+                        "attempt_id": "att-pre-toctou",
+                        "argv": [sys.executable, "-c", "print('should not run')"],
+                        "context_ref": digest(pre_ctx),
+                        "context_placeholder": None,
+                        "cwd": str(repo.resolve()),
+                        "wall_seconds": 30,
+                        "log_limit": 65536,
+                        "auxiliary": True,
+                        "project_id": scope,
+                        "workspace_root": str(repo),
+                        "cwd_relpath": ".",
+                        "attachment_relpaths": [shot_rel],
+                        "deadline": time.time() + 30,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            shot_path.unlink()
+            shot_path.symlink_to(outside_secret)
+            try:
+                asyncio.run(runner_mod.run(pre_spool))
+            finally:
+                shot_path.unlink()
+                shot_path.write_bytes(TINY_PNG_BYTES)
+            pre_exit = json.loads((pre_spool / "exit.json").read_text(encoding="utf-8"))
+            assert pre_exit["failure_class"] == "CONTEXT_INPUT_INVALID", pre_exit
+            assert pre_exit["terminal_confirmed"] is True and pre_exit["terminal_proof"] == runner_mod.PROOF_NOT_STARTED, pre_exit
+        finally:
+            daemon.close()
+
+    # 6) Positive isolation: valid `t-test` + `t-dev` local verification & `candidate.freeze_local` succeed cleanly
+    #    in a project that also has historical `auxiliary=True` attempts.
+    from test_m22_r83_r86_multi_harness_wakeup_and_ergonomics_contract import (
+        _complete_native_lease_task,
+        _setup_local_node_project_controller,
+    )
+
+    iso_core, iso_repo, iso_base, _, iso_leader = _setup_local_node_project_controller(
+        tmp_path / "iso-verif", scope="iso-verif", harness_name="codex", max_concurrent=2
+    )
+    try:
+        iso_reqs = count(1)
+        # Seed a completed auxiliary attempt + harness_dispatch in the same project scope & run.
+        iso_disp = iso_core.execute(
+            "harness.dispatch",
+            {
+                "scope_id": "iso-verif",
+                "request_id": f"iso-hd-{next(iso_reqs)}",
+                "purpose": "cross_review",
+                "config_groups": ["local"],
+                "prompt": "Auxiliary review record before task verification.",
+                "wait": False,
+            },
+            iso_leader,
+        )["result"]
+        from controller import harness_dispatch as hd_mod
+
+        aux_att = iso_core.attempt("iso-verif", iso_disp["attempt_id"])
+        hd_mod.finish(iso_core, "iso-verif", aux_att, status="SUCCEEDED", output="Auxiliary done.")
+
+        # Complete oracle, t-test, t-dev, then run real `verification.local` and `candidate.freeze_local`.
+        t_o = _complete_native_lease_task(iso_core, "iso-verif", iso_leader, iso_reqs, task_id="t-oracle", analysis_output="Oracle ready.")
+        man = json.loads(iso_core.execute("object.get", {"scope_id": "iso-verif", "object_ref": t_o["output_manifest_ref"]}, iso_leader)["content"])
+        rref = iso_core.execute("object.put", {"scope_id": "iso-verif", "request_id": f"rev-{next(iso_reqs)}", "content": "Approved."}, iso_leader)["result"]["object_ref"]
+        iso_core.execute(
+            "oracle.register",
+            {
+                "scope_id": "iso-verif",
+                "request_id": f"oreg-{next(iso_reqs)}",
+                "task_id": "t-oracle",
+                "expected_revision": t_o["task_revision"],
+                "author_attempt_id": t_o["current_attempt_id"],
+                "content_ref": man["outputs"][0]["ref"],
+                "review_ref": rref,
+                "oracle_id": "oracle-iso-1",
+                "target_task_ids": ["t-test", "t-dev-be", "t-dev-ui"],
+            },
+            iso_leader,
+        )
+        t_o = iso_core.execute("task.get", {"scope_id": "iso-verif", "task_id": "t-oracle"}, iso_leader)
+        iso_core.execute(
+            "task.complete",
+            {
+                "scope_id": "iso-verif",
+                "request_id": f"comp-o-{next(iso_reqs)}",
+                "task_id": "t-oracle",
+                "expected_revision": t_o["revision"],
+                "review_ref": rref,
+            },
+            iso_leader,
+        )
+        _complete_native_lease_task(
+            iso_core,
+            "iso-verif",
+            iso_leader,
+            iso_reqs,
+            task_id="t-test",
+            files={"tests/app.test.mjs": "import test from 'node:test'; import assert from 'node:assert/strict'; import { formatCurrency } from '../src/server/api.mjs'; import { renderBanner } from '../public/app.mjs'; test('ok', () => { assert.equal(formatCurrency(), 'ok'); assert.equal(renderBanner(), 'ok'); });\n"},
+            base_commit=iso_base,
+        )
+        _complete_native_lease_task(
+            iso_core,
+            "iso-verif",
+            iso_leader,
+            iso_reqs,
+            task_id="t-dev-be",
+            files={"src/server/api.mjs": "export function formatCurrency() { return 'ok'; }\n"},
+            base_commit=iso_base,
+        )
+        _complete_native_lease_task(
+            iso_core,
+            "iso-verif",
+            iso_leader,
+            iso_reqs,
+            task_id="t-dev-ui",
+            files={"public/app.mjs": "export function renderBanner() { return 'ok'; }\n"},
+            base_commit=iso_base,
+        )
+        verif_ok = iso_core.execute(
+            "verification.local",
+            {
+                "scope_id": "iso-verif",
+                "request_id": f"verif-iso-{next(iso_reqs)}",
+                "test_task_id": "t-test",
+                "develop_task_ids": ["t-dev-be", "t-dev-ui"],
+                "test_runner": "node_test",
+            },
+            iso_leader,
+        )["result"]
+        assert verif_ok["status"] == "PASSED", verif_ok
+        frozen_ok = iso_core.execute(
+            "candidate.freeze_local",
+            {
+                "scope_id": "iso-verif",
+                "request_id": f"freeze-iso-{next(iso_reqs)}",
+                "candidate_id": "cand-iso-1",
+                "verification_id": verif_ok["verification_id"],
+            },
+            iso_leader,
+        )["result"]
+        assert frozen_ok["candidate_id"] == "cand-iso-1", frozen_ok
+        assert frozen_ok["verification_id"] == verif_ok["verification_id"], frozen_ok
+    finally:
+        iso_core.close()

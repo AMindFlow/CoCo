@@ -15,7 +15,7 @@ import sys
 import time
 import uuid
 
-from adapters.cli_harnesses import ADAPTERS, _AUX_REDACTIONS_ENV, _SAFE_ENV_KEYS
+from adapters.cli_harnesses import ADAPTERS, _SAFE_ENV_KEYS
 from adapters.wakeup_harnesses import dispatch_wakeup
 from .command_contracts import (
     enrich_input_invalid, inspect_command_contract, json_type_name, list_command_contracts, validate_command_payload,
@@ -600,12 +600,14 @@ class Daemon:
                                          (canonical(completed), caller.identity, payload["request_id"]))
                         return completed
                 remaining = record["deadline"] - time.time()
-                if remaining <= 0:
+                grace_remaining = (record["deadline"] + 6.0) - time.time()
+                if grace_remaining <= 0:
                     break
+                wait_slice = min(remaining, 0.5) if remaining > 0 else min(grace_remaining, 0.25)
                 try:
-                    await asyncio.wait_for(self._event_cond.wait(), remaining)
+                    await asyncio.wait_for(self._event_cond.wait(), max(0.05, wait_slice))
                 except TimeoutError:
-                    break
+                    continue
         result = self.core.execute("harness.status", {"scope_id": scope, "dispatch_id": dispatch_id}, caller)
         return {**response, "result": result}
 
@@ -659,7 +661,7 @@ class Daemon:
         try:
             self._save_harness_wakeup(scope, record, receipt)
         except DeliveryError as exc:
-            if exc.code != "STATE_CONFLICT":
+            if exc.code not in {"STATE_CONFLICT", "NOT_FOUND"}:
                 raise
         await self._notify_events()
 
@@ -1253,8 +1255,6 @@ class Daemon:
             plan.update(auxiliary=True, project_id=scope, workspace_root=project["workspace"],
                         cwd_relpath=record["cwd_relpath"], attachment_relpaths=record["attachment_relpaths"],
                         deadline=record["deadline"])
-            sensitive = (*runner.environment_secrets(), *self._harness_redactions.get(attempt["attempt_id"], ()))
-            env[_AUX_REDACTIONS_ENV] = ",".join(secret.hex() for secret in sensitive)
         else:
             stage = {"run_id": attempt["run_id"]} if "run_id" in attempt else {}
             credential = self.core.execute("credential.issue", {"scope_id": scope, **stage, "request_id": _WORKER_TOKEN_REQUEST_PREFIX + attempt["attempt_id"],
@@ -1568,7 +1568,11 @@ class Daemon:
                     attempt["option_id"], failure, source="execution:" + attempt["attempt_id"])
                 arguments = {key: failure_observation[key] for key in ("option_id", "failure", "source", "checked_at", "retry_at")}
                 self.core.store.put("authority", "resource_failure", attempt["attempt_id"], {"arguments": arguments}, None)
-            harness_dispatch.finish(self.core, scope, attempt, status=status, output=output, error=error, failure_class=failure)
+            extra_sensitive = self._harness_redactions.pop(attempt["attempt_id"], ())
+            harness_dispatch.finish(
+                self.core, scope, attempt, status=status, output=output, error=error,
+                failure_class=failure, extra_sensitive=extra_sensitive,
+            )
         if failure_observation is not None:
             self.core.resources.publish_failure(failure_observation)
 

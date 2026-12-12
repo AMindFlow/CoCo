@@ -15,7 +15,7 @@
 
 2. **严格白名单入参校验与注入拒绝**：
    - `harness.dispatch` 必填字段：`scope_id`、`request_id`、`purpose`（枚举 `"cross_review" | "visual_review" | "analysis"`）、`config_groups`（非空字符串列表）、`prompt`（非空字符串，UTF-8 编码 `<= 131072` 字节）。
-   - `harness.dispatch` 可选字段：`run_id`、`role`（枚举 `"review" | "visual_review" | "test" | "develop"`；缺省时 `visual_review` 优先选用资源池中已配置的 `"visual_review"`，否则回退 `"review"`；`cross_review`/`analysis` 优先 `"review"`，否则回退 `"test"`）、`sandbox_mode`（枚举 `"read_only" | "workspace_write"`，默认 `"read_only"`）、`constraints`（仅允许 `harness`/`model`/`effort` 三个键，字符串或字符串列表，严禁任何值以 `"-"` 开头或含控制字符）、`ordered_option_ids`、`input_refs`（最多 16 个已存在于当前项目 store 的 64 位小写 hex `object_ref`）、`verification_id`、`attachment_relpaths`（最多 16 个相对 POSIX 路径，严禁 `..`/绝对路径/符号链接，经 `O_NOFOLLOW` 校验为常规文件且严格位于项目 `artifacts/ui-probe/` 或已注册 `workspace` 根目录内）、`cwd_relpath`（默认 `"."`，相对 `workspace` 的常规目录，严禁 `..` 或符号链接逃逸）、`timeout_seconds`（数值 `10..3600`，默认 `300`）、`wait`（布尔值，默认 `True`）、`callback`（经 `wakeup_harnesses.validate_wakeup` 校验）、`notify_on`（`"wave_terminal" | "any_terminal" | "failed_only" | "none"`，默认 `"wave_terminal"`）。
+   - `harness.dispatch` 可选字段：`run_id`、`role`（枚举 `"review" | "visual_review" | "test" | "develop"`；缺省时 `visual_review` 优先选用资源池中已配置的 `"visual_review"`，否则回退 `"review"`；`cross_review`/`analysis` 优先 `"review"`，否则回退 `"test"`）、`sandbox_mode`（枚举 `"read_only" | "workspace_write"`，默认 `"read_only"`）、`constraints`（仅允许 `harness`/`model`/`effort` 三个键，字符串或字符串列表，严禁任何值以 `"-"` 开头或含控制字符）、`ordered_option_ids`、`input_refs`（最多 16 个已存在于当前项目 store 的 64 位小写 hex `object_ref`）、`verification_id`、`attachment_relpaths`（最多 16 个相对 POSIX 路径，严禁 `..`/绝对路径/符号链接，经逐段 `O_NOFOLLOW` 校验为常规文件且严格位于项目 `artifacts/ui-probe/` 或已注册 `workspace` 根目录内；Runner 启动子进程前须通过已验文件描述符将附件复制到私有 `0700` spool 快照目录，令外部 Harness 仅消费不可变快照，杜绝消费前符号链接替换 TOCTOU）、`cwd_relpath`（默认 `"."`，相对 `workspace` 的常规目录，严禁 `..` 或符号链接逃逸）、`timeout_seconds`（数值 `10..3600`，默认 `300`）、`wait`（布尔值，默认 `True`）、`callback`（经 `wakeup_harnesses.validate_wakeup` 校验）、`notify_on`（`"wave_terminal" | "any_terminal" | "failed_only" | "none"`，默认 `"wave_terminal"`）。
    - **硬拒规则**：
      - 传入任意原始 CLI/环境字段（如 `argv`、`flags`、`raw_command`、`binary`、`env` 或任何未声明键）必须以 `INPUT_INVALID` 拒绝；
      - 当 `purpose in {"cross_review", "visual_review"}` 时传入 `sandbox_mode="workspace_write"` 必须以 `INPUT_INVALID` 拒绝；
@@ -28,7 +28,7 @@
      - `project.brief["tasks"]`、`wave.start`、`verification.local`、`candidate.freeze_local` 均忽略 `auxiliary=True` 的 attempt，不污染任务状态机。
    - 通过真实 `Runner` spool（`heartbeat.json`、`progress.json`、`adapter-outcome.json`）在脱敏环境中执行（剔除 `COCO_TOKEN`、`ANTIGRAVITY_CSRF_TOKEN` 及未白名单的 `*_API_KEY`，并对 `request_secrets` 脱敏）；在无额外显式授权时严禁绕过 `Runner` 直接 `subprocess.Popen` 裸跑。
    - 持久化 `"harness_dispatch"` 记录（并把 `"harness_dispatch"` 加入 `controller/stages.py:_HISTORICAL_KINDS`，不加入 `recovery.py:_PORTABLE_KINDS`），并在终态将脱敏文本输出写入内容寻址 `"evidence"` 对象作为 `output_ref`。该对象仅使用可移植键（如 `dispatch_id`、`purpose`、`status`、`selected_model`、`selected_harness`、`selected_effort`、`output_text`），**严禁**包含 `recovery.py:_UNPORTABLE` 键（如 `stdout`/`stderr`/`argv`/`env`/`cwd`/`workspace`/`transcript`/`logs`）及以 `/`/`~/`/`file:`/Windows 盘符开头的本机路径或密钥。
-   - `wait=True` 时 `daemon.py` 阻塞等待至终态（`SUCCEEDED` / `FAILED` / `CANCELLED`）或 `timeout_seconds` 返回终态视图；`wait=False` 立即返回 `RUNNING`/`QUEUED` 视图（含 `dispatch_id`、`attempt_id`、`selected_option`），终态时按 `notify_on` 触发 `callback` 并落盘 `wakeup_receipt`。
+   - `wait=True` 时 `daemon.py` 阻塞等待至经确认的终态（`SUCCEEDED` / `FAILED` / `CANCELLED`，超时场景含 Runner `SIGTERM`/`SIGKILL` 回收与 daemon 对账宽限期，严禁在终止确认前伪造终态）并返回状态视图；`wait=False` 立即返回 `RUNNING`/`QUEUED` 视图（含 `dispatch_id`、`attempt_id`、`selected_option`），终态时按 `notify_on` 触发 `callback` 并落盘 `wakeup_receipt`。
    - `harness.status(scope_id, dispatch_id)` 返回 `dispatch_id`、`status`、`purpose`、`sandbox_mode`、`attempt_id`、`selected_option`（`option_id`、`config_group`、`model`、`effort`、`harness`）、运行期 `live_progress`、终态 `output_ref`、`output_excerpt`（`<= 1200` 字符脱敏摘要）、`error` 与 `wakeup_receipt`。
 
 ---
@@ -42,7 +42,7 @@
      - 辅助派发的 `prompt` 内自动注入只读 `input_refs` 内容与校验后的附件相对路径说明，且在 `read_only` 模式下严禁以 `workspace-write` / `danger-full-access` / `--dangerously-skip-permissions` 启动子进程。
 2. **`task.dispatch` `invocation` 白名单收紧与既有冻结契约兼容**：
    - 在 `controller/intent.py`（`prepare_dispatch`）收紧 `task.dispatch` 传入的 `invocation` 校验：
-     - 当 `invocation.mode == "cli"` 时，仅允许白名单键（`mode`、`adapter`、`harness_family`、`allow_nested_subagents`、`binary` 仅限与已注册/已探测受管二进制策略兼容或在允许测试覆盖时受控；默认拒绝未知键）；
+     - 当 `invocation.mode == "cli"` 时，仅允许白名单键（`mode`、`adapter`、`harness_family`、`allow_nested_subagents`、`binary` 仅限与已注册/已探测受管二进制策略兼容或在允许测试覆盖时受控；为兼容已冻结的 M3 本地测试契约，仅当调用方为 `operator` 且 `adapter == "stdio_file"`、`harness_family == "stdio"` 时允许 `command` 键，其余调用方与适配器一律拒绝未知键）；
      - 若 `invocation` 包含原始 `argv` 或未指定已知受管 `adapter`（不在 `cli_harnesses.ADAPTERS`），除非项目策略显式配置 `policy.allow_raw_cli_invocation is True`，否则必须以 `LAUNCH_PLAN_INVALID` 拒绝。
    - **冻结不变量保护**：
      - 严禁增删 `COMMAND_CONTRACTS["task.dispatch"]` 与 `COMMAND_CONTRACTS["project.wait"]` 的顶层 `required_fields` / `optional_fields` 集合；
