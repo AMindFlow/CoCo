@@ -637,20 +637,18 @@ def build_managed_invocation_args(
 ) -> list[str]:
     """Build native argument vectors from checked auxiliary execution inputs."""
     _validate_model_effort(model, effort)
-    require(adapter in MANAGED_ADAPTERS and sandbox_mode in {"read_only", "workspace_write"}
+    require(adapter in MANAGED_ADAPTERS and sandbox_mode == "read_only"
             and safe_flag_value(binary) and bool(binary.strip())
             and isinstance(prompt, str) and "\x00" not in prompt
             and all(Path(path).is_absolute() and safe_flag_value(path) for path in [workspace, *attachment_paths]),
             "LAUNCH_PLAN_INVALID", "Invalid managed adapter inputs")
     binary = binary.strip()
-    readonly = sandbox_mode == "read_only"
-    sandbox = "read-only" if readonly else "workspace-write"
     model, effort = (model or "").strip(), (effort or "").strip()
     if adapter == "codex_app_server":
         return [binary, "app-server", "--stdio"]
     if adapter == "codex_exec":
         args = [binary, "exec", "--skip-git-repo-check", "--json", "--disable", "multi_agent",
-                "--sandbox", sandbox, "-C", workspace, "-c", 'approval_policy="never"']
+                "--sandbox", "read-only", "-C", workspace, "-c", 'approval_policy="never"']
         if model:
             args.extend(["-m", model])
         if normalized := _normalize_codex_effort(effort):
@@ -660,9 +658,7 @@ def build_managed_invocation_args(
                 args.extend(["-i", path])
         return [*args, "--", "-"]
     if adapter == "agy_exec":
-        args = [binary, "--output-format", "stream-json", "--disable-slash-commands"]
-        args.extend(["--mode", "plan"] if readonly else ["--dangerously-skip-permissions"])
-        args.append("--sandbox")
+        args = [binary, "--output-format", "stream-json", "--disable-slash-commands", "--mode", "plan", "--sandbox"]
         effort = _normalize_agy_effort(effort)
         model = _align_agy_model_effort(_normalize_agy_model(model), effort)
         if model:
@@ -670,7 +666,7 @@ def build_managed_invocation_args(
         if effort and not _AGY_MODEL_EFFORT_SUFFIX_RE.match(model):
             args.extend(["--effort", effort])
     else:
-        args = [binary, "--profile", "headless", "--json", "--permission-mode", sandbox, "--approval-policy", "never"]
+        args = [binary, "--profile", "headless", "--json", "--permission-mode", "read-only", "--approval-policy", "never"]
     for parent in dict.fromkeys(str(Path(path).parent) for path in attachment_paths):
         args.extend(["--add-dir", parent])
     if adapter == "agy_exec":
@@ -805,7 +801,7 @@ def _classify_failure(*, code: str | None = None, text: str = "") -> str | None:
 
 def _is_readonly_analysis(context: dict) -> bool:
     if context.get("auxiliary") is True:
-        return context["sandbox_mode"] == "read_only"
+        return True
     kind = (context.get("task_brief") or {}).get("kind")
     owned = context.get("owned_paths") or []
     return kind == "analysis" and not owned
@@ -2282,6 +2278,111 @@ _CODEX_EXEC_STATES = {
 }
 
 
+def _select_final_codex_message(messages: list[tuple[str | None, str]]) -> str | None:
+    valid = [(phase, text) for phase, text in messages if isinstance(text, str) and text.strip()]
+    if not valid:
+        return None
+    for predicate in (
+        lambda phase: phase == "final_answer",
+        lambda phase: phase != "commentary",
+    ):
+        for phase, text in reversed(valid):
+            if predicate(phase):
+                return text
+    return None
+
+
+class _AppServerMessageCollector:
+    def __init__(self) -> None:
+        self.messages: dict[object, str] = {}
+        self.phases: dict[object, str | None] = {}
+        self._anon_seq = 0
+        self._active_key: object | None = None
+
+    @staticmethod
+    def _norm_id(value: object) -> str | None:
+        return value.strip() if isinstance(value, str) and value.strip() else None
+
+    @staticmethod
+    def _norm_phase(value: object) -> str | None:
+        return value.strip().lower() if isinstance(value, str) and value.strip() else None
+
+    def _promote_anon(self, target_key: str) -> None:
+        if isinstance(self._active_key, tuple):
+            anon_key = self._active_key
+            anon_text = self.messages.pop(anon_key, "")
+            anon_phase = self.phases.pop(anon_key, None)
+            if anon_text:
+                self.messages[target_key] = anon_text + self.messages.get(target_key, "")
+            if anon_phase is not None:
+                self.phases.setdefault(target_key, anon_phase)
+            self._active_key = target_key
+
+    def _mark_prior_unphased_commentary(self, *, exclude_key: object = None) -> None:
+        for existing_key in set(self.messages) | set(self.phases):
+            if existing_key != exclude_key and self.phases.get(existing_key) is None:
+                self.phases[existing_key] = "commentary"
+
+    def observe(self, method: str, params: dict) -> None:
+        item = params.get("item")
+        if method in ("item/started", "item/completed") and isinstance(item, dict):
+            item_type = item.get("type")
+            if item_type in ("agentMessage", "agent_message"):
+                raw_key = self._norm_id(item.get("id")) or self._norm_id(params.get("itemId"))
+                if method == "item/started":
+                    if raw_key is None:
+                        self._anon_seq += 1
+                        key: object = ("_anon", self._anon_seq)
+                    else:
+                        key = raw_key
+                    self._mark_prior_unphased_commentary(exclude_key=key)
+                    self._active_key = key
+                    if (phase := self._norm_phase(item.get("phase"))) is not None:
+                        self.phases[key] = phase
+                    if isinstance(item.get("text"), str) and item["text"].strip():
+                        self.messages.setdefault(key, item["text"])
+                else:
+                    if raw_key is not None:
+                        self._promote_anon(raw_key)
+                        key = raw_key
+                    elif self._active_key is not None:
+                        key = self._active_key
+                    else:
+                        self._anon_seq += 1
+                        key = ("_anon", self._anon_seq)
+                    self._active_key = None
+                    self._mark_prior_unphased_commentary(exclude_key=key)
+                    if (phase := self._norm_phase(item.get("phase"))) is not None:
+                        self.phases[key] = phase
+                    raw_text = item.get("text")
+                    text = raw_text if isinstance(raw_text, str) and raw_text.strip() else self.messages.get(key, "")
+                    self.messages.pop(key, None)
+                    if isinstance(text, str) and text.strip():
+                        self.messages[key] = text
+            else:
+                if item_type not in ("reasoning", "userMessage", "user_message"):
+                    self._mark_prior_unphased_commentary()
+                self._active_key = None
+        elif method == "item/agentMessage/delta" and isinstance(params.get("delta"), str):
+            raw_key = self._norm_id(params.get("itemId"))
+            if raw_key is not None:
+                self._promote_anon(raw_key)
+                key = raw_key
+                self._active_key = raw_key
+            else:
+                if self._active_key is None:
+                    self._anon_seq += 1
+                    self._active_key = ("_anon", self._anon_seq)
+                key = self._active_key
+            self._mark_prior_unphased_commentary(exclude_key=key)
+            self.messages[key] = self.messages.get(key, "") + params["delta"]
+
+    def final_text(self) -> str | None:
+        return _select_final_codex_message(
+            [(self.phases.get(key), text) for key, text in self.messages.items()]
+        )
+
+
 def _run_codex_exec(
     context: dict,
     result_path: Path,
@@ -2337,7 +2438,7 @@ def _run_codex_exec(
     turn_completed = False
     turn_failed = False
     classified: str | None = None
-    agent_messages: list[str] = []
+    collector = _AppServerMessageCollector()
 
     for line in completed.stdout.splitlines():
         stripped = line.strip()
@@ -2352,12 +2453,10 @@ def _run_codex_exec(
         kind = event.get("type")
         if kind == "turn.completed":
             turn_completed = True
+        elif kind == "item.started":
+            collector.observe("item/started", event)
         elif kind == "item.completed":
-            item = event.get("item")
-            if isinstance(item, dict) and item.get("type") == "agent_message":
-                text = item.get("text")
-                if isinstance(text, str) and text.strip():
-                    agent_messages.append(text)
+            collector.observe("item/completed", event)
         if kind in {"turn.failed", "error"} or event.get("error"):
             if kind == "turn.failed":
                 turn_failed = True
@@ -2380,7 +2479,7 @@ def _run_codex_exec(
         _write_outcome(outcome_path, "RESULT_INVALID", "codex_exec exited 0 without turn.completed")
         return 1
 
-    text_output = "\n\n".join(agent_messages) if agent_messages else None
+    text_output = collector.final_text()
     return _record_outputs(context, result_path, outcome_path, "codex_exec", head_before, text_output)
 
 
@@ -2431,7 +2530,7 @@ def _run_codex_app_server(
     turn_id = None
     completed_turn = None
     turn_error = None
-    assistant_messages = {}
+    collector = _AppServerMessageCollector()
     stderr = bytearray()
 
     def send(**message):
@@ -2462,13 +2561,7 @@ def _run_codex_app_server(
                 "COMPLETED" if method == "item/completed" else "RUNNING",
                 throttle_seconds=0.5 if method == "item/agentMessage/delta" else 0.0,
             )
-            item = params.get("item")
-            if method == "item/completed" and isinstance(item, dict) and item.get("type") in ("agentMessage", "agent_message"):
-                if isinstance(item.get("text"), str) and item["text"]:
-                    assistant_messages[item.get("id") or params.get("itemId") or None] = item["text"]
-            elif method == "item/agentMessage/delta" and isinstance(params.get("delta"), str):
-                key = params.get("itemId")
-                assistant_messages[key] = assistant_messages.get(key, "") + params["delta"]
+            collector.observe(method, params)
         elif method == "error" and params.get("willRetry") is not True:
             turn_error = params
 
@@ -2603,7 +2696,7 @@ def _run_codex_app_server(
         _write_outcome(outcome_path, classified or "EXECUTION_FAILED", failure_reason)
         return 1
 
-    text_output = "\n\n".join(assistant_messages.values()) or None
+    text_output = collector.final_text()
     return _record_outputs(context, result_path, outcome_path, "codex_app_server", head_before, text_output)
 
 
@@ -2945,6 +3038,30 @@ def _run_agy_exec(
     return _record_outputs(context, result_path, outcome_path, "agy_exec", head_before, text_output)
 
 
+def _parse_dsh_headless_stream(stdout: str):
+    from controller import dsh_headless
+
+    terminal = dsh_headless.Terminal()
+    reason = {}
+    text_chunks: list[str] = []
+    for line in stdout.splitlines(keepends=True):
+        terminal.observe(line.encode("utf-8"))
+        if not terminal.valid:
+            break
+        event = _json_object(line) or {}
+        kind = event.get("type")
+        if kind == "text":
+            chunk = event.get("text") if isinstance(event.get("text"), str) else event.get("content")
+            if isinstance(chunk, str):
+                text_chunks.append(chunk)
+        elif kind in {"tool_call", "tool_result"}:
+            text_chunks.clear()
+        elif kind == "final" and isinstance(event.get("reason"), dict):
+            reason = event["reason"]
+    joined = "".join(text_chunks)
+    return terminal, reason, (joined if joined.strip() else None)
+
+
 def _run_dsh_headless(
     context: dict,
     result_path: Path,
@@ -2994,21 +3111,8 @@ def _run_dsh_headless(
             prompt = _build_prompt(context, _fetch_oracle(context), artifact_dir=result_path.parent)
         cmd = _managed_args("dsh_headless", context, binary, model, effort) if auxiliary else [*cmd, prompt]
         completed = _run_streamed(cmd, workspace, extra_env=env, on_stdout_line=on_stdout_line, quiet=auxiliary)
-        terminal = dsh_headless.Terminal()
-        reason = {}
-        text_chunks = []
-        for line in completed.stdout.splitlines(keepends=True):
-            terminal.observe(line.encode("utf-8"))
-            if not terminal.valid:
-                break
-            event = _json_object(line) or {}
-            if event.get("type") == "text":
-                chunk = event.get("text") if isinstance(event.get("text"), str) else event.get("content")
-                if isinstance(chunk, str):
-                    text_chunks.append(chunk)
-            elif event.get("type") == "final" and isinstance(event.get("reason"), dict):
-                reason = event["reason"]
-        return completed, terminal, reason, "".join(text_chunks) or None
+        terminal, reason, final_text = _parse_dsh_headless_stream(completed.stdout)
+        return completed, terminal, reason, final_text
 
     with _preview_bridge(context) as (bridge_dir, env):
         if bridge_dir:

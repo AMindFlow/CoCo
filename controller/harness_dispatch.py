@@ -204,8 +204,8 @@ def dispatch(core, scope, p, *, screenshot_digests=None):
     require_private_home(core.store.root)
     sandbox_mode = p.get("sandbox_mode", "read_only")
     purpose = p["purpose"]
-    require(sandbox_mode == "read_only" or purpose == "analysis",
-            "INPUT_INVALID", "Review dispatches require a read-only sandbox")
+    require(sandbox_mode == "read_only",
+            "INPUT_INVALID", "Auxiliary harness.dispatch requires a read-only sandbox; use task.dispatch for worktree-bound writes")
     timeout = p.get("timeout_seconds", 300)
     require(10 <= timeout <= 3600, "INPUT_INVALID", "timeout_seconds must be within 10..3600")
     prompt = p["prompt"]

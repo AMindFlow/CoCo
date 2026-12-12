@@ -173,7 +173,7 @@ async def delivery_harness_dispatch(
     project_id: str, request_id: str, purpose: Literal["cross_review", "visual_review", "analysis"],
     config_groups: list[str], prompt: str, run_id: str | None = None,
     role: Literal["review", "visual_review", "test", "develop"] | None = None,
-    sandbox_mode: Literal["read_only", "workspace_write"] | None = None,
+    sandbox_mode: Literal["read_only"] | None = None,
     constraints: dict | None = None, ordered_option_ids: list[str] | None = None,
     input_refs: list[str] | None = None, verification_id: str | None = None,
     attachment_relpaths: list[str] | None = None, cwd_relpath: str | None = None,

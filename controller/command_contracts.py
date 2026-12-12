@@ -795,7 +795,7 @@ for _name, _values in (
 for _name, _values in (
     ("purpose", ("cross_review", "visual_review", "analysis")),
     ("role", ("review", "visual_review", "test", "develop")),
-    ("sandbox_mode", ("read_only", "workspace_write")),
+    ("sandbox_mode", ("read_only",)),
 ):
     COMMAND_CONTRACTS["harness.dispatch"]["fields"][_name]["enum"] = list(_values)
 

@@ -738,8 +738,10 @@ with Path({str(log_path)!r}).open("a", encoding="utf-8") as stream:
 thread_id = cfg.get("thread_id", "thr-v030-vr-codex-01")
 print(json.dumps({{"type": "thread.started", "thread_id": thread_id}}), flush=True)
 print(json.dumps({{"type": "turn.started"}}), flush=True)
-print(json.dumps({{"type": "item.started", "item": {{"type": "agent_message"}}}}), flush=True)
-print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": cfg["response_text"]}}}}), flush=True)
+print(json.dumps({{"type": "item.started", "item": {{"id": "msg-pre-1", "type": "agent_message"}}}}), flush=True)
+print(json.dumps({{"type": "item.completed", "item": {{"id": "msg-pre-1", "type": "agent_message", "text": "Inspecting staged screenshots before emitting dual-axis JSON..."}}}}), flush=True)
+print(json.dumps({{"type": "item.started", "item": {{"id": "msg-final-1", "type": "agent_message"}}}}), flush=True)
+print(json.dumps({{"type": "item.completed", "item": {{"id": "msg-final-1", "type": "agent_message", "text": cfg["response_text"]}}}}), flush=True)
 print(json.dumps({{"type": "turn.completed"}}), flush=True)
 raise SystemExit(0)
 """,

@@ -28,7 +28,7 @@ AC Coverage Map:
 2. COCO-BETA-R87.2 (`controller/core.py`, `controller/command_contracts.py`):
    - Strict whitelist rejection (`INPUT_INVALID`) for raw/unknown fields
      (`argv`, `flags`, `raw_command`, `binary`, `env`, unknown keys),
-     `sandbox_mode="workspace_write"` on `cross_review`/`visual_review`,
+     `sandbox_mode="workspace_write"` on all auxiliary purposes (`cross_review`/`visual_review`/`analysis`),
      leading-`-` or control-char injection in `constraints`, `attachment_relpaths`
      traversal/absolute/symlink escape/non-regular/count overflow, `cwd_relpath`
      traversal/absolute/symlink escape/non-directory, invalid/missing `input_refs`,
@@ -465,7 +465,12 @@ with Path({str(log_path)!r}).open("a", encoding="utf-8") as stream:
 sid = "dsh-v030-aux-01"
 print(json.dumps({{"type": "session", "sessionId": sid}}), flush=True)
 print(json.dumps({{"type": "thinking", "sessionId": sid}}), flush=True)
-print(json.dumps({{"type": "text", "sessionId": sid, "text": {response_text!r}}}), flush=True)
+print(json.dumps({{"type": "text", "sessionId": sid, "text": "DSH_PRE_TOOL_COMMENTARY_EXCLUDED"}}), flush=True)
+print(json.dumps({{"type": "tool_call", "sessionId": sid}}), flush=True)
+print(json.dumps({{"type": "tool_result", "sessionId": sid}}), flush=True)
+_resp = {response_text!r}
+print(json.dumps({{"type": "text", "sessionId": sid, "text": _resp[:8]}}), flush=True)
+print(json.dumps({{"type": "text", "sessionId": sid, "text": _resp[8:]}}), flush=True)
 print(json.dumps({{"type": "final", "sessionId": sid, "reason": {{"kind": "completed"}}}}), flush=True)
 raise SystemExit(0)
 """,
@@ -786,8 +791,8 @@ def test_r87_2_strict_whitelist_validation_and_injection_rejection(tmp_path):
                 core.execute("harness.dispatch", _base(**bad_fields), leader)
             assert err.value.code == "INPUT_INVALID", (bad_fields, err.value.as_dict())
 
-        # 2) `sandbox_mode="workspace_write"` forbidden for `cross_review` and `visual_review`.
-        for ro_purpose in ("cross_review", "visual_review"):
+        # 2) `sandbox_mode="workspace_write"` forbidden for ALL auxiliary purposes (including `analysis`).
+        for ro_purpose in ("cross_review", "visual_review", "analysis"):
             with pytest.raises(DeliveryError) as err:
                 core.execute("harness.dispatch", _base(purpose=ro_purpose, sandbox_mode="workspace_write"), leader)
             assert err.value.code == "INPUT_INVALID", (ro_purpose, err.value.as_dict())
@@ -1536,6 +1541,79 @@ def test_r88_1_safe_adapter_flag_synthesis_and_readonly_attachments_e2e(tmp_path
         }
         valid_args = builder(**{k: v for k, v in valid_kwargs.items() if k in sig.parameters})
         assert "--skip-git-repo-check" in valid_args, valid_args
+        write_kwargs = {**valid_kwargs, "sandbox_mode": "workspace_write"}
+        with pytest.raises((DeliveryError, ValueError)):
+            builder(**{k: v for k, v in write_kwargs.items() if k in sig.parameters})
+        assert cli_harnesses._select_final_codex_message([("commentary", "only commentary")]) is None
+
+        # Verify app-server anonymous-to-identified commentary reconciliation & pre-tool commentary drop.
+        anon_to_id = cli_harnesses._AppServerMessageCollector()
+        anon_to_id.observe("item/agentMessage/delta", {"delta": "Inspecting..."})
+        anon_to_id.observe(
+            "item/completed",
+            {"item": {"id": "m1", "type": "agentMessage", "phase": "commentary", "text": ""}},
+        )
+        assert anon_to_id.final_text() is None
+
+        pre_tool_only = cli_harnesses._AppServerMessageCollector()
+        pre_tool_only.observe("item/agentMessage/delta", {"delta": "Checking workspace..."})
+        pre_tool_only.observe("item/started", {"item": {"id": "cmd-1", "type": "commandExecution"}})
+        pre_tool_only.observe("item/completed", {"item": {"id": "cmd-1", "type": "commandExecution"}})
+        assert pre_tool_only.final_text() is None
+
+        # Verify start-time phase is preserved across unphased completion (both identified and anonymous).
+        started_phase = cli_harnesses._AppServerMessageCollector()
+        started_phase.observe("item/started", {"item": {"id": "m-start", "type": "agent_message", "phase": "commentary"}})
+        started_phase.observe("item/completed", {"item": {"id": "m-start", "type": "agent_message", "text": "Inspecting"}})
+        assert started_phase.final_text() is None
+
+        anon_started_phase = cli_harnesses._AppServerMessageCollector()
+        anon_started_phase.observe("item/started", {"item": {"type": "agent_message", "phase": "commentary"}})
+        anon_started_phase.observe("item/completed", {"item": {"type": "agent_message", "text": "Inspecting"}})
+        assert anon_started_phase.final_text() is None
+
+        # Verify anonymous delta superseded by an identified start never leaks commentary or pollutes final_answer.
+        anon_then_id_commentary = cli_harnesses._AppServerMessageCollector()
+        anon_then_id_commentary.observe("item/agentMessage/delta", {"delta": "Inspecting"})
+        anon_then_id_commentary.observe("item/started", {"item": {"id": "m-next", "type": "agentMessage", "phase": "commentary"}})
+        anon_then_id_commentary.observe("item/completed", {"item": {"id": "m-next", "type": "agentMessage", "text": ""}})
+        assert anon_then_id_commentary.final_text() is None
+
+        anon_then_id_final = cli_harnesses._AppServerMessageCollector()
+        anon_then_id_final.observe("item/agentMessage/delta", {"delta": "Inspecting"})
+        anon_then_id_final.observe("item/started", {"item": {"id": "m-final", "type": "agentMessage", "phase": "final_answer"}})
+        anon_then_id_final.observe("item/agentMessage/delta", {"itemId": "m-final", "delta": '{"verdict":"PASS"}'})
+        anon_then_id_final.observe("item/completed", {"item": {"id": "m-final", "type": "agentMessage", "text": ""}})
+        assert anon_then_id_final.final_text() == '{"verdict":"PASS"}'
+
+        # Verify DSH pre-tool commentary is discarded when no post-tool answer follows.
+        dsh_commentary_only = "\n".join(
+            json.dumps(ev)
+            for ev in (
+                {"type": "session", "sessionId": "dsh-s1"},
+                {"type": "text", "sessionId": "dsh-s1", "text": "pre-tool commentary"},
+                {"type": "tool_call", "sessionId": "dsh-s1"},
+                {"type": "tool_result", "sessionId": "dsh-s1"},
+                {"type": "text", "sessionId": "dsh-s1", "text": "   \n"},
+                {"type": "final", "sessionId": "dsh-s1", "reason": {"kind": "completed"}},
+            )
+        ) + "\n"
+        _, _, dsh_none_text = cli_harnesses._parse_dsh_headless_stream(dsh_commentary_only)
+        assert dsh_none_text is None
+        dsh_post_tool = "\n".join(
+            json.dumps(ev)
+            for ev in (
+                {"type": "session", "sessionId": "dsh-s2"},
+                {"type": "text", "sessionId": "dsh-s2", "text": "pre-tool commentary"},
+                {"type": "tool_call", "sessionId": "dsh-s2"},
+                {"type": "tool_result", "sessionId": "dsh-s2"},
+                {"type": "text", "sessionId": "dsh-s2", "text": "post "},
+                {"type": "text", "sessionId": "dsh-s2", "text": "answer"},
+                {"type": "final", "sessionId": "dsh-s2", "reason": {"kind": "completed"}},
+            )
+        ) + "\n"
+        _, _, dsh_final_text = cli_harnesses._parse_dsh_headless_stream(dsh_post_tool)
+        assert dsh_final_text == "post answer", dsh_final_text
 
     # 2) Real `LocalDelivery` Runner E2E across `codex_exec`, `agy_exec`, and `dsh_headless`
     #    with real PNG attachment (`shots/desktop.png`), stored `input_refs`, and default role fallback!
@@ -1685,6 +1763,8 @@ def test_r88_1_safe_adapter_flag_synthesis_and_readonly_attachments_e2e(tmp_path
                 },
             )["result"]
             assert dsh_res["status"] == "SUCCEEDED", dsh_res
+            assert "DSH cross review PASS." in dsh_res["output_excerpt"], dsh_res
+            assert "DSH_PRE_TOOL_COMMENTARY_EXCLUDED" not in dsh_res["output_excerpt"], dsh_res
             dsh_calls = _read_jsonl(dsh_log)
             assert len(dsh_calls) == 1, dsh_calls
             d_argv = dsh_calls[0]["argv"]
@@ -1987,7 +2067,18 @@ for raw_line in sys.stdin:
         print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"thread": {{"id": "thr-aux-cas-1"}}}}}}), flush=True)
     elif method == "turn/start":
         print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"turn": {{"id": "turn-aux-1", "status": "inProgress"}}}}}}), flush=True)
-        print(json.dumps({{"jsonrpc": "2.0", "method": "item/completed", "params": {{"threadId": "thr-aux-cas-1", "turnId": "turn-aux-1", "item": {{"type": "agentMessage", "text": "App-server auxiliary verdict PASS / OK"}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "method": "item/completed", "params": {{"threadId": "thr-aux-cas-1", "turnId": "turn-aux-1", "item": {{"id": "msg-id-1", "type": "agentMessage", "phase": "commentary", "text": "IDENTIFIED_COMMENTARY_EXCLUDED"}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {{"threadId": "thr-aux-cas-1", "turnId": "turn-aux-1", "delta": "ANON_PRE_TOOL_DELTA"}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "method": "item/started", "params": {{"threadId": "thr-aux-cas-1", "turnId": "turn-aux-1", "item": {{"id": "cmd-1", "type": "commandExecution"}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "method": "item/completed", "params": {{"threadId": "thr-aux-cas-1", "turnId": "turn-aux-1", "item": {{"id": "cmd-1", "type": "commandExecution"}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "method": "item/started", "params": {{"threadId": "thr-aux-cas-1", "turnId": "turn-aux-1", "item": {{"type": "agentMessage", "phase": "commentary"}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {{"threadId": "thr-aux-cas-1", "turnId": "turn-aux-1", "delta": "INTERMEDIATE_APP_SERVER_COMMENTARY"}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "method": "item/completed", "params": {{"threadId": "thr-aux-cas-1", "turnId": "turn-aux-1", "item": {{"type": "agentMessage", "text": ""}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "method": "item/completed", "params": {{"threadId": "thr-aux-cas-1", "turnId": "turn-aux-1", "item": {{"type": "agentMessage", "text": "UNPHASED_INTERMEDIATE_NOTE"}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "method": "item/started", "params": {{"threadId": "thr-aux-cas-1", "turnId": "turn-aux-1", "item": {{"type": "agentMessage", "phase": "final_answer"}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {{"threadId": "thr-aux-cas-1", "turnId": "turn-aux-1", "delta": "App-server auxiliary "}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {{"threadId": "thr-aux-cas-1", "turnId": "turn-aux-1", "delta": "verdict PASS / OK"}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "method": "item/completed", "params": {{"threadId": "thr-aux-cas-1", "turnId": "turn-aux-1", "item": {{"type": "agentMessage"}}}}}}), flush=True)
         print(json.dumps({{"jsonrpc": "2.0", "method": "turn/completed", "params": {{"threadId": "thr-aux-cas-1", "turn": {{"id": "turn-aux-1", "status": "completed"}}}}}}), flush=True)
         break
 raise SystemExit(0)
@@ -2047,6 +2138,13 @@ raise SystemExit(0)
             )["result"]
             assert cas_res["status"] == "SUCCEEDED", cas_res
             assert "App-server auxiliary verdict PASS / OK" in cas_res["output_excerpt"], cas_res
+            for excluded in (
+                "IDENTIFIED_COMMENTARY_EXCLUDED",
+                "ANON_PRE_TOOL_DELTA",
+                "INTERMEDIATE_APP_SERVER_COMMENTARY",
+                "UNPHASED_INTERMEDIATE_NOTE",
+            ):
+                assert excluded not in cas_res["output_excerpt"], (excluded, cas_res)
             rpc_entries = _read_jsonl(rpc_log)
             for entry in rpc_entries:
                 for forbidden in ("COCO_TOKEN", "OPENAI_API_KEY", "ANTIGRAVITY_CSRF_TOKEN", "COCO_RUNNER_REDACTIONS"):
@@ -2061,6 +2159,13 @@ raise SystemExit(0)
             assert Path(img_inputs[0]["path"]).resolve().is_relative_to(cas_staged_root), img_inputs
             stored_cas = _ipc(daemon.home, "object.get", {"scope_id": scope, "object_ref": cas_res["output_ref"]})
             assert recovery._portable_object([scope], stored_cas["content"].encode("utf-8"), "evidence") is True
+            for excluded in (
+                "IDENTIFIED_COMMENTARY_EXCLUDED",
+                "ANON_PRE_TOOL_DELTA",
+                "INTERMEDIATE_APP_SERVER_COMMENTARY",
+                "UNPHASED_INTERMEDIATE_NOTE",
+            ):
+                assert excluded not in stored_cas["content"], (excluded, stored_cas)
 
             # 2) Post-staging symlink swap TOCTOU: child consumes immutable staged snapshot, NEVER outside secret!
             mode_file.write_text(json.dumps({"mode": "toctou_read"}), encoding="utf-8")
