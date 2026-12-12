@@ -797,6 +797,7 @@ def test_r89_1_infer_model_family_all_families_and_aliases():
         ("claude-opus-5-5-high", "agy_exec", "claude"),
         ("claude-3-7-sonnet", None, "claude"),
         ("Claude-Sonnet-4", "agy", "claude"),
+        ("Claude Opus 5.5", "agy", "claude"),
         ("opus-4.5", None, "claude"),
         ("sonnet-4", None, "claude"),
         ("haiku-3.5", None, "claude"),
@@ -804,13 +805,18 @@ def test_r89_1_infer_model_family_all_families_and_aliases():
         ("gemini-4-neon", "agy", "gemini"),
         ("gemini-4-carbon-high", None, "gemini"),
         ("Gemini-2.5-Pro", "agy", "gemini"),
+        ("gemini2.5", "agy", "gemini"),
         ("hydrogen", "agy", "gemini"),
+        ("hydrogen-high", "agy", "gemini"),
+        ("agy/hydrogen", "agy", "gemini"),
         ("hydrogen", "agy_exec", "gemini"),
         ("agy-hydrogen", "agy", "gemini"),
         ("agy-hydrogen", None, "gemini"),
         # GPT / OpenAI reasoning & Codex family
         ("gpt-6.2-sol", "codex", "gpt"),
         ("gpt-6-astra", "codex", "gpt"),
+        ("GPT 6", "codex", "gpt"),
+        ("gpt4o", None, "gpt"),
         ("gpt-4o", None, "gpt"),
         ("o1-pro", None, "gpt"),
         ("o3-mini", None, "gpt"),
@@ -1644,6 +1650,63 @@ def test_r89_3_strict_context_isolation_readonly_runner_and_dual_axis_json_parsi
             ):
                 assert forbidden not in ctx_raw, f"Context isolation violation: {forbidden!r} leaked into spool context.json!"
 
+            # 4) Unit invariants on `visual_review.parse_output` and baseline-first `design_profile`/`design_guidance`.
+            from controller import visual_review as vr_mod
+
+            # 4a) Whitespace-only findings are stripped and synthesized from `summary` on `NEEDS_POLISH`.
+            blank_findings_out = vr_mod.parse_output(
+                _fenced_visual_json(
+                    verdict="NEEDS_POLISH",
+                    ergonomics_passed=True,
+                    aesthetics_passed=False,
+                    summary="Increase breathing room around action bar.",
+                    findings=["   ", "\t\n"],
+                ),
+                (),
+            )
+            assert blank_findings_out["findings"] == ["Increase breathing room around action bar."], blank_findings_out
+
+            # 4b) Summary that becomes blank after secret/path sanitization raises `RESULT_INVALID`.
+            with pytest.raises(DeliveryError) as blank_summary_err:
+                vr_mod.parse_output(
+                    json.dumps(
+                        {
+                            "verdict": "PASS",
+                            "ergonomics_passed": True,
+                            "aesthetics_passed": True,
+                            "summary": "   ",
+                            "findings": [],
+                        }
+                    ),
+                    (),
+                )
+            assert blank_summary_err.value.code == "RESULT_INVALID", blank_summary_err.value.as_dict()
+
+            # 4c) Baseline-level `design_profile`/`design_guidance` takes precedence over `project["policy"]`.
+            class _StubStore:
+                def get(self, _scope, _kind, _oid):
+                    return {}
+
+                def object_get(self, _scope, _ref):
+                    return json.dumps(
+                        {
+                            "requirements": "Baseline override requirement",
+                            "design_profile": "tactile_glass",
+                            "design_guidance": "BASELINE-GUIDANCE-OVERRIDE-SENTINEL",
+                        }
+                    ).encode("utf-8")
+
+            override_prompt = vr_mod._prompt(
+                _StubStore(),
+                "vr-iso",
+                {"policy": {"design_profile": "neutral_utility", "design_guidance": "POLICY-FALLBACK-SENTINEL"}},
+                {**verification, "baseline_ref": "a" * 64},
+                info["screenshots"],
+            )
+            assert "tactile_glass" in override_prompt, override_prompt
+            assert "BASELINE-GUIDANCE-OVERRIDE-SENTINEL" in override_prompt, override_prompt
+            assert "POLICY-FALLBACK-SENTINEL" not in override_prompt, override_prompt
+
             # Event emitted in durable ledger.
             events = _ipc(daemon.home, "events.read", {"scope_id": "vr-iso", "cursor": 0, "limit": 200})
             assert any(ev.get("kind") == "review.visual_recorded" for ev in events), events
@@ -2325,3 +2388,187 @@ def test_r90_2_console_static_visual_review_ui_demo_and_strict_csp():
         assert normalized["effort"] == "high", normalized
         assert normalized["harness"] == "agy", normalized
         assert "visual_review" in normalized["roles"], normalized
+
+        # 8) Behavioral DOM execution of `app.js` in Node VM:
+        #    - `renderBrief` MUST invoke `renderVisualReview` and render `#vr-card` DOM nodes
+        #      (ready slot, unavailable neutral state, PASS/NEEDS_POLISH dual axes, provenance, findings, project switch);
+        #    - `renderRoute` for `visual_review` MUST keep `#dp-box` hidden and direct users to `review.evaluate_visual`;
+        #    - `Demo` `visualSlot` MUST respect `available_for_admission === 0`.
+        dom_probe = r"""
+const fs = require('fs');
+const vm = require('vm');
+const html = fs.readFileSync(process.argv[1], 'utf8');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+
+class FakeEl {
+  constructor(tag) {
+    this.tagName = String(tag || 'div').toUpperCase();
+    this.children = [];
+    this.attrs = {};
+    this.listeners = {};
+    this.className = '';
+    this.hidden = false;
+    this.disabled = false;
+    this.checked = false;
+    this.value = '';
+    this.dataset = {};
+    this._text = '';
+  }
+  get textContent() {
+    if (!this.children.length) return this._text;
+    return this._text + this.children.map((c) => c.textContent).join(' ');
+  }
+  set textContent(v) { this._text = String(v == null ? '' : v); this.children = []; }
+  setAttribute(k, v) {
+    if (k === 'style') throw new Error('CSP violation: setAttribute(style)');
+    this.attrs[k] = String(v);
+    if (k === 'class') this.className = String(v);
+    if (k === 'id') byId.set(String(v), this);
+  }
+  getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
+  removeAttribute(k) { delete this.attrs[k]; }
+  appendChild(c) { this.children.push(c); return c; }
+  append(...nodes) { for (const n of nodes) { if (n != null) this.children.push(typeof n === 'object' ? n : doc.createTextNode(n)); } }
+  replaceChildren(...nodes) { this._text = ''; this.children = []; this.append(...nodes); }
+  get classList() {
+    const el = this;
+    return {
+      toggle(cls, force) { const s = new Set(el.className.split(/\s+/).filter(Boolean)); if (force === undefined ? !s.has(cls) : force) s.add(cls); else s.delete(cls); el.className = [...s].join(' '); },
+      add(...cs) { cs.forEach((c) => this.toggle(c, true)); },
+      remove(...cs) { cs.forEach((c) => this.toggle(c, false)); },
+      contains(c) { return el.className.split(/\s+/).includes(c); },
+    };
+  }
+  addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+  querySelectorAll() { return []; }
+  querySelector() { return null; }
+  focus() {}
+  select() {}
+}
+
+const byId = new Map();
+for (const m of html.matchAll(/\bid="([^"]+)"/g)) {
+  const el = new FakeEl('div');
+  el.id = m[1];
+  byId.set(m[1], el);
+}
+const doc = {
+  getElementById: (id) => byId.get(id) || null,
+  createElement: (tag) => new FakeEl(tag),
+  createTextNode: (t) => { const n = new FakeEl('#text'); n._text = String(t); return n; },
+  querySelector: () => new FakeEl('div'),
+  querySelectorAll: () => [],
+  addEventListener: () => {},
+  activeElement: null,
+};
+const ctx = {
+  console, URL, URLSearchParams, Set, Map, Date, Math, JSON, Object, Array, Number, String, Boolean, RegExp, Promise, Error,
+  Node: FakeEl,
+  setTimeout: (fn, ms) => 0,
+  clearTimeout: () => {},
+  document: doc,
+  window: null,
+  location: { origin: 'http://127.0.0.1:8787', search: '?demo=1', hash: '', href: 'http://127.0.0.1:8787/?demo=1' },
+  history: { replaceState: () => {} },
+  navigator: { clipboard: { writeText: async () => {} } },
+  fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+};
+ctx.window = ctx;
+ctx.addEventListener = () => {};
+ctx.isSecureContext = true;
+
+// Expose internal helpers from IIFE for behavioral assertions without modifying app.js.
+const instrumented = src.replace(/\}\)\(\);\s*$/, 'window.__TEST__ = { state, renderBrief, renderRoute, Demo }; })();');
+vm.createContext(ctx);
+vm.runInContext(instrumented, ctx);
+const T = ctx.__TEST__;
+
+// 1) Ready slot + NEEDS_POLISH dual axes + provenance + findings via `renderBrief`
+T.state.projectId = 'p1';
+T.state.brief = {
+  project_summary: { project_id: 'p1', name: 'Demo', state: 'EXECUTING', control_status: 'RUNNING', target_branch: 'main', run_id: 'r1' },
+  tasks: [], next_actions: [], evidence_gaps: [], pending_decisions: [],
+  visual_review_summary: {
+    required: true, verification_id: 'v-1', current_verification_approved: false,
+    slot_configured: true, slot_available: true,
+    configured_candidates: [{ option_id: 'opt-c', model: 'claude-opus-5-5-high', effort: 'high', harness: 'agy', model_family: 'claude', available: true }],
+    latest_review_source: 'managed_slot', independent_readonly: true,
+    reviewer_provenance: { reviewer_model: 'claude-opus-5-5-high', reviewer_family: 'claude', reviewer_harness: 'agy', reviewer_effort: 'high', same_family_warning: false },
+    author_provenance: { author_models: ['gpt-6.2-sol'], author_families: ['gpt'] },
+    latest_review: {
+      review_id: 'vr-1', verdict: 'NEEDS_POLISH', ergonomics_passed: true, aesthetics_passed: false,
+      summary: 'Heading rhythm needs refinement.', findings: ['Increase card vertical spacing.'],
+      review_source: 'managed_slot', independent_readonly: true,
+    },
+  },
+  details: { visual_reviews: [] },
+};
+const vrSnapshot = () => ['vr-required', 'vr-approval', 'vr-slot', 'vr-latest', 'vr-history']
+  .map((id) => (doc.getElementById(id) ? doc.getElementById(id).textContent : '')).join(' | ');
+T.renderBrief();
+const vrCard = doc.getElementById('vr-card');
+const vrText = vrSnapshot();
+if (vrCard.hidden) throw new Error('#vr-card stayed hidden on active visual_review_summary');
+for (const expected of ['已就绪', 'NEEDS_POLISH', 'claude-opus-5-5-high', '人体工学', '视觉审美', 'Increase card vertical spacing.']) {
+  if (!vrText.includes(expected)) throw new Error('Missing expected rendered text: ' + expected + ' in: ' + vrText);
+}
+
+// 2) Configured-but-unavailable slot uses neutral state (never blindly blames 未探活)
+T.state.brief.visual_review_summary = {
+  required: true, verification_id: 'v-2', current_verification_approved: false,
+  slot_configured: true, slot_available: false,
+  configured_candidates: [{ option_id: 'opt-c', model: 'claude-opus-5-5-high', effort: 'high', harness: 'agy', model_family: 'claude', available: false }],
+  latest_review: null, latest_review_source: null, independent_readonly: null, reviewer_provenance: null, author_provenance: null,
+};
+T.renderBrief();
+const unavailText = vrSnapshot();
+if (unavailText.includes('已配置未探活')) throw new Error('Unavailable slot still blindly diagnosed as 已配置未探活');
+if (!unavailText.includes('已配置暂不可用')) throw new Error('Expected neutral unavailable label 已配置暂不可用 in: ' + unavailText);
+
+// 3) Project switch to no-visual-review project clears prior findings cleanly
+T.state.brief.visual_review_summary = {
+  required: false, verification_id: null, current_verification_approved: false,
+  slot_configured: false, slot_available: false, configured_candidates: [],
+  latest_review: null, latest_review_source: null, independent_readonly: null, reviewer_provenance: null, author_provenance: null,
+};
+T.renderBrief();
+if (vrSnapshot().includes('Increase card vertical spacing.')) throw new Error('Stale findings leaked after project switch');
+
+// 4) `renderRoute` for `visual_review` MUST keep `#dp-box` hidden and mention `review.evaluate_visual`
+T.state.route = {
+  role: 'visual_review',
+  result: { candidates: [{ option_id: 'opt-c', config_group: 'local', role: 'visual_review', model_family: 'claude', entry: { model: 'claude-opus-5-5-high', effort: 'high', harness: 'agy' }, enabled: true, available: true }], excluded: [] },
+};
+T.renderRoute();
+if (!doc.getElementById('dp-box').hidden) throw new Error('#dp-box must stay hidden for visual_review preview');
+if (!doc.getElementById('rp-result').textContent.includes('review.evaluate_visual')) throw new Error('Expected review.evaluate_visual guidance in #rp-result');
+
+// 5) Demo `visualSlot` respects admission capacity (`available_for_admission === 0` -> `slot_available === false`)
+const demoStart = src.indexOf('const Demo =');
+const demoRet = src.indexOf('return { handle, externalEdit };', demoStart);
+const demoEnd = src.indexOf('})();', demoRet) + '})();'.length;
+const demoSrc = src.slice(demoStart, demoEnd)
+  .replace('return { handle, externalEdit };', 'd.groups["gemini-sub"].maxConcurrent = 2; return { handle, externalEdit };');
+const dCtx = { DEMO: true, location: { origin: 'http://localhost' }, URL, ACTIVE_STATES: new Set(['RUNNING', 'STARTING', 'RESERVED']), setTimeout: (fn, ms) => { if (ms > 0) fn(); }, console };
+vm.createContext(dCtx);
+const demoPromise = vm.runInContext(demoSrc + '\nDemo.handle("GET", "/api/snapshot?project_id=coco-m3");', dCtx);
+demoPromise.then((s) => {
+  if (s.overview.groups["gemini-sub"].available_for_admission !== 0) {
+    throw new Error("Expected saturated demo group capacity 0, got " + s.overview.groups["gemini-sub"].available_for_admission);
+  }
+  if (s.brief.visual_review_summary.slot_available !== false) {
+    throw new Error("Demo slot_available ignored zero capacity");
+  }
+  process.stdout.write('DOM_BEHAVIOR_OK');
+}).catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        dom_proc = subprocess.run(
+            [node, "-e", dom_probe, str(index_path), str(app_js_path)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert dom_proc.returncode == 0 and "DOM_BEHAVIOR_OK" in dom_proc.stdout, (dom_proc.stdout, dom_proc.stderr)

@@ -76,13 +76,14 @@ def slot_summary(core, project):
         if harness_dispatch.has_capacity(core, group, capacity)
     }
     candidates = []
-    for option in (*result["candidates"], *result["excluded_candidates"]):
-        candidates.append({
-            **{key: option[key] for key in ("option_id", "config_group", "model_family")},
-            **{key: option["entry"][key] for key in ("model", "effort", "harness")},
-            "available": ("exclusion_reason" not in option and option["config_group"] in available_groups
-                          and harness_dispatch.managed_adapter(core, option) in MANAGED_ADAPTERS),
-        })
+    for eligible, items in ((True, result["candidates"]), (False, result["excluded_candidates"])):
+        for option in items:
+            candidates.append({
+                **{key: option[key] for key in ("option_id", "config_group", "model_family")},
+                **{key: option["entry"][key] for key in ("model", "effort", "harness")},
+                "available": (eligible and option["config_group"] in available_groups
+                              and harness_dispatch.managed_adapter(core, option) in MANAGED_ADAPTERS),
+            })
     return {"slot_configured": True, "slot_available": any(option["available"] for option in candidates),
             "configured_candidates": candidates}
 
@@ -91,16 +92,22 @@ def _prompt(store, scope, project, verification, screenshots):
     oracle_id = verification.get("oracle_id")
     oracle = store.get(scope, "oracle", oracle_id) if oracle_id else {}
     design_brief = oracle.get("design_brief") if oracle.get("state") == "frozen" else None
-    baseline = json.loads(store.object_get(scope, verification["baseline_ref"]))
+    baseline_ref = verification.get("baseline_ref")
+    require(isinstance(baseline_ref, str) and bool(baseline_ref), "EVIDENCE_STALE",
+            "Verification record is missing its baseline_ref")
+    baseline = json.loads(store.object_get(scope, baseline_ref))
     policy = project["policy"]
+    design_profile = baseline.get("design_profile") or policy.get("design_profile") or "auto"
+    design_guidance = (baseline["design_guidance"] if baseline.get("design_guidance") is not None
+                       else policy.get("design_guidance"))
     probe = local_verification.ui_probe_summary(verification["ui_probe_result"])
     context = {
         "screenshots": [shot["rel_path"] for shot in screenshots],
         "design_brief": design_brief,
         "ui_locale": (design_brief or {}).get("ui_locale"),
         "baseline": {"requirements": baseline.get("requirements")},
-        "design_profile": policy.get("design_profile", "auto"),
-        "design_guidance": policy.get("design_guidance"),
+        "design_profile": design_profile,
+        "design_guidance": design_guidance,
         "ui_probe": {"viewports": list(dict.fromkeys(shot["viewport"] for shot in screenshots)),
                      "audit_passed": probe["audit_passed"],
                      "ergonomics": {"warnings": probe["ergonomics_warnings"], "telemetry": probe["visual_telemetry"]}},
@@ -176,8 +183,15 @@ def parse_output(output, sensitive):
             "RESULT_INVALID", "Visual reviewer output does not match the dual-axis schema")
     require(result["verdict"] != "PASS" or all(result[key] for key in _AXES),
             "RESULT_INVALID", "Visual PASS requires both axes to pass")
-    result["summary"] = harness_dispatch.portable_text(result["summary"], sensitive)
-    result["findings"] = [harness_dispatch.portable_text(item, sensitive) for item in result["findings"]]
+    summary = harness_dispatch.portable_text(result["summary"], sensitive)
+    require(bool(summary.strip()), "RESULT_INVALID", "Visual reviewer summary must remain non-empty after sanitization")
+    result["summary"] = summary
+    cleaned_findings = []
+    for item in result["findings"]:
+        cleaned = harness_dispatch.portable_text(item, sensitive)
+        if cleaned.strip():
+            cleaned_findings.append(cleaned)
+    result["findings"] = cleaned_findings
     if result["verdict"] == "NEEDS_POLISH" and not result["findings"]:
         result["findings"] = [result["summary"]]
     return result
@@ -211,14 +225,17 @@ def finish(core, scope, p, caller, terminal):
         evidence_ref = terminal["output_ref"]
         evidence = store.object_get(scope, evidence_ref)
         require(_portable_object([scope], evidence, "evidence"), "RESULT_INVALID", "Visual evidence is not portable")
+        evidence_data = json.loads(evidence)
         selected = terminal["selected_option"]
         fields = {
-            **json.loads(evidence)["evaluation"],
+            **evidence_data["evaluation"],
             **{key: pending[key] for key in ("author_models", "author_families", "same_family_warning", "reviewer_family")},
             "review_source": "managed_slot", "independent_readonly": True,
             "reviewer_id": f"managed:{selected['option_id']}", "option_id": selected["option_id"],
-            "reviewer_model": selected["model"], "reviewer_harness": selected["harness"],
-            "reviewer_effort": selected["effort"], "dispatch_id": terminal["dispatch_id"], "attempt_id": attempt_id,
+            "reviewer_model": evidence_data.get("selected_model", selected["model"]),
+            "reviewer_harness": evidence_data.get("selected_harness", selected["harness"]),
+            "reviewer_effort": evidence_data.get("selected_effort", selected["effort"]),
+            "dispatch_id": terminal["dispatch_id"], "attempt_id": attempt_id,
             "evidence_ref": evidence_ref,
         }
         result, cursor = record(store, scope, caller, p, binding, fields)

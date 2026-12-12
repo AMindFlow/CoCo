@@ -2674,7 +2674,7 @@ def _project_brief(core, scope, payload):
         "current_verification_approved": visual_approved,
         **slot,
         "latest_review_source": latest_visual.get("review_source", "leader_manual") if latest_visual else None,
-        "independent_readonly": (latest_visual or {}).get("independent_readonly") is True,
+        "independent_readonly": (latest_visual.get("independent_readonly") is True if latest_visual else None),
         "reviewer_provenance": _fields(
             latest_visual or {}, "reviewer_id", "reviewer_model", "reviewer_family", "reviewer_harness",
             "reviewer_effort", "option_id", "attempt_id", "dispatch_id", "same_family_warning",

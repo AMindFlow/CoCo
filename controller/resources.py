@@ -38,15 +38,15 @@ _EFFORT_ALIASES = {
 def infer_model_family(model: str | None, harness: str | None = None) -> str:
     """Identify the model independently of the harness that hosts it."""
     name = (model or "").strip().casefold()
-    if re.search(r"(?:^|[/:._-])(?:claude|opus|sonnet|haiku)(?:$|[/:._-])", name):
+    if re.search(r"(?:^|[\s/:._-])(?:claude|opus|sonnet|haiku)(?:$|[\s/:._0-9-])", name):
         return "claude"
-    if re.search(r"(?:^|[/:._-])gemini(?:$|[/:._-])", name) or name in _AGY_MODEL_ALIASES:
+    if re.search(r"(?:^|[\s/:._-])(?:gemini|hydrogen)(?:$|[\s/:._0-9-])", name) or name in _AGY_MODEL_ALIASES:
         return "gemini"
-    if re.search(r"(?:^|[/:._-])(?:gpt|o[134]|codex)(?:$|[/:._-])", name):
+    if re.search(r"(?:^|[\s/:._-])(?:gpt|o[134]|codex)(?:$|[\s/:._0-9-])", name):
         return "gpt"
-    if re.search(r"(?:^|[/:._-])deepseek", name):
+    if re.search(r"(?:^|[\s/:._-])deepseek", name):
         return "deepseek"
-    if re.search(r"(?:^|[/:._-])qwen", name):
+    if re.search(r"(?:^|[\s/:._-])qwen", name):
         return "qwen"
     return "other"
 

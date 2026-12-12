@@ -1131,6 +1131,15 @@
               o.detail ? h('small', null, showValue(o.detail)) : null));
         }))
         : null);
+    const isVisualRole = state.route && state.route.role === 'visual_review';
+    if (isVisualRole) {
+      box.appendChild(h('p', { class: 'note' },
+        'visual_review 为独立只读视觉审美复核槽位，不通过普通任务派发（task.dispatch）执行；请在目标验证完成后使用 review.evaluate_visual 受管触发。'));
+      box.hidden = false;
+      $('dp-box').hidden = true;
+      $('dp-status').textContent = '';
+      return;
+    }
     box.hidden = false;
     fill($('dp-option'), h('option', { value: '' }, '按候选链顺序'),
       candidates.map((o) => h('option', { value: o.id }, [optionTitle(o), o.harness, familyLabel(o.modelFamily)].filter(Boolean).join(' · ') + ' — ' + shortId(o.id))));
@@ -1602,8 +1611,8 @@
         text: '需要视觉复核时，next_actions 推荐 review.evaluate_visual：受管只读派发到独立审美槽位，默认优先选择与作者不同家族的候选。' };
     }
     if (s.slot_configured === true) {
-      return { tone: 'idle', label: '已配置未探活',
-        text: '已登记 visual_review 角色，但暂无可派发候选。先在 authority 范围完成宿主探活；在此之前沿用 Leader 手工 review.record_visual。' };
+      return { tone: 'idle', label: '已配置暂不可用',
+        text: '已登记 visual_review 角色，但当前暂无可派发候选（可能宿主尚未探活、条目/资源组已停用、并发名额已满或缺少受管适配器）；在此之前沿用 Leader 手工 review.record_visual。' };
     }
     if (s.slot_configured === false) {
       return { tone: 'manual', label: '未配置・手工降级',
@@ -2469,10 +2478,16 @@
     // Mirror project.brief.visual_review_summary slot fields: derived live from the demo pool, so toggling an
     // option or group in 模型档位 flips the card between 已就绪 / 已配置未探活 / 未配置・手工降级.
     function visualSlot() {
-      const configured_candidates = d.options.filter((o) => o.roles.includes('visual_review')).map((o) => ({
-        option_id: o.option_id, model: o.model, effort: o.effort, harness: o.harness,
-        model_family: familyOf(o.model, o.harness), available: availabilityOf(o).availability === 'EXPECTED_AVAILABLE',
-      }));
+      const gv = groupsView();
+      const configured_candidates = d.options.filter((o) => o.roles.includes('visual_review')).map((o) => {
+        const cap = gv[o.config_group];
+        const hasCapacity = Boolean(cap && cap.available_for_admission > 0);
+        return {
+          option_id: o.option_id, model: o.model, effort: o.effort, harness: o.harness,
+          model_family: familyOf(o.model, o.harness),
+          available: availabilityOf(o).availability === 'EXPECTED_AVAILABLE' && hasCapacity,
+        };
+      });
       return {
         slot_configured: configured_candidates.length > 0,
         slot_available: configured_candidates.some((c) => c.available),
