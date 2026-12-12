@@ -497,11 +497,11 @@ async def _run_locked(folder, *, launchd):
                     from controller.harness_dispatch import stage_attachments
 
                     context = json.loads(raw_context)
-                    cwd, staged_paths = stage_attachments(
+                    cwd, source_paths, staged_paths = stage_attachments(
                         folder / "attachments", folder.parent.parent, plan["project_id"], plan["workspace_root"],
                         plan["cwd_relpath"], plan["attachment_relpaths"],
                     )
-                    if cwd != plan["cwd"] or len(staged_paths) != len(context["attachment_paths"]):
+                    if cwd != plan["cwd"] or source_paths != context["attachment_paths"]:
                         raise ValueError("Managed harness paths differ from the approved launch plan")
                     runtime_prompt = context["prompt"]
                     if staged_paths:

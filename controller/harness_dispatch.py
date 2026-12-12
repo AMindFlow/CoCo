@@ -23,8 +23,8 @@ TERMINAL = {"SUCCEEDED", "FAILED", "CANCELLED"}
 _PROBE_PREFIX = ("artifacts", "ui-probe")
 _MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 _MACHINE_PATH_TOKEN = re.compile(
-    r"""(?i)(?:(?<![\w/])(?:file://?|~/|~\\|[a-z]:[\\/]|\\\\)[^\s<>"'`]+"""
-    r"""|(?<![\w/])(?<!://)/(?:(?:Users|home|tmp|var|private|etc|opt|usr|Library|System|Volumes|root|proc|sys|dev|mnt|srv|Applications)\b[^\s<>"'`]*|[A-Za-z0-9._-]+/[^\s<>"'`]+))"""
+    r"""(?i)(?:(?<![\w/])(?:file:|~/|~\\|[a-z]:[\\/]|\\\\)[^\s<>"'`]+"""
+    r"""|(?<![\w/<])/(?!/)[A-Za-z0-9._-]+(?:/[^\s<>"'`]*)*)"""
 )
 
 
@@ -92,39 +92,45 @@ def stage_attachments(stage_dir, home, scope, workspace, cwd_relpath, relpaths):
     try:
         cwd = _open_path(root, _parts(cwd_relpath, "cwd_relpath"), directory=True)
         if not relpaths:
-            return cwd, []
+            return cwd, [], []
         stage_root = Path(stage_dir)
         stage_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(stage_root, 0o700)
+        resolved_sources = []
         staged = []
         for idx, value in enumerate(relpaths):
             parts = _parts(value, "attachment_relpaths")
             require(parts, "INPUT_INVALID", "Attachment must name a file")
             try:
-                fd, _ = _open_fd(root, parts, directory=False)
+                fd, source_path = _open_fd(root, parts, directory=False)
             except FileNotFoundError:
                 if parts[:2] != _PROBE_PREFIX:
                     raise
-                fd, _ = _open_fd(home_root, ("projects", digest(scope), *parts), directory=False)
+                fd, source_path = _open_fd(home_root, ("projects", digest(scope), *parts), directory=False)
             try:
-                with os.fdopen(fd, "rb") as src:
-                    data = src.read(_MAX_ATTACHMENT_BYTES + 1)
-                if len(data) > _MAX_ATTACHMENT_BYTES:
-                    raise OSError("Attachment exceeds maximum allowed size")
+                stream = os.fdopen(fd, "rb")
             except BaseException:
+                os.close(fd)
                 raise
+            with stream as src:
+                data = src.read(_MAX_ATTACHMENT_BYTES + 1)
+            if len(data) > _MAX_ATTACHMENT_BYTES:
+                raise OSError("Attachment exceeds maximum allowed size")
             safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", parts[-1]) or "attachment"
             dst = stage_root / f"{idx:02d}-{safe_name}"
             dst_fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             try:
-                with os.fdopen(dst_fd, "wb") as out:
-                    out.write(data)
+                out_stream = os.fdopen(dst_fd, "wb")
             except BaseException:
+                os.close(dst_fd)
                 raise
+            with out_stream as out:
+                out.write(data)
+            resolved_sources.append(source_path)
             staged.append(str(dst.resolve()))
     except OSError as exc:
         raise DeliveryError("INPUT_INVALID", "Working directory and attachments must exist inside their registered roots without symlinks") from exc
-    return cwd, staged
+    return cwd, resolved_sources, staged
 
 
 def _select(core, scope, p, project, constraints):

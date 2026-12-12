@@ -1528,11 +1528,42 @@ class Daemon:
                 "attempt_id": attempt["attempt_id"], "expected_revision": attempt["revision"], "exit_code": exit_info["exit_code"],
                 "evidence_ref": str(folder / "exit.json"), "failure_class": failure, **non_start, **extra}, caller)
 
+    def _scrub_spool_file(self, path, sensitive):
+        if not sensitive:
+            return
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        try:
+            with os.fdopen(os.open(path, flags), "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    return
+                raw = stream.read(1024 * 1024 + 65536)
+        except OSError:
+            return
+        redacted = runner.redact(raw, sensitive)
+        if redacted != raw:
+            tmp = path.with_name(f".{path.name}.scrub.{os.getpid()}")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            try:
+                stream = os.fdopen(fd, "wb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with stream as out:
+                out.write(redacted)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(tmp, path)
+
     def _finish_harness_attempt(self, scope, attempt, folder, exit_info, missing_receipt):
         cancelled = (attempt.get("cancel_requested") or attempt["state"] == "CANCEL_REQUESTED"
                      or exit_info.get("failure_class") in {"CANCELLED", "CANCELLED_BEFORE_START"})
         failure = exit_info.get("failure_class")
         output = ""
+        extra_sensitive = self._harness_redactions.get(attempt["attempt_id"], ())
+        spool_sensitive = (*runner.environment_secrets(), *extra_sensitive)
+        for spool_name in ("stdout.log", "stderr.log", "progress.json"):
+            self._scrub_spool_file(folder / spool_name, spool_sensitive)
         if cancelled:
             status, error, failure = "CANCELLED", None, "CANCELLED"
         elif not missing_receipt and exit_info["exit_code"] == 0 and not failure:
@@ -1568,11 +1599,11 @@ class Daemon:
                     attempt["option_id"], failure, source="execution:" + attempt["attempt_id"])
                 arguments = {key: failure_observation[key] for key in ("option_id", "failure", "source", "checked_at", "retry_at")}
                 self.core.store.put("authority", "resource_failure", attempt["attempt_id"], {"arguments": arguments}, None)
-            extra_sensitive = self._harness_redactions.pop(attempt["attempt_id"], ())
             harness_dispatch.finish(
                 self.core, scope, attempt, status=status, output=output, error=error,
                 failure_class=failure, extra_sensitive=extra_sensitive,
             )
+        self._harness_redactions.pop(attempt["attempt_id"], None)
         if failure_observation is not None:
             self.core.resources.publish_failure(failure_observation)
 

@@ -944,10 +944,12 @@ def test_r87_3_wait_true_runner_spool_portable_evidence_secret_scrubbing_and_fai
     openai_secret = "sk-proj-v030OpenAiSecretKey1234567890"
     gh_secret = "ghp_v030GitHubSecretToken1234567890abcd"
     coco_tok_literal = "v030-coco-inline-secret-value-554433"
+    opaque_secret = "opaque-value-998877-must-redact"
 
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
     monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", csrf_secret)
     monkeypatch.setenv("OPENAI_API_KEY", openai_secret)
+    monkeypatch.setenv("CUSTOM_OPAQUE_SECRET", opaque_secret)
 
     repo, _ = _init_git_workspace(tmp_path / "repo-r87-3")
     res_file = tmp_path / "res-r87-3.json"
@@ -979,9 +981,11 @@ def test_r87_3_wait_true_runner_spool_portable_evidence_secret_scrubbing_and_fai
             # 1) `wait=True` with long secret- & path-tainted output + normal prose + valid `cwd_relpath="subproj"`
             path_sentinels = (
                 "/etc/passwd",
+                "/secrets",
                 "/Users/alice/secret.txt",
                 "~/private.txt",
                 "file:///tmp/leak.txt",
+                "file:private.txt",
                 r"C:\Users\bob\secret.txt",
             )
             prose_sentinels = ("PASS / FAIL", "P0 / P1", "</div>", "https://example.com/a/b")
@@ -989,7 +993,8 @@ def test_r87_3_wait_true_runner_spool_portable_evidence_secret_scrubbing_and_fai
                 "Cross-review VERDICT: PASS. "
                 "Prose check: PASS / FAIL and P0 / P1 with </div> and https://example.com/a/b. "
                 + ("Details: verified invariants cleanly. " * 45)
-                + f" path:/Users/alice/secret.txt /etc/passwd ~/private.txt file:///tmp/leak.txt C:\\Users\\bob\\secret.txt"
+                + f" Found at /secrets and Read file:private.txt path:/Users/alice/secret.txt /etc/passwd ~/private.txt file:///tmp/leak.txt C:\\Users\\bob\\secret.txt"
+                + f" Observed value: {opaque_secret}"
                 + f" leaked COCO_TOKEN={coco_tok_literal}"
                 + f" ANTIGRAVITY_CSRF_TOKEN={csrf_secret}"
                 + f" OPENAI_API_KEY={openai_secret}"
@@ -1049,7 +1054,7 @@ def test_r87_3_wait_true_runner_spool_portable_evidence_secret_scrubbing_and_fai
             for spool_file in spool_dir.iterdir():
                 if spool_file.is_file():
                     spool_text = spool_file.read_text(encoding="utf-8", errors="replace")
-                    for secret in (csrf_secret, openai_secret, gh_secret):
+                    for secret in (csrf_secret, openai_secret, gh_secret, opaque_secret):
                         assert secret not in spool_text and secret.encode().hex() not in spool_text, (spool_file.name, secret)
             effective_cwd = invocations[0].get("cd_arg") or invocations[0]["cwd"]
             assert Path(effective_cwd).resolve() == (repo / "subproj").resolve(), invocations[0]
@@ -1058,7 +1063,7 @@ def test_r87_3_wait_true_runner_spool_portable_evidence_secret_scrubbing_and_fai
             excerpt = view["output_excerpt"]
             assert isinstance(excerpt, str) and 0 < len(excerpt) <= 1200, (len(str(excerpt)), excerpt)
             assert "Cross-review VERDICT: PASS." in excerpt, excerpt
-            for secret in (csrf_secret, openai_secret, gh_secret, coco_tok_literal):
+            for secret in (csrf_secret, openai_secret, gh_secret, coco_tok_literal, opaque_secret):
                 assert secret not in excerpt, f"Secret leaked into output_excerpt: {secret}"
 
             # Verify `output_ref` object is portable evidence with zero `_UNPORTABLE` keys or machine paths.
@@ -1066,7 +1071,7 @@ def test_r87_3_wait_true_runner_spool_portable_evidence_secret_scrubbing_and_fai
             assert recovery._sha(output_ref), output_ref
             stored = _ipc(daemon.home, "object.get", {"scope_id": scope, "object_ref": output_ref})
             raw_content = stored["content"]
-            for secret in (csrf_secret, openai_secret, gh_secret, coco_tok_literal):
+            for secret in (csrf_secret, openai_secret, gh_secret, coco_tok_literal, opaque_secret):
                 assert secret not in raw_content, f"Secret leaked into output_ref object: {secret}"
             assert "Cross-review VERDICT: PASS." in raw_content, raw_content
             for prose in prose_sentinels:

@@ -28,7 +28,7 @@
      - `project.brief["tasks"]`、`wave.start`、`verification.local`、`candidate.freeze_local` 均忽略 `auxiliary=True` 的 attempt，不污染任务状态机。
    - 通过真实 `Runner` spool（`heartbeat.json`、`progress.json`、`adapter-outcome.json`）在脱敏环境中执行（剔除 `COCO_TOKEN`、`ANTIGRAVITY_CSRF_TOKEN` 及未白名单的 `*_API_KEY`，并对 `request_secrets` 脱敏）；在无额外显式授权时严禁绕过 `Runner` 直接 `subprocess.Popen` 裸跑。
    - 持久化 `"harness_dispatch"` 记录（并把 `"harness_dispatch"` 加入 `controller/stages.py:_HISTORICAL_KINDS`，不加入 `recovery.py:_PORTABLE_KINDS`），并在终态将脱敏文本输出写入内容寻址 `"evidence"` 对象作为 `output_ref`。该对象仅使用可移植键（如 `dispatch_id`、`purpose`、`status`、`selected_model`、`selected_harness`、`selected_effort`、`output_text`），**严禁**包含 `recovery.py:_UNPORTABLE` 键（如 `stdout`/`stderr`/`argv`/`env`/`cwd`/`workspace`/`transcript`/`logs`）及以 `/`/`~/`/`file:`/Windows 盘符开头的本机路径或密钥。
-   - `wait=True` 时 `daemon.py` 阻塞等待至经确认的终态（`SUCCEEDED` / `FAILED` / `CANCELLED`，超时场景含 Runner `SIGTERM`/`SIGKILL` 回收与 daemon 对账宽限期，严禁在终止确认前伪造终态）并返回状态视图；`wait=False` 立即返回 `RUNNING`/`QUEUED` 视图（含 `dispatch_id`、`attempt_id`、`selected_option`），终态时按 `notify_on` 触发 `callback` 并落盘 `wakeup_receipt`。
+   - `wait=True` 时 `daemon.py` 阻塞等待至经确认的终态（`SUCCEEDED` / `FAILED` / `CANCELLED`）或超时与 Runner `SIGTERM`/`SIGKILL` 回收对账宽限期届满；若宽限期届满时进程终止尚未确认，严禁伪造终态，而是返回当前真实 `harness.status` 视图（如 `RUNNING`）供调用方继续轮询 `harness.status` 至终态确认；`wait=False` 立即返回 `RUNNING`/`QUEUED` 视图（含 `dispatch_id`、`attempt_id`、`selected_option`），终态时按 `notify_on` 触发 `callback` 并落盘 `wakeup_receipt`。
    - `harness.status(scope_id, dispatch_id)` 返回 `dispatch_id`、`status`、`purpose`、`sandbox_mode`、`attempt_id`、`selected_option`（`option_id`、`config_group`、`model`、`effort`、`harness`）、运行期 `live_progress`、终态 `output_ref`、`output_excerpt`（`<= 1200` 字符脱敏摘要）、`error` 与 `wakeup_receipt`。
 
 ---
