@@ -260,10 +260,24 @@ async def delivery_review_record_visual(project_id: str, request_id: str, verifi
                                         verdict: Literal["PASS", "NEEDS_POLISH"], summary: str,
                                         findings: list[str] | None = None,
                                         reviewer_id: str | None = None, ergonomics_passed: bool | None = None,
-                                        aesthetics_passed: bool | None = None) -> dict:
+                                        aesthetics_passed: bool | None = None,
+                                        reviewer_model: str | None = None, reviewer_harness: str | None = None,
+                                        reviewer_effort: str | None = None) -> dict:
     """Record a PASS or NEEDS_POLISH review of the verification's persisted screenshots."""
     payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
     return await delivery_command("review.record_visual", {"scope_id": project_id, **payload})
+
+
+@server.tool()
+async def delivery_review_evaluate_visual(
+    project_id: str, request_id: str, config_groups: list[str],
+    run_id: str | None = None, verification_id: str | None = None, constraints: dict | None = None,
+    ordered_option_ids: list[str] | None = None, allow_same_family: bool | None = None,
+    timeout_seconds: float | None = None,
+) -> dict:
+    """Review persisted verification screenshots using the managed read-only visual review slot."""
+    payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
+    return await delivery_command("review.evaluate_visual", {"scope_id": project_id, **payload})
 
 
 @server.tool()

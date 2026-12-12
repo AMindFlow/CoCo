@@ -16,7 +16,7 @@ from adapters.cli_harnesses import (
     ADAPTERS, _ADAPTER_BY_HARNESS, _DEFAULT_BINARY_BY_ADAPTER, _build_prompt, _resolve_executable,
     resolve_cli_invocation, safe_flag_value,
 )
-from . import changes, local_verification, stages
+from . import changes, local_verification, stages, visual_review
 from .candidate_gate import evaluate_candidate_in_store
 from .command_contracts import SENSITIVE_FIELD_NAMES, project_delivery_mode
 from .context import PLACEHOLDER, dependency_satisfied, task_context, task_profile
@@ -2660,19 +2660,42 @@ def _project_brief(core, scope, payload):
     active_passed = local_verification.latest_passed_verification(
         row for row in verifications if stages.run_id(row) == run_id
     )
-    visual_required = visual_review_required(active_passed, project, active_tasks, oracles)
+    independent_required = project["policy"].get("require_independent_visual_review") is True
+    visual_required = bool(active_passed and independent_required) or visual_review_required(active_passed, project, active_tasks, oracles)
     matching_visual = (local_verification.latest_matching_visual_review(active_passed, visual_reviews)
                        if active_passed else None)
-    visual_approved = bool(matching_visual and matching_visual["verdict"] == "PASS")
+    visual_approved = visual_review.approved(matching_visual, independent_required=independent_required)
+    latest_visual = visual_reviews[-1] if visual_reviews else None
+    slot = visual_review.slot_summary(core, project)
     visual_review_summary = {
         "required": visual_required,
         "verification_id": active_passed["verification_id"] if active_passed else None,
-        "latest_review": visual_reviews[-1] if visual_reviews else None,
+        "latest_review": latest_visual,
         "current_verification_approved": visual_approved,
+        **slot,
+        "latest_review_source": latest_visual.get("review_source", "leader_manual") if latest_visual else None,
+        "independent_readonly": (latest_visual or {}).get("independent_readonly") is True,
+        "reviewer_provenance": _fields(
+            latest_visual or {}, "reviewer_id", "reviewer_model", "reviewer_family", "reviewer_harness",
+            "reviewer_effort", "option_id", "attempt_id", "dispatch_id", "same_family_warning",
+        ),
+        "author_provenance": _fields(latest_visual or {}, "author_models", "author_families"),
     }
     needs_visual_review = (local_delivery_complete and visual_required and not visual_approved
                            and local_verification.verification_covers_active_tasks(active_passed, project, active_tasks)[0])
-    if needs_visual_review:
+    if needs_visual_review and slot["slot_available"]:
+        verification_id = active_passed["verification_id"]
+        groups = list(dict.fromkeys(option["config_group"] for option in slot["configured_candidates"] if option["available"]))
+        next_actions.append({
+            "code": "EVALUATE_VISUAL_REVIEW",
+            "summary": "使用独立只读视觉复核槽位评估当前验证截图",
+            "verification_id": verification_id,
+            "command": _cli_command("review.evaluate_visual", {
+                "scope_id": scope, "run_id": run_id, "verification_id": verification_id, "config_groups": groups,
+                "request_id": _brief_request_id("evaluate-visual", scope, run_id, verification_id, latest_cursor),
+            }),
+        })
+    elif needs_visual_review:
         next_actions.append({
             "code": "RECORD_VISUAL_REVIEW",
             "summary": "查看当前验证截图后执行 review.record_visual",
@@ -2683,7 +2706,7 @@ def _project_brief(core, scope, payload):
         })
     if (local_delivery_complete and latest_passed
             and local_verification.verification_covers_active_tasks(latest_passed, project, active_tasks)[0]
-            and (not visual_review_required(latest_passed, project, active_tasks, oracles)
+            and (not (independent_required or visual_review_required(latest_passed, project, active_tasks, oracles))
                  or latest_passed == active_passed and visual_approved)
             and not any(candidate["verification_id"] == latest_passed["verification_id"]
                         for candidate in local_candidates)):
@@ -2776,6 +2799,7 @@ def _project_brief(core, scope, payload):
             "oracles": oracle_details,
             "local_verifications": verification_views,
             "local_reviews": reviews,
+            "visual_reviews": visual_reviews,
             "candidates": [_fields(record, "candidate_id", "candidate_digest", "state", "revision",
                                    "commit_sha", "target_sha") for record in candidates],
         }

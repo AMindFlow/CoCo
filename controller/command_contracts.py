@@ -573,13 +573,21 @@ COMMAND_CONTRACTS["verification.screenshots"] = _contract(
     scope_kind="project", example_payload={"scope_id": "demo", "verification_id": _DEMO_DIGEST})
 COMMAND_CONTRACTS["review.record_visual"] = _contract(
     _WRITE | {"verification_id": "string", "verdict": "string", "summary": "string"},
-    {"findings": "array", "reviewer_id": "string", "ergonomics_passed": "boolean", "aesthetics_passed": "boolean"},
+    {"findings": "array", "reviewer_id": "string", "ergonomics_passed": "boolean", "aesthetics_passed": "boolean",
+     "reviewer_model": "string", "reviewer_harness": "string", "reviewer_effort": "string"},
     reject_unknown=True, category="review",
     summary="Record a visual review bound to the active run's verification and screenshots.",
     scope_kind="project", example_payload={"scope_id": "demo", "request_id": "visual-review-demo",
                                            "verification_id": _DEMO_DIGEST, "verdict": "PASS",
                                            "summary": "Reviewed desktop and mobile screenshots."})
 COMMAND_CONTRACTS["review.record_visual"]["fields"]["verdict"]["enum"] = list(VISUAL_REVIEW_VERDICTS)
+COMMAND_CONTRACTS["review.evaluate_visual"] = _contract(
+    _WRITE | {"config_groups": "array"},
+    {"run_id": "string", "verification_id": "string", "constraints": "object",
+     "ordered_option_ids": "array", "allow_same_family": "boolean", "timeout_seconds": "number"},
+    reject_unknown=True, domain_validated=True, category="verification", scope_kind="project",
+    summary="Evaluate persisted verification screenshots with a managed read-only visual reviewer.",
+    example_payload={"scope_id": "demo", "request_id": "evaluate-visual-demo", "config_groups": ["local"]})
 COMMAND_CONTRACTS["oracle.draft"] = _contract(
     {"scope_id": "string", "request_id": "string", "task_id": "string", "expected_revision": "integer",
      "author_attempt_id": "string", "content_ref": "string", "oracle_id": "string"},
@@ -812,7 +820,9 @@ def validate_command_payload(command, payload):
                                 details={"field_path": "/effort"})
     # These legacy handlers own validation order and result semantics (including
     # failed result adoption and registration's expected_absent permission check).
-    if contract is None or (contract["domain_validated"] and command not in {"harness.dispatch", "harness.status"}):
+    if contract is None or (contract["domain_validated"] and command not in {
+        "harness.dispatch", "harness.status", "review.evaluate_visual",
+    }):
         return
     aliases = contract["legacy_fields"]
     legacy = [{"field_path": _pointer(old), "replacement": _pointer(new)}
@@ -1018,6 +1028,13 @@ _ARRAY_ITEM_KEYS = {
 }
 _RESULT_KEYS = {
     "harness.dispatch": _HARNESS_DISPATCH_KEYS,
+    "review.evaluate_visual": (
+        "review_id", "verification_id", "combined_tree", "screenshot_digests", "run_id",
+        "verdict", "summary", "findings", "ergonomics_passed", "aesthetics_passed",
+        "review_source", "independent_readonly", "reviewer_id", "reviewer_model", "reviewer_family",
+        "reviewer_harness", "reviewer_effort", "option_id", "attempt_id", "dispatch_id",
+        "author_models", "author_families", "same_family_warning", "evidence_ref", "recorded_at", "revision",
+    ),
     "baseline.confirm": ("project_id", "state", "baseline_ref", "baseline_revision", "delivery_mode", "revision"),
     "candidate.freeze_local": ("candidate_id", "run_id", "verification_id", "combined_tree", "oracle_id", "test_commit",
                                "develop_commits", "bundle_sha256", "notes", "revision"),

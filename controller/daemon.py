@@ -33,7 +33,7 @@ from .recovery import _transaction
 from .runner import DISPATCH_MARKERS, PROOF_LINUX_TREE_ENDED, PROOF_NOT_STARTED, _launch_lock, request_cancel, write_json
 from .runner import __file__ as runner_file
 from .schemas import DEFAULT_CLI_WALL_SECONDS, execution_wall_limit
-from . import harness_dispatch, intent, local_verification, macos_runner, runner, stages
+from . import harness_dispatch, intent, local_verification, macos_runner, runner, stages, visual_review
 from .storage import canonical, digest
 from .jobs import BRANCH_COMMANDS, Jobs
 from .merge_queue import COMMANDS as QUEUE_COMMANDS, validate_queue_payload
@@ -581,24 +581,39 @@ class Daemon:
         result = response["result"]
         if result["status"] in harness_dispatch.TERMINAL:
             return response
-        dispatch_id, attempt_id = result["dispatch_id"], result["attempt_id"]
-        store = self.core.store
-        record = store.get(scope, harness_dispatch.KIND, dispatch_id)
-        attempt = self.core.attempt(scope, attempt_id)
-        if attempt["state"] == "STARTING":
-            self._harness_redactions.setdefault(attempt_id, request_secrets.get())
+        self._track_harness_redactions(scope, result["attempt_id"])
         if not payload.get("wait", True):
             return response
+        result, completed_wait = await self._wait_harness(scope, result["dispatch_id"], caller)
+        completed = {**response, "result": result}
+        if completed_wait:
+            self.core.store.db.execute("UPDATE commands SET response=? WHERE caller=? AND request_id=?",
+                                       (canonical(completed), caller.identity, payload["request_id"]))
+        return completed
+
+    def _track_harness_redactions(self, scope, attempt_id):
+        if self.core.attempt(scope, attempt_id)["state"] == "STARTING":
+            self._harness_redactions.setdefault(attempt_id, request_secrets.get())
+
+    async def evaluate_visual(self, payload, caller):
+        response = self.core.execute("review.evaluate_visual", payload, caller, daemon_managed=True)
+        pending = response["result"]
+        if "review_id" in pending:
+            return response
+        scope = payload["scope_id"]
+        self._track_harness_redactions(scope, pending["attempt_id"])
+        result, _ = await self._wait_harness(scope, pending["dispatch_id"], caller)
+        return visual_review.finish(self.core, scope, payload, caller, result)
+
+    async def _wait_harness(self, scope, dispatch_id, caller):
+        store = self.core.store
         async with self._event_cond:
             while not self.stopping:
                 record = store.get(scope, harness_dispatch.KIND, dispatch_id)
                 if record["status"] in harness_dispatch.TERMINAL:
                     receipt = record["wakeup_receipt"]
                     if not record["callback"] or receipt and receipt["status"] != "DISPATCHING":
-                        completed = {**response, "result": harness_dispatch.view(record)}
-                        store.db.execute("UPDATE commands SET response=? WHERE caller=? AND request_id=?",
-                                         (canonical(completed), caller.identity, payload["request_id"]))
-                        return completed
+                        return harness_dispatch.view(record), True
                 remaining = record["deadline"] - time.time()
                 grace_remaining = (record["deadline"] + 6.0) - time.time()
                 if grace_remaining <= 0:
@@ -608,8 +623,7 @@ class Daemon:
                     await asyncio.wait_for(self._event_cond.wait(), max(0.05, wait_slice))
                 except TimeoutError:
                     continue
-        result = self.core.execute("harness.status", {"scope_id": scope, "dispatch_id": dispatch_id}, caller)
-        return {**response, "result": result}
+        return self.core.execute("harness.status", {"scope_id": scope, "dispatch_id": dispatch_id}, caller), False
 
     def _schedule_harness_wakeup(self, scope, attempt):
         self._harness_redactions.pop(attempt["attempt_id"], None)
@@ -989,6 +1003,9 @@ class Daemon:
                 if payload.get("wait", True) is True:
                     self._wait_connections.add(asyncio.current_task())
                 result = await self.dispatch_harness(payload, caller)
+            elif command == "review.evaluate_visual":
+                self._wait_connections.add(asyncio.current_task())
+                result = await self.evaluate_visual(payload, caller)
             elif command == "task.batch_dispatch":
                 result = await self.batch_dispatch(payload, caller)
             elif command == "wave.acquire":
@@ -1571,7 +1588,7 @@ class Daemon:
         failure = exit_info.get("failure_class")
         output = ""
         extra_sensitive = self._harness_redactions.get(attempt["attempt_id"], ())
-        self._scrub_auxiliary_spool(attempt, folder)
+        visual_review_output = attempt.get("managed_visual_review") is True
         if cancelled:
             status, error, failure = "CANCELLED", None, "CANCELLED"
         elif not missing_receipt and exit_info["exit_code"] == 0 and not failure:
@@ -1582,13 +1599,21 @@ class Daemon:
                     info = os.fstat(stream.fileno())
                     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                         raise OSError("Invalid output spool file")
-                    output = stream.read(1024 * 1024).decode("utf-8", errors="replace")
-            except OSError:
+                    limit = 1024 * 1024
+                    if visual_review_output:
+                        policy = self.core.project(scope)["policy"]
+                        limit = min(limit, policy.get("log_limit_bytes", limit))
+                        # A capped log cannot prove that the JSON was the entire response.
+                        if info.st_size >= limit:
+                            raise ValueError("Visual reviewer output reached the log limit")
+                    output = stream.read(limit).decode("utf-8", errors="strict" if visual_review_output else "replace")
+            except (OSError, ValueError):
                 status, error, failure = "FAILED", "Managed harness output spool is unreadable", "RESULT_INVALID"
         else:
             status = "FAILED"
             failure = failure or "EXECUTION_FAILED"
             error = exit_info.get("error") or failure
+        self._scrub_auxiliary_spool(attempt, folder)
         failure_observation = None
         with _transaction(self.core.store.db, write=True):
             attempt = self.core.attempt(scope, attempt["attempt_id"])

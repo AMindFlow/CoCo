@@ -1033,6 +1033,7 @@ def test_r89_2_command_contract_mcp_parity_and_authorization(tmp_path, monkeypat
     assert captured[0][1]["verification_id"] == "a" * 64, captured[0]
     assert captured[0][1]["allow_same_family"] is True, captured[0]
     assert captured[0][1]["timeout_seconds"] == 120, captured[0]
+    monkeypatch.delenv("COCO_TOKEN", raising=False)
 
     # 3) Real `LocalDelivery` authorization (`PERMISSION_REQUIRED`) & input validation (`INPUT_INVALID`).
     _install_fake_ui_probe(monkeypatch)

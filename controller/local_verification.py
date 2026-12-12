@@ -1535,14 +1535,15 @@ def ui_probe_summary(probe):
     }
 
 
-def active_probe_verification(store, scope, active_run, verification_id=None):
+def active_probe_verification(store, scope, active_run, verification_id=None, *, passed_only=False):
     if verification_id is not None:
         verification = store.get(scope, KIND, verification_id)
         require(run_id(verification) == active_run, "EVIDENCE_STALE", "Verification belongs to a different run")
         require(verification.get("ui_probe_result"), "NOT_FOUND", "Verification has no UI probe result")
         return verification
     verification = next((row for row in reversed(store.find(scope, KIND))
-                         if run_id(row) == active_run and screenshot_receipts(row)), None)
+                         if run_id(row) == active_run and screenshot_receipts(row)
+                         and (not passed_only or row["status"] == "PASSED")), None)
     require(verification is not None, "NOT_FOUND", "No verification has persisted screenshots in the active run")
     return verification
 

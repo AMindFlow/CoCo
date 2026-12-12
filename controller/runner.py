@@ -497,12 +497,16 @@ async def _run_locked(folder, *, launchd):
                     from controller.harness_dispatch import stage_attachments
 
                     context = json.loads(raw_context)
+                    screenshot_digests = context.get("screenshot_digests")
                     cwd, source_paths, staged_paths = stage_attachments(
                         folder / "attachments", folder.parent.parent, plan["project_id"], plan["workspace_root"],
-                        plan["cwd_relpath"], plan["attachment_relpaths"],
+                        plan["cwd_relpath"], plan["attachment_relpaths"], screenshot_digests=screenshot_digests,
                     )
-                    if cwd != plan["cwd"] or source_paths != context["attachment_paths"]:
+                    if cwd != plan["cwd"] or (screenshot_digests is None and source_paths != context["attachment_paths"]):
                         raise ValueError("Managed harness paths differ from the approved launch plan")
+                    if screenshot_digests is not None:
+                        # Reviewers start in the snapshot directory without a project checkout.
+                        cwd = plan["cwd"] = str((folder / "attachments").resolve())
                     runtime_prompt = context["prompt"]
                     if staged_paths:
                         staged_lines = [
@@ -514,7 +518,8 @@ async def _run_locked(folder, *, launchd):
                             + "\n\nVerified read-only attachment snapshots (use these immutable files):\n"
                             + "\n".join(staged_lines)
                         )
-                    runtime_context = {**context, "prompt": runtime_prompt, "attachment_paths": staged_paths}
+                    runtime_context = {**context, "workspace": cwd, "prompt": runtime_prompt,
+                                       "attachment_paths": staged_paths}
                     runtime_context_path = folder / "runtime-context.json"
                     write_json(runtime_context_path, runtime_context)
                 if marker := plan.get("context_placeholder"):

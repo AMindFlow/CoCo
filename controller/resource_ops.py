@@ -682,6 +682,7 @@ def resources_overview(controller, p, caller):
                         "config_group": group_name,
                         "role": role,
                         "entry": dict(option_meta["entry"]),
+                        "model_family": avail_item["model_family"],
                         "enabled": bool(option_meta["enabled"]),
                         "group_enabled": bool(group_enabled),
                         "availability": avail_item["availability"],

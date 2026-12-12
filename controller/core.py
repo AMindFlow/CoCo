@@ -35,13 +35,13 @@ from .jobs import PHASE_INTEGRATION_COMMANDS, TASK_WRITE_COMMANDS
 from .observability import correlation, identifier, request_secrets
 from .permissions import permission_view, require_supported_permission
 from .recovery import _machine_path, _transaction
-from .resources import RESOURCE_FAILURES, ResourceError, resource_selection
+from .resources import RESOURCE_FAILURES, ResourceError, infer_model_family, resource_selection
 from .runner import environment_secrets, redact_text
 from .storage import Store, canonical, digest
 from .specs import ACTIVATION_OBSERVATION, validate_profile, validate_oracle
 from .schemas import DEFAULT_CLI_WALL_SECONDS, RESULT, execution_wall_limit, validate_task
 from .workspaces import prepare_workspace, registered_checkout_digest, validate_workspace
-from . import candidate_gate, changes, harness_dispatch, intent, local_verification, macos_runner, project_policy, stages
+from . import candidate_gate, changes, harness_dispatch, intent, local_verification, macos_runner, project_policy, stages, visual_review
 from .planned_handoff import assert_authority, authority_identity
 from .verification import (
     RETRY_DECISION, read_retry_proxy, retry_decision_binding, retry_exit_evidence, retry_transport_digest,
@@ -306,6 +306,7 @@ class Controller:
         self.handlers["harness.dispatch"] = self.harness_dispatch
         self.handlers["review.record_local"] = self.review_record_local
         self.handlers["review.record_visual"] = self.review_record_visual
+        self.handlers["review.evaluate_visual"] = self.review_evaluate_visual
 
     @staticmethod
     def restore_resource_observations(store, resources):
@@ -349,7 +350,7 @@ class Controller:
     def authorize(self, caller, scope, command):
         require(caller.role == "operator" or caller.role in ROLES, "PERMISSION_REQUIRED", "Unknown connection role")
         require(caller.role == "operator" or caller.project_id == scope, "PERMISSION_REQUIRED", "Connection is scoped to another project")
-        if command in {"harness.dispatch", "harness.status"}:
+        if command in {"harness.dispatch", "harness.status", "review.evaluate_visual"}:
             require(scope != "authority" and not caller.delegated and caller.role in {"operator", "leader"}
                     and (caller.project_id is None or caller.project_id == scope),
                     "PERMISSION_REQUIRED", "Managed harness dispatch requires a project leader or operator")
@@ -508,8 +509,11 @@ class Controller:
         if command == "command.list":
             return self.query(command, payload, caller)
         validate_command_payload(command, payload)
+        if command == "review.evaluate_visual":
+            require(daemon_managed, "CAPABILITY_UNSUPPORTED", "Visual evaluation requires the managed harness daemon")
         if command in {"lease.release", "lease.renew", "subagent.status", "wave.status", "task.dispatch",
-                       "subagent.reserve", "subagent.begin", "subagent.start", "resources.candidates", "harness.dispatch"}:
+                       "subagent.reserve", "subagent.begin", "subagent.start", "resources.candidates", "harness.dispatch",
+                       "review.evaluate_visual"}:
             self.reclaim_expired_leases()
         if command == "command.contract":
             return inspect_command_contract(payload["command"])
@@ -519,7 +523,8 @@ class Controller:
         if command == "credential.issue":
             require_supported_permission(self.project(scope))
         refresh = self.resources is not None and (command.startswith(("resources.", "subagent."))
-                  or command in {"session.yield", "task.dispatch", "harness.dispatch", "project.brief", "daemon.health", "lease.release"})
+                  or command in {"session.yield", "task.dispatch", "harness.dispatch", "review.evaluate_visual",
+                                 "project.brief", "daemon.health", "lease.release"})
         if command not in self.handlers and command != "workspace.prepare":
             if refresh:
                 self.refresh_resources()
@@ -924,6 +929,7 @@ class Controller:
             project_policy.validate_review_prompt_policy(policy.get("github"))
             project_policy.validate_github_delivery_policy(policy.get("github"))
             project_policy.validate_release_policy(policy.get("release"))
+            project_policy.validate_visual_review_policy(policy)
         permission = require_supported_permission({"policy": policy})
         profile = validate_profile(p.get("spec_profile", {"profile_id": "dimension-sdd-v1",
             "issue_link_required_for_implementation": False,
@@ -2021,7 +2027,8 @@ class Controller:
                 "CANDIDATE_PHASE_INCOMPLETE", "A passed local verification and local completion of all active tasks are required")
         covered, reason = local_verification.verification_covers_active_tasks(verification, project, tasks)
         require(covered, "CANDIDATE_PHASE_INCOMPLETE", reason)
-        if intent.visual_review_required(verification, project, tasks, self.store.find(scope, "oracle")):
+        independent_required = project["policy"].get("require_independent_visual_review") is True
+        if independent_required or intent.visual_review_required(verification, project, tasks, self.store.find(scope, "oracle")):
             active_run = stages.run_id(project)
             require(stages.run_id(verification) == active_run, "EVIDENCE_STALE",
                     "Visual evidence must belong to the active run")
@@ -2041,6 +2048,8 @@ class Controller:
                 ) for row in reviews), "EVIDENCE_STALE", "Visual approval belongs to other verification evidence")
             require(latest and latest["verdict"] == "PASS", "CANDIDATE_PHASE_INCOMPLETE",
                     "Record a passing visual review for this verification before freezing")
+            require(visual_review.approved(latest, independent_required=independent_required),
+                    "CANDIDATE_PHASE_INCOMPLETE", "A passing managed read-only visual review is required")
             local_verification.resolve_screenshots(self.store, scope, verification)
         result = self.store.put(scope, "local_candidate", key, {
             "candidate_id": key, "run_id": stages.run_id(project),
@@ -3265,6 +3274,9 @@ class Controller:
     def review_record_local(self, scope, p, caller):
         return intent.record_local_review(self, scope, p)
 
+    def review_evaluate_visual(self, scope, p, caller):
+        return visual_review.start(self, scope, p)
+
     def review_record_visual(self, scope, p, caller):
         verdict = p["verdict"]
         if verdict not in VISUAL_REVIEW_VERDICTS:
@@ -3284,15 +3296,13 @@ class Controller:
                 "STATE_CONFLICT", "Cannot record visual PASS on a FAILED verification")
         require(local_verification.resolve_screenshots(self.store, scope, verification),
                 "CANDIDATE_PHASE_INCOMPLETE", "Visual review requires persisted screenshots")
-        review_id = digest([caller.identity, p["request_id"]])
-        record = self.store.put(scope, "visual_review", review_id, {
-            **local_verification.visual_review_binding(verification),
-            "review_id": review_id, "verdict": verdict, "summary": p["summary"],
-            "findings": findings, "reviewer_id": p.get("reviewer_id"), "recorded_at": time.time(), **axes,
-        }, None)
-        self.store.event(scope, "review.visual_recorded", {
-            "review_id": review_id, "verification_id": p["verification_id"], "run_id": active_run,
-            "verdict": verdict,
+        model, harness = p.get("reviewer_model"), p.get("reviewer_harness")
+        record, _ = visual_review.record(self.store, scope, caller, p, local_verification.visual_review_binding(verification), {
+            "verdict": verdict, "summary": p["summary"], "findings": findings, "reviewer_id": p.get("reviewer_id"),
+            "review_source": "leader_manual", "independent_readonly": False, "reviewer_model": model,
+            "reviewer_harness": harness, "reviewer_effort": p.get("reviewer_effort"),
+            "reviewer_family": infer_model_family(model, harness) if model else None,
+            **visual_review.author_provenance(self.store, scope, verification), **axes,
         })
         return record
 
