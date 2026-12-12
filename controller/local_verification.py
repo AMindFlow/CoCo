@@ -448,6 +448,37 @@ def latest_passed_verification(verifications):
     return max(passed, default=(0, 0, None))[2]
 
 
+def completed_local_output(task):
+    return (task.get("state") == "DONE" and task.get("deliver_to") == "local"
+            and task.get("completion_tier") == "local" and not task.get("pending_change_id")
+            and not task.get("policy_revalidation"))
+
+
+def _commits_integrated_into_base(repo, commits, base):
+    if not commits or not isinstance(base, str) or not _COMMIT.fullmatch(base.lower()):
+        return False
+    for sha in commits:
+        if not isinstance(sha, str) or not _COMMIT.fullmatch(sha.lower()):
+            return False
+        sha = sha.lower()
+        if _git(repo, "merge-base", "--is-ancestor", sha, base, check=False).returncode == 0:
+            continue
+        cherry = _git(repo, "cherry", base, sha, check=False)
+        if cherry.returncode or f"- {sha}".encode() not in cherry.stdout.splitlines():
+            return False
+    return True
+
+
+def develop_output_in_base(task, workspace, base):
+    commits = task.get("verified_git_commits")
+    if not completed_local_output(task) or not commits or not base:
+        return False
+    repo = Path(workspace) if workspace else None
+    if repo is not None and repo.is_dir():
+        return _commits_integrated_into_base(repo, commits, base)
+    return task.get("integrated_into_base_commit") == base
+
+
 def verification_covers_active_tasks(verification, project, active_tasks):
     if not verification or verification.get("status") != "PASSED":
         return False, "A passed local verification is required"
@@ -469,14 +500,19 @@ def verification_covers_active_tasks(verification, project, active_tasks):
     active_tests = [t for t in active_tasks if (t.get("role"), t.get("kind")) == ("test", "verification")]
     active_dev_ids = {t["task_id"] for t in active_devs}
     active_test_ids = {t["task_id"] for t in active_tests}
-    if not active_dev_ids or set(dev_commit_map) != active_dev_ids:
+    if not active_dev_ids or dev_commit_map.keys() - active_dev_ids:
         return False, "Local verification must cover the exact set of active Develop tasks"
     if active_test_ids != {verif_test_id} or not verif_test_commit:
         return False, "Local verification must cover the exact active verification Test task"
     for task in active_devs:
+        task_id = task["task_id"]
+        if task_id not in dev_commit_map:
+            if develop_output_in_base(task, project.get("workspace"), verification.get("base_commit")):
+                continue
+            return False, "Local verification must cover the exact set of active Develop tasks"
         commits = [c.lower() for c in (task.get("verified_git_commits") or []) if isinstance(c, str)]
-        if not commits or commits[-1] != dev_commit_map[task["task_id"]]:
-            return False, f"Local verification does not cover the current verified commit of {task['task_id']}"
+        if not commits or commits[-1] != dev_commit_map[task_id]:
+            return False, f"Local verification does not cover the current verified commit of {task_id}"
     for task in active_tests:
         commits = [c.lower() for c in (task.get("verified_git_commits") or []) if isinstance(c, str)]
         if not commits or commits[-1] != verif_test_commit:
@@ -2084,7 +2120,7 @@ def persist(core, scope, prepared):
             store.put(scope, "task", task_id, {**task, **verification}, task["revision"])
     if closed:
         unlock_ready_tasks(store, scope)
-    return store.put(scope, KIND, verification_id, {**evidence, "evidence_ref": evidence_ref}, None)
+    return store.put(scope, KIND, verification_id, {**evidence, "evidence_ref": evidence_ref, "created_at": time.time()}, None)
 
 
 def local_verification_evidence_metadata(value):

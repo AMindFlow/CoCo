@@ -246,6 +246,69 @@ _COLLECT_METRICS_JS = """(function() {
     return false;
   }
 
+  function hasLargeControlLabel(el) {
+    if ('labels' in el && el.labels) {
+      for (var ei = 0; ei < el.labels.length; ei++) {
+        var lb = el.labels[ei];
+        if (lb && (!('control' in lb) || lb.control === el) && isVisibleWithArea(lb)) {
+          var lr0 = getRect(lb);
+          if (lr0 && lr0.width >= 24 && lr0.height >= 24) { return true; }
+        }
+      }
+      return false;
+    }
+    var elId = el.id ? String(el.id) : '';
+    var enc = closestTag(el, 'LABEL');
+    if (enc && isVisibleWithArea(enc)) {
+      var encFor = enc.getAttribute ? String(enc.getAttribute('for') || '').trim() : '';
+      if ((!encFor || (elId && encFor === elId)) && (!('control' in enc) || enc.control === el)) {
+        var er = getRect(enc);
+        if (er && er.width >= 24 && er.height >= 24) { return true; }
+      }
+    }
+    if (elId) {
+      var h3Labels = doc.querySelectorAll('label[for]');
+      for (var li = 0; li < h3Labels.length; li++) {
+        var lbl = h3Labels[li];
+        if (lbl && lbl.getAttribute && String(lbl.getAttribute('for') || '') === elId
+            && (!('control' in lbl) || lbl.control === el) && isVisibleWithArea(lbl)) {
+          var lr = getRect(lbl);
+          if (lr && lr.width >= 24 && lr.height >= 24) { return true; }
+        }
+      }
+    }
+    return false;
+  }
+
+  function isSrOnlyOrVisuallyHidden(el, cs, rect) {
+    if ((el.hasAttribute && el.hasAttribute('hidden')) || !cs || !rect || rect.width <= 0 || rect.height <= 0) {
+      return false;
+    }
+    if (cs.position !== 'absolute' && cs.position !== 'fixed') { return false; }
+    var hiddenOrClipOv = [cs.overflow, cs.overflowX, cs.overflowY].some(function(value) {
+      return value === 'hidden' || value === 'clip';
+    });
+    var hasZeroClip = /^rect[(]0(?:px)?,?0(?:px)?,?0(?:px)?,?0(?:px)?[)]$/i.test(splitWs(cs.clip).join(''));
+    var clipPath = cs.clipPath || cs.webkitClipPath;
+    var hasClipPath = Boolean(clipPath && clipPath !== 'none');
+    var tinyClipped = rect.width <= 2 && rect.height <= 2 && (hiddenOrClipOv || hasZeroClip || hasClipPath);
+    var offscreen = rect.right <= 0 || rect.bottom <= 0;
+    return tinyClipped || offscreen;
+  }
+
+  function isExemptSrOnlyControl(el, cs, rect) {
+    if (!rect || rect.width <= 0 || rect.height <= 0 || !el.getAttribute
+        || (el.hasAttribute && el.hasAttribute('hidden')) || el.getAttribute('role') === 'button') {
+      return false;
+    }
+    var tag = String(el.tagName || '').toUpperCase();
+    if (tag === 'INPUT' && String(el.type || '').toLowerCase() === 'file') {
+      return isSrOnlyOrVisuallyHidden(el, cs, rect) || hasLargeControlLabel(el);
+    }
+    var href = tag === 'A' ? el.getAttribute('href') : null;
+    return Boolean(href && href.charAt(0) === '#' && href.length > 1 && isSrOnlyOrVisuallyHidden(el, cs, rect));
+  }
+
   var auditInteractive = doc.querySelectorAll("a[href],button,input:not([type='hidden']),select,textarea,[role='button']");
   var zeroSizeCount = 0;
   var smallTapCount = 0;
@@ -259,7 +322,8 @@ _COLLECT_METRICS_JS = """(function() {
     var rh = rect ? rect.height : 0;
     if (rw === 0 || rh === 0) {
       zeroSizeCount += 1;
-    } else if (viewportWidth <= 480 && (rw < 28 || rh < 28)) {
+    } else if (viewportWidth <= 480 && (rw < 28 || rh < 28)
+        && !isExemptSrOnlyControl(el, window.getComputedStyle(el), rect)) {
       smallTapCount += 1;
     }
   }
@@ -648,13 +712,73 @@ _COLLECT_METRICS_JS = """(function() {
   };
   var ergApplicable = false;
   var ergReason = 'minimal page';
+  var activeModalEl = null;
+  var activeModalRect = null;
+  var activeModalNative = false;
+  var activeModalZ = 0;
 
   try {
+    var modalCandidates = doc.querySelectorAll("dialog[open],[aria-modal='true'],[role='dialog'],[role='alertdialog']");
+    for (var mi = 0; mi < modalCandidates.length; mi++) {
+      var cand = modalCandidates[mi];
+      if (!cand.getAttribute || !isVisibleWithArea(cand)) { continue; }
+      var ariaModal = cand.getAttribute('aria-modal');
+      if (ariaModal === 'false') { continue; }
+      var modalTag = String(cand.tagName || '').toUpperCase();
+      var modalRole = cand.getAttribute('role');
+      var openDialog = modalTag === 'DIALOG' && cand.hasAttribute('open');
+      var nativeModal = false;
+      if (openDialog && typeof cand.matches === 'function') {
+        try { nativeModal = cand.matches(':modal'); } catch (e) {}
+      }
+      var modalStyle = window.getComputedStyle(cand);
+      var modalPos = modalStyle.position;
+      var positioned = modalPos === 'fixed' || modalPos === 'absolute';
+      var modalRect = getRect(cand);
+      var viewportArea = viewportWidth * viewportHeight;
+      var visibleModalArea = Math.max(0, Math.min(modalRect.right, viewportWidth) - Math.max(0, modalRect.left))
+        * Math.max(0, Math.min(modalRect.bottom, viewportHeight) - Math.max(0, modalRect.top));
+      var coverage = viewportArea > 0 ? visibleModalArea / viewportArea : 0;
+      var interactive = false;
+      for (var ai = 0; ai < auditInteractive.length; ai++) {
+        if (auditInteractive[ai] !== cand && nodeContains(cand, auditInteractive[ai]) && isVisibleWithArea(auditInteractive[ai])) {
+          interactive = true;
+          break;
+        }
+      }
+      if (!(nativeModal || openDialog && (ariaModal === 'true' || positioned && (interactive || coverage >= 1))
+          || ariaModal === 'true' && (interactive || positioned)
+          || (modalRole === 'dialog' || modalRole === 'alertdialog') && modalPos === 'fixed' && coverage >= 0.5 && interactive)) {
+        continue;
+      }
+
+      var modalZ = parseInt(modalStyle.zIndex, 10) || 0;
+      if (activeModalEl) {
+        if (activeModalNative && !nativeModal) { continue; }
+        if (activeModalNative === nativeModal) {
+          var overlapLeft = Math.max(0, activeModalRect.left, modalRect.left);
+          var overlapRight = Math.min(viewportWidth, activeModalRect.right, modalRect.right);
+          var overlapTop = Math.max(0, activeModalRect.top, modalRect.top);
+          var overlapBottom = Math.min(viewportHeight, activeModalRect.bottom, modalRect.bottom);
+          var hit = null;
+          if (overlapLeft < overlapRight && overlapTop < overlapBottom && typeof doc.elementFromPoint === 'function') {
+            hit = doc.elementFromPoint((overlapLeft + overlapRight) / 2, (overlapTop + overlapBottom) / 2);
+          }
+          if (!nodeContains(cand, hit) && (nodeContains(activeModalEl, hit) || modalZ < activeModalZ)) { continue; }
+        }
+      }
+      activeModalEl = cand;
+      activeModalRect = modalRect;
+      activeModalNative = nativeModal;
+      activeModalZ = modalZ;
+    }
+
     // 1. Collect visible form controls and side-by-side regions for applicability gate.
     var rawFormControls = doc.querySelectorAll("input,select,textarea");
     var visibleFormControls = [];
     for (var fci = 0; fci < rawFormControls.length; fci++) {
       var fce = rawFormControls[fci];
+      if (activeModalEl && !nodeContains(activeModalEl, fce)) { continue; }
       var fTag = String(fce.tagName || '').toUpperCase();
       if (fTag === 'INPUT') {
         var fType = String(fce.type || (fce.getAttribute ? fce.getAttribute('type') : '') || 'text').toLowerCase();
@@ -664,7 +788,7 @@ _COLLECT_METRICS_JS = """(function() {
       }
       if (!isVisibleWithArea(fce)) { continue; }
       var fcRect = getRect(fce);
-      if (fcRect) {
+      if (fcRect && !isExemptSrOnlyControl(fce, window.getComputedStyle(fce), fcRect)) {
         visibleFormControls.push({ el: fce, rect: fcRect });
       }
     }
@@ -672,7 +796,8 @@ _COLLECT_METRICS_JS = """(function() {
     var submitButtons = doc.querySelectorAll("button[type='submit'],input[type='submit'],form button:not([type='button']):not([type='reset'])");
     var visibleSubmitCount = 0;
     for (var sbi = 0; sbi < submitButtons.length; sbi++) {
-      if (isVisibleWithArea(submitButtons[sbi])) { visibleSubmitCount += 1; }
+      var submit = submitButtons[sbi];
+      if ((!activeModalEl || nodeContains(activeModalEl, submit)) && isVisibleWithArea(submit)) { visibleSubmitCount += 1; }
     }
 
     var regionCandidates = [];
@@ -722,6 +847,7 @@ _COLLECT_METRICS_JS = """(function() {
     var bestScore = -1e9;
     for (var bi = 0; bi < rawButtons.length; bi++) {
       var be = rawButtons[bi];
+      if (activeModalEl && !nodeContains(activeModalEl, be)) { continue; }
       if (!isVisibleWithArea(be)) { continue; }
       var bRect = getRect(be);
       if (!bRect) { continue; }
@@ -1308,7 +1434,6 @@ _COLLECT_METRICS_JS = """(function() {
       }
 
       // H3_SMALL_TARGET (WCAG 2.5.8 <24px on desktop AND mobile, honoring inline-link, true checkbox/radio label, and unmodified UA-control exceptions)
-      var h3Labels = doc.querySelectorAll('label[for]');
       var hasAuthorAxisSize = function(el, cs, axis) {
         var wm = String((cs && cs.writingMode) || '').toLowerCase();
         var isVert = (wm.indexOf('vertical') === 0 || wm.indexOf('sideways') === 0);
@@ -1372,38 +1497,6 @@ _COLLECT_METRICS_JS = """(function() {
         }
         return false;
       };
-      var hasLargeControlLabel = function(el) {
-        if ('labels' in el && el.labels) {
-          for (var ei = 0; ei < el.labels.length; ei++) {
-            var lb = el.labels[ei];
-            if (lb && (!('control' in lb) || lb.control === el) && isVisibleWithArea(lb)) {
-              var lr0 = getRect(lb);
-              if (lr0 && lr0.width >= 24 && lr0.height >= 24) { return true; }
-            }
-          }
-          return false;
-        }
-        var elId = el.id ? String(el.id) : '';
-        var enc = closestTag(el, 'LABEL');
-        if (enc && isVisibleWithArea(enc)) {
-          var encFor = enc.getAttribute ? String(enc.getAttribute('for') || '').trim() : '';
-          if ((!encFor || (elId && encFor === elId)) && (!('control' in enc) || enc.control === el)) {
-            var er = getRect(enc);
-            if (er && er.width >= 24 && er.height >= 24) { return true; }
-          }
-        }
-        if (elId && h3Labels) {
-          for (var li = 0; li < h3Labels.length; li++) {
-            var lbl = h3Labels[li];
-            if (lbl && lbl.getAttribute && String(lbl.getAttribute('for') || '') === elId
-                && (!('control' in lbl) || lbl.control === el) && isVisibleWithArea(lbl)) {
-              var lr = getRect(lbl);
-              if (lr && lr.width >= 24 && lr.height >= 24) { return true; }
-            }
-          }
-        }
-        return false;
-      };
       var isUserAgentOrLabeledTarget = function(el, cs, stRect) {
         var tag = String(el.tagName || '').toUpperCase();
         var typ = tag === 'INPUT' ? String(el.type || '').toLowerCase() : '';
@@ -1426,7 +1519,7 @@ _COLLECT_METRICS_JS = """(function() {
         if (isInlineTextLink(ste, stCs)) { continue; }
         var stRect = getRect(ste);
         if (stRect && stRect.width > 0 && stRect.height > 0 && (stRect.width < 24 || stRect.height < 24)) {
-          if (isUserAgentOrLabeledTarget(ste, stCs, stRect)) { continue; }
+          if (isExemptSrOnlyControl(ste, stCs, stRect) || isUserAgentOrLabeledTarget(ste, stCs, stRect)) { continue; }
           smallTargetEls.push(ste);
         }
       }
@@ -1861,7 +1954,8 @@ _COLLECT_METRICS_JS = """(function() {
           repeated_item_action_count: repeatedItemActionCount,
           raw_focal_count: rawFocalCount,
           effective_focal_count: effectiveFocalCount,
-          hidden_overridden_count: hiddenOverriddenCount
+          hidden_overridden_count: hiddenOverriddenCount,
+          active_modal_detected: Boolean(activeModalEl)
         }
       },
       ergonomics_warnings: ergWarnings

@@ -1,16 +1,23 @@
 """Validated, local wakeup targets for asynchronous wave jobs."""
+from collections.abc import Mapping
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
+import base64
+import errno
+import hashlib
+from http.client import HTTPConnection, HTTPException
 import json
 import os
 from pathlib import Path
 import re
+import socket
 import stat
 import subprocess
 from tempfile import NamedTemporaryFile, TemporaryFile
 from threading import Lock, Thread
 import time
 from typing import Protocol
+from urllib.parse import urlsplit
 
 from controller.errors import DeliveryError, require
 
@@ -26,7 +33,13 @@ _SESSION_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}\Z")
 _MODEL_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\Z")
 _REASONING_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "ultra", "max"})
 _LOOPBACK_WS = re.compile(r"ws://(?:127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?/?\Z")
+_LOOPBACK_HTTP = re.compile(r"(?:127\.0\.0\.1|localhost|\[::1\]):([0-9]{1,5})\Z")
 _WAKEUP_OUTPUT_READ_CAP = 65536
+_WAKEUP_ENV_KEYS = frozenset({
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    "USER", "LOGNAME", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
+    "PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT", "CODEX_HOME", "DSH_HOME",
+})
 _ACTIVE_WRITER = re.compile(r"\balready\s+has\s+an\s+active\s+writer\b", re.I)
 _BUSY = re.compile(
     r"\b(?:thread|session|conversation|turn)\b[^\n]{0,40}\b(?:busy|already\s+(?:running|active)|in\s+progress)\b"
@@ -106,8 +119,6 @@ def list_wakeup_adapters() -> tuple[str, ...]:
 def validate_wakeup(callback: dict) -> dict:
     require(isinstance(callback, dict), "INPUT_INVALID", "callback must be an object")
     name = callback.get("harness")
-    require(name == "codex" or "delivery_mode" not in callback,
-            "INPUT_INVALID", "callback.delivery_mode is only supported by codex")
     return {**get_wakeup_adapter(name).validate(callback), "harness": name}
 
 
@@ -134,31 +145,394 @@ def _local_remote(value):
                 and ".." not in Path(value.removeprefix("unix://")).parts)
 
 
+def _configured_home(env: Mapping[str, str], key: str, default: str) -> Path:
+    configured = env.get(key, "").strip()
+    return Path(configured).expanduser() if configured else Path(env.get("HOME") or Path.home()) / default
+
+
+def _codex_remote(env: Mapping[str, str]) -> str | None:
+    if remote := env.get("CODEX_REMOTE", "").strip():
+        return remote if _local_remote(remote) else None
+    try:
+        home = _configured_home(env, "CODEX_HOME", ".codex")
+        if ".." in home.parts:
+            return None
+        uid = os.geteuid()
+        directory = home.resolve() / "app-server-control"
+        sock = directory / "app-server-control.sock"
+        dir_info, sock_info = directory.lstat(), sock.lstat()
+        if (dir_info.st_uid != uid or not stat.S_ISDIR(dir_info.st_mode)
+                or sock_info.st_uid != uid):
+            return None
+        endpoint = sock.resolve()
+        endpoint_info = endpoint.stat()
+        if endpoint_info.st_uid != uid or not stat.S_ISSOCK(endpoint_info.st_mode):
+            return None
+        candidate = f"unix://{endpoint}"
+        if not _local_remote(candidate):
+            return None
+        # A datagram probe detects a stale path without opening a stream on a live server.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as probe:
+            if probe.connect_ex(str(endpoint)) in {0, errno.EPROTOTYPE}:
+                return candidate
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return None
+
+
+def _dsh_session(env: Mapping[str, str]) -> str | None:
+    if not hasattr(os, "O_NOFOLLOW") or os.open not in os.supports_dir_fd:
+        return None
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    uid = os.geteuid()
+    latest = None
+    try:
+        location = _configured_home(env, "DSH_HOME", ".dsh")
+        with ExitStack() as directories:
+            home_fd = os.open(location, flags | os.O_DIRECTORY)
+            directories.callback(os.close, home_fd)
+            sessions_fd = os.open("sessions", flags | os.O_DIRECTORY, dir_fd=home_fd)
+            directories.callback(os.close, sessions_fd)
+            if any(os.fstat(fd).st_uid != uid for fd in (home_fd, sessions_fd)):
+                return None
+            for name in os.listdir(sessions_fd):
+                if not name.endswith(".jsonl"):
+                    continue
+                try:
+                    fd = os.open(name, flags | os.O_NONBLOCK, dir_fd=sessions_fd)
+                    with os.fdopen(fd, "rb") as stream:
+                        info = os.fstat(stream.fileno())
+                        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid:
+                            continue
+                        order = info.st_mtime_ns, name
+                        if latest and order <= latest[0]:
+                            continue
+                        line = stream.readline(_WAKEUP_OUTPUT_READ_CAP)
+                    try:
+                        event = json.loads(line)
+                    except (ValueError, RecursionError):
+                        event = {}
+                    session = event.get("sessionId") if isinstance(event, dict) else None
+                    if not isinstance(session, str) or not _SESSION_ID.fullmatch(session):
+                        session = name.removesuffix(".jsonl")
+                    if _SESSION_ID.fullmatch(session):
+                        latest = order, session
+                except OSError:
+                    continue
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return latest[1] if latest else None
+
+
+def _agy_ls_address(env: Mapping[str, str]) -> str | None:
+    address = env.get("ANTIGRAVITY_LS_ADDRESS", "").strip().removeprefix("http://")
+    match = _LOOPBACK_HTTP.fullmatch(address)
+    return address if match and 0 < int(match[1]) <= 65535 else None
+
+
+def _agy_conversation_rpc(method: str, params: dict, env: Mapping[str, str]) -> dict:
+    address = _agy_ls_address(env)
+    if not address:
+        return {}
+    headers = {"Content-Type": "application/json", "Connect-Protocol-Version": "1"}
+    if token := env.get("ANTIGRAVITY_CSRF_TOKEN"):
+        headers["x-antigravity-csrf-token"] = token
+    endpoint = urlsplit(f"http://{address}")
+    host = "127.0.0.1" if endpoint.hostname == "localhost" else endpoint.hostname
+    connection = HTTPConnection(host, endpoint.port, timeout=1.5)
+    try:
+        connection.request("POST", f"/product.v1.ConversationService/{method}", json.dumps(params), headers)
+        with connection.getresponse() as response:
+            if response.status == 200:
+                result = json.loads(response.read(_WAKEUP_OUTPUT_READ_CAP))
+                if isinstance(result, dict):
+                    return result
+    except (OSError, HTTPException, ValueError, RecursionError):
+        pass
+    finally:
+        connection.close()
+    return {}
+
+
+def inspect_agy_conversation_state(conversation_id: str, *, env: Mapping[str, str] | None = None) -> str | None:
+    result = _agy_conversation_rpc("GetConversation", {"conversationId": conversation_id},
+                                   os.environ if env is None else env)
+    state = result.get("state")
+    state = state.get("runState") if isinstance(state, dict) else result.get("runState")
+    return state if state in ("RUN_STATE_RUNNING", "RUN_STATE_IDLE") else None
+
+
+def discover_harness_session(harness: str, *, workspace: str | None = None,
+                             env: Mapping[str, str] | None = None) -> dict | None:
+    """Discover a calling session and any locally configured control endpoint."""
+    env = os.environ if env is None else env
+    target = {}
+    field = "session_id"
+    if harness == "agy":
+        field = "conversation_id"
+        session = env.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+        if address := _agy_ls_address(env):
+            target["remote"] = f"http://{address}"
+        if not session:
+            result = _agy_conversation_rpc("ListConversations", {}, env)
+            conversations = result.get("conversations")
+            top = conversations[0] if isinstance(conversations, list) and conversations else None
+            session = (top.get("id") or top.get("conversationId")) if isinstance(top, dict) else None
+    elif harness == "dsh":
+        session = env.get("DSH_SESSION_ID", "").strip() or _dsh_session(env)
+    elif harness == "codex":
+        session = env.get("CODEX_THREAD_ID", "").strip() or env.get("CODEX_SESSION_ID", "").strip()
+        if remote := _codex_remote(env):
+            target["remote"] = remote
+    else:
+        return None
+    if isinstance(session, str) and session != "auto" and _SESSION_ID.fullmatch(session):
+        target[field] = session
+    secrets = [value for key, value in env.items() if value and (
+        key in {"COCO_TOKEN", "ANTIGRAVITY_CSRF_TOKEN"} or key.endswith("_API_KEY")
+    )]
+    target = {key: value for key, value in target.items() if all(secret not in value for secret in secrets)}
+    return target or None
+
+
+def resolve_wakeup_callback(callback: dict, *, workspace: str | None = None,
+                            env: Mapping[str, str] | None = None) -> dict:
+    harness = callback.get("harness")
+    session_fields = [field for field in ("session_id", "conversation_id") if callback.get(field) == "auto"]
+    remote_auto = callback.get("remote") == "auto"
+    infer_remote = harness == "codex" and session_fields and "remote" not in callback
+    if not session_fields and not remote_auto:
+        return dict(callback)
+    discovered = discover_harness_session(harness, workspace=workspace, env=env) or {}
+    resolved = dict(callback)
+    for field in session_fields:
+        session = discovered.get("session_id") or discovered.get("conversation_id")
+        if not session:
+            raise DeliveryError("INPUT_INVALID", "No calling session ID is available for this wakeup harness",
+                                details={"field_path": f"/callback/{field}"})
+        resolved[field] = session
+    if remote_auto or infer_remote:
+        if remote := discovered.get("remote"):
+            resolved["remote"] = remote
+        elif remote_auto:
+            raise DeliveryError("INPUT_INVALID", "No local control endpoint is available for this wakeup harness",
+                                details={"field_path": "/callback/remote"})
+    return resolved
+
+
+_RPC_MAX_MESSAGE = 4 * 1024 * 1024
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+class _CodexRemoteRpc:
+    def __init__(self, connection: socket.socket, deadline: float):
+        self.connection = connection
+        self.deadline = deadline
+        self.buffer = bytearray()
+        self.websocket = False
+        self.request_id = 0
+
+    def _set_timeout(self):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Codex control request timed out")
+        self.connection.settimeout(remaining)
+
+    def _receive(self):
+        self._set_timeout()
+        chunk = self.connection.recv(65536)
+        if not chunk:
+            raise EOFError("Codex control endpoint closed")
+        self.buffer.extend(chunk)
+
+    def _read(self, count):
+        while len(self.buffer) < count:
+            self._receive()
+        value = bytes(self.buffer[:count])
+        del self.buffer[:count]
+        return value
+
+    def _read_until(self, delimiter, limit):
+        while (end := self.buffer.find(delimiter)) < 0 and len(self.buffer) <= limit:
+            self._receive()
+        if end < 0 or end > limit:
+            raise ValueError("Oversized Codex control message")
+        return self._read(end + len(delimiter))[:-len(delimiter)]
+
+    def _send(self, payload):
+        self._set_timeout()
+        self.connection.sendall(payload)
+
+    def upgrade(self, endpoint):
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        expected = base64.b64encode(hashlib.sha1((key + _WS_GUID).encode("ascii")).digest())
+        self._send((f"GET {endpoint.path or '/'} HTTP/1.1\r\nHost: {endpoint.netloc}\r\n"
+                    "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                    f"Sec-WebSocket-Key: {key}\r\n\r\n").encode("ascii"))
+        status, *fields = self._read_until(b"\r\n\r\n", 16384).split(b"\r\n")
+        headers = {}
+        for line in fields:
+            name, separator, value = line.partition(b":")
+            if not separator:
+                raise ValueError("Invalid WebSocket response header")
+            headers[name.lower()] = value.strip()
+        if (status.split()[:2] != [b"HTTP/1.1", b"101"] or headers.get(b"sec-websocket-accept") != expected
+                or headers.get(b"upgrade", b"").lower() != b"websocket"
+                or b"upgrade" not in [part.strip() for part in headers.get(b"connection", b"").lower().split(b",")]):
+            raise ValueError("Invalid WebSocket upgrade response")
+        self.websocket = True
+
+    def _send_frame(self, opcode, payload):
+        length = len(payload)
+        header = bytes((0x80 | opcode, 0x80 | (length if length < 126 else 126 if length < 65536 else 127)))
+        if length >= 126:
+            header += length.to_bytes(2 if length < 65536 else 8, "big")
+        mask = os.urandom(4)
+        self._send(header + mask + bytes(value ^ mask[index % 4] for index, value in enumerate(payload)))
+
+    def _read_text(self):
+        if not self.websocket:
+            return self._read_until(b"\n", _RPC_MAX_MESSAGE)
+        chunks = bytearray()
+        fragmented = False
+        while True:
+            first, second = self._read(2)
+            final, opcode = bool(first & 0x80), first & 0x0F
+            length = second & 0x7F
+            if first & 0x70 or second & 0x80 or (opcode >= 8 and (not final or length > 125)):
+                raise ValueError("Invalid WebSocket frame")
+            if length in (126, 127):
+                length = int.from_bytes(self._read(2 if length == 126 else 8), "big")
+            if len(chunks) + length > _RPC_MAX_MESSAGE:
+                raise ValueError("Oversized WebSocket message")
+            payload = self._read(length)
+            if opcode == 8:
+                self._send_frame(8, payload)
+                raise EOFError("Codex WebSocket closed")
+            if opcode == 9:
+                self._send_frame(10, payload)
+                continue
+            if opcode == 10:
+                continue
+            if opcode != (0 if fragmented else 1):
+                raise ValueError("Expected WebSocket text")
+            chunks.extend(payload)
+            if final:
+                return bytes(chunks)
+            fragmented = True
+
+    def _message(self, method, params, **fields):
+        payload = json.dumps({"jsonrpc": "2.0", "method": method, "params": params, **fields}).encode("utf-8")
+        if self.websocket:
+            self._send_frame(1, payload)
+        else:
+            self._send(payload + b"\n")
+
+    def notify(self, method, params):
+        self._message(method, params)
+
+    def request(self, method, params):
+        self.request_id += 1
+        self._message(method, params, id=self.request_id)
+        while True:
+            self._set_timeout()
+            response = json.loads(self._read_text().decode("utf-8"))
+            if isinstance(response, dict) and "method" not in response and response.get("id") == self.request_id:
+                return response
+
+
+def _steer_codex(remote, session, message):
+    deadline = time.monotonic() + 3.0
+    steer_sent = False
+    try:
+        with ExitStack() as resources:
+            if remote.startswith("unix://"):
+                connection = resources.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+                connection.settimeout(3.0)
+                connection.connect(remote.removeprefix("unix://"))
+                rpc = _CodexRemoteRpc(connection, deadline)
+            else:
+                endpoint = urlsplit(remote)
+                port = endpoint.port or 80
+                if endpoint.hostname == "localhost":
+                    try:
+                        connection = socket.create_connection(("127.0.0.1", port), timeout=3.0)
+                    except OSError:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise
+                        connection = socket.create_connection(("::1", port), timeout=remaining)
+                else:
+                    connection = socket.create_connection((endpoint.hostname, port), timeout=3.0)
+                resources.enter_context(connection)
+                rpc = _CodexRemoteRpc(connection, deadline)
+                rpc.upgrade(endpoint)
+            response = rpc.request("initialize", {"clientInfo": {"name": "coco", "version": "1.0.0"}})
+            if "error" in response:
+                return None, "STEER_UNAVAILABLE"
+            rpc.notify("initialized", {})
+            response = rpc.request("thread/turns/list", {"threadId": session, "limit": 5,
+                                                        "itemsView": "notLoaded", "sortDirection": "desc"})
+            result = response.get("result")
+            turns = result.get("data") if isinstance(result, dict) else None
+            if not isinstance(turns, list) and isinstance(result, dict):
+                turns = result.get("turns")
+            if not isinstance(turns, list):
+                response = rpc.request("thread/read", {"threadId": session, "includeTurns": True})
+                result = response.get("result") or {}
+                thread = result.get("thread") if isinstance(result, dict) else None
+                turns = thread.get("turns") if isinstance(thread, dict) else None
+                if not isinstance(turns, list):
+                    return None, "STEER_UNAVAILABLE"
+            turn_id = next((turn["id"] for turn in turns if isinstance(turn, dict)
+                            and turn.get("status") == "inProgress" and isinstance(turn.get("id"), str)
+                            and _SESSION_ID.fullmatch(turn["id"])), None)
+            if not turn_id:
+                return None, "NO_ACTIVE_TURN"
+            steer_sent = True
+            response = rpc.request("turn/steer", {"threadId": session, "expectedTurnId": turn_id,
+                                                  "input": [{"type": "text", "text": message}]})
+            result = response.get("result")
+            returned_id = result.get("turnId") if isinstance(result, dict) else None
+            if isinstance(returned_id, str) and _SESSION_ID.fullmatch(returned_id):
+                return returned_id, None
+            if "activeTurnNotSteerable" in json.dumps(response.get("error")):
+                return None, "TURN_NOT_STEERABLE"
+            return None, "STEER_FAILED" if "error" in response else "STEER_UNCONFIRMED"
+    except (OSError, EOFError, ValueError, RecursionError):
+        return None, "STEER_UNCONFIRMED" if steer_sent else "STEER_UNAVAILABLE"
+
+
 @dataclass(frozen=True)
 class _SessionWakeup:
     name: str
 
     def validate(self, callback):
-        codex = self.name == "codex"
-        field = "session_id" if codex else "conversation_id"
-        allowed = {"harness", field} | (
-            {"remote", "json", "model", "reasoning_effort", "delivery_mode"} if codex else {"session_id"}
-        )
+        field = "conversation_id" if self.name == "agy" else "session_id"
+        alias = "session_id" if field == "conversation_id" else "conversation_id"
+        allowed = {"harness", field, alias, "remote", "delivery_mode"}
+        if self.name in {"codex", "agy"}:
+            allowed.update({"model", "reasoning_effort"})
+        if self.name == "codex":
+            allowed.add("json")
         require(callback.keys() <= allowed, "INPUT_INVALID", "Unsupported wakeup callback field")
-        selected = callback.get(field, callback.get("session_id"))
+        selected = callback.get(field, callback.get(alias))
         require(isinstance(selected, str) and selected != "auto" and _SESSION_ID.fullmatch(selected),
                 "INPUT_INVALID", f"A valid {field} is required")
-        if not codex and "conversation_id" in callback and "session_id" in callback:
-            require(callback["session_id"] == selected, "INPUT_INVALID", "Conflicting conversation identifiers")
+        if field in callback and alias in callback:
+            require(callback[alias] == selected, "INPUT_INVALID", "Conflicting conversation identifiers")
         target = {field: selected}
         if "delivery_mode" in callback:
             mode = callback["delivery_mode"]
-            require(isinstance(mode, str) and mode in ("auto", "resume", "queue"),
-                    "INPUT_INVALID", "callback.delivery_mode must be auto, resume, or queue")
+            require(isinstance(mode, str) and mode in ("auto", "steer", "queue", "resume"),
+                    "INPUT_INVALID", "callback.delivery_mode must be auto, steer, queue, or resume")
             target["delivery_mode"] = mode
         if "remote" in callback:
-            require(_local_remote(callback["remote"]), "INPUT_INVALID", "Wakeup remote must be a local Unix or loopback WebSocket address")
-            target["remote"] = callback["remote"]
+            remote = callback["remote"]
+            agy_http = (self.name == "agy" and isinstance(remote, str) and remote.startswith("http://")
+                        and _agy_ls_address({"ANTIGRAVITY_LS_ADDRESS": remote}) == remote.removeprefix("http://"))
+            require(_local_remote(remote) or agy_http, "INPUT_INVALID", "Wakeup remote must be a local endpoint")
+            target["remote"] = remote
         if "json" in callback:
             require(type(callback["json"]) is bool, "INPUT_INVALID", "callback.json must be a boolean")
             target["json"] = callback["json"]
@@ -173,21 +547,60 @@ class _SessionWakeup:
         return target
 
     def dispatch(self, callback, message, payload, *, report_update=None):
-        if self.name != "codex":
-            return self._run(["agy", "--resume", callback["conversation_id"], "--output-format", "json", "-p", message],
-                             None, on_failure=report_update)
+        mode = callback.get("delivery_mode", "auto")
+        if self.name in {"dsh", "agy"}:
+            if self.name == "dsh":
+                argv = ["dsh", "--profile", "headless", "--json", "--session-id", callback["session_id"],
+                        "--approval-policy", "never", message]
+            else:
+                session = callback["conversation_id"]
+                state = inspect_agy_conversation_state(session)
+                if state == "RUN_STATE_RUNNING" and mode == "steer":
+                    return {"delivered": False, "status": "FAILED", "delivery_mode": "steer",
+                            "reason": "TURN_NOT_STEERABLE"}
+                if state == "RUN_STATE_RUNNING" and mode in {"auto", "queue"}:
+                    for delay in (0.15, 0.3, 0.5, 1.0):
+                        time.sleep(delay)
+                        if inspect_agy_conversation_state(session) == "RUN_STATE_IDLE":
+                            break
+                    else:
+                        return {"delivered": False, "status": "FAILED", "reason": "SESSION_BUSY"}
+                argv = ["agy"]
+                if "model" in callback:
+                    argv.extend(("--model", callback["model"]))
+                if "reasoning_effort" in callback:
+                    argv.extend(("--effort", callback["reasoning_effort"]))
+                argv.extend(("--resume", session, "--output-format", "json", "-p", message))
+
+            def report_resume_failure(receipt):
+                report_update({**receipt, "capability_tier": "resume"})
+
+            receipt = self._run(argv, None, on_failure=report_resume_failure if report_update else None)
+            return {**receipt, "capability_tier": "resume"}
 
         session = callback["session_id"]
-        mode = callback.get("delivery_mode", "auto")
+        remote = callback.get("remote")
         remote_args = ["--remote", callback["remote"]] if "remote" in callback else []
         queue_argv = ["codex", "queue", *remote_args, "--thread", session, f"--message={message}", "--resume"]
+
+        def queue():
+            return {**self._run(queue_argv, None, delays=(None,), detach=False),
+                    "delivery_mode": "queue", "capability_tier": "queue"}
+
         if mode == "queue":
-            return {**self._run(queue_argv, None, delays=(None,), detach=False), "delivery_mode": "queue"}
-        queue_first = mode == "auto" and ("remote" in callback or _has_active_writer_lock(session))
+            return queue()
+        if mode == "steer" or (mode == "auto" and remote):
+            turn_id, reason = _steer_codex(remote, session, message) if remote else (None, "STEER_UNAVAILABLE")
+            if turn_id:
+                return {"delivered": True, "status": "DELIVERED", "delivery_mode": "steer",
+                        "capability_tier": "steer", "steered_turn_id": turn_id}
+            if mode == "steer" or reason in {"STEER_FAILED", "STEER_UNCONFIRMED"}:
+                return {"delivered": False, "status": "FAILED", "delivery_mode": "steer", "reason": reason}
+        queue_first = mode == "auto" and (remote or _has_active_writer_lock(session))
         if queue_first:
-            queued = self._run(queue_argv, None, delays=(None,), detach=False)
+            queued = queue()
             if queued["delivered"]:
-                return {**queued, "delivery_mode": "queue", "strategy": "queue_first"}
+                return {**queued, "strategy": "queue_first"}
 
         exec_args = []
         if "model" in callback:
@@ -202,16 +615,16 @@ class _SessionWakeup:
         def on_update(receipt):
             if report_update is not None:
                 with update_lock:
-                    report_update(receipt)
+                    report_update({**receipt, "capability_tier": "resume"})
 
         def recover(reason):
             if mode == "auto" and not queue_first:
-                queued = self._run(queue_argv, None, delays=(None,), detach=False)
+                queued = queue()
                 if queued["delivered"]:
-                    return {**queued, "delivery_mode": "queue", "fallback": "queue", "fallback_reason": reason}
+                    return {**queued, "fallback": "queue", "fallback_reason": reason}
             forked = self._run(["codex", "exec", "fork", "--skip-git-repo-check", *exec_args],
                                message, delays=(None,), on_failure=on_update)
-            return {**forked, "fallback": "fork", "fallback_reason": reason}
+            return {**forked, "capability_tier": "resume", "fallback": "fork", "fallback_reason": reason}
 
         def on_resume_failure(failure):
             # Publish the fork PID before its watcher can report a failure.
@@ -222,13 +635,13 @@ class _SessionWakeup:
                     if recovered["delivered"]:
                         failure = {**recovered, "late_recovery": True}
                 if report_update is not None:
-                    report_update(failure)
+                    report_update({"capability_tier": "resume", **failure})
 
         receipt = self._run(["codex", "exec", "resume", *remote_args, *exec_args], message,
                             short_active_writer_retry=True, on_failure=on_resume_failure)
         if receipt.get("reason") == "ACTIVE_WRITER_CONFLICT":
             return recover(receipt["reason"])
-        return receipt
+        return {**receipt, "capability_tier": "resume"}
 
     @staticmethod
     def _exit_failure(proc, out_file, err_file):
@@ -255,8 +668,7 @@ class _SessionWakeup:
     @staticmethod
     def _run(argv, stdin, *, delays=(0.5, 1.5, 3.0, 5.0, None), short_active_writer_retry=False,
              detach=True, on_failure=None):
-        env = {key: value for key, value in os.environ.items()
-               if key in {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT", "CODEX_HOME"}}
+        env = {key: value for key, value in os.environ.items() if key in _WAKEUP_ENV_KEYS}
         wait_timeout = 2.5 if detach else 15.0
         active_writer_retried = False
         for delay in delays:
@@ -348,4 +760,5 @@ class _FileSignal:
 
 register_wakeup_adapter("codex", _SessionWakeup("codex"))
 register_wakeup_adapter("agy", _SessionWakeup("agy"))
+register_wakeup_adapter("dsh", _SessionWakeup("dsh"))
 register_wakeup_adapter("file_signal", _FileSignal())

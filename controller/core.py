@@ -34,7 +34,7 @@ from .home_security import inspect_home_path_policy, require_private_home, updat
 from .jobs import PHASE_INTEGRATION_COMMANDS, TASK_WRITE_COMMANDS
 from .observability import correlation, identifier, request_secrets
 from .permissions import permission_view, require_supported_permission
-from .recovery import _machine_path
+from .recovery import _machine_path, _transaction
 from .resources import RESOURCE_FAILURES, ResourceError, resource_selection
 from .runner import redact_text
 from .storage import Store, canonical, digest
@@ -52,7 +52,11 @@ _INPUT_WAIT_REASONS = {"auth", "approval", "clarification"}
 _EFFORT_LADDER = ("low", "medium", "high", "xhigh", "ultra")
 _LOCAL_COMPLETION_FIELDS = ("completion_tier", "delivery_outcome", "verified_output_ref", "completion_review_ref",
                             "local_verification_id", "local_verification_ref", "verified_combined_tree")
+_LOCAL_OUTPUT_FIELDS = ("output_manifest_ref", "required_object_refs", "verified_git_commits", "rules_snapshot_ref",
+                        "integrated_into_base_commit")
+_PROGRESS_ADAPTERS = {"agy_exec", "dsh_headless", "codex_exec", "codex_app_server"}
 _PROGRESS_IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+_PROGRESS_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
 _AUTHORITY_OPERATOR_COMMANDS = {
     "harness.observe", "resources.observe", "resources.probe", "harness.probe",
     "resources.update", "resources.overview", "resources.bootstrap_local", "home.paths.get", "home.paths.update",
@@ -170,10 +174,14 @@ def _attempt_spool(store_root, attempt_id):
 
 def _progress_at(dir_fd):
     progress = _read_spool_json("progress.json", dir_fd=dir_fd, single_link=True) or {}
+    adapter = progress.get("adapter")
+    if not isinstance(adapter, str) or adapter not in _PROGRESS_ADAPTERS:
+        return None
     result = {}
-    for field in ("adapter", "conversation_id", "step_type", "step_state"):
+    for field in ("adapter", "conversation_id", "step_type", "step_state", "requested_model", "requested_effort"):
         value = progress.get(field)
-        if (isinstance(value, str) and _PROGRESS_IDENTIFIER.fullmatch(value)
+        pattern = _PROGRESS_MODEL if field == "requested_model" else _PROGRESS_IDENTIFIER
+        if (isinstance(value, str) and pattern.fullmatch(value)
                 and redact_text(value, request_secrets.get()) == value):
             result[field] = value
     index = progress.get("step_index")
@@ -188,6 +196,20 @@ def _progress_at(dir_fd):
 def _attempt_live_progress(store_root, attempt_id):
     with _attempt_spool(store_root, attempt_id) as dir_fd:
         return _progress_at(dir_fd) if dir_fd is not None else None
+
+
+def wave_attempt_ids(job):
+    return dict.fromkeys([*job.get("watched_attempt_ids", []),
+                          *(grant["attempt_id"] for grant in job["dispatch"]["granted"])])
+
+
+def _reset_task_workspace(task):
+    for field in ("worktree_common_dir", "resume_conversation_id"):
+        task.pop(field, None)
+    task.update(workspace=None, worktree_branch=None, worktree_base_commit=None,
+                task_revision=task["task_revision"] + 1, fresh_workspace_reset=True)
+    task["brief_digest"] = digest({"previous_brief_digest": task["brief_digest"],
+                                   "task_revision": task["task_revision"], "workspace": None})
 
 
 def _attempt_view(attempt, *, store_root=None, include_progress=True):
@@ -253,6 +275,7 @@ def default_health_scope(caller):
 class Controller:
     def __init__(self, state_dir, resource_source=None):
         self.store = Store(state_dir)
+        self._owner_thread = threading.get_ident()
         self._request_locks = {}
         self._request_locks_guard = threading.Lock()
         self.resources = None
@@ -413,6 +436,16 @@ class Controller:
 
     def execute(self, command, payload, caller, *, daemon_managed=False, preprobed=None, batch_member=False, lease=None):
         try:
+            if threading.get_ident() != self._owner_thread:
+                # Policy hooks can issue follow-up commands on a worker thread.
+                # Keep SQLite connections and transactions local to their owning thread.
+                source = self.resources.source if self.resources is not None else None
+                controller = Controller(self.store.root, source)
+                try:
+                    return controller._execute(command, payload, caller, daemon_managed=daemon_managed,
+                                               preprobed=preprobed, batch_member=batch_member, lease=lease)
+                finally:
+                    controller.close()
             return self._execute(command, payload, caller, daemon_managed=daemon_managed, preprobed=preprobed,
                                  batch_member=batch_member, lease=lease)
         except DeliveryError as error:
@@ -770,7 +803,43 @@ class Controller:
         return changes.propose_change(self, scope, p, caller)
 
     def change_apply(self, scope, p, caller):
-        return changes.apply_change(self, scope, p, caller)
+        if "align_to_target_head" in p:
+            _require_command_fields(p, align_to_target_head="boolean")
+        if p.get("align_to_target_head") is not True:
+            return changes.apply_change(self, scope, p, caller)
+        previous = self.store.get(scope, "change", p["change_id"])
+        applied = changes.apply_change(self, scope, p, caller)
+        if applied["state"] != "APPLIED" or previous["state"] == "APPLIED":
+            return applied
+        project = self.project(scope)
+        workspace = project["workspace"]
+        target_head = intent._target_branch_head(workspace, project["target_branch"], fallback_to_head=True)
+        require(target_head, "WORKSPACE_BASE_UNAVAILABLE", "The target workspace has no local Git head")
+        open_task_ids = {a["task_id"] for a in self.store.find(scope, "attempt") if stages.attempt_open(a)}
+        reopened, integrated = [], []
+        for task in self.store.find(scope, "task"):
+            task_id = task["task_id"]
+            if (task_id in applied["resulting_task_revisions"] or task_id in open_task_ids
+                    or not local_verification.completed_local_output(task)):
+                continue
+            role_kind = (task["role"], task["kind"])
+            if role_kind == ("test", "verification") and task.get("worktree_base_commit") != target_head:
+                for field in (*_LOCAL_OUTPUT_FIELDS, *_LOCAL_COMPLETION_FIELDS, *local_verification.RETRY_MARKERS):
+                    task.pop(field, None)
+                _reset_task_workspace(task)
+                task.update(state="READY", reopen_completed_local=True)
+                reopened.append(task_id)
+            elif role_kind == ("develop", "change") and local_verification._commits_integrated_into_base(
+                Path(workspace), task.get("verified_git_commits"), target_head,
+            ):
+                task["integrated_into_base_commit"] = target_head
+                integrated.append(task_id)
+            else:
+                continue
+            self.save(scope, "task", task_id, task)
+        applied["baseline_alignment"] = {"target_head": target_head, "reopened_test_task_ids": reopened,
+                                         "integrated_develop_task_ids": integrated}
+        return self.save(scope, "change", applied["change_id"], applied)
 
     def feedback_record(self, scope, p, caller):
         return changes.record_feedback(self, scope, p, caller)
@@ -1687,7 +1756,8 @@ class Controller:
         fresh_workspace = p.get("fresh_workspace", False)
         failed_task_states = {"BLOCKED", "FAILED", "LOST"} if fresh_workspace else {"BLOCKED"}
         if fresh_workspace:
-            require(task["state"] in failed_task_states and not task.get("pending_change_id")
+            reopening = p.get("reopen_completed_local") is True and task["state"] == "DONE"
+            require((reopening or task["state"] in failed_task_states) and not task.get("pending_change_id")
                     and not any(a["task_id"] == task["task_id"] and stages.attempt_open(a)
                                 for a in self.store.find(scope, "attempt")),
                     "STATE_CONFLICT", "Fresh workspace recovery requires a failed task with no open attempt or pending change")
@@ -1741,6 +1811,9 @@ class Controller:
                 # Keep the Develop outputs, but reverify completions backed by the superseded Test attempt.
                 prior_receipts = {row["verification_id"] for row in receipts
                                   if row.get("test_attempt_id") == attempt_id and row["status"] == "PASSED"}
+                project = self.project(scope)
+                target_head = (intent._target_branch_head(project["workspace"], project["target_branch"],
+                                                          fallback_to_head=True) if fresh_workspace else None)
                 for peer in self.store.find(scope, "task"):
                     if ((peer["role"], peer["kind"]) == ("develop", "change")
                             and peer.get("deliver_to") == "local"
@@ -1748,6 +1821,10 @@ class Controller:
                             and peer.get("local_verification_id") in prior_receipts
                             and not peer.get("pending_change_id") and not peer.get("policy_revalidation")
                             and peer["task_id"] not in open_task_ids):
+                        if target_head and local_verification._commits_integrated_into_base(
+                            Path(project["workspace"]), peer.get("verified_git_commits"), target_head,
+                        ):
+                            continue
                         for field in _LOCAL_COMPLETION_FIELDS:
                             peer.pop(field, None)
                         peer["state"] = "OUTPUT_READY"
@@ -1769,8 +1846,7 @@ class Controller:
             prior = self._require_attempt_budget(scope, task, chain)
             require(sum(a["option_id"] == attempt["option_id"] for a in prior) < chain["max_attempts_per_candidate"],
                     "RETRY_EXHAUSTED", "Candidate retry budget exhausted")
-        for field in ("output_manifest_ref", "required_object_refs", "verified_git_commits", "rules_snapshot_ref",
-                      "retry_effort_to", *local_verification.RETRY_MARKERS):
+        for field in (*_LOCAL_OUTPUT_FIELDS, "retry_effort_to", *local_verification.RETRY_MARKERS):
             task.pop(field, None)
         if retry_verification_id:
             task["retry_local_verification_id"] = retry_verification_id
@@ -1784,11 +1860,7 @@ class Controller:
         task.pop("resume_conversation_id", None)
         event = {}
         if fresh_workspace:
-            task.update(workspace=None, worktree_branch=None, worktree_base_commit=None,
-                        task_revision=task["task_revision"] + 1, fresh_workspace_reset=True)
-            task.pop("worktree_common_dir", None)
-            task["brief_digest"] = digest({"previous_brief_digest": task["brief_digest"],
-                                           "task_revision": task["task_revision"], "workspace": None})
+            _reset_task_workspace(task)
             event["fresh_workspace_reset"] = True
         elif prepared is not None:
             conversation_id, task_revision, attempt_revision, epoch, workspace = prepared
@@ -1839,14 +1911,15 @@ class Controller:
         if type(expected) is not int or task["revision"] != expected or not task.get("current_attempt_id"):
             return None
         attempt = self.attempt(scope, task["current_attempt_id"])
+        adapter = attempt["invocation"].get("adapter")
         if (attempt.get("terminal_confirmed") is not True
-                or attempt["invocation"].get("adapter") != "agy_exec" or not task.get("worktree_base_commit")
+                or adapter not in _PROGRESS_ADAPTERS or not task.get("worktree_base_commit")
                 or not task.get("workspace") or task["workspace"] != attempt.get("workspace")
                 or task["task_revision"] != attempt["task_revision"]):
             return None
         progress = _attempt_live_progress(self.store.root, attempt["attempt_id"]) or {}
         conversation_id = progress.get("conversation_id")
-        if not conversation_id or len(conversation_id) < 2 or progress.get("adapter", "agy_exec") != "agy_exec":
+        if not conversation_id or len(conversation_id) < 2 or progress.get("adapter") != adapter:
             return None
         project = self.project(scope)
         try:
@@ -1920,11 +1993,11 @@ class Controller:
             "verification_id": verification["verification_id"], "combined_tree": verification["combined_tree"],
             "oracle_id": verification.get("oracle_id"), "test_commit": verification["test_commit"],
             "develop_commits": local_verification.develop_commits(verification),
-            "bundle_sha256": bundle_sha, "notes": p.get("notes"),
+            "bundle_sha256": bundle_sha, "notes": p.get("notes"), "created_at": time.time(),
         }, None)
         self.store.event(scope, "candidate.frozen_local", {
             "candidate_id": identifier(key), "verification_id": verification["verification_id"],
-            "run_id": result["run_id"],
+            "run_id": result["run_id"], "created_at": result["created_at"],
         })
         return result
 
@@ -2271,7 +2344,8 @@ class Controller:
             require(task.get("state") in {"PLANNED", "READY"} and task["task_id"] not in open_attempt_tasks,
                     "STATE_CONFLICT",
                     f"Cannot bind Oracle to task {task['task_id']} in state {task.get('state')}")
-            require(intent.oracle_bind_target_current(oracle, task, open_attempt_tasks), "EVIDENCE_STALE",
+            require(intent.oracle_bind_target_current(oracle, task, open_attempt_tasks,
+                                                       allow_amended_tasks=p.get("allow_amended_tasks", False)), "EVIDENCE_STALE",
                     f"Oracle does not match active task inputs for {task['task_id']}")
         input_digests = oracle.setdefault("task_input_digests", {oracle["task_ids"][0]: oracle.get("task_input_digest")})
         input_digests.update({task["task_id"]: intent.oracle_input_digest(task) for task in tasks})
@@ -2910,6 +2984,7 @@ class Controller:
         job = self.store.put(scope, "wave_job", job_id, {
             "wave_job_id": job_id, "scope_id": scope, "run_id": stage, "status": "RUNNING",
             "created_at": now, "deadline": now + p.get("timeout_seconds", DEFAULT_WAVE_TIMEOUT_SECONDS),
+            "plan_revision": project["plan_revision"],
             "caller": vars(caller), "acquire": acquire if task_ids else None,
             "watched_attempt_ids": [a["attempt_id"] for a in watched], "dispatch": dispatch, "dispatched": False,
             "verification_status": None, "wakeup_receipt": None, "callback": callback,
@@ -3184,11 +3259,17 @@ class Controller:
         if command == "home.paths.get":
             return inspect_home_path_policy(self.store.root)
         if command == "wave.status":
-            view = self.wave_job_view(self.store.get(scope, "wave_job", p["wave_job_id"]))
-            ids = dict.fromkeys([
-                *view.get("watched_attempt_ids", []),
-                *(grant["attempt_id"] for grant in view["granted"]),
-            ])
+            job_id = p["wave_job_id"]
+            with _transaction(self.store.db, write=True):
+                job = self.store.get(scope, "wave_job", job_id)
+                ids = wave_attempt_ids(job)
+                if (job.get("consumed_at") is None and job["dispatched"] is True
+                        and all(not stages.attempt_open(self.attempt(scope, aid)) for aid in ids)
+                        and (job["status"] in {"COMPLETED", "FAILED"} or not job["auto_verify"]
+                             or job.get("verification") is not None or job.get("verification_status") in {"PASSED", "FAILED"})):
+                    job = self.save(scope, "wave_job", job_id, {**job, "consumed_at": time.time(),
+                                                               "consumed_by": "wave.status"})
+            view = self.wave_job_view(job)
             for attempt_id in ids:
                 if progress := _attempt_live_progress(self.store.root, attempt_id):
                     view.setdefault("attempts", []).append({"attempt_id": attempt_id, "live_progress": progress})
@@ -3240,7 +3321,6 @@ class Controller:
             kind = command.split(".")[0]
             return self.store.get(scope, kind, p[kind + "_id"])
         if command == "project.status":
-            from .recovery import _transaction
             with _transaction(self.store.db):
                 return {"project": self.project_view(self.project(scope)),
                         "tasks": self.store.find(scope, "task"),

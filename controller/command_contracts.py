@@ -216,6 +216,7 @@ COMMAND_CONTRACTS.update({
         ]),
     "change.apply": _contract(
         _CAS | {"change_id": "string", "decision_ref": "string"},
+        {"align_to_target_head": "boolean"},
         category="change", summary="Apply the approved plan change.",
         scope_kind="project", revision_field="revision", domain_validated=True,
         example_payload={"scope_id": "demo", "request_id": "apply-round-2", "change_id": "round-2",
@@ -601,7 +602,7 @@ COMMAND_CONTRACTS["oracle.review"] = _contract(
 COMMAND_CONTRACTS["oracle.bind"] = _contract(
     {"scope_id": "string", "request_id": "string", "oracle_id": "string", "expected_revision": "integer",
      "target_task_ids": "array"},
-    {"run_id": "string"}, reject_unknown=True, category="oracle",
+    {"run_id": "string", "allow_amended_tasks": "boolean"}, reject_unknown=True, category="oracle",
     summary="Bind a frozen Oracle to ready or planned Develop and verification Test tasks.",
     scope_kind="project", revision_field="revision",
     example_payload={"scope_id": "demo", "request_id": "bind-oracle", "oracle_id": "oracle-1",
@@ -762,7 +763,7 @@ COMMAND_CONTRACTS["task.retry"]["fields"]["effort"]["enum"] = list(_RETRY_EFFORT
 for _name, _values in (
     ("design_profile", DESIGN_PHILOSOPHY_PROFILES),
     ("execution_mode", LEASE_EXECUTION_MODES),
-    ("notify_on", ("wave_terminal", "any_terminal")),
+    ("notify_on", ("wave_terminal", "any_terminal", "failed_only", "none")),
 ):
     for _command in COMMAND_CONTRACTS.values():
         if _name in _command["fields"]:

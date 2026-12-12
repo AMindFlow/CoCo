@@ -21,7 +21,7 @@ from .command_contracts import (
     enrich_input_invalid, inspect_command_contract, json_type_name, list_command_contracts, validate_command_payload,
 )
 from .cli_protocol import TERMINAL_RESOURCE_FAILURES, terminal_protocol
-from .core import Caller, Controller, default_health_scope, suspect_diagnostics, wave_timings
+from .core import Caller, Controller, default_health_scope, suspect_diagnostics, wave_attempt_ids, wave_timings
 from .errors import DeliveryError, require
 from .github_flow import CANDIDATE_REVIEW_COMMANDS, validate_candidate_review_action
 from .home_security import ensure_private_home, require_private_home
@@ -29,10 +29,11 @@ from .observability import correlation, identifier, operation_log, public_error,
 from .permissions import require_supported_permission
 from .planned_handoff import assert_authority, authority_home_binding
 from .pr_sync import READY, READY_RECONCILE, SYNC
+from .recovery import _transaction
 from .runner import DISPATCH_MARKERS, PROOF_LINUX_TREE_ENDED, PROOF_NOT_STARTED, _launch_lock, request_cancel, write_json
 from .runner import __file__ as runner_file
 from .schemas import DEFAULT_CLI_WALL_SECONDS, execution_wall_limit
-from . import intent, macos_runner, runner, stages
+from . import intent, local_verification, macos_runner, runner, stages
 from .storage import canonical, digest
 from .jobs import BRANCH_COMMANDS, Jobs
 from .merge_queue import COMMANDS as QUEUE_COMMANDS, validate_queue_payload
@@ -235,29 +236,119 @@ class Daemon:
         wakeup_status = (job["wakeup_receipt"] or {}).get("status")
         if job["status"] != "RUNNING" and (job["callback"] is None or wakeup_status not in {None, "DISPATCHING"}):
             return
-        task = asyncio.create_task(self._run_wave_job(scope, job_id))
+        run = self._run_wave_job(scope, job_id)
+        if job["status"] == "RUNNING" and job["acquire"] is None and not wave_attempt_ids(job) and not job["auto_verify"]:
+            # Empty waves can claim their completion before yielding to another wave start.
+            task = asyncio.Task(run, loop=asyncio.get_running_loop(), eager_start=True)
+        else:
+            task = asyncio.create_task(run)
         self._wave_jobs[key] = task
         self.inflight.add(task)
         task.add_done_callback(self.inflight.discard)
         task.add_done_callback(lambda _: self._wave_jobs.pop(key, None))
 
+    def _stale_wave_wakeup(self, scope, project, job, payload):
+        if job.get("consumed_at") is not None:
+            return "WAVE_STATUS_CONSUMED"
+        store = self.core.store
+        siblings = [other for other in store.find(scope, "wave_job")
+                    if other["run_id"] == job["run_id"] and other["wave_job_id"] != job["wave_job_id"]]
+        created_at = job.get("created_at", 0)
+        if any(other.get("created_at", 0) > created_at for other in siblings):
+            return "SUPERSEDED_BY_NEWER_WAVE"
+
+        verification_id = (job.get("verification") or {}).get("verification_id")
+
+        def covers_candidate(record):
+            return (stages.run_id(record) == job["run_id"]
+                    and ((verification_id is not None and record.get("verification_id") == verification_id)
+                         or record.get("created_at", -1) >= created_at))
+
+        if any(covers_candidate(row) for row in store.find(scope, "local_candidate")) or any(
+            covers_candidate(json.loads(row["data"])) for row in store.db.execute(
+                "SELECT data FROM events WHERE scope=? AND kind='candidate.frozen_local'", (scope,),
+            )
+        ):
+            return "CANDIDATE_FROZEN"
+
+        ids = wave_attempt_ids(job)
+        attempts = [self.core.attempt(scope, aid) for aid in ids]
+        task_ids = {attempt["task_id"] for attempt in attempts}
+        for verification in store.find(scope, local_verification.KIND):
+            if (stages.run_id(verification) != job["run_id"] or verification["verification_id"] == verification_id
+                    or verification.get("created_at", -1) < created_at):
+                continue
+            verified_attempts = [verification.get("test_attempt_id"),
+                                 *(verification.get("develop_attempt_ids") or [verification.get("develop_attempt_id")])]
+            verified_tasks = [verification.get("test_task_id"),
+                              *(verification.get("develop_task_ids") or [verification.get("develop_task_id")])]
+            if ids.keys() & verified_attempts or task_ids.intersection(verified_tasks):
+                return "VERIFICATION_CONSUMED"
+
+        if job.get("plan_revision", project["plan_revision"]) != project["plan_revision"] or any(
+            current not in ids for task_id in task_ids
+            if (current := self.core.task(scope, task_id).get("current_attempt_id")) is not None
+        ):
+            return "TASK_SUPERSEDED"
+
+        callback = job["callback"]
+        target = callback.get("session_id") or callback.get("conversation_id")
+        if not target or payload["status"] not in {"COMPLETED", "FAILED"}:
+            return None
+        prior = max((
+            other for other in siblings
+            if other["status"] in {"COMPLETED", "FAILED"} and (other["wakeup_receipt"] or {}).get("delivered") is True
+            and (other["callback"] or {}).get("harness") == callback["harness"]
+            and ((other["callback"] or {}).get("session_id") or (other["callback"] or {}).get("conversation_id")) == target
+        ), key=lambda other: other.get("wakeup_claimed_at", other.get("finished_at", 0)), default=None)
+        if prior and prior.get("plan_revision", project["plan_revision"]) == project["plan_revision"]:
+            prior_status = prior.get("wakeup_payload_status")
+            if prior_status is None and prior.get("notify_on") != "any_terminal":
+                prior_status = prior["status"]
+            prior_claim = prior.get("wakeup_claimed_at", prior.get("finished_at", 0))
+            if (prior_status == payload["status"] and prior["verification_status"] == payload["verification_status"]
+                    and wave_attempt_ids(prior).keys() == ids.keys() and not any(
+                        stages.run_id(attempt) == job["run_id"]
+                        and max(attempt.get("created_at") or 0, attempt.get("ended_at") or 0) > prior_claim
+                        for attempt in store.find(scope, "attempt")
+                    )):
+                return "DUPLICATE_TARGET_STATE"
+        return None
+
     async def _run_wave_job(self, scope, job_id):
-        job = self.core.store.get(scope, "wave_job", job_id)
+        store = self.core.store
+        job = store.get(scope, "wave_job", job_id)
         caller = Caller(**job["caller"])
 
-        def update(**fields):
+        def save_job(**fields):
             nonlocal job
             job = self.core.save(scope, "wave_job", job_id, {**job, **fields})
 
+        def update(**fields):
+            nonlocal job
+            with _transaction(store.db, write=True):
+                job = store.get(scope, "wave_job", job_id)
+                save_job(**fields)
+
         async def wake(payload):
-            if not job["callback"] or job["wakeup_receipt"] is not None:
-                return
-            project = self.core.project(scope)
-            assert_authority(project)
-            stages.require_current_run(project, job["run_id"])
-            # Claim before invoking the external adapter. An interrupted claim is
-            # observationally unknown and is never replayed after daemon restart.
-            update(wakeup_receipt={"delivered": False, "status": "DISPATCHING"})
+            nonlocal job
+            with _transaction(store.db, write=True):
+                job = store.get(scope, "wave_job", job_id)
+                if not job["callback"] or job["wakeup_receipt"] is not None:
+                    return
+                project = self.core.project(scope)
+                assert_authority(project)
+                stages.require_current_run(project, job["run_id"])
+                if reason := self._stale_wave_wakeup(scope, project, job, payload):
+                    save_job(wakeup_receipt={"delivered": False, "status": "SUPPRESSED_STALE",
+                                             "suppressed_stale": True, "reason": reason})
+                    store.event(scope, "wave.wakeup_suppressed", {
+                        "wave_job_id": job_id, "reason": reason, "status": job["status"],
+                    })
+                    return
+                # An interrupted external claim is unknown and is never replayed.
+                save_job(wakeup_receipt={"delivered": False, "status": "DISPATCHING"},
+                         wakeup_claimed_at=time.time(), wakeup_payload_status=payload["status"])
             verification = payload["verification_status"]
             message = f"CoCo wave {job_id} is {payload['status']}"
             if verification:
@@ -319,8 +410,16 @@ class Daemon:
             return {key: job[key] for key in ("wave_job_id", "scope_id", "status", "verification_status")}
 
         async def finish_wakeup(payload):
+            skip_reason = None
+            if job["notify_on"] == "none":
+                skip_reason = "NOTIFY_NONE"
+            elif job["notify_on"] == "failed_only" and job["status"] == "COMPLETED":
+                skip_reason = "NOTIFY_FAILED_ONLY"
             try:
-                await wake(payload)
+                if skip_reason is None:
+                    await wake(payload)
+                elif job["callback"] is not None and job["wakeup_receipt"] is None:
+                    update(wakeup_receipt={"delivered": False, "status": "SKIPPED", "reason": skip_reason})
             except DeliveryError as error:
                 update(wakeup_receipt={"delivered": False, "status": "FAILED", "reason": error.code})
             await self._notify_events()
@@ -339,10 +438,7 @@ class Daemon:
                     update(dispatch=response["result"], dispatched=True)
                 else:
                     update(dispatch={"granted": [], "deferred": []}, dispatched=True)
-            ids = list(dict.fromkeys([
-                *job.get("watched_attempt_ids", []),
-                *(entry["attempt_id"] for entry in job["dispatch"]["granted"]),
-            ]))
+            ids = wave_attempt_ids(job)
             while not self.stopping:
                 async with self._event_cond:
                     attempts = [self.core.attempt(scope, aid) for aid in ids]
@@ -363,6 +459,7 @@ class Daemon:
                 if wake_first:
                     attempt = terminal[0]
                     await wake({**event(), "terminal_attempt_id": attempt["attempt_id"], "terminal_state": attempt["state"]})
+                    await self._notify_events()
             if self.stopping:
                 return
             require(intervention is None, "WAVE_ATTEMPT_FAILED", "A sandbox attempt requires intervention")

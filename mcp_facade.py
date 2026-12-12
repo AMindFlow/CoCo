@@ -9,6 +9,7 @@ warnings.filterwarnings("ignore", message=r"Field 'lifespan' has an incomplete d
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from adapters import wakeup_harnesses
 from cli.client import request
 from controller.command_contracts import DEFAULT_WAVE_TIMEOUT_SECONDS
 from controller.errors import DeliveryError
@@ -40,6 +41,12 @@ async def delivery_command(command: str, payload: dict) -> dict:
     try:
         if not os.environ.get("COCO_TOKEN"):
             raise DeliveryError("AUTH_REQUIRED", "MCP requires an explicitly scoped COCO_TOKEN")
+        if command in {"wave.start", "wave.advance"} and isinstance(callback := payload.get("callback"), dict):
+            resolver = getattr(wakeup_harnesses, "resolve_wakeup_callback", None)
+            if resolver is not None:
+                callback = callback.copy()
+                resolved = resolver(callback)
+                payload = {**payload, "callback": callback if resolved is None else resolved}
         return await request(command, payload, home=_HOME_OVERRIDE, token=os.environ["COCO_TOKEN"])
     except DeliveryError as error:
         raise ToolError(json.dumps({"code": error.code, "message": str(error), **error.details}, ensure_ascii=False)) from None
@@ -112,7 +119,7 @@ async def delivery_wave_advance(project_id: str, request_id: str, config_groups:
                                 caller_harness: str | None = None,
                                 execution_mode: Literal["auto", "native_lease", "cli_sandbox"] | None = None,
                                 lease_ttl_seconds: int | None = None, max_grants: int | None = None,
-                                notify_on: Literal["wave_terminal", "any_terminal"] | None = None) -> dict:
+                                notify_on: Literal["wave_terminal", "any_terminal", "failed_only", "none"] | None = None) -> dict:
     """Dispatch ready tasks, wait for the wave, and optionally run local verification."""
     payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
     return await delivery_command("wave.advance", {"scope_id": project_id, **payload})
@@ -169,7 +176,8 @@ async def delivery_wave_start(project_id: str, request_id: str, config_groups: l
                               auto_verify: bool = True, test_runner: str | None = None,
                               python_executable: str | None = None, node_executable: str | None = None,
                               ui_probe: dict | None = None, timeout_seconds: float = DEFAULT_WAVE_TIMEOUT_SECONDS,
-                              callback: dict | None = None, notify_on: Literal["wave_terminal", "any_terminal"] = "wave_terminal",
+                              callback: dict | None = None,
+                              notify_on: Literal["wave_terminal", "any_terminal", "failed_only", "none"] | None = None,
                               base_commit: str | None = None, constraints: dict | None = None,
                               max_attempts_per_candidate: int | None = None, max_total_attempts: int | None = None) -> dict:
     """Start a durable background wave with an optional wakeup callback."""

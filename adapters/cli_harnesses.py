@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import codecs
+from contextlib import contextmanager, suppress
 import errno
 import hashlib
 import inspect
@@ -32,7 +33,7 @@ from controller.command_contracts import SENSITIVE_FIELD_NAMES
 from controller.errors import DeliveryError, require
 
 
-ADAPTERS = frozenset({"codex_exec", "dsh_headless", "agy_exec", "stdio_file"})
+ADAPTERS = frozenset({"codex_exec", "codex_app_server", "dsh_headless", "agy_exec", "stdio_file"})
 ADAPTER_FAILURE_CLASSES = frozenset({
     "RESOURCE_AUTH",
     "RESOURCE_TRANSIENT",
@@ -79,6 +80,7 @@ _PERMISSION_TEXT_RE = re.compile(
 _ADAPTER_BY_HARNESS = {
     "codex": "codex_exec",
     "codex_exec": "codex_exec",
+    "codex_app_server": "codex_app_server",
     "dsh": "dsh_headless",
     "dsh_headless": "dsh_headless",
     "agy": "agy_exec",
@@ -89,6 +91,7 @@ _ADAPTER_BY_HARNESS = {
 
 _DEFAULT_FAMILY_BY_ADAPTER = {
     "codex_exec": "codex",
+    "codex_app_server": "codex",
     "dsh_headless": "dsh",
     "agy_exec": "agy",
     "stdio_file": "stdio",
@@ -96,6 +99,7 @@ _DEFAULT_FAMILY_BY_ADAPTER = {
 
 _DEFAULT_BINARY_BY_ADAPTER = {
     "codex_exec": "codex",
+    "codex_app_server": "codex",
     "dsh_headless": "dsh",
     "agy_exec": "agy",
 }
@@ -488,7 +492,7 @@ def probe_harness(harness: str, *, binary: str | None = None, family: str | None
     version = match.group(1) if match else None
 
     help_output = ""
-    if adapter == "codex_exec":
+    if adapter in {"codex_exec", "codex_app_server"}:
         code, help_output = _run_probe_cmd(
             [str(executable), "exec", "--help"], timeout=min(1.2, max(0.1, deadline - time.monotonic()))
         )
@@ -504,12 +508,9 @@ def probe_harness(harness: str, *, binary: str | None = None, family: str | None
 
     capabilities = _extract_capabilities(help_output)
 
-    if adapter == "codex_exec":
-        verified = (
-            version is not None
-            and (version == "0.174.0" or version.startswith("0.174."))
-            and "json_events" in capabilities
-        )
+    if adapter in {"codex_exec", "codex_app_server"}:
+        verified = (version is not None and version.startswith(("0.174.", "0.175."))
+                    and (adapter == "codex_app_server" or "json_events" in capabilities))
     elif adapter == "dsh_headless":
         verified = version == "0.2.2-rc.5"
     else:
@@ -580,7 +581,7 @@ def resolve_cli_invocation(
 
     driver = str(Path(__file__).resolve())
     model = requested_model.strip() if isinstance(requested_model, str) else ""
-    effort = requested_effort.strip() if isinstance(requested_effort, str) and requested_effort.strip() else "medium"
+    effort = requested_effort.strip() if isinstance(requested_effort, str) else ""
 
     if adapter == "codex_exec":
         allow_nested = invocation.get("allow_nested_subagents")
@@ -594,20 +595,16 @@ def resolve_cli_invocation(
         argv = [sys.executable, driver, "run", "--adapter", "codex_exec", "--binary", binary]
         if model:
             argv.extend(["--model", model])
-        argv.extend(["--effort", effort])
+        argv.extend(["--effort", effort or "medium"])
         if allow_nested is True:
             argv.append("--allow-nested-subagents")
-    elif adapter == "dsh_headless":
-        binary = (invocation.get("binary") or "dsh").strip()
-        argv = [sys.executable, driver, "run", "--adapter", "dsh_headless", "--binary", binary]
+    elif adapter in _DEFAULT_BINARY_BY_ADAPTER:
+        binary = (invocation.get("binary") or _DEFAULT_BINARY_BY_ADAPTER[adapter]).strip()
+        argv = [sys.executable, driver, "run", "--adapter", adapter, "--binary", binary]
         if model:
             argv.extend(["--model", model])
-    elif adapter == "agy_exec":
-        binary = (invocation.get("binary") or "agy").strip()
-        argv = [sys.executable, driver, "run", "--adapter", "agy_exec", "--binary", binary]
-        if model:
-            argv.extend(["--model", model])
-        argv.extend(["--effort", effort])
+        if effort or adapter == "agy_exec":
+            argv.extend(["--effort", effort or "medium"])
     else:
         command = invocation.get("command")
         require(
@@ -1081,10 +1078,10 @@ def _write_private_reference_file(artifact_dir: Path | str, filename: str, conte
         os.close(dir_fd)
 
 
-def _scrub_secret_text(text: str) -> str:
+def _scrub_secret_text(text: str, *, sensitive=()) -> str:
     from controller.runner import redact_text
 
-    scrubbed = redact_text(text)
+    scrubbed = redact_text(text, sensitive)
     scrubbed = re.sub(
         r"""(?i)(\bsocks(?:4a?|5h?)?://)[^/\s"'<>()\[\]{},;]+(@)""",
         r"\1[REDACTED]\2",
@@ -1784,7 +1781,7 @@ def _build_resume_delta_prompt(
     *,
     artifact_dir: Path | str | None = None,
 ) -> str:
-    """Build a concise incremental retry prompt for `agy_exec --resume <conversation_id>`."""
+    """Build a concise incremental prompt when retrying in an existing conversation."""
     task_id = str(context.get("task_id") or "").strip() or "unknown-task"
     parts = [f"Resume Delta Retry (Task: {task_id})"]
     owned = context.get("owned_paths") or []
@@ -1879,6 +1876,15 @@ def _git_run(workspace: str, *args: str) -> subprocess.CompletedProcess[str] | N
 def _is_git_worktree(workspace: str) -> bool:
     result = _git_run(workspace, "rev-parse", "--is-inside-work-tree")
     return result is not None and result.returncode == 0 and result.stdout.strip() == "true"
+
+
+def _git_common_dir(workspace: str) -> str | None:
+    result = _git_run(workspace, "rev-parse", "--path-format=absolute", "--git-common-dir", "--git-dir")
+    if result is not None and result.returncode == 0:
+        common, git_dir = result.stdout.splitlines()
+        if common != git_dir:
+            return common
+    return None
 
 
 def _git_head(workspace: str) -> str | None:
@@ -2114,6 +2120,62 @@ def _extract_codex_error(event: dict) -> tuple[str | None, str]:
     return code, "\n".join(messages)
 
 
+def _json_object(line: str | bytes) -> dict | None:
+    try:
+        value = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+class _StreamingProgress:
+    def __init__(self, path: Path, adapter: str, model: str | None, effort: str | None):
+        self.path = path
+        self.metadata = {"adapter": adapter}
+        for key, value in (("requested_model", model), ("requested_effort", effort)):
+            if value and _scrub_secret_text(value) == value:
+                self.metadata[key] = value
+        self.reset()
+
+    def reset(self):
+        self.conversation_id = None
+        self.step_index = 0
+
+    def observe(self, kind, state, conversation_id=None):
+        self.conversation_id = _validate_progress_conversation_id(conversation_id) or self.conversation_id
+        self.step_index += 1
+        payload = {**self.metadata, "updated_at": round(time.time(), 3),
+                   "step_index": self.step_index, "step_type": kind.replace("/", "."), "step_state": state}
+        if self.conversation_id is not None:
+            payload["conversation_id"] = self.conversation_id
+        with suppress(OSError):
+            _write_json_atomic(self.path, payload)
+
+
+@contextmanager
+def _preview_bridge(context: dict):
+    workspace = Path(context["workspace"])
+    if (not _is_readonly_analysis(context) and context.get("role") == "develop"
+            and (context.get("task_brief") or {}).get("kind") == "change"
+            and not _is_pure_backend_develop_task(context) and workspace.is_dir()):
+        from controller.ui_mock_preview import PreviewBridge
+
+        with TemporaryDirectory(prefix="coco-preview-") as bridge_dir:
+            bridge_path = Path(bridge_dir)
+            os.chmod(bridge_path, 0o700)
+            with PreviewBridge(workspace, bridge_path, max_requests=12):
+                yield bridge_dir, {"COCO_PREVIEW_BRIDGE_DIR": bridge_dir}
+    else:
+        yield None, None
+
+
+_CODEX_EXEC_STATES = {
+    "thread.started": "INIT", "turn.started": "STARTED", "turn.completed": "COMPLETED",
+    "turn.failed": "FAILED", "item.started": "STARTED", "item.updated": "RUNNING",
+    "item.completed": "COMPLETED", "error": "ERROR",
+}
+
+
 def _run_codex_exec(
     context: dict,
     result_path: Path,
@@ -2144,29 +2206,21 @@ def _run_codex_exec(
     if normalized_effort:
         cmd.extend(["-c", f'model_reasoning_effort="{normalized_effort}"'])
     sandbox_mode = "read-only" if is_readonly_analysis else "workspace-write"
-    use_preview_bridge = (
-        not is_readonly_analysis
-        and context.get("role") == "develop"
-        and (context.get("task_brief") or {}).get("kind") == "change"
-        and not _is_pure_backend_develop_task(context)
-        and Path(workspace).is_dir()
-    )
-    if use_preview_bridge:
-        from controller.ui_mock_preview import PreviewBridge
+    progress = _StreamingProgress(result_path.parent / "progress.json", "codex_exec", model, effort)
 
-        with TemporaryDirectory(prefix="coco-preview-") as bridge_dir:
-            bridge_path = Path(bridge_dir)
-            os.chmod(bridge_path, 0o700)
-            cmd.extend(["--sandbox", sandbox_mode, "--add-dir", str(bridge_path), "-C", workspace, prompt])
-            with PreviewBridge(Path(workspace), bridge_path, max_requests=12):
-                completed = _run_streamed(
-                    cmd,
-                    workspace,
-                    extra_env={"COCO_PREVIEW_BRIDGE_DIR": str(bridge_path)},
-                )
-    else:
-        cmd.extend(["--sandbox", sandbox_mode, "-C", workspace, prompt])
-        completed = _run_streamed(cmd, workspace)
+    def on_stdout_line(line):
+        event = _json_object(line) or {}
+        kind = event.get("type")
+        if isinstance(kind, str) and kind in _CODEX_EXEC_STATES:
+            thread_id = event.get("thread_id") if kind == "thread.started" else None
+            progress.observe(kind, _CODEX_EXEC_STATES[kind], thread_id)
+
+    with _preview_bridge(context) as (bridge_dir, env):
+        cmd.extend(["--sandbox", sandbox_mode])
+        if bridge_dir:
+            cmd.extend(["--add-dir", bridge_dir])
+        cmd.extend(["-C", workspace, prompt])
+        completed = _run_streamed(cmd, workspace, extra_env=env, on_stdout_line=on_stdout_line)
 
     turn_completed = False
     turn_failed = False
@@ -2220,6 +2274,198 @@ def _run_codex_exec(
         _write_empty_output(outcome_path, context, "codex_exec", text_output)
         return 1
 
+    _write_result(result_path, context, outputs)
+    return 0
+
+
+def _app_server_messages(proc, stderr: bytearray):
+    pending = bytearray()
+    with selectors.DefaultSelector() as selector:
+        selector.register(proc.stdout, selectors.EVENT_READ)
+        selector.register(proc.stderr, selectors.EVENT_READ)
+        while selector.get_map():
+            ready = selector.select(timeout=0.1)
+            if not ready and proc.poll() is not None:
+                break
+            for key, _ in ready:
+                chunk = os.read(key.fd, _STREAM_CHUNK_BYTES)
+                if not chunk:
+                    selector.unregister(key.fd)
+                if key.fileobj is proc.stderr:
+                    stderr.extend(chunk[:max(0, _STDERR_RETAIN_LIMIT - len(stderr))])
+                    continue
+                pending.extend(chunk)
+                while (end := pending.find(b"\n")) >= 0:
+                    line = bytes(pending[:end])
+                    del pending[:end + 1]
+                    if message := _json_object(line):
+                        yield message
+    if pending and (message := _json_object(bytes(pending))):
+        yield message
+
+
+def _run_codex_app_server(
+    context: dict,
+    result_path: Path,
+    outcome_path: Path,
+    *,
+    binary: str,
+    model: str | None = None,
+    effort: str | None = None,
+) -> int:
+    workspace = context["workspace"]
+    readonly = _is_readonly_analysis(context)
+    head_before = None if readonly else _git_head(workspace)
+    resume_id = _retry_conversation_id(context)
+    progress = _StreamingProgress(result_path.parent / "progress.json", "codex_app_server", model, effort)
+    request_id = 0
+    thread_id = None
+    turn_id = None
+    completed_turn = None
+    turn_error = None
+    assistant_messages = {}
+    stderr = bytearray()
+
+    def send(**message):
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", **message}).encode("utf-8") + b"\n")
+        proc.stdin.flush()
+
+    def observe(message):
+        nonlocal completed_turn, turn_id, turn_error
+        method = message.get("method")
+        params = message.get("params")
+        if not isinstance(params, dict) or params.get("threadId", thread_id) != thread_id:
+            return
+        turn = params.get("turn")
+        turn = turn if isinstance(turn, dict) else {}
+        event_turn_id = turn.get("id") or params.get("turnId")
+        if turn_id and event_turn_id and event_turn_id != turn_id:
+            return
+        if method == "turn/started":
+            turn_id = event_turn_id or turn_id
+            progress.observe(method, "STARTED")
+        elif method == "turn/completed":
+            completed_turn = turn or params
+            status = "COMPLETED" if completed_turn.get("status") == "completed" else "FAILED"
+            progress.observe(method, status)
+        elif method in ("item/started", "item/completed", "item/agentMessage/delta"):
+            progress.observe(method, "COMPLETED" if method == "item/completed" else "RUNNING")
+            item = params.get("item")
+            if method == "item/completed" and isinstance(item, dict) and item.get("type") in ("agentMessage", "agent_message"):
+                if isinstance(item.get("text"), str) and item["text"]:
+                    assistant_messages[item.get("id") or params.get("itemId") or None] = item["text"]
+            elif method == "item/agentMessage/delta" and isinstance(params.get("delta"), str):
+                key = params.get("itemId")
+                assistant_messages[key] = assistant_messages.get(key, "") + params["delta"]
+        elif method == "error" and params.get("willRetry") is not True:
+            turn_error = params
+
+    def request(method, params, *, on_notification=None):
+        nonlocal request_id
+        request_id += 1
+        send(id=request_id, method=method, params=params)
+        for message in messages:
+            if "method" not in message and message.get("id") == request_id:
+                return message
+            if on_notification is not None:
+                on_notification(message)
+        raise EOFError("app-server closed before its response")
+
+    def handle_turn_message(message):
+        if "id" in message and "method" in message:
+            send(id=message["id"], error={"code": -32601, "message": "Unsupported server request"})
+        else:
+            observe(message)
+
+    def buffer_turn_message(message):
+        if "id" in message and "method" in message:
+            handle_turn_message(message)
+        else:
+            early_notifications.append(message)
+
+    failure = None
+    failure_reason = "codex_app_server protocol failed"
+    with _preview_bridge(context) as (bridge_dir, bridge_env):
+        child_env = _safe_env(_SAFE_ENV_KEYS | {"CODEX_HOME"})
+        child_env.update(bridge_env or {})
+        proc = subprocess.Popen(
+            [binary, "app-server", "--stdio"], cwd=workspace, env=child_env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+        )
+        messages = _app_server_messages(proc, stderr)
+        try:
+            response = request("initialize", {"clientInfo": {"name": "vscode", "version": "1.0.0"}})
+            if "error" not in response:
+                send(method="initialized", params={})
+                if resume_id:
+                    response = request("thread/resume", {"threadId": resume_id, "cwd": str(workspace)})
+                    if "error" in response:
+                        resume_id = None
+                if not resume_id:
+                    params = {"cwd": str(workspace), "approvalPolicy": "never", "ephemeral": False,
+                              "sandbox": "read-only" if readonly else "workspace-write",
+                              "persistExtendedHistory": True}
+                    if model:
+                        params["model"] = model
+                    if not readonly:
+                        roots = [str(workspace)]
+                        roots.extend(path for path in (_git_common_dir(workspace), bridge_dir) if path)
+                        params["runtimeWorkspaceRoots"] = roots
+                    response = request("thread/start", params)
+            thread_result = response.get("result") or {}
+            if isinstance(thread_result, dict):
+                thread = thread_result.get("thread")
+                thread_id = (thread.get("id") if isinstance(thread, dict) else None) or thread_result.get("threadId")
+            if "error" not in response and _validate_resume_conversation_id(thread_id):
+                progress.observe("thread/resume" if resume_id else "thread/start", "INIT", thread_id)
+                prompt = (_build_resume_delta_prompt(context, artifact_dir=result_path.parent) if resume_id
+                          else _build_prompt(context, _fetch_oracle(context), artifact_dir=result_path.parent))
+                params = {"threadId": thread_id, "input": [{"type": "text", "text": prompt}]}
+                if normalized_effort := _normalize_codex_effort(effort):
+                    params["effort"] = normalized_effort
+                early_notifications = []
+                response = request("turn/start", params, on_notification=buffer_turn_message)
+                if "error" not in response:
+                    turn_result = response.get("result")
+                    if isinstance(turn_result, dict):
+                        turn = turn_result.get("turn")
+                        turn_id = (turn.get("id") if isinstance(turn, dict) else None) or turn_result.get("turnId")
+                    for notification in early_notifications:
+                        observe(notification)
+                    while completed_turn is None and (message := next(messages, None)) is not None:
+                        handle_turn_message(message)
+            if "error" in response:
+                failure = response
+        except (EOFError, BrokenPipeError):
+            failure_reason = "codex_app_server exited without turn/completed"
+        finally:
+            messages.close()
+            with suppress(OSError):
+                proc.stdin.close()
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                pass
+            _kill_probe_group(proc.pid)
+            proc.wait()
+            proc.stdout.close()
+            proc.stderr.close()
+
+    if failure is not None or not completed_turn or completed_turn.get("status") != "completed":
+        code, detail = _extract_codex_error(failure or completed_turn or turn_error or {})
+        classified = _classify_failure(code=code, text=detail + "\n" + stderr.decode("utf-8", errors="replace"))
+        if completed_turn is not None:
+            failure_reason = "codex_app_server reported an unsuccessful turn/completed"
+        elif failure is None:
+            failure_reason = "codex_app_server exited without turn/completed"
+        _write_outcome(outcome_path, classified or "EXECUTION_FAILED", failure_reason)
+        return 1
+
+    text_output = "\n\n".join(assistant_messages.values()) or None
+    outputs = _detect_outputs(context, head_before=head_before, text_output=text_output)
+    if not outputs:
+        _write_empty_output(outcome_path, context, "codex_app_server", text_output)
+        return 1
     _write_result(result_path, context, outputs)
     return 0
 
@@ -2408,6 +2654,13 @@ def _validate_resume_conversation_id(value: object) -> str | None:
     return value
 
 
+def _retry_conversation_id(context: dict) -> str | None:
+    return _validate_resume_conversation_id(
+        (context.get("inputs") or {}).get("resume_conversation_id")
+        or (context.get("retry_context") or {}).get("resume_conversation_id")
+    )
+
+
 def _run_agy_exec(
     context: dict,
     result_path: Path,
@@ -2507,23 +2760,8 @@ def _run_agy_exec(
             proc_res, parsed_event = _invoke(None, bridge_path)
         return proc_res, parsed_event
 
-    use_preview_bridge = (
-        not is_readonly_analysis
-        and context.get("role") == "develop"
-        and (context.get("task_brief") or {}).get("kind") == "change"
-        and not _is_pure_backend_develop_task(context)
-        and Path(workspace).is_dir()
-    )
-    if use_preview_bridge:
-        from controller.ui_mock_preview import PreviewBridge
-
-        with TemporaryDirectory(prefix="coco-preview-") as bridge_dir:
-            bridge_path = Path(bridge_dir)
-            os.chmod(bridge_path, 0o700)
-            with PreviewBridge(Path(workspace), bridge_path, max_requests=12):
-                completed, event = _run_with_optional_resume(bridge_path)
-    else:
-        completed, event = _run_with_optional_resume(None)
+    with _preview_bridge(context) as (bridge_dir, _):
+        completed, event = _run_with_optional_resume(Path(bridge_dir) if bridge_dir else None)
 
     classified: str | None = None
     msg = ""
@@ -2582,72 +2820,100 @@ def _run_dsh_headless(
     outcome_path: Path,
     *,
     binary: str,
+    model: str | None = None,
+    effort: str | None = None,
 ) -> int:
     from controller import dsh_headless
 
-    oracle_text = _fetch_oracle(context)
-    prompt = _build_prompt(context, oracle_text, artifact_dir=result_path.parent)
     workspace = context["workspace"]
-    head_before = None if _is_readonly_analysis(context) else (_git_head(workspace) if _is_git_worktree(workspace) else None)
+    readonly = _is_readonly_analysis(context)
+    head_before = None if readonly else _git_head(workspace)
+    sandbox = "read-only" if readonly else "workspace-write"
+    base_cmd = [binary, "--profile", "headless", "--json", "--permission-mode", sandbox, "--approval-policy", "never"]
+    if git_dir := _git_common_dir(workspace):
+        base_cmd.extend(["--add-dir", git_dir])
 
-    cmd = [binary, "--profile", "headless", "--json", prompt]
-    completed = _run_streamed(cmd, workspace)
+    progress = _StreamingProgress(result_path.parent / "progress.json", "dsh_headless", model, effort)
+    states = {"session": "INIT", "status": "RUNNING", "thinking": "RUNNING", "tool_call": "STARTED",
+              "tool_result": "COMPLETED", "text": "RUNNING", "final": "FAILED"}
 
-    terminal = dsh_headless.Terminal()
-    final_completed = False
-    final_error = False
-    classified: str | None = None
-    text_chunks: list[str] = []
-
-    for line in completed.stdout.splitlines(keepends=True):
-        terminal.observe(line.encode("utf-8"))
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(event, dict):
-            continue
+    def on_stdout_line(line):
+        event = _json_object(line) or {}
         kind = event.get("type")
-        if kind == "text":
-            if "sessionId" in event and terminal.session_id is not None and event.get("sessionId") != terminal.session_id:
-                continue
-            chunk = event.get("text") if isinstance(event.get("text"), str) else event.get("content")
-            if isinstance(chunk, str) and chunk:
-                text_chunks.append(chunk)
-        elif kind == "final":
-            if terminal.session_id is None or event.get("sessionId") != terminal.session_id:
-                continue
-            reason = event.get("reason")
-            if isinstance(reason, dict):
-                if reason.get("kind") == "completed":
-                    final_completed = True
-                elif reason.get("kind") == "error":
-                    final_error = True
-                    error = reason.get("error")
-                    code = error.get("code") if isinstance(error, dict) else None
-                    message = error.get("message") if isinstance(error, dict) else str(error or "")
-                    detected = _classify_failure(code=code, text=message or "")
-                    if detected and classified is None:
-                        classified = detected
+        if not isinstance(kind, str) or kind not in states:
+            return
+        conversation_id = event.get("sessionId")
+        if kind != "session" and conversation_id is not None and conversation_id != progress.conversation_id:
+            return
+        state = states[kind]
+        if kind == "status":
+            state = _validate_progress_step_state(event.get("status")) or state
+        elif kind == "final" and isinstance(event.get("reason"), dict) and event["reason"].get("kind") == "completed":
+            state = "COMPLETED"
+        progress.observe(kind, state, conversation_id if kind == "session" else None)
 
-    if classified is None and terminal.valid and terminal.failure:
-        classified = terminal.failure
+    def invoke(resume_id, env):
+        cmd = list(base_cmd)
+        if resume_id:
+            cmd.extend(["--session-id", resume_id])
+            prompt = _build_resume_delta_prompt(context, artifact_dir=result_path.parent)
+        else:
+            prompt = _build_prompt(context, _fetch_oracle(context), artifact_dir=result_path.parent)
+        completed = _run_streamed([*cmd, prompt], workspace, extra_env=env, on_stdout_line=on_stdout_line)
+        terminal = dsh_headless.Terminal()
+        reason = {}
+        text_chunks = []
+        for line in completed.stdout.splitlines(keepends=True):
+            terminal.observe(line.encode("utf-8"))
+            if not terminal.valid:
+                break
+            event = _json_object(line) or {}
+            if event.get("type") == "text":
+                chunk = event.get("text") if isinstance(event.get("text"), str) else event.get("content")
+                if isinstance(chunk, str):
+                    text_chunks.append(chunk)
+            elif event.get("type") == "final" and isinstance(event.get("reason"), dict):
+                reason = event["reason"]
+        return completed, terminal, reason, "".join(text_chunks) or None
+
+    with _preview_bridge(context) as (bridge_dir, env):
+        if bridge_dir:
+            base_cmd.extend(["--add-dir", bridge_dir])
+        if "DSH_HOME" in os.environ:
+            env = {**(env or {}), "DSH_HOME": os.environ["DSH_HOME"]}
+        resume_id = _retry_conversation_id(context)
+        completed, terminal, reason, text_output = invoke(resume_id, env)
+        if resume_id and (completed.returncode != 0 or not terminal.valid or not terminal.final
+                          or reason.get("kind") != "completed"):
+            progress.reset()
+            with suppress(FileNotFoundError):
+                progress.path.unlink()
+            completed, terminal, reason, text_output = invoke(None, env)
+
+    code, message = _extract_codex_error(reason) if reason.get("kind") == "error" else (None, "")
+    classified = _classify_failure(code=code, text=message) or (terminal.failure if terminal.valid else None)
 
     if completed.returncode != 0:
         if classified is None:
             classified = _classify_failure(text=completed.stderr + "\n" + completed.stdout)
-        _write_outcome(outcome_path, classified or "EXECUTION_FAILED", f"dsh_headless exited with status {completed.returncode}")
+        first_line = next((line for line in (message + "\n" + completed.stderr).splitlines() if line.strip()), "")
+        sensitive = tuple(os.fsencode(value) for key, value in os.environ.items()
+                          if key in {"COCO_TOKEN", "ANTIGRAVITY_CSRF_TOKEN"} or key.endswith("_API_KEY"))
+        detail = " ".join(_scrub_secret_text(first_line, sensitive=sensitive).split())[:240].rstrip()
+        summary = f"dsh_headless exited with status {completed.returncode}"
+        if detail:
+            summary += f": {detail}"
+        _write_outcome(outcome_path, classified or "EXECUTION_FAILED", summary)
         return completed.returncode if completed.returncode > 0 else 1
 
-    if final_error:
+    if reason.get("kind") == "error":
         _write_outcome(outcome_path, classified or "EXECUTION_FAILED", "dsh_headless reported final error")
         return 1
 
-    if not (terminal.valid and terminal.final and final_completed):
+    if not (terminal.valid and terminal.final and reason.get("kind") == "completed"):
         _write_outcome(outcome_path, "RESULT_INVALID", "dsh_headless exited 0 without completed final event")
         return 1
 
-    text_output = "".join(text_chunks) if text_chunks else None
     outputs = _detect_outputs(context, head_before=head_before, text_output=text_output)
     if not outputs:
         _write_empty_output(outcome_path, context, "dsh_headless", text_output)
@@ -2695,6 +2961,11 @@ def _run_stdio_file(
     return 0
 
 
+def _exit_on_sigterm(signum, _frame):
+    # The app-server owns a separate process group. Unwind the driver to reap it.
+    raise SystemExit(128 + signum)
+
+
 def main(argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
     if "--" in raw:
@@ -2709,7 +2980,7 @@ def main(argv: list[str] | None = None) -> int:
     run_parser.add_argument("--adapter", required=True, choices=sorted(ADAPTERS))
     run_parser.add_argument("--binary", default="")
     run_parser.add_argument("--model", default="")
-    run_parser.add_argument("--effort", default="medium")
+    run_parser.add_argument("--effort")
     run_parser.add_argument("--allow-nested-subagents", action="store_true", default=False)
     args = parser.parse_args(head)
 
@@ -2726,7 +2997,7 @@ def main(argv: list[str] | None = None) -> int:
                 outcome_path,
                 binary=args.binary or "codex",
                 model=args.model,
-                effort=args.effort,
+                effort=args.effort if args.effort is not None else "medium",
                 allow_nested_subagents=args.allow_nested_subagents,
             )
         if args.adapter == "dsh_headless":
@@ -2735,7 +3006,22 @@ def main(argv: list[str] | None = None) -> int:
                 result_path,
                 outcome_path,
                 binary=args.binary or "dsh",
+                model=args.model,
+                effort=args.effort,
             )
+        if args.adapter == "codex_app_server":
+            previous_handler = signal.signal(signal.SIGTERM, _exit_on_sigterm)
+            try:
+                return _run_codex_app_server(
+                    context,
+                    result_path,
+                    outcome_path,
+                    binary=args.binary or "codex",
+                    model=args.model,
+                    effort=args.effort,
+                )
+            finally:
+                signal.signal(signal.SIGTERM, previous_handler)
         if args.adapter == "agy_exec":
             return _run_agy_exec(
                 context,
@@ -2743,7 +3029,7 @@ def main(argv: list[str] | None = None) -> int:
                 outcome_path,
                 binary=args.binary or "agy",
                 model=args.model,
-                effort=args.effort,
+                effort=args.effort if args.effort is not None else "medium",
             )
         if not passthrough:
             _write_outcome(outcome_path, "EXECUTION_FAILED", "stdio_file adapter requires a child command")

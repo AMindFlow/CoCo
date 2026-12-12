@@ -45,6 +45,17 @@ coco-github-setup --repo OWNER/REPO --gate-app 123456 --check 'build=15368'
 
 工具配置默认分支。如默认分支名不是 `main`，将 CoCo 项目的 `spec_profile.activation_ref` 设为相同的完整 ref。原生队列需要 GitHub 支持，组织的私有仓库需要 Enterprise Cloud。CI 工作流的 `pull_request` 与 `merge_group` 触发、Integrate App 的单仓授权、独立 Review 和真实门禁回执均按[管理员配置清单](../workflow/security.md#管理员配置清单)准备。
 
+### CoCo 自举切回 Tier 3 门禁核验清单
+
+- 确认 `v0.2.0` 或 `v0.3.0` 的常驻 `deliveryd` 已在 CoCo 自举中稳定运行。核对 Leader、Test、Develop、Integrate 四个角色的 GitHub App 均只授权 `AMindFlow/CoCo`。
+- 运行下列只读预览，对照 GitHub 上的必需检查名称、检查来源 App、门禁 App 和默认分支保护。
+
+```sh
+coco-github-setup --repo AMindFlow/CoCo --check "behavior (ubuntu-latest, 3.12)=15368" --check "behavior (macos-latest, 3.12)=15368" --check "checkout-evidence=15368" --tier tier3 --gate-app 5993706 --dry-run
+```
+
+- 仓库管理员审核预览后，方可在交互终端手动使用 `--apply` 并回读实际门禁。Agent 只执行只读预览，禁止自动执行 `--apply`。
+
 ## 连接与权限
 
 CLI 默认使用状态目录中的 operator 连接。通过 `credential.issue` 为项目签发 Leader 连接，为当前任务 attempt 签发 Worker 连接。`COCO_TOKEN` 指定连接凭据；角色由 daemon 的绑定确定，不读取 payload 自报的角色。

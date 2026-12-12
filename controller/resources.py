@@ -22,7 +22,10 @@ RESOURCE_FAILURES = (
 )
 TRANSIENT_FAILURE_COOLDOWN = timedelta(seconds=60)
 ENTRY_KEYS = ("model", "effort", "harness")
-HARNESS_FAMILY_ALIASES = {"codex_exec": "codex", "agy_exec": "agy", "dsh_headless": "dsh", "stdio_file": "stdio"}
+HARNESS_FAMILY_ALIASES = {
+    "codex_exec": "codex", "codex_app_server": "codex", "agy_exec": "agy",
+    "dsh_headless": "dsh", "stdio_file": "stdio",
+}
 _AGY_MODEL_ALIASES = {"hydrogen": "gemini-4-hydrogen", "agy-hydrogen": "gemini-4-hydrogen"}
 _AGY_MODEL_EFFORTS = {"low", "medium", "high", "xhigh", "ultra", "max"}
 _EFFORT_ALIASES = {

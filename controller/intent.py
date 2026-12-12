@@ -240,7 +240,7 @@ def launch_payload(scope, attempt, prefix):
             **({"run_id": attempt["run_id"]} if "run_id" in attempt else {})}
 
 
-def _check_dispatch_base(core, scope, task, workspace_prepare):
+def _check_dispatch_base(core, scope, task, workspace_prepare, *, error_code="DEPENDENCY_UNSATISFIED"):
     if (task["role"] != "develop" or task["kind"] != "change"
             or task.get("deliver_to") != "local" or task.get("policy_revalidation")
             or not workspace_prepare or not workspace_prepare.get("base_commit")
@@ -286,11 +286,14 @@ def _check_dispatch_base(core, scope, task, workspace_prepare):
     test_base = test_task.get("worktree_base_commit")
     dev_base = workspace_prepare["base_commit"]
     if test_base and test_base.lower() != dev_base.lower():
+        details = {"expected_base_commit": test_base, "provided_base_commit": dev_base,
+                   "oracle_test_task_id": test_task["task_id"],
+                   "recoverable_action": f"Re-dispatch Develop with workspace_prepare.base_commit={test_base}."}
+        if local_verification.completed_local_output(test_task):
+            details["recovery_command"] = _baseline_retry_command(core.project(scope), test_task, dev_base)
         raise DeliveryError(
-            "DEPENDENCY_UNSATISFIED", "Test and Develop outputs must share a Git base",
-            details={"expected_base_commit": test_base, "provided_base_commit": dev_base,
-                     "oracle_test_task_id": test_task["task_id"],
-                     "recoverable_action": f"Re-dispatch Develop with workspace_prepare.base_commit={test_base}."},
+            error_code, "Test and Develop outputs must share a Git base",
+            details=details,
         )
 
 
@@ -364,6 +367,9 @@ def _grant_lease(core, scope, caller, attempt, lease):
         attempt["launch_prompt_path"] = str(prompt_path)
         tool = attempt["invocation"]["tool"]
         isolation = {"fork_turns": "none"} if tool == "spawn_agent" else {"workspace": "share"}
+        if lease.get("caller_harness") == "dsh":
+            tool = "subagent"
+            isolation = {"isolation": {"provider": "spawn", "workspace": attempt["workspace"]}}
         attempt["native_launch_hint"] = {"tool": tool, **isolation, "worktree": attempt["workspace"],
                                          "launch_prompt_path": str(prompt_path)}
         attempt = core.save(scope, "attempt", aid, attempt)
@@ -471,9 +477,11 @@ def prepare_batch_dispatch(core, scope, payload, project, *, leasing=False):
         }
         require(len(frozen_bases) <= 1, "DEPENDENCY_UNSATISFIED", "Batch tasks require different Oracle Test bases")
         require(len(existing_bases) <= 1, "WORKSPACE_CONFLICT", "Batch tasks already use different Git bases")
-        if frozen_bases and existing_bases:
-            require(frozen_bases == existing_bases, "WORKSPACE_CONFLICT",
-                    "Existing task worktree base differs from Oracle Test base")
+        if frozen_bases and existing_bases and frozen_bases != existing_bases:
+            existing_base = next(iter(existing_bases))
+            for task in selected:
+                _check_dispatch_base(core, scope, task, {"base_commit": existing_base}, error_code="WORKSPACE_CONFLICT")
+            raise DeliveryError("WORKSPACE_CONFLICT", "Existing task worktree base differs from Oracle Test base")
         base = next(iter(frozen_bases), None) or next(iter(existing_bases), None)
         if base is None and needs_ws_tasks:
             base = _target_branch_head(workspace, project["target_branch"])
@@ -482,6 +490,9 @@ def prepare_batch_dispatch(core, scope, payload, project, *, leasing=False):
         if task["task_id"] not in needs_ws_ids:
             existing_base = task.get("worktree_base_commit")
             if isinstance(existing_base, str) and existing_base.strip() and base is not None:
+                if existing_base.lower() != base.lower():
+                    _check_dispatch_base(core, scope, task, {"base_commit": existing_base}, error_code="WORKSPACE_CONFLICT")
+                _check_dispatch_base(core, scope, task, {"base_commit": base})
                 require(existing_base.lower() == base.lower(), "WORKSPACE_CONFLICT",
                         f"Task {task['task_id']} already uses a different Git base")
             continue
@@ -802,6 +813,17 @@ def _brief_request_id(action, scope, run_id, *parts):
     return f"brief-{action}:{binding}"
 
 
+def _baseline_retry_command(project, test_task, target_head):
+    scope, run_id = project["project_id"], stages.run_id(project)
+    task_id, revision = test_task["task_id"], test_task["revision"]
+    return _cli_command("task.retry", {
+        "scope_id": scope, "run_id": run_id, "task_id": task_id, "expected_revision": revision,
+        "request_id": _brief_request_id("align-shared-baseline", scope, run_id, task_id, f"r{revision}", target_head),
+        "reason": f"在 Git 基线 {target_head} 上重新运行独立测试",
+        "reopen_completed_local": True, "fresh_workspace": True,
+    })
+
+
 def _oracle_required(store, project, task):
     if task.get("role") != "develop" or task.get("kind") != "change":
         return False
@@ -855,7 +877,7 @@ def oracle_input_digest(task):
     return current
 
 
-def oracle_bind_target_current(oracle, task, open_attempt_tasks=None):
+def oracle_bind_target_current(oracle, task, open_attempt_tasks=None, *, allow_amended_tasks=False):
     if ((task.get("role"), task.get("kind")) not in {("develop", "change"), ("test", "verification")}
             or task.get("state") not in {"PLANNED", "READY"}
             or (open_attempt_tasks is not None and task.get("task_id") in open_attempt_tasks)
@@ -865,7 +887,7 @@ def oracle_bind_target_current(oracle, task, open_attempt_tasks=None):
         return False
     input_digests = oracle.get("task_input_digests") or {}
     task_id = task["task_id"]
-    return task_id not in input_digests or input_digests[task_id] == oracle_input_digest(task)
+    return allow_amended_tasks or task_id not in input_digests or input_digests[task_id] == oracle_input_digest(task)
 
 
 def _task_has_frozen_oracle(task, oracles_by_id):
@@ -1066,6 +1088,9 @@ def _default_base_commit(project, tasks, target_task=None, oracles=(), verificat
                     and other.get("kind") in {"verification", "change"}
                     and other.get("worktree_base_commit")):
                 return other["worktree_base_commit"]
+        if target_task.get("fresh_workspace_reset") and target_task.get("reopen_completed_local"):
+            if head := _target_branch_head(project["workspace"], project["target_branch"], fallback_to_head=True):
+                return head
     workspace = project.get("workspace")
     for record in reversed(verifications):
         if record.get("status") == "PASSED" and record.get("develop_commit"):
@@ -1103,8 +1128,10 @@ def _git_readonly(workspace, *args):
         return None
 
 
-def _target_branch_head(workspace, target_branch):
+def _target_branch_head(workspace, target_branch, *, fallback_to_head=False):
     candidates = [f"refs/heads/{target_branch}^{{commit}}", f"{target_branch}^{{commit}}"]
+    if fallback_to_head:
+        candidates = [candidates[0], "HEAD^{commit}"]
     for rev in candidates:
         proc = _git_readonly(workspace, "rev-parse", "--verify", "--quiet", rev)
         if proc and proc.returncode == 0:
@@ -1442,6 +1469,9 @@ def _local_verification_actions(store, scope, project, tasks, oracles, attempts,
                    and not dev.get("pending_change_id") and not dev.get("policy_revalidation")]
         if not pending:
             continue
+        pending_base = _git_output_base_commit(store, scope, pending[0])
+        develops = [dev for dev in develops if dev.get("worktree_base_commit") == pending_base
+                    or not local_verification.develop_output_in_base(dev, project.get("workspace"), pending_base)]
         pending_ids = {dev["task_id"] for dev in pending}
         multi = len(develops) > 1
         group_ids = {item["task_id"] for item in develops}
@@ -2050,6 +2080,28 @@ def _project_brief(core, scope, payload):
             for attempt in attempts
             if "task_id" in attempt and "state" in attempt and stages.attempt_open(attempt)
         }
+        alignment_tests = [
+            task for task in active_tasks
+            if (task.get("role"), task.get("kind")) == ("test", "verification")
+            and local_verification.completed_local_output(task) and task.get("worktree_base_commit")
+            and task["task_id"] not in open_attempt_tasks
+        ]
+        if alignment_tests and (workspace := project.get("workspace")):
+            target_head = _target_branch_head(workspace, project["target_branch"], fallback_to_head=True)
+            stale_tests = [task for task in alignment_tests if task["worktree_base_commit"] != target_head]
+            if target_head and stale_tests and any(
+                (task.get("role"), task.get("kind")) == ("develop", "change")
+                and (task["state"] == "READY" or local_verification.completed_local_output(task)
+                     and local_verification._commits_integrated_into_base(
+                         Path(workspace), task.get("verified_git_commits"), target_head))
+                for task in active_tasks
+            ):
+                for test in stale_tests:
+                    next_actions.append({
+                        "code": "ALIGN_SHARED_BASELINE",
+                        "summary": f"独立测试任务 {test['task_id']} 仍使用旧 Git 基线，请重开任务并在目标分支最新提交上运行",
+                        "command": _baseline_retry_command(project, test, target_head),
+                    })
         draft_oracles = [oracle for oracle in oracles if oracle.get("state") == "draft"]
         if draft_oracles:
             first_oracle = draft_oracles[0]
