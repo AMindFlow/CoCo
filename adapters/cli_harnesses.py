@@ -2397,8 +2397,22 @@ def _run_codex_app_server(
             response = request("initialize", {"clientInfo": {"name": "vscode", "version": "1.0.0"}})
             if "error" not in response:
                 send(method="initialized", params={})
+                roots = None
+                if not readonly:
+                    roots = [str(workspace)]
+                    roots.extend(path for path in (_git_common_dir(workspace), bridge_dir) if path)
                 if resume_id:
-                    response = request("thread/resume", {"threadId": resume_id, "cwd": str(workspace)})
+                    resume_params = {
+                        "threadId": resume_id,
+                        "cwd": str(workspace),
+                        "approvalPolicy": "never",
+                        "sandbox": "read-only" if readonly else "workspace-write",
+                    }
+                    if model:
+                        resume_params["model"] = model
+                    if roots is not None:
+                        resume_params["runtimeWorkspaceRoots"] = roots
+                    response = request("thread/resume", resume_params)
                     if "error" in response:
                         resume_id = None
                 if not resume_id:
@@ -2407,9 +2421,7 @@ def _run_codex_app_server(
                               "persistExtendedHistory": True}
                     if model:
                         params["model"] = model
-                    if not readonly:
-                        roots = [str(workspace)]
-                        roots.extend(path for path in (_git_common_dir(workspace), bridge_dir) if path)
+                    if roots is not None:
                         params["runtimeWorkspaceRoots"] = roots
                     response = request("thread/start", params)
             thread_result = response.get("result") or {}
@@ -2421,6 +2433,10 @@ def _run_codex_app_server(
                 prompt = (_build_resume_delta_prompt(context, artifact_dir=result_path.parent) if resume_id
                           else _build_prompt(context, _fetch_oracle(context), artifact_dir=result_path.parent))
                 params = {"threadId": thread_id, "input": [{"type": "text", "text": prompt}]}
+                if model:
+                    params["model"] = model
+                if roots is not None:
+                    params["runtimeWorkspaceRoots"] = roots
                 if normalized_effort := _normalize_codex_effort(effort):
                     params["effort"] = normalized_effort
                 early_notifications = []

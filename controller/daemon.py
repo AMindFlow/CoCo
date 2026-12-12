@@ -274,16 +274,31 @@ class Daemon:
         ids = wave_attempt_ids(job)
         attempts = [self.core.attempt(scope, aid) for aid in ids]
         task_ids = {attempt["task_id"] for attempt in attempts}
+        verifiable_tasks = set()
+        verifiable_attempts = set()
+        for attempt in attempts:
+            task_record = self.core.task(scope, attempt["task_id"])
+            if task_record.get("kind") in {"verification", "change"}:
+                verifiable_tasks.add(attempt["task_id"])
+                verifiable_attempts.add(attempt["attempt_id"])
+        covered_tasks = set()
+        covered_attempts = set()
         for verification in store.find(scope, local_verification.KIND):
             if (stages.run_id(verification) != job["run_id"] or verification["verification_id"] == verification_id
                     or verification.get("created_at", -1) < created_at):
                 continue
-            verified_attempts = [verification.get("test_attempt_id"),
-                                 *(verification.get("develop_attempt_ids") or [verification.get("develop_attempt_id")])]
-            verified_tasks = [verification.get("test_task_id"),
-                              *(verification.get("develop_task_ids") or [verification.get("develop_task_id")])]
-            if ids.keys() & verified_attempts or task_ids.intersection(verified_tasks):
-                return "VERIFICATION_CONSUMED"
+            verified_attempts = {aid for aid in [
+                verification.get("test_attempt_id"),
+                *(verification.get("develop_attempt_ids") or [verification.get("develop_attempt_id")]),
+            ] if aid}
+            verified_tasks = {tid for tid in [
+                verification.get("test_task_id"),
+                *(verification.get("develop_task_ids") or [verification.get("develop_task_id")]),
+            ] if tid}
+            covered_attempts.update(verified_attempts)
+            covered_tasks.update(verified_tasks)
+        if verifiable_tasks and verifiable_tasks <= covered_tasks and verifiable_attempts <= covered_attempts:
+            return "VERIFICATION_CONSUMED"
 
         if job.get("plan_revision", project["plan_revision"]) != project["plan_revision"] or any(
             current not in ids for task_id in task_ids

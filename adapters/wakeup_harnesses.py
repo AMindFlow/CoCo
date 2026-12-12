@@ -300,7 +300,7 @@ def resolve_wakeup_callback(callback: dict, *, workspace: str | None = None,
     harness = callback.get("harness")
     session_fields = [field for field in ("session_id", "conversation_id") if callback.get(field) == "auto"]
     remote_auto = callback.get("remote") == "auto"
-    infer_remote = harness == "codex" and session_fields and "remote" not in callback
+    infer_remote = harness in {"codex", "agy"} and session_fields and "remote" not in callback
     if not session_fields and not remote_auto:
         return dict(callback)
     discovered = discover_harness_session(harness, workspace=workspace, env=env) or {}
@@ -550,18 +550,25 @@ class _SessionWakeup:
         mode = callback.get("delivery_mode", "auto")
         if self.name in {"dsh", "agy"}:
             if self.name == "dsh":
+                if mode == "steer":
+                    return {"delivered": False, "status": "FAILED", "delivery_mode": "steer",
+                            "reason": "STEER_UNAVAILABLE"}
                 argv = ["dsh", "--profile", "headless", "--json", "--session-id", callback["session_id"],
                         "--approval-policy", "never", message]
             else:
                 session = callback["conversation_id"]
-                state = inspect_agy_conversation_state(session)
-                if state == "RUN_STATE_RUNNING" and mode == "steer":
+                inspect_env = ({**os.environ, "ANTIGRAVITY_LS_ADDRESS": callback["remote"]}
+                               if "remote" in callback else None)
+                state = inspect_agy_conversation_state(session, env=inspect_env)
+                if mode == "steer":
+                    reason = ("TURN_NOT_STEERABLE" if state == "RUN_STATE_RUNNING"
+                              else "NO_ACTIVE_TURN" if state == "RUN_STATE_IDLE" else "STEER_UNAVAILABLE")
                     return {"delivered": False, "status": "FAILED", "delivery_mode": "steer",
-                            "reason": "TURN_NOT_STEERABLE"}
+                            "reason": reason}
                 if state == "RUN_STATE_RUNNING" and mode in {"auto", "queue"}:
                     for delay in (0.15, 0.3, 0.5, 1.0):
                         time.sleep(delay)
-                        if inspect_agy_conversation_state(session) == "RUN_STATE_IDLE":
+                        if inspect_agy_conversation_state(session, env=inspect_env) == "RUN_STATE_IDLE":
                             break
                     else:
                         return {"delivered": False, "status": "FAILED", "reason": "SESSION_BUSY"}

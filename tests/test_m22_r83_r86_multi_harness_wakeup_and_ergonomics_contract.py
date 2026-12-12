@@ -1496,8 +1496,14 @@ raise SystemExit(0)
                     "g": {
                         "maxConcurrent": 2,
                         "pool": {
-                            "test": [{"model": "gpt-6.2-sol", "effort": "high", "harness": "codex_app_server"}],
-                            "develop": [{"model": "gpt-6.2-sol", "effort": "high", "harness": "codex_app_server"}],
+                            "test": [
+                                {"model": "gpt-6.2-sol", "effort": "high", "harness": "codex_app_server"},
+                                {"model": "gpt-6-astra", "effort": "medium", "harness": "codex_app_server"},
+                            ],
+                            "develop": [
+                                {"model": "gpt-6.2-sol", "effort": "high", "harness": "codex_app_server"},
+                                {"model": "gpt-6-astra", "effort": "medium", "harness": "codex_app_server"},
+                            ],
                         },
                     }
                 }
@@ -1584,6 +1590,71 @@ raise SystemExit(0)
             assert "thread/fork" not in retry_methods, retry_methods
             resume_req = next(m for m in retry_msgs if m.get("method") == "thread/resume")
             assert resume_req["params"].get("threadId") == "thr-retry-fail-02", resume_req
+
+            # 2b) Successful `thread/resume` retry with changed model forwards updated `model` & `runtimeWorkspaceRoots`
+            scenario_file.write_text(
+                json.dumps({"behavior": "fail_turn", "thread_id": "thr-resume-ok-04"}),
+                encoding="utf-8",
+            )
+            proj2b = _RunnerProject(daemon, repo, project_id="cas-resume-ok", kind="change", owned_paths=["artifact.txt"])
+            prep2b = proj2b.prepare(base, branch="coco/cas-resume-ok")
+            fail2b = _run_attempt_via_runner(proj2b, app_server_inv, model="gpt-6.2-sol", effort="high")
+            assert fail2b["state"] == "FAILED", fail2b
+            task2b = proj2b.read("task.get", task_id="work")
+            retried2b = proj2b.write(
+                "task.retry",
+                task_id="work",
+                expected_revision=task2b["revision"],
+                effort="medium",
+                reason="Retry codex_app_server with switched model/effort.",
+            )
+            assert retried2b.get("resume_conversation_id") == "thr-resume-ok-04", retried2b
+            rec2b_after = proj2b.read("task.get", task_id="work")
+            cands2b = proj2b.read("resources.candidates", role=rec2b_after["role"], config_groups=["g"])["candidates"]
+            astra_opt = next(c for c in cands2b if c["entry"]["model"] == "gpt-6-astra")
+            chain2b = proj2b.write(
+                "subagent.plan_chain",
+                task_id="work",
+                expected_revision=rec2b_after["task_revision"],
+                config_groups=["g"],
+                ordered_option_ids=[astra_opt["option_id"]],
+                max_attempts_per_candidate=3,
+                max_total_attempts=3,
+                selection_reason="task.dispatch",
+            )
+
+            before_resume_ok_msgs = len(_read_jsonl(rpc_log))
+            scenario_file.write_text(
+                json.dumps(
+                    {
+                        "behavior": "ok",
+                        "thread_id": "thr-resume-ok-04",
+                        "content": "resumed-with-updated-model\n",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            held2b = proj2b.write(
+                "subagent.reserve",
+                task_id="work",
+                expected_revision=rec2b_after["task_revision"],
+                chain_id=chain2b["chain_id"],
+                invocation=app_server_inv,
+                requested_model="gpt-6-astra",
+                requested_effort="medium",
+            )
+            proj2b.write("subagent.start", **start_arguments(held2b))
+            ok2b = proj2b.wait_for_attempt(held2b["attempt_id"], TERMINAL_ATTEMPT_STATES, timeout=POLL_DEADLINE_SECONDS)
+            assert ok2b["state"] == "SUCCEEDED" and ok2b["terminal_confirmed"] is True, ok2b
+            resume_ok_msgs = _read_jsonl(rpc_log)[before_resume_ok_msgs:]
+            resume_ok_methods = [m.get("method") for m in resume_ok_msgs]
+            assert "thread/resume" in resume_ok_methods and "thread/start" not in resume_ok_methods, resume_ok_methods
+            resume_ok_req = next(m for m in resume_ok_msgs if m.get("method") == "thread/resume")
+            turn_ok_req = next(m for m in resume_ok_msgs if m.get("method") == "turn/start")
+            assert resume_ok_req["params"].get("model") == "gpt-6-astra", resume_ok_req
+            assert str(Path(prep2b["workspace"])) in (resume_ok_req["params"].get("runtimeWorkspaceRoots") or []), resume_ok_req
+            assert turn_ok_req["params"].get("model") == "gpt-6-astra", turn_ok_req
+            assert str(Path(prep2b["workspace"])) in (turn_ok_req["params"].get("runtimeWorkspaceRoots") or []), turn_ok_req
 
             # 3) `_run_codex_exec` also streams `progress.json` (`adapter="codex_exec"`, `conversation_id=thread_id`)
             proj3 = _RunnerProject(daemon, repo, project_id="codex-exec-prog", kind="change", owned_paths=["artifact.txt"])
@@ -1836,18 +1907,51 @@ raise SystemExit(0)
     assert dsh_env.get("HTTPS_PROXY") == "http://127.0.0.1:8118", dsh_env
     assert csrf_secret not in json.dumps(dsh_receipt, default=str), dsh_receipt
 
+    # `dsh` explicit `steer` fails closed without spawning `dsh`
+    dsh_steer = wakeup_harnesses.dispatch_wakeup(
+        {"harness": "dsh", "session_id": "dsh-wk-01", "delivery_mode": "steer"},
+        "Steer dsh unsupported.",
+        payload={"wave_job_id": "wj-dsh-steer", "status": "COMPLETED"},
+    )
+    assert dsh_steer["delivered"] is False and dsh_steer["status"] == "FAILED", dsh_steer
+    assert dsh_steer.get("reason") == "STEER_UNAVAILABLE", dsh_steer
+    assert len(_read_jsonl(dsh_wk_log)) == 1, "dsh steer failure must not spawn dsh CLI"
+
     # 2) `agy` wakeup with loopback `GetConversation`
     running_conv = "agy-conv-running-1"
     backoff_conv = "agy-conv-backoff-2"
+    idle_conv = "agy-conv-idle-3"
     ls_server, ls_port, ls_calls = _start_connect_http_server(
         conversations=[],
         get_states={
             running_conv: ["RUN_STATE_RUNNING"],
             backoff_conv: ["RUN_STATE_RUNNING", "RUN_STATE_IDLE"],
+            idle_conv: ["RUN_STATE_IDLE"],
         },
         expected_csrf=csrf_secret,
     )
     try:
+        # `agy` explicit `callback["remote"]` takes precedence even without `ANTIGRAVITY_LS_ADDRESS` in env
+        monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
+        remote_url = f"http://127.0.0.1:{ls_port}"
+        agy_steer_remote_idle = wakeup_harnesses.dispatch_wakeup(
+            {"harness": "agy", "conversation_id": idle_conv, "remote": remote_url, "delivery_mode": "steer"},
+            "Steer idle agy via callback remote.",
+            payload={"wave_job_id": "wj-agy-steer-idle", "status": "COMPLETED"},
+        )
+        assert agy_steer_remote_idle["delivered"] is False and agy_steer_remote_idle["status"] == "FAILED", agy_steer_remote_idle
+        assert agy_steer_remote_idle.get("reason") == "NO_ACTIVE_TURN", agy_steer_remote_idle
+        assert not agy_wk_log.exists(), "agy steer on idle turn must fail closed without spawning agy CLI"
+
+        agy_steer_no_remote = wakeup_harnesses.dispatch_wakeup(
+            {"harness": "agy", "conversation_id": idle_conv, "delivery_mode": "steer"},
+            "Steer agy with no LS address.",
+            payload={"wave_job_id": "wj-agy-steer-unavail", "status": "COMPLETED"},
+        )
+        assert agy_steer_no_remote["delivered"] is False and agy_steer_no_remote["status"] == "FAILED", agy_steer_no_remote
+        assert agy_steer_no_remote.get("reason") == "STEER_UNAVAILABLE", agy_steer_no_remote
+        assert not agy_wk_log.exists(), "agy steer without remote must fail closed without spawning agy CLI"
+
         monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", f"127.0.0.1:{ls_port}")
         # `steer` when RUN_STATE_RUNNING -> TURN_NOT_STEERABLE, zero child process, zero CSRF leak
         agy_steer = wakeup_harnesses.dispatch_wakeup(
@@ -2314,6 +2418,200 @@ def test_r85_daemon_stale_wakeup_suppression_and_restart_idempotency(tmp_path):
                 await asyncio.wait_for(handle2, timeout=POLL_DEADLINE_SECONDS)
                 _assert_suppressed("stale-verif", leader2, job2, sig2, "VERIFICATION_CONSUMED")
                 suppressed_jobs.append(("stale-verif", job2, sig2))
+
+                # Case 2b: Multi-develop wave partial external verification must NOT suppress wakeup;
+                # full coverage of all wave develop tasks DOES suppress with `VERIFICATION_CONSUMED`
+                def _prepare_multi_dev_scope(scope_name: str) -> tuple[Caller, count]:
+                    repo_m = tmp_path / f"repo-{scope_name}"
+                    repo_m.mkdir()
+                    git(repo_m, "init", "--initial-branch=main")
+                    base_m = commit_files(
+                        repo_m,
+                        {
+                            "package.json": json.dumps({"name": scope_name, "version": "1.0.0", "type": "module"}) + "\n",
+                            "src/server/api.mjs": "export function formatCurrency() { return 'stub'; }\n",
+                            "public/app.mjs": "export function renderBanner() { return 'stub'; }\n",
+                        },
+                    )
+                    ldr = Caller(f"leader-{scope_name}", "leader", scope_name)
+                    rq = count(1)
+                    daemon.core.execute(
+                        "project.register",
+                        {
+                            "scope_id": scope_name,
+                            "request_id": f"reg-{scope_name}",
+                            "expected_absent": True,
+                            "repository_id": f"local-{scope_name}",
+                            "name": scope_name,
+                            "target_branch": "main",
+                            "workspace": str(repo_m),
+                            "policy": {},
+                        },
+                        operator,
+                    )
+                    daemon.core.execute(
+                        "baseline.confirm",
+                        {
+                            "scope_id": scope_name,
+                            "request_id": f"base-{scope_name}",
+                            "expected_revision": 0,
+                            "baseline": {"requirements": ["Multi-dev partial vs full verification"]},
+                            "raw_message": "Confirm baseline.",
+                            "actor_id": "owner",
+                        },
+                        operator,
+                    )
+                    bref_m = daemon.core.execute("project.status", {"scope_id": scope_name}, ldr)["project"]["baseline_ref"]
+                    daemon.core.execute(
+                        "plan.commit",
+                        {
+                            "scope_id": scope_name,
+                            "request_id": f"plan-{scope_name}",
+                            "expected_revision": 0,
+                            "baseline_ref": bref_m,
+                            "tasks": [
+                                task("t-oracle", owned_paths=[]) | {"role": "test", "kind": "analysis", "deliver_to": "local"},
+                                task("t-test", owned_paths=["tests"]) | {"role": "test", "kind": "verification", "deliver_to": "local"},
+                                task("t-dev-a", owned_paths=["src/server"]) | {"role": "develop", "kind": "change", "deliver_to": "local"},
+                                task("t-dev-b", owned_paths=["public"]) | {"role": "develop", "kind": "change", "deliver_to": "local"},
+                            ],
+                        },
+                        ldr,
+                    )
+                    daemon.core.execute("run.start", {"scope_id": scope_name, "request_id": f"run-{scope_name}", "expected_revision": 0}, ldr)
+                    t_o = _complete_native_lease_task(daemon.core, scope_name, ldr, rq, task_id="t-oracle", analysis_output="Oracle ready.")
+                    man = json.loads(daemon.core.execute("object.get", {"scope_id": scope_name, "object_ref": t_o["output_manifest_ref"]}, ldr)["content"])
+                    rref = daemon.core.execute("object.put", {"scope_id": scope_name, "request_id": f"rev-{next(rq)}", "content": "Approved."}, ldr)["result"]["object_ref"]
+                    daemon.core.execute(
+                        "oracle.register",
+                        {
+                            "scope_id": scope_name,
+                            "request_id": f"oreg-{next(rq)}",
+                            "task_id": "t-oracle",
+                            "expected_revision": t_o["task_revision"],
+                            "author_attempt_id": t_o["current_attempt_id"],
+                            "content_ref": man["outputs"][0]["ref"],
+                            "review_ref": rref,
+                            "oracle_id": "oracle-1",
+                            "target_task_ids": ["t-test", "t-dev-a", "t-dev-b"],
+                        },
+                        ldr,
+                    )
+                    t_o = daemon.core.execute("task.get", {"scope_id": scope_name, "task_id": "t-oracle"}, ldr)
+                    daemon.core.execute(
+                        "task.complete",
+                        {
+                            "scope_id": scope_name,
+                            "request_id": f"comp-o-{next(rq)}",
+                            "task_id": "t-oracle",
+                            "expected_revision": t_o["revision"],
+                            "review_ref": rref,
+                        },
+                        ldr,
+                    )
+                    _complete_native_lease_task(
+                        daemon.core,
+                        scope_name,
+                        ldr,
+                        rq,
+                        task_id="t-test",
+                        files={"tests/app.test.mjs": ROUND1_TEST_CODE},
+                        base_commit=base_m,
+                    )
+                    return ldr, rq
+
+                async def _start_multi_dev_wave(scope_name: str, ldr: Caller, req_id: str, sig: Path) -> tuple[str, list[dict], asyncio.Task]:
+                    started = daemon.wave_start(
+                        {
+                            "scope_id": scope_name,
+                            "request_id": req_id,
+                            "config_groups": ["local"],
+                            "task_ids": ["t-dev-a", "t-dev-b"],
+                            "caller_harness": "codex",
+                            "execution_mode": "native_lease",
+                            "auto_verify": False,
+                            "test_runner": "node_test",
+                            "timeout_seconds": 60,
+                            "callback": {"harness": "file_signal", "signal_path": str(sig)},
+                        },
+                        ldr,
+                    )
+                    jid = started["result"]["wave_job_id"]
+                    handle = daemon._wave_jobs[(scope_name, jid)]
+                    dl = time.monotonic() + POLL_DEADLINE_SECONDS
+                    while time.monotonic() < dl:
+                        jb = daemon.core.store.get(scope_name, "wave_job", jid)
+                        if jb.get("dispatched") is True and len(jb["dispatch"]["granted"]) == 2:
+                            return jid, jb["dispatch"]["granted"], handle
+                        await asyncio.sleep(0.02)
+                    raise AssertionError(f"Multi-dev wave {jid} did not acquire both grants in time")
+
+                def _finish_multi_dev(scope_name: str, ldr: Caller, grants: list[dict], rq: count) -> None:
+                    releases = []
+                    for entry in grants:
+                        wt = Path(entry["worktree"])
+                        if entry["task_id"] == "t-dev-a":
+                            dst = wt / "src/server/api.mjs"
+                            dst.parent.mkdir(parents=True, exist_ok=True)
+                            dst.write_text(ROUND1_BE_CODE, encoding="utf-8")
+                        else:
+                            dst = wt / "public/app.mjs"
+                            dst.parent.mkdir(parents=True, exist_ok=True)
+                            dst.write_text(ROUND1_UI_CODE, encoding="utf-8")
+                        releases.append({"attempt_id": entry["attempt_id"], "outcome": "SUCCEEDED"})
+                    daemon.core.execute(
+                        "lease.release",
+                        {"scope_id": scope_name, "request_id": f"rel-multi-{next(rq)}", "releases": releases},
+                        ldr,
+                    )
+
+                # Partial coverage (`t-dev-a` only) -> must NOT suppress wakeup
+                ldr_partial, rq_partial = _prepare_multi_dev_scope("stale-verif-partial")
+                sig_partial = tmp_path / "sig-verif-partial.json"
+                job_partial, grants_partial, handle_partial = await _start_multi_dev_wave(
+                    "stale-verif-partial", ldr_partial, "w-ver-partial", sig_partial
+                )
+                _finish_multi_dev("stale-verif-partial", ldr_partial, grants_partial, rq_partial)
+                daemon.core.execute(
+                    "verification.local",
+                    {
+                        "scope_id": "stale-verif-partial",
+                        "request_id": f"ext-verif-partial-{next(rq_partial)}",
+                        "test_task_id": "t-test",
+                        "develop_task_ids": ["t-dev-a"],
+                        "test_runner": "node_test",
+                    },
+                    ldr_partial,
+                )
+                await daemon._notify_events()
+                await asyncio.wait_for(handle_partial, timeout=POLL_DEADLINE_SECONDS)
+                assert sig_partial.is_file(), "Partial multi-dev verification must NOT suppress wakeup"
+                view_partial = daemon.core.execute("wave.status", {"scope_id": "stale-verif-partial", "wave_job_id": job_partial}, ldr_partial)
+                assert view_partial["wakeup_receipt"]["status"] == "DELIVERED", view_partial
+
+                # Full coverage (`t-dev-a` + `t-dev-b`) -> suppresses with `VERIFICATION_CONSUMED`
+                ldr_full, rq_full = _prepare_multi_dev_scope("stale-verif-full")
+                sig_full = tmp_path / "sig-verif-full.json"
+                job_full, grants_full, handle_full = await _start_multi_dev_wave(
+                    "stale-verif-full", ldr_full, "w-ver-full", sig_full
+                )
+                _finish_multi_dev("stale-verif-full", ldr_full, grants_full, rq_full)
+                verif_full = daemon.core.execute(
+                    "verification.local",
+                    {
+                        "scope_id": "stale-verif-full",
+                        "request_id": f"ext-verif-full-{next(rq_full)}",
+                        "test_task_id": "t-test",
+                        "develop_task_ids": ["t-dev-a", "t-dev-b"],
+                        "test_runner": "node_test",
+                    },
+                    ldr_full,
+                )["result"]
+                assert verif_full["status"] == "PASSED", verif_full
+                await daemon._notify_events()
+                await asyncio.wait_for(handle_full, timeout=POLL_DEADLINE_SECONDS)
+                _assert_suppressed("stale-verif-full", ldr_full, job_full, sig_full, "VERIFICATION_CONSUMED")
+                suppressed_jobs.append(("stale-verif-full", job_full, sig_full))
 
                 # Case 3: `candidate.freeze_local` after wave's own `auto_verify` -> `CANDIDATE_FROZEN`
                 leader3, _, reqs3 = _prepare_ready_dev_scope("stale-cand")
