@@ -8,7 +8,7 @@ read_when:
 
 # CoCo · 本地多 Agent 软件交付协调工具
 
-CoCo 是本地多 Agent 软件交付协调工具，由角色 Skill、独立本地控制器（SQLite Controller + 受控 Runner）、CLI/MCP 接口与多 Harness 适配器（`codex_exec`、`agy_exec`、`dsh_headless`）组成。Leader 负责需求拆解与协调交付；Controller 负责持久状态、并发容量控制、独立 Test/Develop 隔离验证、确定性门禁与崩溃恢复。
+CoCo（当前 `v0.3.0`）是本地多 Agent 软件交付协调工具，由角色 Skill、独立本地控制器（SQLite Controller + 受控 Runner）、CLI/MCP 接口、仓库纳管的 13 维静态 HCI 设计哲学/参考库与多 Harness 适配器（`codex_exec`、`codex_app_server`、`agy_exec`、`dsh_headless`）组成。Leader 负责需求拆解与协调交付；Controller 负责持久状态、并发容量控制、受限参数化外部 Harness 代派发（`harness.dispatch`）、独立视觉审美复核槽位（`visual_review` / `review.evaluate_visual`）、独立 Test/Develop 隔离验证、防滞后异步唤醒与崩溃恢复。
 
 > **给未接入 CoCo 的 Agent**：请严格按以下 **步骤 1～5** 依次执行并核对每步回执；涉及真实 GitHub 账号与保护规则的操作（步骤 4）须交由人类确认执行，完成后即可按 **步骤 6** 开展合规交付。
 
@@ -79,7 +79,7 @@ deliveryctl --home "$COCO_HOME" --compact daemon.health
 deliveryctl --home "$COCO_HOME" --compact resources.bootstrap_local --payload '{"scope_id":"authority","request_id":"boot-1"}'
 ```
 
-- **目检与微调 Subagents 配置（可选）**：运行 `coco-console --home "$COCO_HOME" --host 127.0.0.1 --port 8765`，打开终端输出的一次性回环链接 `http://127.0.0.1:8765/auth?ticket=...`，可在网页查看/开关模型档位、Dry-Run 预览并原子调整并发与宿主预留、零占额预演路由及管理 `COCO_HOME` 额外可用路径（浏览器加 `?demo=1` 支持离线预览）。
+- **目检与微调 Subagents 配置（可选）**：运行 `coco-console --home "$COCO_HOME" --host 127.0.0.1 --port 8765`，打开终端输出的一次性回环链接 `http://127.0.0.1:8765/auth?ticket=...`，可在网页查看/开关模型档位、配置独立 `visual_review` 审美复核槽位、Dry-Run 预览并原子调整并发与宿主预留、零占额预演路由及管理 `COCO_HOME` 额外可用路径（浏览器加 `?demo=1` 支持离线预览）。
 
 ## 步骤 4：配置 MCP Server（`delivery-mcp`）
 
@@ -136,9 +136,9 @@ deliveryctl --home "$COCO_HOME" --compact credential.issue \
 
 1. **波次 1（基线与只读 Oracle 拆解）**：执行 `baseline.confirm`（保留用户原语）→ `plan.commit`（默认 `delivery_mode: "quality"`，快速原型设 `"prototype"`；支持 `design_profile` 与自定义 `design_guidance`）→ `run.start`。只读 `t-oracle` 产出 `coco-workpacks` v1（含锁定用户语言的 `ui_locale` 与 `design_brief`、`"behavior"`/`"craft"` `design_decisions` 与精简 `verification_plan`）；原生分析任务通过 `lease.release` 传 `analysis_content` 归还槽位，再经 `oracle.apply_decomposition`（修订传 `amendment_reason`）冻结 `oracle-v1`。
 2. **波次 2（混合并行 / 异步唤醒 / 托管验证）**：
-   - 同家族 + 异家族并行首选 `wave.acquire`（后台启动 `agy_exec` `cli_sandbox` 并领出 `native_lease` 槽位，同回合拉起原生 `spawn_agent`，通过 `agy_exec` `stream-json` 暴露 `live_progress`，完成后 `lease.release`）；异步等待优先 `wave.start` 挂 Codex 回调（`remote: "auto"`、`codex queue` 原位唤醒，优于 `file_signal`），**挂回调后若无并发工作须立即让出 turn**；同步模式可用 `wave.advance`。
+   - 同家族 + 异家族并行首选 `wave.acquire`（后台启动 `agy_exec`/`dsh_headless` `cli_sandbox` 并领出 `native_lease` 槽位，同回合拉起原生 `spawn_agent`，通过 `agy_exec` `stream-json` 与 `dsh_headless` 暴露 `live_progress`，完成后 `lease.release`）；异步等待优先 `wave.start` 挂 `codex`/`agy`/`dsh` 回调（支持 `remote: "auto"`、端点 `turn/steer` 插队、`codex queue` 原位唤醒优于 `file_signal`、`notify_on`: `all`/`failed_only`/`none` 与已消费过期抑制 `suppressed_stale`），**挂回调后若无并发工作须立即让出 turn**；外部只读调用统一用受限白名单接口 `harness.dispatch`/`harness.status`；同步模式可用 `wave.advance`。
    - `verification.local` 自动隔离并只读透传 `NODE_PATH`；Web UI 优先启用托管 `ui_probe.server`、`wait_ms`、`ui_probe.views`（配 `click_text` 直检视图/弹窗态与 `H4_HIDDEN_ATTR_OVERRIDDEN` 等硬门禁），免在托管验证外重复编写手工浏览器 E2E 脚本；UI Worker 本地冒烟用 `coco-ui-mock-preview`。
-3. **视觉复核、冻结候选与后置部署**：含 `design_brief` 截图经 `verification.screenshots` 人工/模型看图并以 `review.record_visual` 登记通过，执行 `verification.materialize_local` 与 `candidate.freeze_local` 冻结候选后再展开外部部署或远端 PR 晋升；结束后执行 `daemon.stop`。
+3. **独立视觉审美复核、冻结候选与后置部署**：含 `design_brief` 截图配 `visual_review` 槽位时优先由 `review.evaluate_visual` 异家只读独立审美复核并绑定作者/审阅溯源回执（未配置则经 `verification.screenshots` 看图并以 `review.record_visual` 登记），执行 `verification.materialize_local` 与 `candidate.freeze_local` 冻结候选后再展开外部部署或远端 PR 晋升；结束后执行 `daemon.stop`。
 
 ## 文档与研发入口
 
