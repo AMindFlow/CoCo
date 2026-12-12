@@ -288,10 +288,22 @@ def discover_harness_session(harness: str, *, workspace: str | None = None,
         return None
     if isinstance(session, str) and session != "auto" and _SESSION_ID.fullmatch(session):
         target[field] = session
-    secrets = [value for key, value in env.items() if value and (
-        key in {"COCO_TOKEN", "ANTIGRAVITY_CSRF_TOKEN"} or key.endswith("_API_KEY")
-    )]
-    target = {key: value for key, value in target.items() if all(secret not in value for secret in secrets)}
+    def _leaks_secret(value: str) -> bool:
+        for key, secret in env.items():
+            if not secret:
+                continue
+            if key in {"COCO_TOKEN", "ANTIGRAVITY_CSRF_TOKEN"}:
+                if secret in value:
+                    return True
+            elif key.endswith("_API_KEY"):
+                if len(secret) >= 8:
+                    if secret in value:
+                        return True
+                elif value == secret:
+                    return True
+        return False
+
+    target = {key: value for key, value in target.items() if not _leaks_secret(value)}
     return target or None
 
 
@@ -496,8 +508,11 @@ def _steer_codex(remote, session, message):
             returned_id = result.get("turnId") if isinstance(result, dict) else None
             if isinstance(returned_id, str) and _SESSION_ID.fullmatch(returned_id):
                 return returned_id, None
-            if "activeTurnNotSteerable" in json.dumps(response.get("error")):
+            err_blob = json.dumps(response.get("error")).lower()
+            if "activeturnnotsteerable" in err_blob:
                 return None, "TURN_NOT_STEERABLE"
+            if any(marker in err_blob for marker in ("noactiveturn", "no active turn", "expectedturnid", "turn mismatch", "turn not active", "turn completed")):
+                return None, "NO_ACTIVE_TURN"
             return None, "STEER_FAILED" if "error" in response else "STEER_UNCONFIRMED"
     except (OSError, EOFError, ValueError, RecursionError):
         return None, "STEER_UNCONFIRMED" if steer_sent else "STEER_UNAVAILABLE"

@@ -1881,9 +1881,9 @@ def _is_git_worktree(workspace: str) -> bool:
 def _git_common_dir(workspace: str) -> str | None:
     result = _git_run(workspace, "rev-parse", "--path-format=absolute", "--git-common-dir", "--git-dir")
     if result is not None and result.returncode == 0:
-        common, git_dir = result.stdout.splitlines()
-        if common != git_dir:
-            return common
+        lines = result.stdout.splitlines()
+        if len(lines) == 2 and lines[0] != lines[1]:
+            return lines[0]
     return None
 
 
@@ -2140,10 +2140,16 @@ class _StreamingProgress:
     def reset(self):
         self.conversation_id = None
         self.step_index = 0
+        self._last_delta_write = 0.0
 
-    def observe(self, kind, state, conversation_id=None):
+    def observe(self, kind, state, conversation_id=None, *, throttle_seconds=0.0):
         self.conversation_id = _validate_progress_conversation_id(conversation_id) or self.conversation_id
         self.step_index += 1
+        now = time.monotonic()
+        if throttle_seconds > 0.0 and self._last_delta_write > 0.0 and (now - self._last_delta_write) < throttle_seconds:
+            return
+        if throttle_seconds > 0.0:
+            self._last_delta_write = now
         payload = {**self.metadata, "updated_at": round(time.time(), 3),
                    "step_index": self.step_index, "step_type": kind.replace("/", "."), "step_state": state}
         if self.conversation_id is not None:
@@ -2349,7 +2355,11 @@ def _run_codex_app_server(
             status = "COMPLETED" if completed_turn.get("status") == "completed" else "FAILED"
             progress.observe(method, status)
         elif method in ("item/started", "item/completed", "item/agentMessage/delta"):
-            progress.observe(method, "COMPLETED" if method == "item/completed" else "RUNNING")
+            progress.observe(
+                method,
+                "COMPLETED" if method == "item/completed" else "RUNNING",
+                throttle_seconds=0.5 if method == "item/agentMessage/delta" else 0.0,
+            )
             item = params.get("item")
             if method == "item/completed" and isinstance(item, dict) and item.get("type") in ("agentMessage", "agent_message"):
                 if isinstance(item.get("text"), str) and item["text"]:
@@ -2468,7 +2478,16 @@ def _run_codex_app_server(
             proc.stderr.close()
 
     if failure is not None or not completed_turn or completed_turn.get("status") != "completed":
-        code, detail = _extract_codex_error(failure or completed_turn or turn_error or {})
+        codes, details = [], []
+        for source in (failure, completed_turn, turn_error):
+            if isinstance(source, dict):
+                c, d = _extract_codex_error(source)
+                if c:
+                    codes.append(c)
+                if d:
+                    details.append(d)
+        code = codes[0] if codes else None
+        detail = "\n".join(details)
         classified = _classify_failure(code=code, text=detail + "\n" + stderr.decode("utf-8", errors="replace"))
         if completed_turn is not None:
             failure_reason = "codex_app_server reported an unsuccessful turn/completed"
@@ -2915,10 +2934,11 @@ def _run_dsh_headless(
         first_line = next((line for line in (message + "\n" + completed.stderr).splitlines() if line.strip()), "")
         sensitive = tuple(os.fsencode(value) for key, value in os.environ.items()
                           if key in {"COCO_TOKEN", "ANTIGRAVITY_CSRF_TOKEN"} or key.endswith("_API_KEY"))
-        detail = " ".join(_scrub_secret_text(first_line, sensitive=sensitive).split())[:240].rstrip()
+        detail = " ".join(_scrub_secret_text(first_line, sensitive=sensitive).split())
         summary = f"dsh_headless exited with status {completed.returncode}"
         if detail:
-            summary += f": {detail}"
+            summary = f"{summary}: {detail}"
+        summary = summary[:240].rstrip()
         _write_outcome(outcome_path, classified or "EXECUTION_FAILED", summary)
         return completed.returncode if completed.returncode > 0 else 1
 

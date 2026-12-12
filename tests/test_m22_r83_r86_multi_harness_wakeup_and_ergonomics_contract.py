@@ -1222,8 +1222,32 @@ def test_r83_wave_acquire_dsh_native_launch_hint(tmp_path):
         assert isinstance(hint.get("isolation"), dict), hint
         assert hint["isolation"].get("provider") == "spawn", hint
         assert Path(hint["launch_prompt_path"]).is_file(), hint
+        att = core.execute("subagent.status", {"scope_id": "m22-dsh-lease", "attempt_id": entry["attempt_id"]}, leader)
+        assert (att.get("invocation") or {}).get("tool") == "subagent", att
     finally:
         core.close()
+
+    # Also verify `caller_harness="dsh_headless"` normalizes to dsh family for native_launch_hint
+    core2, _, _, _, leader2 = _setup_local_node_project_controller(
+        tmp_path / "dsh-alias", scope="m22-dsh-alias", harness_name="dsh", max_concurrent=2
+    )
+    try:
+        granted2 = core2.execute(
+            "wave.acquire",
+            {
+                "scope_id": "m22-dsh-alias",
+                "request_id": "acq-dsh-headless-alias",
+                "config_groups": ["local"],
+                "task_ids": ["t-oracle"],
+                "caller_harness": "dsh_headless",
+                "execution_mode": "auto",
+                "lease_ttl_seconds": 300,
+            },
+            leader2,
+        )["result"]["granted"]
+        assert len(granted2) == 1 and (granted2[0].get("native_launch_hint") or {}).get("tool") == "subagent", granted2
+    finally:
+        core2.close()
 
 
 def test_r83_harness_probe_codex_0174_and_0175_verified(tmp_path, monkeypatch):
@@ -1324,7 +1348,8 @@ def test_r83_discover_harness_session_and_resolve_wakeup_callback_cli_and_mcp(tm
         monkeypatch.setenv("CODEX_THREAD_ID", "codex-thread-abc-123")
         assert _extract_discovered_session_id(wakeup_harnesses.discover_harness_session("codex")) == "codex-thread-abc-123"
 
-        # 5) `resolve_wakeup_callback` directly
+        # 5) `resolve_wakeup_callback` directly (including short *_API_KEY not falsely dropping remote)
+        monkeypatch.setenv("DUMMY_SHORT_API_KEY", "1")
         for raw_cb, expected_field, expected_val in (
             ({"harness": "agy", "conversation_id": "auto"}, "conversation_id", "agy-conv-ls-top-01"),
             ({"harness": "dsh", "session_id": "auto"}, "session_id", "dsh-latest-002"),
@@ -1334,6 +1359,8 @@ def test_r83_discover_harness_session_and_resolve_wakeup_callback_cli_and_mcp(tm
             returned = wakeup_harnesses.resolve_wakeup_callback(cb_copy)
             resolved = returned if isinstance(returned, dict) else cb_copy
             assert resolved[expected_field] == expected_val, (raw_cb, resolved)
+            if raw_cb["harness"] == "agy":
+                assert resolved.get("remote") == f"http://127.0.0.1:{ls_port}", resolved
             assert csrf_secret not in json.dumps(resolved, default=str), resolved
 
         # 6) Wired into `cli/main.py` (`wave.start` and `wave.advance`)
@@ -3240,6 +3267,7 @@ def test_r86_ui_probe_sr_only_and_active_dialog_edge_cases(tmp_path):
     res_dlg_open = _run_probe("r86-dialog-open.html", html_dialog_open, viewport="1440x900")
     tel_dlg_open = res_dlg_open["audit"]["ergonomics"]["visual_telemetry"]
     assert tel_dlg_open.get("active_modal_detected") is True, tel_dlg_open
+    assert type(res_dlg_open["dom_metrics"]["interactive_count"]) is int and res_dlg_open["dom_metrics"]["interactive_count"] >= 2, res_dlg_open["dom_metrics"]
     assert "H2_OCCLUDED_CTA" not in _signals_by_id(res_dlg_open), res_dlg_open["audit"]
     assert res_dlg_open["audit_passed"] is True, res_dlg_open.get("audit_issues")
 

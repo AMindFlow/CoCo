@@ -190,8 +190,9 @@ def prepare_dispatch(core, scope, payload, daemon_managed, *, batch_member=False
         harness = entry["harness"]
         family, same_family = _lease_family(core, option, lease)
         if same_family and lease.get("execution_mode") != "cli_sandbox":
+            native_tool = "spawn_agent" if family == "codex" else "subagent" if family == "dsh" else "invoke_subagent"
             invocation = {"mode": "native", "harness_family": family, "arguments": {"task_id": task["task_id"]},
-                          "tool": "spawn_agent" if family == "codex" else "invoke_subagent"}
+                          "tool": native_tool}
         else:
             adapter = _ADAPTER_BY_HARNESS.get(harness) or _ADAPTER_BY_HARNESS.get(family)
             require(adapter is not None, "CAPABILITY_UNSUPPORTED", "Selected harness has no managed sandbox adapter")
@@ -367,7 +368,8 @@ def _grant_lease(core, scope, caller, attempt, lease):
         attempt["launch_prompt_path"] = str(prompt_path)
         tool = attempt["invocation"]["tool"]
         isolation = {"fork_turns": "none"} if tool == "spawn_agent" else {"workspace": "share"}
-        if lease.get("caller_harness") == "dsh":
+        caller_family = HARNESS_FAMILY_ALIASES.get(lease.get("caller_harness"), lease.get("caller_harness"))
+        if caller_family == "dsh":
             tool = "subagent"
             isolation = {"isolation": {"provider": "spawn", "workspace": attempt["workspace"]}}
         attempt["native_launch_hint"] = {"tool": tool, **isolation, "worktree": attempt["workspace"],

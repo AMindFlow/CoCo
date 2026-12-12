@@ -816,14 +816,17 @@ class Controller:
         target_head = intent._target_branch_head(workspace, project["target_branch"], fallback_to_head=True)
         require(target_head, "WORKSPACE_BASE_UNAVAILABLE", "The target workspace has no local Git head")
         open_task_ids = {a["task_id"] for a in self.store.find(scope, "attempt") if stages.attempt_open(a)}
-        reopened, integrated = [], []
+        reopened, integrated, reverify = [], [], []
+        reopened_test_attempts = set()
         for task in self.store.find(scope, "task"):
             task_id = task["task_id"]
             if (task_id in applied["resulting_task_revisions"] or task_id in open_task_ids
                     or not local_verification.completed_local_output(task)):
                 continue
             role_kind = (task["role"], task["kind"])
-            if role_kind == ("test", "verification") and task.get("worktree_base_commit") != target_head:
+            if role_kind == ("test", "verification") and (task.get("worktree_base_commit") or "").lower() != target_head.lower():
+                if cur_aid := task.get("current_attempt_id"):
+                    reopened_test_attempts.add(cur_aid)
                 for field in (*_LOCAL_OUTPUT_FIELDS, *_LOCAL_COMPLETION_FIELDS, *local_verification.RETRY_MARKERS):
                     task.pop(field, None)
                 _reset_task_workspace(task)
@@ -837,8 +840,30 @@ class Controller:
             else:
                 continue
             self.save(scope, "task", task_id, task)
-        applied["baseline_alignment"] = {"target_head": target_head, "reopened_test_task_ids": reopened,
-                                         "integrated_develop_task_ids": integrated}
+        if reopened_test_attempts:
+            superseded_verifications = {
+                row["verification_id"] for row in self.store.find(scope, local_verification.KIND)
+                if row.get("test_attempt_id") in reopened_test_attempts and row.get("status") == "PASSED"
+            }
+            for peer in self.store.find(scope, "task"):
+                peer_id = peer["task_id"]
+                if (peer_id not in applied["resulting_task_revisions"] and peer_id not in open_task_ids
+                        and peer_id not in integrated
+                        and (peer["role"], peer["kind"]) == ("develop", "change")
+                        and peer.get("deliver_to") == "local"
+                        and peer["state"] == "DONE" and peer.get("completion_tier") == "local"
+                        and peer.get("local_verification_id") in superseded_verifications
+                        and not peer.get("pending_change_id") and not peer.get("policy_revalidation")):
+                    for field in _LOCAL_COMPLETION_FIELDS:
+                        peer.pop(field, None)
+                    peer["state"] = "OUTPUT_READY"
+                    self.save(scope, "task", peer_id, peer)
+                    reverify.append(peer_id)
+        applied["baseline_alignment"] = {
+            "target_head": target_head, "reopened_test_task_ids": reopened,
+            "integrated_develop_task_ids": integrated,
+            **({"reverify_develop_task_ids": reverify} if reverify else {}),
+        }
         return self.save(scope, "change", applied["change_id"], applied)
 
     def feedback_record(self, scope, p, caller):
@@ -3264,9 +3289,11 @@ class Controller:
                 job = self.store.get(scope, "wave_job", job_id)
                 ids = wave_attempt_ids(job)
                 if (job.get("consumed_at") is None and job["dispatched"] is True
-                        and all(not stages.attempt_open(self.attempt(scope, aid)) for aid in ids)
-                        and (job["status"] in {"COMPLETED", "FAILED"} or not job["auto_verify"]
-                             or job.get("verification") is not None or job.get("verification_status") in {"PASSED", "FAILED"})):
+                        and (job["status"] in {"COMPLETED", "FAILED"}
+                             or (all(not stages.attempt_open(self.attempt(scope, aid)) for aid in ids)
+                                 and (not job["auto_verify"]
+                                      or job.get("verification") is not None
+                                      or job.get("verification_status") in {"PASSED", "FAILED"})))):
                     job = self.save(scope, "wave_job", job_id, {**job, "consumed_at": time.time(),
                                                                "consumed_by": "wave.status"})
             view = self.wave_job_view(job)

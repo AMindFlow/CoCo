@@ -735,20 +735,21 @@ _COLLECT_METRICS_JS = """(function() {
       var modalPos = modalStyle.position;
       var positioned = modalPos === 'fixed' || modalPos === 'absolute';
       var modalRect = getRect(cand);
+      if (!modalRect) { continue; }
       var viewportArea = viewportWidth * viewportHeight;
       var visibleModalArea = Math.max(0, Math.min(modalRect.right, viewportWidth) - Math.max(0, modalRect.left))
         * Math.max(0, Math.min(modalRect.bottom, viewportHeight) - Math.max(0, modalRect.top));
       var coverage = viewportArea > 0 ? visibleModalArea / viewportArea : 0;
-      var interactive = false;
+      var modalHasInteractive = false;
       for (var ai = 0; ai < auditInteractive.length; ai++) {
         if (auditInteractive[ai] !== cand && nodeContains(cand, auditInteractive[ai]) && isVisibleWithArea(auditInteractive[ai])) {
-          interactive = true;
+          modalHasInteractive = true;
           break;
         }
       }
-      if (!(nativeModal || openDialog && (ariaModal === 'true' || positioned && (interactive || coverage >= 1))
-          || ariaModal === 'true' && (interactive || positioned)
-          || (modalRole === 'dialog' || modalRole === 'alertdialog') && modalPos === 'fixed' && coverage >= 0.5 && interactive)) {
+      if (!(nativeModal || openDialog && (ariaModal === 'true' || positioned && (modalHasInteractive || coverage >= 1))
+          || ariaModal === 'true' && (modalHasInteractive || positioned)
+          || (modalRole === 'dialog' || modalRole === 'alertdialog') && modalPos === 'fixed' && coverage >= 0.5 && modalHasInteractive)) {
         continue;
       }
 
@@ -788,7 +789,7 @@ _COLLECT_METRICS_JS = """(function() {
       }
       if (!isVisibleWithArea(fce)) { continue; }
       var fcRect = getRect(fce);
-      if (fcRect && !isExemptSrOnlyControl(fce, window.getComputedStyle(fce), fcRect)) {
+      if (fcRect && !isSrOnlyOrVisuallyHidden(fce, window.getComputedStyle(fce), fcRect)) {
         visibleFormControls.push({ el: fce, rect: fcRect });
       }
     }

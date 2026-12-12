@@ -1,5 +1,6 @@
 """Official MCP SDK facade. Disconnecting it cannot stop deliveryd."""
 import argparse
+import asyncio
 import json
 import os
 from typing import Literal
@@ -45,7 +46,7 @@ async def delivery_command(command: str, payload: dict) -> dict:
             resolver = getattr(wakeup_harnesses, "resolve_wakeup_callback", None)
             if resolver is not None:
                 callback = callback.copy()
-                resolved = resolver(callback)
+                resolved = await asyncio.to_thread(resolver, callback)
                 payload = {**payload, "callback": callback if resolved is None else resolved}
         return await request(command, payload, home=_HOME_OVERRIDE, token=os.environ["COCO_TOKEN"])
     except DeliveryError as error:
