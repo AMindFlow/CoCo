@@ -1348,8 +1348,23 @@ def test_r83_discover_harness_session_and_resolve_wakeup_callback_cli_and_mcp(tm
         monkeypatch.setenv("CODEX_THREAD_ID", "codex-thread-abc-123")
         assert _extract_discovered_session_id(wakeup_harnesses.discover_harness_session("codex")) == "codex-thread-abc-123"
 
-        # 5) `resolve_wakeup_callback` directly (including short *_API_KEY not falsely dropping remote)
-        monkeypatch.setenv("DUMMY_SHORT_API_KEY", "1")
+        # 5) `resolve_wakeup_callback` directly (short *_API_KEY doesn't falsely drop loopback `remote`,
+        #    while embedded short *_API_KEY in a session identifier is still blocked)
+        assert wakeup_harnesses.discover_harness_session(
+            "codex", env={"EXAMPLE_API_KEY": "demoKey", "CODEX_THREAD_ID": "thread-demoKey-123"}
+        ) is None
+        short_remote = wakeup_harnesses.discover_harness_session(
+            "agy",
+            env={
+                "ANTIGRAVITY_CONVERSATION_ID": "agy-conv-clean",
+                "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{ls_port}",
+                "DUMMY_SHORT_API_KEY": "1",
+            },
+        )
+        assert short_remote == {
+            "conversation_id": "agy-conv-clean",
+            "remote": f"http://127.0.0.1:{ls_port}",
+        }, short_remote
         for raw_cb, expected_field, expected_val in (
             ({"harness": "agy", "conversation_id": "auto"}, "conversation_id", "agy-conv-ls-top-01"),
             ({"harness": "dsh", "session_id": "auto"}, "session_id", "dsh-latest-002"),

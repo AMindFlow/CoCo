@@ -288,7 +288,7 @@ def discover_harness_session(harness: str, *, workspace: str | None = None,
         return None
     if isinstance(session, str) and session != "auto" and _SESSION_ID.fullmatch(session):
         target[field] = session
-    def _leaks_secret(value: str) -> bool:
+    def _leaks_secret(field_name: str, value: str) -> bool:
         for key, secret in env.items():
             if not secret:
                 continue
@@ -296,14 +296,14 @@ def discover_harness_session(harness: str, *, workspace: str | None = None,
                 if secret in value:
                     return True
             elif key.endswith("_API_KEY"):
-                if len(secret) >= 8:
+                if field_name != "remote" or len(secret) >= 8:
                     if secret in value:
                         return True
                 elif value == secret:
                     return True
         return False
 
-    target = {key: value for key, value in target.items() if not _leaks_secret(value)}
+    target = {key: value for key, value in target.items() if not _leaks_secret(key, value)}
     return target or None
 
 
