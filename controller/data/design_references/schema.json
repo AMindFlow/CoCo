@@ -1,0 +1,127 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "non_blank": {"type": "string", "pattern": "\\S"},
+    "perspective": {
+      "enum": [
+        "spatial_hierarchy",
+        "interaction_ergonomics",
+        "typography_and_color",
+        "accessibility_and_motion",
+        "responsive_and_mobile",
+        "feedback_and_resilience",
+        "data_and_analytical_density"
+      ]
+    },
+    "perspectives": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/perspective"}
+    },
+    "philosophy_id": {
+      "enum": [
+        "canvas_first_progressive_disclosure",
+        "navigation_return_continuity",
+        "cognitive_load_hicks_law",
+        "action_proximity_fitts_law",
+        "gestalt_rhythm",
+        "recognition_over_recall",
+        "perceived_responsiveness",
+        "information_architecture_typographic_hierarchy",
+        "semantic_color_and_contrast",
+        "accessibility_focus_and_motion",
+        "mobile_touch_and_viewport_ergonomics",
+        "error_prevention_forgiveness_and_empty_states",
+        "data_density_and_analytical_legibility"
+      ]
+    },
+    "manifest": {
+      "type": "object",
+      "required": ["schema_version", "asset_revision", "catalogue_version", "philosophy_version", "updated_at", "files"],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {"type": "integer", "const": 1},
+        "asset_revision": {"type": "string", "pattern": "^\\S(?:.*\\S)?$"},
+        "catalogue_version": {"type": "integer", "const": 1},
+        "philosophy_version": {"type": "integer", "const": 1},
+        "updated_at": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "format": "date"},
+        "files": {
+          "const": {
+            "schema": "schema.json",
+            "hci_philosophies": "hci_philosophies.json",
+            "aesthetic_profiles": "aesthetic_profiles.json",
+            "reference_catalogue": "reference_catalogue.json",
+            "changelog": "CHANGELOG.md"
+          }
+        }
+      }
+    },
+    "hci_philosophies": {
+      "type": "array",
+      "minItems": 13,
+      "maxItems": 13,
+      "items": {
+        "type": "object",
+        "required": ["id", "title", "perspectives", "sources", "guidance"],
+        "additionalProperties": false,
+        "properties": {
+          "id": {"$ref": "#/$defs/philosophy_id"},
+          "title": {"$ref": "#/$defs/non_blank"},
+          "perspectives": {"$ref": "#/$defs/perspectives", "minItems": 1},
+          "sources": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"$ref": "#/$defs/non_blank"}
+          },
+          "guidance": {"$ref": "#/$defs/non_blank"}
+        }
+      }
+    },
+    "aesthetic_profiles": {
+      "type": "object",
+      "required": ["auto", "tactile_glass", "editorial_craft", "neutral_utility", "none"],
+      "additionalProperties": false,
+      "properties": {
+        "auto": {"$ref": "#/$defs/non_blank"},
+        "tactile_glass": {"$ref": "#/$defs/non_blank"},
+        "editorial_craft": {"$ref": "#/$defs/non_blank"},
+        "neutral_utility": {"$ref": "#/$defs/non_blank"},
+        "none": {"const": ""}
+      }
+    },
+    "reference_catalogue": {
+      "type": "object",
+      "required": [
+        "workbench", "master_detail", "data_table", "conversational",
+        "canvas_inspector", "wizard_flow", "dashboard_grid", "settings_form"
+      ],
+      "minProperties": 8,
+      "maxProperties": 8,
+      "additionalProperties": {"$ref": "#/$defs/archetype"}
+    },
+    "archetype": {
+      "type": "object",
+      "required": ["spatial_balance", "exemplars"],
+      "additionalProperties": false,
+      "properties": {
+        "spatial_balance": {"$ref": "#/$defs/non_blank"},
+        "perspectives": {"$ref": "#/$defs/perspectives"},
+        "exemplars": {
+          "type": "object",
+          "minProperties": 2,
+          "maxProperties": 4,
+          "propertyNames": {"$ref": "#/$defs/non_blank"},
+          "additionalProperties": {
+            "type": "object",
+            "required": ["borrow", "adapt_or_reject"],
+            "additionalProperties": false,
+            "properties": {
+              "borrow": {"$ref": "#/$defs/non_blank"},
+              "adapt_or_reject": {"$ref": "#/$defs/non_blank"}
+            }
+          }
+        }
+      }
+    }
+  }
+}

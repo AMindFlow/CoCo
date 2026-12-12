@@ -1,0 +1,167 @@
+[
+  {
+    "id": "canvas_first_progressive_disclosure",
+    "title": "Canvas-first progressive disclosure",
+    "perspectives": [
+      "spatial_hierarchy",
+      "interaction_ergonomics"
+    ],
+    "sources": [
+      "Nielsen Norman Group — Progressive Disclosure"
+    ],
+    "guidance": "Canvas-first & action-tiering progressive disclosure: reserve primary canvas space for information browsing, scanning, and reading. Keep frequent direct actions immediately operable at the primary layer, while placing infrequent create, edit, or configure flows in on-demand secondary layers (button-triggered modals, drawers, or popovers) instead of permanent inline forms squeezing data views—tier naturally by workflow frequency rather than forcing a rigid template."
+  },
+  {
+    "id": "navigation_return_continuity",
+    "title": "Return-to-Origin navigation continuity",
+    "perspectives": [
+      "interaction_ergonomics",
+      "responsive_and_mobile"
+    ],
+    "sources": [
+      "Apple HIG — Navigation",
+      "Nielsen — User Control and Freedom"
+    ],
+    "guidance": "Return-to-Origin navigation continuity: when a detail or sub-view is reachable from multiple originating views (such as a list, board, or overview), the back action must return users directly to the source view they entered from with prior filter and browsing context preserved rather than hardcoding a fixed page."
+  },
+  {
+    "id": "cognitive_load_hicks_law",
+    "title": "Cognitive load and Hick's Law",
+    "perspectives": [
+      "interaction_ergonomics"
+    ],
+    "sources": [
+      "Hick's Law",
+      "Hyman — Stimulus Information and Reaction Time"
+    ],
+    "guidance": "Cognitive load & Hick's Law: minimize simultaneous choices per view, group secondary operations behind clear disclosure triggers, and keep primary scanning paths uncluttered."
+  },
+  {
+    "id": "action_proximity_fitts_law",
+    "title": "Action proximity and Fitts's Law",
+    "perspectives": [
+      "interaction_ergonomics",
+      "responsive_and_mobile"
+    ],
+    "sources": [
+      "Fitts's Law"
+    ],
+    "guidance": "Action proximity & Fitts's Law: give frequent actions generous target area and position controls close to the data, selection, or workflow endpoint they act upon to minimize pointer travel and scroll-back."
+  },
+  {
+    "id": "gestalt_rhythm",
+    "title": "Gestalt grouping and visual rhythm",
+    "perspectives": [
+      "spatial_hierarchy",
+      "typography_and_color"
+    ],
+    "sources": [
+      "Gestalt Principles of Perceptual Organization",
+      "Refactoring UI"
+    ],
+    "guidance": "Gestalt grouping, whitespace & visual rhythm: convey hierarchy through proximity, alignment, figure-ground contrast, and deliberate whitespace rather than heavy nested borders."
+  },
+  {
+    "id": "recognition_over_recall",
+    "title": "Recognition over recall",
+    "perspectives": [
+      "interaction_ergonomics",
+      "feedback_and_resilience"
+    ],
+    "sources": [
+      "Nielsen — Recognition Rather Than Recall",
+      "Nielsen — Visibility of System Status"
+    ],
+    "guidance": "Recognition over recall & immediate state feedback: keep active filters, selection state, defaults, validation, and progress visible in context so users recognize state at a glance instead of memorizing it."
+  },
+  {
+    "id": "perceived_responsiveness",
+    "title": "Perceived responsiveness",
+    "perspectives": [
+      "feedback_and_resilience"
+    ],
+    "sources": [
+      "Doherty and Thadhani — The Economic Value of Rapid Response Time"
+    ],
+    "guidance": "Perceived responsiveness & Doherty Threshold: on view switches, filter changes, or remote refreshes, immediately render the target view frame with clear loading placeholder or state feedback instead of freezing the prior canvas until every async request resolves; avoid duplicate or unnecessary serial fetches so both local and network-delayed hosted experiences stay fluid and responsive."
+  },
+  {
+    "id": "information_architecture_typographic_hierarchy",
+    "title": "Information architecture and typographic hierarchy",
+    "perspectives": [
+      "spatial_hierarchy",
+      "typography_and_color"
+    ],
+    "sources": [
+      "Robert Bringhurst — The Elements of Typographic Style",
+      "Refactoring UI"
+    ],
+    "guidance": "Typographic hierarchy: let the structure of the information guide the type scale, line length, and reading rhythm. Give headings, labels, and body text distinct roles so readers can scan for an answer and then follow a continuous line of thought."
+  },
+  {
+    "id": "semantic_color_and_contrast",
+    "title": "Semantic color and contrast",
+    "perspectives": [
+      "typography_and_color",
+      "accessibility_and_motion"
+    ],
+    "sources": [
+      "WCAG 2.2",
+      "Apple HIG — Color",
+      "Material 3 — Color Roles"
+    ],
+    "guidance": "Semantic color and contrast: assign colors by role so action, selection, and status retain a consistent meaning. Check perceptual contrast where content and controls actually appear. Pair color signals with a label, icon, or shape that conveys the same state."
+  },
+  {
+    "id": "accessibility_focus_and_motion",
+    "title": "Accessible focus and intentional motion",
+    "perspectives": [
+      "accessibility_and_motion",
+      "interaction_ergonomics"
+    ],
+    "sources": [
+      "WCAG 2.2",
+      "WAI-ARIA Authoring Practices Guide"
+    ],
+    "guidance": "Accessible focus and motion: align keyboard focus order with the intended reading and action sequence, keep the focus indicator visible, and use semantic landmarks for orientation. Use motion to clarify changes and honor prefers-reduced-motion while keeping equivalent state feedback."
+  },
+  {
+    "id": "mobile_touch_and_viewport_ergonomics",
+    "title": "Mobile touch and viewport ergonomics",
+    "perspectives": [
+      "responsive_and_mobile",
+      "interaction_ergonomics"
+    ],
+    "sources": [
+      "Apple HIG — Layout",
+      "Steven Hoober — Touch Design for Mobile Interfaces"
+    ],
+    "guidance": "Mobile touch ergonomics: size and space touch targets for thumb reach and confident selection. Respect viewport safe areas, keep essential actions reachable, and reflow content on narrow screens to prevent page-level horizontal overflow while preserving reading and task order."
+  },
+  {
+    "id": "error_prevention_forgiveness_and_empty_states",
+    "title": "Error prevention, forgiveness, and empty states",
+    "perspectives": [
+      "feedback_and_resilience",
+      "interaction_ergonomics"
+    ],
+    "sources": [
+      "Don Norman — The Design of Everyday Things",
+      "Nielsen — Error Prevention"
+    ],
+    "guidance": "Error prevention and forgiveness: use constraints and in-context validation to catch mistakes where users can correct them. Match undo or confirmation to the impact and reversibility of an action. An empty state should explain why content is absent and suggest a useful next action."
+  },
+  {
+    "id": "data_density_and_analytical_legibility",
+    "title": "Data density and analytical legibility",
+    "perspectives": [
+      "data_and_analytical_density",
+      "spatial_hierarchy"
+    ],
+    "sources": [
+      "Edward Tufte — The Visual Display of Quantitative Information",
+      "Stephen Few — Show Me the Numbers"
+    ],
+    "guidance": "Analytical legibility: spend visual ink on relationships and differences that support comparison. Align comparable numeric values, make units and precision easy to read, and offer progressive drill-down from an overview while preserving the context of the comparison."
+  }
+]

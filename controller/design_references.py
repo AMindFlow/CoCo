@@ -1,150 +1,205 @@
-"""Named references for choosing and adapting a layout to the user's workflow."""
+"""Static HCI principles and named references for adapting layouts to a workflow."""
+
+from collections.abc import Iterator, Sequence
+from importlib.resources import files
+from importlib.resources.abc import Traversable
+import json
+from pathlib import Path
+import re
 
 from .errors import DeliveryError
 
 DESIGN_CATALOGUE_VERSION = 1
 DESIGN_PHILOSOPHY_VERSION = 1
 DESIGN_PHILOSOPHY_PROFILES = ("auto", "tactile_glass", "editorial_craft", "neutral_utility", "none")
-HCI_DESIGN_PHILOSOPHIES = {
-    "canvas_first_progressive_disclosure": (
-        "Canvas-first & action-tiering progressive disclosure: reserve primary canvas space for information browsing, "
-        "scanning, and reading. Keep frequent direct actions immediately operable at the primary layer, while placing "
-        "infrequent create, edit, or configure flows in on-demand secondary layers (button-triggered modals, drawers, "
-        "or popovers) instead of permanent inline forms squeezing data views—tier naturally by workflow frequency "
-        "rather than forcing a rigid template."
-    ),
-    "navigation_return_continuity": (
-        "Return-to-Origin navigation continuity: when a detail or sub-view is reachable from multiple originating "
-        "views (such as a list, board, or overview), the back action must return users directly to the source view "
-        "they entered from with prior filter and browsing context preserved rather than hardcoding a fixed page."
-    ),
-    "cognitive_load_hicks_law": (
-        "Cognitive load & Hick's Law: minimize simultaneous choices per view, group secondary operations behind "
-        "clear disclosure triggers, and keep primary scanning paths uncluttered."
-    ),
-    "action_proximity_fitts_law": (
-        "Action proximity & Fitts's Law: give frequent actions generous target area and position controls close to "
-        "the data, selection, or workflow endpoint they act upon to minimize pointer travel and scroll-back."
-    ),
-    "gestalt_rhythm": (
-        "Gestalt grouping, whitespace & visual rhythm: convey hierarchy through proximity, alignment, figure-ground "
-        "contrast, and deliberate whitespace rather than heavy nested borders."
-    ),
-    "recognition_over_recall": (
-        "Recognition over recall & immediate state feedback: keep active filters, selection state, defaults, "
-        "validation, and progress visible in context so users recognize state at a glance instead of memorizing it."
-    ),
-    "perceived_responsiveness": (
-        "Perceived responsiveness & Doherty Threshold: on view switches, filter changes, or remote refreshes, "
-        "immediately render the target view frame with clear loading placeholder or state feedback instead of "
-        "freezing the prior canvas until every async request resolves; avoid duplicate or unnecessary serial "
-        "fetches so both local and network-delayed hosted experiences stay fluid and responsive."
-    ),
-}
-DESIGN_PHILOSOPHY_GUIDANCE = {
-    "auto": (
-        "Draw on physical objects for materiality, tactile depth and layered translucency. Use intentional light, "
-        "material contrast and typographic rhythm to establish hierarchy. Match art direction to the product and its "
-        "domain. Use gradients and branded headers where they express identity or clarify the experience."
-    ),
-    "tactile_glass": (
-        "Draw on Apple Liquid Glass and the restrained elegance of physical objects. Layer translucent materials "
-        "with subtle specular edge highlights and depth shadows. Use tactile affordances and generous breathing "
-        "room while preserving contrast and legibility."
-    ),
-    "editorial_craft": (
-        "Use warm paper and ink tones, expressive typographic pacing, a distinctive branded header, and "
-        "high-contrast content regions that support the reading sequence."
-    ),
-    "neutral_utility": (
-        "Use a low-saturation palette and compact, consistent controls. Keep dense information scannable through "
-        "alignment, legible typography and clear action priority."
-    ),
-    "none": "",
-}
 LAYOUT_ARCHETYPES = (
-    "workbench", "master_detail", "data_table", "conversational", "canvas_inspector",
-    "wizard_flow", "dashboard_grid", "settings_form",
+    "workbench", "master_detail", "data_table", "conversational", "canvas_inspector", "wizard_flow", "dashboard_grid", "settings_form",
 )
 
-DESIGN_REFERENCE_CATALOGUE = {
-    "workbench": {
-        "spatial_balance": "Align peer inputs and keep the primary action near them. Give growing output room below.",
-        "exemplars": {
-            "VS Code": {"borrow": "Keep editing and its live output in adjacent regions", "adapt_or_reject": "Collapse panes that are inactive"},
-            "Material 3": {"borrow": "Keep related operations in local action groups", "adapt_or_reject": "Move groups with their content on narrow screens"},
-            "Refactoring UI": {"borrow": "Group with spacing and contrast", "adapt_or_reject": "Avoid outlines on every nested group"},
-        },
-    },
-    "master_detail": {
-        "spatial_balance": (
-            "Size the index for scanning and reserve reading width for detail. Preserve selection and Return-to-Origin "
-            "continuity across multi-entry and narrow stacked views."
-        ),
-        "exemplars": {
-            "Apple HIG": {"borrow": "Selection continuity across split and stacked views", "adapt_or_reject": "Avoid a squeezed permanent split"},
-            "Notion": {"borrow": "Readable detail with editing tools in context", "adapt_or_reject": "Omit workspace layers unrelated to the current item"},
-        },
-    },
-    "data_table": {
-        "spatial_balance": (
-            "Adopt a canvas-first layout devoting primary viewport space to scannable headers, aligned cells, visible "
-            "filter state, and frequent direct row actions; place infrequent create, edit, or configure forms in "
-            "on-demand modals or drawers rather than permanent inline forms squeezing the table."
-        ),
-        "exemplars": {
-            "Airtable": {
-                "borrow": "Canvas-first browsing with clear active views, column types, and modal/drawer record editors",
-                "adapt_or_reject": "Avoid permanent inline creation forms or exposing every editing tool at once",
-            },
-            "GitHub Primer": {
-                "borrow": "Compact toolbar with trigger button for transient creation modals and clear bulk-action state",
-                "adapt_or_reject": "Keep essential actions visible outside overflow menus without cluttering the data canvas",
-            },
-        },
-    },
-    "conversational": {
-        "spatial_balance": "Give the chronological exchange a readable measure and reserve space for the input without covering content.",
-        "exemplars": {
-            "ChatGPT": {"borrow": "A clear composer and legible status near the relevant turn", "adapt_or_reject": "Omit history navigation when the flow has a single thread"},
-            "WCAG 2.2": {"borrow": "Logical focus order and accessible status", "adapt_or_reject": "Avoid moving focus on each incoming update"},
-        },
-    },
-    "canvas_inspector": {
-        "spatial_balance": "Give the canvas the flexible area, pin a narrow inspector to selection and collapse inactive tools first.",
-        "exemplars": {
-            "Figma": {"borrow": "Selection-driven property groups", "adapt_or_reject": "Omit empty inspector groups until relevant"},
-            "VS Code": {"borrow": "Independent, collapsible working regions", "adapt_or_reject": "Expose essential commands without relying on shortcuts"},
-        },
-    },
-    "wizard_flow": {
-        "spatial_balance": "Use one readable column, one decision per step and a consistent back and continue area.",
-        "exemplars": {
-            "Material 3": {"borrow": "Consistent navigation and prominent current state", "adapt_or_reject": "Avoid ornamental step chrome on short flows"},
-            "Shopify Polaris": {"borrow": "Actionable inline validation and progress feedback", "adapt_or_reject": "Avoid splitting tightly coupled fields across steps"},
-        },
-    },
-    "dashboard_grid": {
-        "spatial_balance": (
-            "Keep the primary canvas dedicated to scannable decision modules and aligned metric baselines; tuck "
-            "infrequent configuration, filter builders, or creation flows into transient drawers, modals, or popovers."
-        ),
-        "exemplars": {
-            "Stripe Dashboard": {
-                "borrow": "Canvas-first metric grid with aligned date ranges and transient drawers for secondary setup",
-                "adapt_or_reject": "Avoid charts without a decision or permanent forms competing with summary modules",
-            },
-            "Refactoring UI": {"borrow": "Use type weight and whitespace for hierarchy", "adapt_or_reject": "Avoid identical emphasis on every tile"},
-        },
-    },
-    "settings_form": {
-        "spatial_balance": "Group controls by user intent and keep labels, help, validation and the save state close to the affected fields.",
-        "exemplars": {
-            "Raycast": {"borrow": "Scannable categories and consistent control alignment", "adapt_or_reject": "Avoid dense shortcut rows for infrequent settings"},
-            "Apple HIG": {"borrow": "Familiar controls for persistent preferences", "adapt_or_reject": "Avoid switches for one-time operations"},
-        },
-    },
+_ASSET_FILES = {
+    "manifest": "manifest.json",
+    "schema": "schema.json",
+    "hci_philosophies": "hci_philosophies.json",
+    "aesthetic_profiles": "aesthetic_profiles.json",
+    "reference_catalogue": "reference_catalogue.json",
+    "changelog": "CHANGELOG.md",
 }
+_SCHEMA_SECTIONS = ("manifest", "hci_philosophies", "aesthetic_profiles", "reference_catalogue")
+_FORBIDDEN_CONTENT = re.compile(
+    r"reconcile|csv|promptlab|chatbox|omlx|arena|release inspector|resourcehub|triagedesk|900px"
+    r"|never render visible native radio/checkbox circles|at most 2 visible border nesting levels"
+    r"|monospace typography for code/data payloads",
+    re.IGNORECASE,
+)
+_FORBIDDEN_BUILTIN_AESTHETIC = re.compile(
+    r"tactile\s+materials|translucen|liquid\s+glass|warmth,\s+or\s+lighting|sterile\s+gray"
+    r"|surface\s+craft,\s+materials|custom-styled\s+controls|2\s+visible\s+border|monospace\s+typography",
+    re.IGNORECASE,
+)
+_FORBIDDEN_WORKBENCH_REFERENCE = re.compile(r"linear|vercel", re.IGNORECASE)
+
+
+def _asset_root(asset_dir: Path | str | None) -> Traversable:
+    if asset_dir is not None:
+        return Path(asset_dir)
+    try:
+        root = files("controller").joinpath("data", "design_references")
+        if root.is_dir():
+            return root
+    except (ImportError, OSError):
+        pass
+    return Path(__file__).resolve().parent / "data" / "design_references"
+
+
+def _asset_error(filename: str, reason: str) -> DeliveryError:
+    return DeliveryError("DESIGN_ASSET_INVALID", f"{filename}: {reason}", details={"file": filename})
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON value {value!r}")
+
+
+def _read_asset(root: Traversable, filename: str):
+    try:
+        content = root.joinpath(filename).read_text(encoding="utf-8")
+        if filename.endswith(".json"):
+            return json.loads(content, object_pairs_hook=_unique_object, parse_constant=_reject_json_constant)
+        return content
+    except (OSError, ValueError, RecursionError) as exc:
+        raise _asset_error(filename, str(exc)) from exc
+
+
+def load_design_asset_manifest(asset_dir: Path | str | None = None) -> dict:
+    """Read the manifest from the package or the explicitly selected directory."""
+    manifest = _read_asset(_asset_root(asset_dir), "manifest.json")
+    if not isinstance(manifest, dict):
+        raise _asset_error("manifest.json", "expected a JSON object")
+    return manifest
+
+
+def load_design_assets(asset_dir: Path | str | None = None) -> dict:
+    """Read a fresh bundle of parsed JSON assets and the changelog text."""
+    root = _asset_root(asset_dir)
+    return {section: _read_asset(root, filename) for section, filename in _ASSET_FILES.items()}
+
+
+def _check_schema(assets: dict, schema: dict) -> None:
+    from jsonschema import Draft202012Validator
+    from jsonschema.exceptions import SchemaError, ValidationError
+    from referencing import Registry
+    from referencing.exceptions import Unresolvable
+
+    definitions = schema.get("$defs") if isinstance(schema, dict) else None
+    if not isinstance(definitions, dict) or any(
+        not isinstance(definitions.get(section), dict) for section in _SCHEMA_SECTIONS
+    ):
+        raise _asset_error("schema.json", "expected definitions for all four JSON asset documents")
+    try:
+        Draft202012Validator.check_schema(schema)
+    except (SchemaError, re.error) as exc:
+        raise _asset_error("schema.json", str(exc)) from exc
+
+    for section in _SCHEMA_SECTIONS:
+        validator = Draft202012Validator(
+            {"$defs": definitions, "$ref": f"#/$defs/{section}"},
+            format_checker=Draft202012Validator.FORMAT_CHECKER,
+            registry=Registry(),  # The asset schema only needs local references.
+        )
+        try:
+            validator.validate(assets[section])
+        except ValidationError as exc:
+            raise _asset_error(_ASSET_FILES[section], f"{exc.json_path}: {exc.message}") from exc
+        except (Unresolvable, re.error, RecursionError) as exc:
+            raise _asset_error("schema.json", str(exc)) from exc
+
+
+def _asset_strings(value: object) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield key
+            yield from _asset_strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _asset_strings(item)
+
+
+def _check_asset_content(section: str, value: object, forbidden: re.Pattern[str]) -> None:
+    for string in _asset_strings(value):
+        match = forbidden.search(" ".join(string.split()))
+        if match:
+            raise _asset_error(_ASSET_FILES[section], f"forbidden design content {match[0]!r}")
+
+
+def validate_design_assets_schema(asset_dir: Path | str | None = None) -> dict:
+    """Check asset structure, frozen identifiers, and built-in content boundaries."""
+    assets = load_design_assets(asset_dir)
+    _check_schema(assets, assets["schema"])
+    if assets["schema"] != _BUNDLED_SCHEMA:
+        # A supplied schema can add constraints while the bundled contract still applies.
+        _check_schema(assets, _BUNDLED_SCHEMA)
+
+    manifest = assets["manifest"]
+    versions = ("schema_version", "catalogue_version", "philosophy_version")
+    if any(type(manifest[name]) is not int for name in versions):
+        raise _asset_error("manifest.json", "versions must be integers")
+    if not assets["changelog"].strip():
+        raise _asset_error("CHANGELOG.md", "expected a non-blank changelog")
+
+    philosophies = assets["hci_philosophies"]
+    profiles = assets["aesthetic_profiles"]
+    catalogue = assets["reference_catalogue"]
+    definitions = _BUNDLED_SCHEMA["$defs"]
+    if [item["id"] for item in philosophies] != definitions["philosophy_id"]["enum"]:
+        raise _asset_error("hci_philosophies.json", "expected each canonical philosophy ID in order")
+    covered = {tag for item in philosophies for tag in item["perspectives"]}
+    if covered != set(HCI_PHILOSOPHY_PERSPECTIVES):
+        raise _asset_error("hci_philosophies.json", "expected coverage of all canonical perspectives")
+    if tuple(profiles) != DESIGN_PHILOSOPHY_PROFILES:
+        raise _asset_error("aesthetic_profiles.json", "expected profiles in canonical order")
+    if tuple(catalogue) != LAYOUT_ARCHETYPES:
+        raise _asset_error("reference_catalogue.json", "expected archetypes in canonical order")
+
+    for section, value in assets.items():
+        _check_asset_content(section, value, _FORBIDDEN_CONTENT)
+    for section in ("manifest", "schema", "hci_philosophies", "reference_catalogue", "changelog"):
+        _check_asset_content(section, assets[section], _FORBIDDEN_BUILTIN_AESTHETIC)
+    for profile in ("editorial_craft", "neutral_utility"):
+        _check_asset_content("aesthetic_profiles", profiles[profile], _FORBIDDEN_BUILTIN_AESTHETIC)
+    _check_asset_content("reference_catalogue", catalogue["workbench"], _FORBIDDEN_WORKBENCH_REFERENCE)
+
+    return {
+        "asset_revision": manifest["asset_revision"],
+        "schema_version": manifest["schema_version"],
+        "catalogue_version": manifest["catalogue_version"],
+        "philosophy_version": manifest["philosophy_version"],
+        "updated_at": manifest["updated_at"],
+        "archetype_count": len(catalogue),
+        "philosophy_count": len(philosophies),
+        "profile_count": len(profiles),
+        "perspective_count": len(covered),
+    }
+
+
+_bundled_assets = load_design_assets()
+_BUNDLED_SCHEMA = _bundled_assets["schema"]
+DESIGN_ASSET_REVISION = _bundled_assets["manifest"]["asset_revision"]
+HCI_PHILOSOPHY_PERSPECTIVES = tuple(_BUNDLED_SCHEMA["$defs"]["perspective"]["enum"])
+HCI_DESIGN_PHILOSOPHY_METADATA = {item["id"]: item for item in _bundled_assets["hci_philosophies"]}
+HCI_DESIGN_PHILOSOPHIES = {key: item["guidance"] for key, item in HCI_DESIGN_PHILOSOPHY_METADATA.items()}
+DESIGN_PHILOSOPHY_GUIDANCE = _bundled_assets["aesthetic_profiles"]
+DESIGN_REFERENCE_CATALOGUE = _bundled_assets["reference_catalogue"]
+del _bundled_assets
 
 
 def validate_design_preferences(values, prefix=""):
@@ -158,18 +213,57 @@ def validate_design_preferences(values, prefix=""):
     return {field: values[field] for field in ("design_profile", "design_guidance") if field in values}
 
 
-def render_design_catalogue_summary(design_profile: str = "auto", design_guidance: str | None = None) -> str:
-    """Render the catalogue for prompts without duplicating its guidance."""
+def _resolve_filter(
+    name: str, values: Sequence[str] | None, allowed: tuple[str, ...],
+) -> tuple[str, ...]:
+    if values is None:
+        return allowed
+    if (
+        isinstance(values, (str, bytes)) or not isinstance(values, Sequence) or not values
+        or any(not isinstance(value, str) or value not in allowed for value in values)
+    ):
+        raise DeliveryError(
+            "INPUT_INVALID", f"{name} must be a non-empty sequence of supported names",
+            details={"field_path": f"/{name}"},
+        )
+    return tuple(dict.fromkeys(values))
+
+
+def render_design_catalogue_summary(
+    design_profile: str = "auto",
+    design_guidance: str | None = None,
+    *,
+    archetypes: Sequence[str] | None = None,
+    perspectives: Sequence[str] | None = None,
+) -> str:
+    """Render layout references and HCI guidance for the requested scope."""
     preferences = {"design_profile": design_profile}
     if design_guidance is not None:
         preferences["design_guidance"] = design_guidance
     validate_design_preferences(preferences)
+    if design_guidance is not None and _FORBIDDEN_CONTENT.search(" ".join(design_guidance.split())):
+        raise DeliveryError(
+            "INPUT_INVALID", "design_guidance contains a forbidden demo term or fixed UI recipe",
+            details={"field_path": "/design_guidance"},
+        )
+
+    requested_archetypes = _resolve_filter("archetypes", archetypes, LAYOUT_ARCHETYPES)
+    requested_perspectives = _resolve_filter("perspectives", perspectives, HCI_PHILOSOPHY_PERSPECTIVES)
+    philosophy_ids = tuple(HCI_DESIGN_PHILOSOPHIES)
+    if perspectives is not None:
+        philosophy_ids = tuple(dict.fromkeys(
+            key
+            for perspective in requested_perspectives
+            for key, item in HCI_DESIGN_PHILOSOPHY_METADATA.items()
+            if perspective in item["perspectives"]
+        ))
+
     lines = [
         f"Design reference catalogue v{DESIGN_CATALOGUE_VERSION} "
         "(use these exemplars and design systems to inspire creative, requirement-grounded solutions "
         "tailored to the user's domain and workflow rather than mechanically copying fixed templates)"
     ]
-    for archetype in LAYOUT_ARCHETYPES:
+    for archetype in requested_archetypes:
         entry = DESIGN_REFERENCE_CATALOGUE[archetype]
         lines.append(f"- {archetype} — {entry['spatial_balance']}")
         for name, exemplar in entry["exemplars"].items():
@@ -178,8 +272,8 @@ def render_design_catalogue_summary(design_profile: str = "auto", design_guidanc
         "HCI design philosophies (proactively draw on established HCI laws and mature design literature — "
         "Apple HIG, Material 3, Norman, Nielsen, Tufte, Refactoring UI — for superior browsing and interaction ergonomics):"
     )
-    for principle in HCI_DESIGN_PHILOSOPHIES.values():
-        lines.append(f"- {principle}")
+    for key in philosophy_ids:
+        lines.append(f"- {HCI_DESIGN_PHILOSOPHIES[key]}")
     guidance = DESIGN_PHILOSOPHY_GUIDANCE[design_profile] if design_guidance is None else design_guidance
     if guidance:
         lines.extend((f"Design philosophy v{DESIGN_PHILOSOPHY_VERSION} ({design_profile})", guidance))

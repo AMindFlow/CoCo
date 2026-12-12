@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "asset_revision": "2026.12.1",
+  "catalogue_version": 1,
+  "philosophy_version": 1,
+  "updated_at": "2026-12-12",
+  "files": {
+    "schema": "schema.json",
+    "hci_philosophies": "hci_philosophies.json",
+    "aesthetic_profiles": "aesthetic_profiles.json",
+    "reference_catalogue": "reference_catalogue.json",
+    "changelog": "CHANGELOG.md"
+  }
+}

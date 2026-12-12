@@ -31,6 +31,7 @@ package-dir = {"controller.skills" = "skills"}
 testpaths = ["tests"]
 
 [tool.setuptools.package-data]
+"controller" = ["data/design_references/*.json", "data/design_references/*.md"]
 "controller.console_static" = ["*.html", "*.css", "*.js"]
 "controller.skills" = ["*.md", "roles/*.md", "procedures/*.md"]
 "adapters" = ["codex-review-v1.schema.json", "codex-review-v1.prompt.md"]
