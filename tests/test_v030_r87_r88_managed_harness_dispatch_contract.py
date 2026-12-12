@@ -1706,6 +1706,7 @@ def test_r88_2_task_dispatch_invocation_allowlist_and_opt_in_compatibility(tmp_p
             {"mode": "cli", "adapter": "codex_exec", "command": ["echo", "no"]},
             {"mode": "cli", "adapter": "stdio_file", "harness_family": "stdio", "command": [sys.executable, "-c", "pass"]},
             {"mode": "cli", "adapter": "codex_exec", "argv": ["codex", "exec"]},
+            {"mode": "cli", "adapter": "codex_exec", "binary": sys.executable, "harness_family": "codex"},
             {"mode": "cli", "adapter": "nonexistent_adapter"},
         ]
         for idx, bad_inv in enumerate(bad_invocations, start=1):
@@ -1864,6 +1865,33 @@ def test_r88_2_task_dispatch_invocation_allowlist_and_opt_in_compatibility(tmp_p
         assert stdio_disp["attempt"]["invocation"]["adapter"] == "stdio_file", stdio_disp
     finally:
         core_op.close()
+
+
+    # 5) Local non-delegated `operator` may pass an existing executable absolute `binary` path for a managed adapter
+    #    (preserving frozen M8/M11 CLI tests while keeping `leader`/delegated callers blocked).
+    core_bin, _, _, _, operator_bin, _ = _setup_controller_project(tmp_path, scope="inv-op-binary", policy={})
+    try:
+        op_bin_disp = core_bin.execute(
+            "task.dispatch",
+            {
+                "scope_id": "inv-op-binary",
+                "request_id": "td-op-binary-ok",
+                "task_id": "work",
+                "expected_revision": 1,
+                "config_groups": ["local"],
+                "invocation": {
+                    "mode": "cli",
+                    "adapter": "codex_exec",
+                    "binary": sys.executable,
+                    "harness_family": "codex",
+                },
+            },
+            operator_bin,
+        )["result"]
+        assert op_bin_disp["dispatch_state"] == "STARTING", op_bin_disp
+        assert op_bin_disp["attempt"]["invocation"]["binary"] == sys.executable, op_bin_disp
+    finally:
+        core_bin.close()
 
 
 def test_r87_r88_codex_app_server_auxiliary_toctou_timeout_and_verification_isolation(tmp_path, monkeypatch):

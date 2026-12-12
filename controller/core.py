@@ -2027,7 +2027,7 @@ class Controller:
                 "CANDIDATE_PHASE_INCOMPLETE", "A passed local verification and local completion of all active tasks are required")
         covered, reason = local_verification.verification_covers_active_tasks(verification, project, tasks)
         require(covered, "CANDIDATE_PHASE_INCOMPLETE", reason)
-        independent_required = project["policy"].get("require_independent_visual_review") is True
+        independent_required = (project.get("policy") or {}).get("require_independent_visual_review") is True
         if independent_required or intent.visual_review_required(verification, project, tasks, self.store.find(scope, "oracle")):
             active_run = stages.run_id(project)
             require(stages.run_id(verification) == active_run, "EVIDENCE_STALE",

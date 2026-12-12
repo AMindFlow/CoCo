@@ -96,7 +96,7 @@ def _prompt(store, scope, project, verification, screenshots):
     require(isinstance(baseline_ref, str) and bool(baseline_ref), "EVIDENCE_STALE",
             "Verification record is missing its baseline_ref")
     baseline = json.loads(store.object_get(scope, baseline_ref))
-    policy = project["policy"]
+    policy = project.get("policy") or {}
     design_profile = baseline.get("design_profile") or policy.get("design_profile") or "auto"
     design_guidance = (baseline["design_guidance"] if baseline.get("design_guidance") is not None
                        else policy.get("design_guidance"))
@@ -145,7 +145,7 @@ def start(core, scope, p):
         option, _, _ = harness_dispatch.select(core, dispatch, project, prefer_outside=authors["author_families"])
         same_family = option["model_family"] in authors["author_families"]
         require(not same_family or p.get("allow_same_family")
-                or project["policy"].get("require_heterogeneous_visual_review") is not True,
+                or (project.get("policy") or {}).get("require_heterogeneous_visual_review") is not True,
                 "RESOURCE_FAMILY_CONFLICT", "Selected visual reviewer shares a model family with a Develop author")
         dispatch.update(ordered_option_ids=[option["option_id"]],
                         prompt=_prompt(store, scope, project, verification, screenshots))

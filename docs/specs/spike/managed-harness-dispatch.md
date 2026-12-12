@@ -42,7 +42,7 @@
      - 辅助派发的 `prompt` 内自动注入只读 `input_refs` 内容与校验后的附件相对路径说明，且在 `read_only` 模式下严禁以 `workspace-write` / `danger-full-access` / `--dangerously-skip-permissions` 启动子进程。
 2. **`task.dispatch` `invocation` 白名单收紧与既有冻结契约兼容**：
    - 在 `controller/intent.py`（`prepare_dispatch`）收紧 `task.dispatch` 传入的 `invocation` 校验：
-     - 当 `invocation.mode == "cli"` 时，仅允许白名单键（`mode`、`adapter`、`harness_family`、`allow_nested_subagents`、`binary` 仅限与已注册/已探测受管二进制策略兼容或在允许测试覆盖时受控；为兼容已冻结的 M3 本地测试契约，仅当调用方为 `operator` 且 `adapter == "stdio_file"`、`harness_family == "stdio"` 时允许 `command` 键，其余调用方与适配器一律拒绝未知键）；
+     - 当 `invocation.mode == "cli"` 时，仅允许白名单键（`mode`、`adapter`、`harness_family`、`allow_nested_subagents`、`binary`；对 `leader` 及受托调用方，`binary` 严格限于默认/已解析受管可执行文件，而对本地非受托 `operator` 或显式 `policy.allow_raw_cli_invocation is True`，允许指定存在的绝对可执行 `binary` 路径以兼容已冻结 M8/M11 本地测试契约；同边界兼容已冻结 M3 契约，仅当调用方为 `operator` 且 `adapter == "stdio_file"`、`harness_family == "stdio"` 时允许 `command` 键，其余调用方与适配器一律拒绝未知键）；
      - 若 `invocation` 包含原始 `argv` 或未指定已知受管 `adapter`（不在 `cli_harnesses.ADAPTERS`），除非项目策略显式配置 `policy.allow_raw_cli_invocation is True`，否则必须以 `LAUNCH_PLAN_INVALID` 拒绝。
    - **冻结不变量保护**：
      - 严禁增删 `COMMAND_CONTRACTS["task.dispatch"]` 与 `COMMAND_CONTRACTS["project.wait"]` 的顶层 `required_fields` / `optional_fields` 集合；

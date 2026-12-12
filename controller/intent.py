@@ -169,7 +169,8 @@ def prepare_dispatch(core, scope, payload, daemon_managed, *, caller, batch_memb
     if isinstance(invocation, dict) and invocation.get("mode") == "cli":
         allowed = {"mode", "adapter", "harness_family", "allow_nested_subagents", "binary"}
         adapter = invocation.get("adapter")
-        raw_allowed = project["policy"].get("allow_raw_cli_invocation") is True
+        policy = project.get("policy") or {}
+        raw_allowed = policy.get("allow_raw_cli_invocation") is True
         if raw_allowed and "argv" in invocation and "adapter" not in invocation:
             allowed.add("argv")
         else:
@@ -185,12 +186,23 @@ def prepare_dispatch(core, scope, payload, daemon_managed, *, caller, batch_memb
                     "LAUNCH_PLAN_INVALID", "Use the managed adapter executable")
             default = _DEFAULT_BINARY_BY_ADAPTER[adapter]
             resolved = _resolve_executable(default, adapter, None)
-            require(binary.strip() == default or (resolved is not None and Path(binary).is_absolute()
-                    and Path(binary).resolve() == resolved), "LAUNCH_PLAN_INVALID", "Use the managed adapter executable")
+            operator_binary_ok = (
+                ((caller.role == "operator" and not caller.delegated) or raw_allowed)
+                and Path(binary).is_absolute()
+                and Path(binary).is_file()
+                and os.access(binary, os.X_OK)
+            )
+            require(
+                binary.strip() == default
+                or (resolved is not None and Path(binary).is_absolute() and Path(binary).resolve() == resolved)
+                or operator_binary_ok,
+                "LAUNCH_PLAN_INVALID",
+                "Use the managed adapter executable",
+            )
     candidates = core.candidates(task["role"], payload["config_groups"], project=project, task=task,
                                  constraints=payload.get("constraints"))
     cross = len(candidates["config_groups"]) > 1
-    require(not cross or (payload.get("allow_cross_group") is True and project["policy"].get("allow_cross_group") is True),
+    require(not cross or (payload.get("allow_cross_group") is True and (project.get("policy") or {}).get("allow_cross_group") is True),
             "PERMISSION_REQUIRED", "Cross-group fallback is not authorized")
     options = {candidate["option_id"]: candidate for candidate in candidates["candidates"]}
     if "ordered_option_ids" in payload:
@@ -2660,7 +2672,7 @@ def _project_brief(core, scope, payload):
     active_passed = local_verification.latest_passed_verification(
         row for row in verifications if stages.run_id(row) == run_id
     )
-    independent_required = project["policy"].get("require_independent_visual_review") is True
+    independent_required = (project.get("policy") or {}).get("require_independent_visual_review") is True
     visual_required = bool(active_passed and independent_required) or visual_review_required(active_passed, project, active_tasks, oracles)
     matching_visual = (local_verification.latest_matching_visual_review(active_passed, visual_reviews)
                        if active_passed else None)

@@ -405,7 +405,7 @@ def probe_harness(harness: str, *, binary: str | None = None, family: str | None
                 "missing_receipts": ["binary_not_found"],
                 "allowed_deliver_to": [],
             }
-        code, version_output = _run_probe_cmd([str(executable), "--version"], timeout=1.2)
+        code, version_output = _run_probe_cmd([str(executable), "--version"], timeout=3.0)
         match = _VERSION_RE.search(version_output) if code == 0 else None
         version = match.group(1) if match else None
         if version is None:
@@ -487,24 +487,24 @@ def probe_harness(harness: str, *, binary: str | None = None, family: str | None
             "allowed_deliver_to": [],
         }
 
-    deadline = time.monotonic() + 2.0
-    version_code, version_output = _run_probe_cmd([str(executable), "--version"], timeout=min(1.2, deadline - time.monotonic()))
+    deadline = time.monotonic() + 5.0
+    version_code, version_output = _run_probe_cmd([str(executable), "--version"], timeout=min(3.0, deadline - time.monotonic()))
     match = _VERSION_RE.search(version_output) if version_code == 0 else None
     version = match.group(1) if match else None
 
     help_output = ""
     if adapter in {"codex_exec", "codex_app_server"}:
         code, help_output = _run_probe_cmd(
-            [str(executable), "exec", "--help"], timeout=min(1.2, max(0.1, deadline - time.monotonic()))
+            [str(executable), "exec", "--help"], timeout=min(3.0, max(0.1, deadline - time.monotonic()))
         )
         if code != 0 or not help_output.strip():
             _, fallback_help = _run_probe_cmd(
-                [str(executable), "--help"], timeout=min(1.0, max(0.1, deadline - time.monotonic()))
+                [str(executable), "--help"], timeout=min(2.0, max(0.1, deadline - time.monotonic()))
             )
             help_output = fallback_help or help_output
     else:
         _, help_output = _run_probe_cmd(
-            [str(executable), "--help"], timeout=min(1.2, max(0.1, deadline - time.monotonic()))
+            [str(executable), "--help"], timeout=min(3.0, max(0.1, deadline - time.monotonic()))
         )
 
     capabilities = _extract_capabilities(help_output)
