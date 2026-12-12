@@ -1666,21 +1666,25 @@ def test_r89_3_strict_context_isolation_readonly_runner_and_dual_axis_json_parsi
             )
             assert blank_findings_out["findings"] == ["Increase breathing room around action bar."], blank_findings_out
 
-            # 4b) Summary that becomes blank after secret/path sanitization raises `RESULT_INVALID`.
-            with pytest.raises(DeliveryError) as blank_summary_err:
-                vr_mod.parse_output(
-                    json.dumps(
-                        {
-                            "verdict": "PASS",
-                            "ergonomics_passed": True,
-                            "aesthetics_passed": True,
-                            "summary": "   ",
-                            "findings": [],
-                        }
-                    ),
-                    (),
-                )
-            assert blank_summary_err.value.code == "RESULT_INVALID", blank_summary_err.value.as_dict()
+            # 4b) Summary that becomes blank AFTER sanitization raises `RESULT_INVALID`.
+            from controller import harness_dispatch as hd_mod
+
+            with monkeypatch.context() as mp:
+                mp.setattr(hd_mod, "portable_text", lambda _text, _sensitive: "   ")
+                with pytest.raises(DeliveryError) as blank_summary_err:
+                    vr_mod.parse_output(
+                        json.dumps(
+                            {
+                                "verdict": "PASS",
+                                "ergonomics_passed": True,
+                                "aesthetics_passed": True,
+                                "summary": "Initially non-blank summary emptied by sanitization.",
+                                "findings": [],
+                            }
+                        ),
+                        (),
+                    )
+                assert blank_summary_err.value.code == "RESULT_INVALID", blank_summary_err.value.as_dict()
 
             # 4c) Baseline-level `design_profile`/`design_guidance` takes precedence over `project["policy"]`.
             class _StubStore:
@@ -2507,10 +2511,27 @@ const vrSnapshot = () => ['vr-required', 'vr-approval', 'vr-slot', 'vr-latest', 
   .map((id) => (doc.getElementById(id) ? doc.getElementById(id).textContent : '')).join(' | ');
 T.renderBrief();
 const vrCard = doc.getElementById('vr-card');
-const vrText = vrSnapshot();
+const vrSlotText = doc.getElementById('vr-slot').textContent;
+const vrLatestText = doc.getElementById('vr-latest').textContent;
 if (vrCard.hidden) throw new Error('#vr-card stayed hidden on active visual_review_summary');
-for (const expected of ['已就绪', 'NEEDS_POLISH', 'claude-opus-5-5-high', '人体工学', '视觉审美', 'Increase card vertical spacing.']) {
-  if (!vrText.includes(expected)) throw new Error('Missing expected rendered text: ' + expected + ' in: ' + vrText);
+if (!vrSlotText.includes('已就绪')) throw new Error('Expected 已就绪 in #vr-slot, got: ' + vrSlotText);
+for (const expected of ['NEEDS_POLISH', '人体工学 通过', '视觉审美 未通过', 'gpt-6.2-sol', 'claude-opus-5-5-high', '异家交叉复核', 'author_provenance', 'reviewer_provenance', 'Increase card vertical spacing.']) {
+  if (!vrLatestText.includes(expected)) throw new Error('Missing expected rendered text in #vr-latest: ' + expected + ' in: ' + vrLatestText);
+}
+
+// 1b) `PASS` dual-axis approval renders both axes passed and approval badge
+T.state.brief.visual_review_summary.current_verification_approved = true;
+T.state.brief.visual_review_summary.latest_review = {
+  review_id: 'vr-2', verdict: 'PASS', ergonomics_passed: true, aesthetics_passed: true,
+  summary: 'Both axes approved after polish.', findings: [],
+  review_source: 'managed_slot', independent_readonly: true,
+};
+T.renderBrief();
+const passLatestText = doc.getElementById('vr-latest').textContent;
+const passApprovalText = doc.getElementById('vr-approval').textContent;
+if (!passApprovalText.includes('当前验证已获视觉 PASS')) throw new Error('Expected approval badge in #vr-approval, got: ' + passApprovalText);
+for (const expected of ['PASS', '人体工学 通过', '视觉审美 通过', 'Both axes approved after polish.']) {
+  if (!passLatestText.includes(expected)) throw new Error('Missing expected PASS text in #vr-latest: ' + expected + ' in: ' + passLatestText);
 }
 
 // 2) Configured-but-unavailable slot uses neutral state (never blindly blames 未探活)
@@ -2532,11 +2553,19 @@ T.state.brief.visual_review_summary = {
   latest_review: null, latest_review_source: null, independent_readonly: null, reviewer_provenance: null, author_provenance: null,
 };
 T.renderBrief();
-if (vrSnapshot().includes('Increase card vertical spacing.')) throw new Error('Stale findings leaked after project switch');
+if (vrSnapshot().includes('Increase card vertical spacing.') || vrSnapshot().includes('Both axes approved after polish.')) {
+  throw new Error('Stale findings leaked after project switch');
+}
 
-// 4) `renderRoute` for `visual_review` MUST keep `#dp-box` hidden and mention `review.evaluate_visual`
+// 4) `renderRoute` using real `{ request, result }` shape hides `#dp-box` for `visual_review` and shows it for `develop`
 T.state.route = {
-  role: 'visual_review',
+  request: { project_id: 'p1', role: 'develop', config_groups: ['local'] },
+  result: { candidates: [{ option_id: 'opt-d', config_group: 'local', role: 'develop', model_family: 'gpt', entry: { model: 'gpt-6.2-sol', effort: 'high', harness: 'codex' }, enabled: true, available: true }], excluded: [] },
+};
+T.renderRoute();
+if (doc.getElementById('dp-box').hidden) throw new Error('#dp-box should be visible for develop preview');
+T.state.route = {
+  request: { project_id: 'p1', role: 'visual_review', config_groups: ['local'] },
   result: { candidates: [{ option_id: 'opt-c', config_group: 'local', role: 'visual_review', model_family: 'claude', entry: { model: 'claude-opus-5-5-high', effort: 'high', harness: 'agy' }, enabled: true, available: true }], excluded: [] },
 };
 T.renderRoute();

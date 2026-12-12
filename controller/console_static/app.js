@@ -846,6 +846,11 @@
     const status = $('dp-status');
     delete status.dataset.tone;
     if (!state.route) return;
+    if (state.route.request && state.route.request.role === 'visual_review') {
+      status.dataset.tone = 'error';
+      status.textContent = 'visual_review 为只读审美复核槽位，请通过 review.evaluate_visual 触发。';
+      return;
+    }
     const task = $('rp-task').value.trim();
     if (!task) { status.dataset.tone = 'error'; status.textContent = '派发需要任务 ID：在上方填写后重新预演。'; return; }
     if (!$('dp-confirm').checked) { status.dataset.tone = 'error'; status.textContent = '请先确认操作员授权。'; return; }
@@ -1131,8 +1136,8 @@
               o.detail ? h('small', null, showValue(o.detail)) : null));
         }))
         : null);
-    const isVisualRole = state.route && state.route.role === 'visual_review';
-    if (isVisualRole) {
+    const routeRole = state.route && state.route.request ? state.route.request.role : null;
+    if (routeRole === 'visual_review') {
       box.appendChild(h('p', { class: 'note' },
         'visual_review 为独立只读视觉审美复核槽位，不通过普通任务派发（task.dispatch）执行；请在目标验证完成后使用 review.evaluate_visual 受管触发。'));
       box.hidden = false;
