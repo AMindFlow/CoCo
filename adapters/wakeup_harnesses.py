@@ -230,6 +230,15 @@ def _agy_ls_address(env: Mapping[str, str]) -> str | None:
     return address if match and 0 < int(match[1]) <= 65535 else None
 
 
+def _canonical_agy_endpoint(env: Mapping[str, str]) -> tuple[str, int] | None:
+    address = _agy_ls_address(env)
+    if not address:
+        return None
+    endpoint = urlsplit(f"http://{address}")
+    host = "127.0.0.1" if endpoint.hostname in {"localhost", "127.0.0.1"} else endpoint.hostname
+    return (host, endpoint.port) if host and endpoint.port else None
+
+
 def _agy_conversation_rpc(method: str, params: dict, env: Mapping[str, str]) -> dict:
     address = _agy_ls_address(env)
     if not address:
@@ -572,8 +581,14 @@ class _SessionWakeup:
                         "--approval-policy", "never", message]
             else:
                 session = callback["conversation_id"]
-                inspect_env = ({**os.environ, "ANTIGRAVITY_LS_ADDRESS": callback["remote"]}
-                               if "remote" in callback else None)
+                if "remote" in callback:
+                    configured = _canonical_agy_endpoint(os.environ)
+                    requested = _canonical_agy_endpoint({"ANTIGRAVITY_LS_ADDRESS": callback["remote"]})
+                    inspect_env = {**os.environ, "ANTIGRAVITY_LS_ADDRESS": callback["remote"]}
+                    if configured is None or requested != configured:
+                        inspect_env.pop("ANTIGRAVITY_CSRF_TOKEN", None)
+                else:
+                    inspect_env = None
                 state = inspect_agy_conversation_state(session, env=inspect_env)
                 if mode == "steer":
                     reason = ("TURN_NOT_STEERABLE" if state == "RUN_STATE_RUNNING"

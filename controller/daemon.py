@@ -666,17 +666,74 @@ class Daemon:
     async def _deliver_harness_wakeup(self, scope, record):
         dispatch_id = record["dispatch_id"]
         event = {key: record[key] for key in ("dispatch_id", "attempt_id", "status")}
-        try:
-            receipt = await self._run_thread(dispatch_wakeup, record["callback"],
-                                             f"CoCo harness dispatch {dispatch_id} is {record['status']}.",
-                                             payload={"scope_id": scope, **event})
-        except (ValueError, OSError) as exc:
-            receipt = {"status": "UNKNOWN", "delivered": False, "reason": getattr(exc, "code", "WAKEUP_FAILED")}
-        try:
-            self._save_harness_wakeup(scope, record, receipt)
-        except DeliveryError as exc:
-            if exc.code not in {"STATE_CONFLICT", "NOT_FOUND"}:
+        loop = asyncio.get_running_loop()
+        receipt_ready = asyncio.Event()
+        expected_pid = None
+
+        async def apply_update(late_receipt):
+            nonlocal expected_pid
+            await receipt_ready.wait()
+            if self.stopping or expected_pid is None:
+                return
+            try:
+                current = self.core.store.get(scope, harness_dispatch.KIND, dispatch_id)
+            except DeliveryError as exc:
+                if exc.code == "NOT_FOUND":
+                    return
                 raise
+            stored = current["wakeup_receipt"] or {}
+            if (stored.get("detached") is not True or stored.get("status") != "DELIVERED"
+                    or stored.get("pid") != expected_pid):
+                return
+            if (late_receipt.get("late_failure") and "pid" in late_receipt
+                    and late_receipt["pid"] != expected_pid):
+                return
+            try:
+                self._save_harness_wakeup(scope, current, late_receipt)
+            except DeliveryError as exc:
+                if exc.code not in {"STATE_CONFLICT", "NOT_FOUND"}:
+                    raise
+                return
+            expected_pid = None
+            if (late_receipt.get("late_recovery") and late_receipt.get("detached") is True
+                    and isinstance(late_receipt.get("pid"), int)):
+                expected_pid = late_receipt["pid"]
+            await self._notify_events()
+
+        def on_update(late_receipt):
+            def schedule_update():
+                if self.stopping:
+                    return
+                task = loop.create_task(apply_update(late_receipt))
+                self.inflight.add(task)
+                task.add_done_callback(self.inflight.discard)
+
+            try:
+                loop.call_soon_threadsafe(schedule_update)
+            except RuntimeError:
+                if not loop.is_closed():
+                    raise
+
+        try:
+            try:
+                receipt = await self._run_thread(
+                    dispatch_wakeup, record["callback"],
+                    f"CoCo harness dispatch {dispatch_id} is {record['status']}.",
+                    payload={"scope_id": scope, **event}, on_update=on_update,
+                )
+            except (ValueError, OSError) as exc:
+                receipt = {"status": "UNKNOWN", "delivered": False, "reason": getattr(exc, "code", "WAKEUP_FAILED")}
+            try:
+                current = self.core.store.get(scope, harness_dispatch.KIND, dispatch_id)
+                if (current["wakeup_receipt"] or {}).get("status") == "DISPATCHING":
+                    self._save_harness_wakeup(scope, current, receipt)
+                    if receipt.get("detached") is True and isinstance(receipt.get("pid"), int):
+                        expected_pid = receipt["pid"]
+            except DeliveryError as exc:
+                if exc.code not in {"STATE_CONFLICT", "NOT_FOUND"}:
+                    raise
+        finally:
+            receipt_ready.set()
         await self._notify_events()
 
     async def _run_thread(self, fn, *args, **kwargs):

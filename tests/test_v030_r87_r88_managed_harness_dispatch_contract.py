@@ -2292,3 +2292,98 @@ raise SystemExit(0)
         assert frozen_ok["verification_id"] == verif_ok["verification_id"], frozen_ok
     finally:
         iso_core.close()
+
+
+def test_r87_detached_harness_wakeup_persists_late_failure(tmp_path, monkeypatch):
+    """Verify detached harness wakeup (>2.5s) persists late nonzero exit to `harness.status.wakeup_receipt`."""
+    repo = tmp_path / "repo-late-wakeup"
+    repo.mkdir()
+    git(repo, "init", "--initial-branch=main")
+    commit_files(repo, {"README.md": "# Late wakeup fixture\n"})
+
+    mock_bin = tmp_path / "mock-bin"
+    mock_bin.mkdir()
+    codex_log = tmp_path / "codex-late-wakeup.jsonl"
+    scenario_file = tmp_path / "codex-late-wakeup-scenario.json"
+    scenario_file.write_text(
+        json.dumps({"thread_id": "thr-late-1", "response_text": "Dispatch done before slow wakeup."}),
+        encoding="utf-8",
+    )
+    _write_fake_codex_binary(mock_bin, log_path=codex_log, scenario_path=scenario_file)
+
+    # Fake `dsh` wakeup CLI runs >2.5s so `_SessionWakeup._run` detaches with initial DELIVERED,
+    # then exits nonzero so the background watcher fires `on_update` with a late failure receipt.
+    dsh_wakeup_script = (
+        f"#!{sys.executable}\n"
+        "import sys, time\n"
+        "if '--version' in sys.argv:\n"
+        "    print('dsh 0.2.2-rc.5')\n"
+        "    raise SystemExit(0)\n"
+        "if '--help' in sys.argv:\n"
+        "    print('dsh --profile headless --json --session-id')\n"
+        "    raise SystemExit(0)\n"
+        "time.sleep(3.2)\n"
+        "sys.stderr.write('simulated late wakeup exit failure\\n')\n"
+        "raise SystemExit(7)\n"
+    )
+    _make_executable(mock_bin / "dsh", dsh_wakeup_script)
+    monkeypatch.setenv("PATH", f"{mock_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    res_file = tmp_path / "resources-late-wakeup.json"
+    res_file.write_text(
+        json.dumps(
+            {
+                "schemaVersion": 1,
+                "groups": {
+                    "local": {
+                        "maxConcurrent": 2,
+                        "pool": {
+                            "review": [{"model": "gpt-6-astra", "effort": "medium", "harness": "codex"}],
+                            "test": [{"model": "gpt-6-astra", "effort": "medium", "harness": "codex"}],
+                        },
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with TemporaryDirectory(prefix="cc-v030-latewk-") as home_dir:
+        daemon = LocalDelivery(Path(home_dir), repo, res_file)
+        try:
+            daemon.start()
+            scope = "r87-late-wk"
+            _register_daemon_project(daemon, repo, scope=scope, observe_harnesses=("codex",))
+            resp = _ipc(
+                daemon.home,
+                "harness.dispatch",
+                {
+                    "scope_id": scope,
+                    "request_id": "hd-late-wakeup-1",
+                    "purpose": "cross_review",
+                    "config_groups": ["local"],
+                    "prompt": "Trigger slow detached dsh wakeup that fails after 3.2s.",
+                    "wait": False,
+                    "callback": {"harness": "dsh", "session_id": "dsh-late-fail-01"},
+                    "notify_on": "wave_terminal",
+                },
+            )
+            dispatch_id = resp["result"]["dispatch_id"]
+            # First observe detached initial receipt (`DELIVERED`, `detached=True`) or direct late failure.
+            late_view = _poll_harness_status(
+                daemon.home,
+                scope,
+                dispatch_id,
+                lambda v: v.get("status") == "SUCCEEDED"
+                and isinstance(v.get("wakeup_receipt"), dict)
+                and v["wakeup_receipt"].get("status") == "FAILED"
+                and v["wakeup_receipt"].get("late_failure") is True,
+                timeout=20.0,
+            )
+            receipt = late_view["wakeup_receipt"]
+            assert receipt["delivered"] is False, receipt
+            assert receipt["status"] == "FAILED", receipt
+            assert receipt["late_failure"] is True, receipt
+            assert receipt.get("exit_code") == 7, receipt
+        finally:
+            daemon.close()

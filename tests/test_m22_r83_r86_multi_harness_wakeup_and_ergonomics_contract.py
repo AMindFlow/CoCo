@@ -1972,19 +1972,59 @@ raise SystemExit(0)
         },
         expected_csrf=csrf_secret,
     )
+    no_csrf_server, no_csrf_port, no_csrf_calls = _start_connect_http_server(
+        conversations=[],
+        get_states={idle_conv: ["RUN_STATE_IDLE"]},
+        expected_csrf=None,
+    )
     try:
-        # `agy` explicit `callback["remote"]` takes precedence even without `ANTIGRAVITY_LS_ADDRESS` in env
+        # Security binding: daemon's `ANTIGRAVITY_CSRF_TOKEN` MUST NOT be sent to a caller-selected `remote`
+        # when `ANTIGRAVITY_LS_ADDRESS` is unset OR points to a different port.
         monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
         remote_url = f"http://127.0.0.1:{ls_port}"
-        agy_steer_remote_idle = wakeup_harnesses.dispatch_wakeup(
+        agy_steer_unconfigured_csrf = wakeup_harnesses.dispatch_wakeup(
             {"harness": "agy", "conversation_id": idle_conv, "remote": remote_url, "delivery_mode": "steer"},
-            "Steer idle agy via callback remote.",
+            "Steer idle agy on unconfigured remote.",
+            payload={"wave_job_id": "wj-agy-steer-unconf", "status": "COMPLETED"},
+        )
+        assert agy_steer_unconfigured_csrf["delivered"] is False and agy_steer_unconfigured_csrf["status"] == "FAILED", agy_steer_unconfigured_csrf
+        assert agy_steer_unconfigured_csrf.get("reason") == "STEER_UNAVAILABLE", agy_steer_unconfigured_csrf
+        assert ls_calls and all(not call["csrf_present"] and call["csrf"] == "" for call in ls_calls), ls_calls
+
+        # Even with `ANTIGRAVITY_LS_ADDRESS` set to another port, calling a different `remote` strips the token;
+        # an unauthenticated loopback server still inspects without receiving the daemon's CSRF token.
+        monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", f"127.0.0.1:{ls_port}")
+        agy_steer_other_port = wakeup_harnesses.dispatch_wakeup(
+            {
+                "harness": "agy",
+                "conversation_id": idle_conv,
+                "remote": f"http://127.0.0.1:{no_csrf_port}",
+                "delivery_mode": "steer",
+            },
+            "Steer idle agy on different unauthenticated loopback port.",
+            payload={"wave_job_id": "wj-agy-steer-other", "status": "COMPLETED"},
+        )
+        assert agy_steer_other_port["delivered"] is False and agy_steer_other_port["status"] == "FAILED", agy_steer_other_port
+        assert agy_steer_other_port.get("reason") == "NO_ACTIVE_TURN", agy_steer_other_port
+        assert no_csrf_calls and all(not call["csrf_present"] and call["csrf"] == "" for call in no_csrf_calls), no_csrf_calls
+
+        # Matching configured `ANTIGRAVITY_LS_ADDRESS` (including `localhost` vs `127.0.0.1` normalization) attaches CSRF.
+        agy_steer_remote_idle = wakeup_harnesses.dispatch_wakeup(
+            {
+                "harness": "agy",
+                "conversation_id": idle_conv,
+                "remote": f"http://localhost:{ls_port}",
+                "delivery_mode": "steer",
+            },
+            "Steer idle agy via matching configured remote.",
             payload={"wave_job_id": "wj-agy-steer-idle", "status": "COMPLETED"},
         )
         assert agy_steer_remote_idle["delivered"] is False and agy_steer_remote_idle["status"] == "FAILED", agy_steer_remote_idle
         assert agy_steer_remote_idle.get("reason") == "NO_ACTIVE_TURN", agy_steer_remote_idle
+        assert ls_calls[-1]["csrf"] == csrf_secret, ls_calls[-1]
         assert not agy_wk_log.exists(), "agy steer on idle turn must fail closed without spawning agy CLI"
 
+        monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
         agy_steer_no_remote = wakeup_harnesses.dispatch_wakeup(
             {"harness": "agy", "conversation_id": idle_conv, "delivery_mode": "steer"},
             "Steer agy with no LS address.",
@@ -2025,6 +2065,8 @@ raise SystemExit(0)
         assert agy_env.get("HTTPS_PROXY") == "http://127.0.0.1:8118", agy_env
         assert any("ConversationService/GetConversation" in c["path"] for c in ls_calls), ls_calls
     finally:
+        no_csrf_server.shutdown()
+        no_csrf_server.server_close()
         ls_server.shutdown()
         ls_server.server_close()
 
