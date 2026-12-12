@@ -46,7 +46,7 @@ def _asset_root(asset_dir: Path | str | None) -> Traversable:
         root = files("controller").joinpath("data", "design_references")
         if root.is_dir():
             return root
-    except (ImportError, OSError):
+    except (ImportError, OSError, TypeError):
         pass
     return Path(__file__).resolve().parent / "data" / "design_references"
 
@@ -241,11 +241,6 @@ def render_design_catalogue_summary(
     if design_guidance is not None:
         preferences["design_guidance"] = design_guidance
     validate_design_preferences(preferences)
-    if design_guidance is not None and _FORBIDDEN_CONTENT.search(" ".join(design_guidance.split())):
-        raise DeliveryError(
-            "INPUT_INVALID", "design_guidance contains a forbidden demo term or fixed UI recipe",
-            details={"field_path": "/design_guidance"},
-        )
 
     requested_archetypes = _resolve_filter("archetypes", archetypes, LAYOUT_ARCHETYPES)
     requested_perspectives = _resolve_filter("perspectives", perspectives, HCI_PHILOSOPHY_PERSPECTIVES)

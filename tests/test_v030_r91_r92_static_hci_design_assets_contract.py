@@ -839,6 +839,31 @@ def test_r91_2_offline_wheel_sdist_packaging_and_isolated_non_repo_import(tmp_pa
         archetypes=["data_table"], perspectives=["accessibility_and_motion"]
     )
 
+    # 4) Lazy-import guard: importing & rendering `controller.design_references` MUST NOT require `jsonschema`
+    #    or `referencing` at module import time (macOS `launchd` spawns `runner.py` before pipe-delivered PYTHONPATH).
+    lazy_probe = (
+        "import sys\n"
+        "sys.modules['jsonschema'] = None\n"
+        "sys.modules['referencing'] = None\n"
+        "import controller.design_references as dr\n"
+        "out = dr.render_design_catalogue_summary()\n"
+        "assert len(dr.HCI_DESIGN_PHILOSOPHIES) == 13 and len(out) >= 200\n"
+        "print('LAZY_IMPORT_OK')\n"
+    )
+    lazy_env = os.environ.copy()
+    lazy_env["PYTHONPATH"] = package_site
+    lazy_proc = subprocess.run(
+        [str(venv_python), "-c", lazy_probe],
+        cwd=outside_cwd,
+        env=lazy_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert lazy_proc.returncode == 0 and "LAZY_IMPORT_OK" in lazy_proc.stdout, (
+        f"Lazy import failed without jsonschema/referencing:\nSTDOUT:\n{lazy_proc.stdout}\nSTDERR:\n{lazy_proc.stderr}"
+    )
+
 
 # =============================================================================
 # COCO-BETA-R92.1: 13 Pure Philosophies, Enriched Exemplars & Isolation
@@ -1137,6 +1162,18 @@ def test_r92_2_progressive_filtering_order_preservation_and_backward_compatibili
     )
     assert "Custom flat mono guidance" in combined_custom
     assert not FORBIDDEN_BUILTIN_AESTHETIC_RE.search(combined_custom), combined_custom
+
+    # 4) User-supplied custom `design_guidance` with legitimate domain terms (e.g. CSV / 900px) is accepted verbatim,
+    #    and full-selection filters retain full output length without error.
+    domain_guidance = "Keep CSV column headers legible and cap reading column at 900px."
+    for prof in ("auto", "none"):
+        rendered_domain = render_fn(prof, domain_guidance)
+        assert domain_guidance in rendered_domain, (prof, rendered_domain)
+
+    full_arch = render_fn(archetypes=list(EXPECTED_LAYOUT_ARCHETYPES))
+    full_persp = render_fn(perspectives=list(EXPECTED_PERSPECTIVES))
+    assert len(full_arch) == len(unfiltered_default), (len(full_arch), len(unfiltered_default))
+    assert len(full_persp) == len(unfiltered_default), (len(full_persp), len(unfiltered_default))
 
 
 @pytest.mark.parametrize(

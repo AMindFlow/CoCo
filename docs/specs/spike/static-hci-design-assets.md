@@ -51,14 +51,14 @@
    - 8 类 `LAYOUT_ARCHETYPES` 每类配置 2～4 个成熟命名参考（保留 `VS Code`、`Material 3`、`Refactoring UI`、`Apple HIG`、`Notion`、`Airtable`、`GitHub Primer`、`ChatGPT`、`WCAG 2.2`、`Figma`、`Shopify Polaris`、`Stripe Dashboard`、`Raycast` 等权威覆盖，可补充如 `Linear` 于非 `workbench` 场景如 `data_table` 之外的成熟系统如 `Carbon Design System`、`Fluent 2`、`Radix`、`Observable`、`gov.uk Design System` 等）。
    - **冻结不变量**：`"Linear"` 与 `"Vercel"` 严禁出现在 `DESIGN_REFERENCE_CATALOGUE["workbench"]` 中；`DESIGN_CATALOGUE_VERSION == 1`、`DESIGN_PHILOSOPHY_VERSION == 1`、`LAYOUT_ARCHETYPES` 精确 8 元组与 `DESIGN_PHILOSOPHY_PROFILES` 精确 5 元组保持不变。
 3. **纯哲学红线与 M16 Opt-out 隔离**：
-   - 全部静态资产与渲染摘要严禁包含任何历史 Demo 过拟合词（`Reconcile`、`CSV`、`PromptLab`、`Reconcile Lite`、`AI Chatbox`、`chatbox`、`oMLX`、`Arena`、`Release Inspector`、`ResourceHub`、`TriageDesk`）、像素折线硬编码 `"900px"` 或 M20 禁用的硬编码 UI 微处方。
+   - 全部仓库纳管的静态资产与内置渲染摘要严禁包含任何历史 Demo 过拟合词（`Reconcile`、`CSV`、`PromptLab`、`Reconcile Lite`、`AI Chatbox`、`chatbox`、`oMLX`、`Arena`、`Release Inspector`、`ResourceHub`、`TriageDesk`）、像素折线硬编码 `"900px"` 或 M20 禁用的硬编码 UI 微处方（该禁令仅约束内置静态资产与默认渲染文本，不限制终端用户在 `design_guidance` 中自由传入自身领域词）。
    - `hci_philosophies.json`、`reference_catalogue.json`、`editorial_craft`、`neutral_utility` 与摘要固定头尾文案**严禁**命中 M16 Opt-out 正则 `(?i)(tactile\s+materials|translucen|liquid\s+glass|warmth,\s+or\s+lighting|sterile\s+gray|surface\s+craft,\s+materials|custom-styled\s+controls|2\s+visible\s+border|monospace\s+typography)`，确保 `design_profile="none"` 与自定义 `design_guidance` 零污染。
    - 全量渲染 `render_design_catalogue_summary(design_profile=p)` 在 5 个档位均须满足 `200 <= len <= 12000`（目标 6,500～9,500 字符），且 `len(none) < len(auto)`、`len(none) < len(tactile_glass)`、5 档位输出两两不同。
 4. **渐进式按需过滤参数**：
    - `render_design_catalogue_summary(design_profile: str = "auto", design_guidance: str | None = None, *, archetypes: Sequence[str] | None = None, perspectives: Sequence[str] | None = None) -> str`：
      - 保持位置参数 `(design_profile, design_guidance)` 100% 向后兼容；
      - `archetypes` / `perspectives` 为 `None` 时输出全量 8 原型 + 13 哲学；
-     - 传入非空合法序列时按调用顺序去重并仅渲染对应原型和/或命中至少一个请求视角的哲学条目（结果长度严格短于全量渲染）；
+     - 传入非空合法序列时按调用顺序去重并仅渲染对应原型和/或命中至少一个请求视角的哲学条目（当实际缩窄原型或哲学集合时结果长度严格短于全量渲染；全选全部 8 个原型或全量覆盖视角时合法保留全部条目）；
      - 传入空集合、裸 `str`（如 `archetypes="workbench"`）或未知名称时抛出 `DeliveryError("INPUT_INVALID", ...)`。
 
 ---
