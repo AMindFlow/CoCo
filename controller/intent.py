@@ -1511,8 +1511,13 @@ def _local_verification_actions(store, scope, project, tasks, oracles, attempts,
         if not pending:
             continue
         pending_base = _git_output_base_commit(store, scope, pending[0])
-        develops = [dev for dev in develops if dev.get("worktree_base_commit") == pending_base
-                    or not local_verification.develop_output_in_base(dev, project.get("workspace"), pending_base)]
+        develops = [
+            dev for dev in develops
+            if local_verification.resolve_task_output_base(dev, store=store, scope=scope) == pending_base
+            or not local_verification.develop_output_in_base(
+                dev, project.get("workspace"), pending_base, store=store, scope=scope
+            )
+        ]
         pending_ids = {dev["task_id"] for dev in pending}
         multi = len(develops) > 1
         group_ids = {item["task_id"] for item in develops}
@@ -2124,17 +2129,23 @@ def _project_brief(core, scope, payload):
         alignment_tests = [
             task for task in active_tasks
             if (task.get("role"), task.get("kind")) == ("test", "verification")
-            and local_verification.completed_local_output(task) and task.get("worktree_base_commit")
+            and local_verification.completed_local_output(task)
+            and local_verification.resolve_task_output_base(task, store=store, scope=scope)
             and task["task_id"] not in open_attempt_tasks
         ]
         if alignment_tests and (workspace := project.get("workspace")):
             target_head = _target_branch_head(workspace, project["target_branch"], fallback_to_head=True)
-            stale_tests = [task for task in alignment_tests if task["worktree_base_commit"] != target_head]
+            stale_tests = [
+                task for task in alignment_tests
+                if local_verification.resolve_task_output_base(task, store=store, scope=scope) != target_head
+            ]
             if target_head and stale_tests and any(
                 (task.get("role"), task.get("kind")) == ("develop", "change")
                 and (task["state"] == "READY" or local_verification.completed_local_output(task)
                      and local_verification._commits_integrated_into_base(
-                         Path(workspace), task.get("verified_git_commits"), target_head))
+                         Path(workspace), task.get("verified_git_commits"), target_head,
+                         task_base=local_verification.resolve_task_output_base(task, store=store, scope=scope),
+                     ))
                 for task in active_tasks
             ):
                 for test in stale_tests:
@@ -2693,8 +2704,12 @@ def _project_brief(core, scope, payload):
         ),
         "author_provenance": _fields(latest_visual or {}, "author_models", "author_families"),
     }
-    needs_visual_review = (local_delivery_complete and visual_required and not visual_approved
-                           and local_verification.verification_covers_active_tasks(active_passed, project, active_tasks)[0])
+    needs_visual_review = (
+        local_delivery_complete
+        and visual_required
+        and not visual_approved
+        and local_verification.verification_covers_active_tasks(active_passed, project, active_tasks, store=store)[0]
+    )
     if needs_visual_review and slot["slot_available"]:
         verification_id = active_passed["verification_id"]
         groups = list(dict.fromkeys(option["config_group"] for option in slot["configured_candidates"] if option["available"]))
@@ -2717,7 +2732,7 @@ def _project_brief(core, scope, payload):
             }),
         })
     if (local_delivery_complete and latest_passed
-            and local_verification.verification_covers_active_tasks(latest_passed, project, active_tasks)[0]
+            and local_verification.verification_covers_active_tasks(latest_passed, project, active_tasks, store=store)[0]
             and (not (independent_required or visual_review_required(latest_passed, project, active_tasks, oracles))
                  or latest_passed == active_passed and visual_approved)
             and not any(candidate["verification_id"] == latest_passed["verification_id"]

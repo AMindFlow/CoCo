@@ -847,7 +847,8 @@ class Controller:
                     or not local_verification.completed_local_output(task)):
                 continue
             role_kind = (task["role"], task["kind"])
-            if role_kind == ("test", "verification") and (task.get("worktree_base_commit") or "").lower() != target_head.lower():
+            task_base = local_verification.resolve_task_output_base(task, store=self.store, scope=scope)
+            if role_kind == ("test", "verification") and (task_base or "").lower() != target_head.lower():
                 if cur_aid := task.get("current_attempt_id"):
                     reopened_test_attempts.add(cur_aid)
                 for field in (*_LOCAL_OUTPUT_FIELDS, *_LOCAL_COMPLETION_FIELDS, *local_verification.RETRY_MARKERS):
@@ -857,6 +858,7 @@ class Controller:
                 reopened.append(task_id)
             elif role_kind == ("develop", "change") and local_verification._commits_integrated_into_base(
                 Path(workspace), task.get("verified_git_commits"), target_head,
+                task_base=task_base,
             ):
                 task["integrated_into_base_commit"] = target_head
                 integrated.append(task_id)
@@ -877,7 +879,7 @@ class Controller:
                         and peer["state"] == "DONE" and peer.get("completion_tier") == "local"
                         and peer.get("local_verification_id") in superseded_verifications
                         and not peer.get("pending_change_id") and not peer.get("policy_revalidation")):
-                    for field in _LOCAL_COMPLETION_FIELDS:
+                    for field in (*_LOCAL_COMPLETION_FIELDS, "integrated_into_base_commit"):
                         peer.pop(field, None)
                     peer["state"] = "OUTPUT_READY"
                     self.save(scope, "task", peer_id, peer)
@@ -1883,9 +1885,10 @@ class Controller:
                             and peer["task_id"] not in open_task_ids):
                         if target_head and local_verification._commits_integrated_into_base(
                             Path(project["workspace"]), peer.get("verified_git_commits"), target_head,
+                            task_base=local_verification.resolve_task_output_base(peer, store=self.store, scope=scope),
                         ):
                             continue
-                        for field in _LOCAL_COMPLETION_FIELDS:
+                        for field in (*_LOCAL_COMPLETION_FIELDS, "integrated_into_base_commit"):
                             peer.pop(field, None)
                         peer["state"] = "OUTPUT_READY"
                         self.save(scope, "task", peer["task_id"], peer)
@@ -2025,7 +2028,9 @@ class Controller:
         require(verification and verification["status"] == "PASSED" and tasks
                 and all(task["state"] == "DONE" and task.get("completion_tier") == "local" for task in tasks),
                 "CANDIDATE_PHASE_INCOMPLETE", "A passed local verification and local completion of all active tasks are required")
-        covered, reason = local_verification.verification_covers_active_tasks(verification, project, tasks)
+        covered, reason = local_verification.verification_covers_active_tasks(
+            verification, project, tasks, store=self.store
+        )
         require(covered, "CANDIDATE_PHASE_INCOMPLETE", reason)
         independent_required = (project.get("policy") or {}).get("require_independent_visual_review") is True
         if independent_required or intent.visual_review_required(verification, project, tasks, self.store.find(scope, "oracle")):
@@ -3115,7 +3120,9 @@ class Controller:
                     verification = local_verification.latest_passed_verification(
                         row for row in self.store.find(scope, local_verification.KIND) if stages.run_id(row) == stage)
                     active = [t for t in self.store.find(scope, "task") if t["state"] not in {"SUPERSEDED", "CANCELLED"}]
-                    require(verification and local_verification.verification_covers_active_tasks(verification, self.project(scope), active)[0],
+                    require(verification and local_verification.verification_covers_active_tasks(
+                                verification, self.project(scope), active, store=self.store
+                            )[0],
                             "DEPENDENCY_UNSATISFIED", "No current independent Test and Develop outputs are ready to verify")
                     plan["verification"] = verification
                 plan["verification_action"] = action

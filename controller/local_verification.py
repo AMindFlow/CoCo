@@ -1,6 +1,7 @@
 """Combine independently adopted Git outputs and record local test evidence."""
 
 import ast
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from errno import ELOOP, ENOTDIR
 import fcntl
@@ -455,32 +456,847 @@ def completed_local_output(task):
             and not task.get("policy_revalidation"))
 
 
-def _commits_integrated_into_base(repo, commits, base):
-    if not commits or not isinstance(base, str) or not _COMMIT.fullmatch(base.lower()):
-        return False
-    for sha in commits:
-        if not isinstance(sha, str) or not _COMMIT.fullmatch(sha.lower()):
-            return False
-        sha = sha.lower()
-        if _git(repo, "merge-base", "--is-ancestor", sha, base, check=False).returncode == 0:
+_REGULAR_BLOB_MODES = {b"100644", b"100755"}
+_MAX_MERGE_BLOB_BYTES = 1 * 1024 * 1024
+_MAX_SQUASH_HISTORY_COMMITS = 64
+_INTEGRATION_CHECK_WALL_SECONDS = 10.0
+_PER_GIT_CALL_WALL_SECONDS = 5.0
+_MAX_DIFF_TREE_BYTES = 2 * 1024 * 1024
+_MAX_DIFF_TREE_ENTRIES = 2048
+_MAX_DIFF_STDOUT_BYTES = 2 * 1024 * 1024
+_MAX_REV_LIST_BYTES = 256 * 1024
+_MAX_UNRESOLVED_PATHS = 32
+_MAX_BLOB_DIFFS_PER_CHECK = 128
+_MAX_PRE_STATES_PER_COMMIT = 8
+_HUNK_HEADER_RE = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def _new_integration_budget():
+    return {
+        "deadline": time.monotonic() + _INTEGRATION_CHECK_WALL_SECONDS,
+        "diffs": 0,
+    }
+
+
+def _git_bounded(repo, *arguments, max_stdout_bytes=65536, budget=None):
+    now = time.monotonic()
+    if budget is not None:
+        rem = budget["deadline"] - now
+        if rem <= 0:
+            return None
+        call_deadline = now + min(_PER_GIT_CALL_WALL_SECONDS, rem)
+    else:
+        call_deadline = now + _PER_GIT_CALL_WALL_SECONDS
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    cmd = ["git", "--no-replace-objects", "-C", str(repo), "-c", f"core.hooksPath={os.devnull}", *arguments]
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+    except OSError:
+        return None
+    out_chunks = []
+    out_len = 0
+    overflow_or_timeout = False
+    sel = selectors.DefaultSelector()
+    try:
+        assert proc.stdout is not None and proc.stderr is not None
+        for stream, tag in ((proc.stdout, "out"), (proc.stderr, "err")):
+            os.set_blocking(stream.fileno(), False)
+            sel.register(stream, selectors.EVENT_READ, tag)
+        while sel.get_map():
+            wait_s = call_deadline - time.monotonic()
+            if wait_s <= 0:
+                overflow_or_timeout = True
+                break
+            events = sel.select(timeout=min(wait_s, 0.25))
+            if not events:
+                if time.monotonic() >= call_deadline:
+                    overflow_or_timeout = True
+                    break
+                continue
+            for key, _ in events:
+                try:
+                    chunk = os.read(key.fd, 65536)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    sel.unregister(key.fileobj)
+                    continue
+                if not chunk:
+                    sel.unregister(key.fileobj)
+                    continue
+                if key.data == "out":
+                    out_len += len(chunk)
+                    if out_len > max_stdout_bytes:
+                        overflow_or_timeout = True
+                        break
+                    out_chunks.append(chunk)
+            if overflow_or_timeout:
+                break
+        if overflow_or_timeout:
+            proc.kill()
+            proc.wait()
+            return None
+        try:
+            rc = proc.wait(timeout=max(0.05, call_deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            return None
+    finally:
+        sel.close()
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    return subprocess.CompletedProcess(cmd, rc, b"".join(out_chunks), b"")
+
+
+def _diff_tree_entries(repo, left, right, *, budget=None):
+    res = _git_bounded(
+        repo,
+        "diff-tree",
+        "-r",
+        "-z",
+        "--no-commit-id",
+        "--no-renames",
+        "--no-ext-diff",
+        left,
+        right,
+        max_stdout_bytes=_MAX_DIFF_TREE_BYTES,
+        budget=budget,
+    )
+    if res is None or res.returncode != 0:
+        return None
+    tokens = res.stdout.split(b"\0")
+    if tokens and tokens[-1] == b"":
+        tokens.pop()
+    if len(tokens) % 2 != 0 or (len(tokens) // 2) > _MAX_DIFF_TREE_ENTRIES:
+        return None
+    entries = {}
+    for idx in range(0, len(tokens), 2):
+        parts = tokens[idx].lstrip(b":").split(b" ")
+        if len(parts) < 5:
+            return None
+        entries[tokens[idx + 1]] = (parts[0], parts[1], parts[2], parts[3])
+    return entries
+
+
+def _split_lf_lines(data):
+    if not data:
+        return []
+    parts = data.split(b"\n")
+    return [*(part + b"\n" for part in parts[:-1]), *([parts[-1]] if parts[-1] else [])]
+
+
+def _blob_hunks(repo, src, anc_oid_str, other_oid_str, *, budget=None):
+    if budget is not None:
+        if time.monotonic() >= budget["deadline"] or budget["diffs"] >= _MAX_BLOB_DIFFS_PER_CHECK:
+            return None
+        budget["diffs"] += 1
+    res = _git_bounded(
+        repo,
+        "-c",
+        "diff.algorithm=myers",
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--no-indent-heuristic",
+        "--unified=0",
+        anc_oid_str,
+        other_oid_str,
+        max_stdout_bytes=_MAX_DIFF_STDOUT_BYTES,
+        budget=budget,
+    )
+    if res is None or res.returncode not in (0, 1):
+        return None
+    raw = []
+    lines = _split_lf_lines(res.stdout)
+    idx = 0
+    while idx < len(lines):
+        match = _HUNK_HEADER_RE.match(lines[idx])
+        if not match:
+            idx += 1
             continue
-        cherry = _git(repo, "cherry", base, sha, check=False)
-        if cherry.returncode or f"- {sha}".encode() not in cherry.stdout.splitlines():
+        old_start = int(match.group(1))
+        old_count = int(match.group(2)) if match.group(2) is not None else 1
+        new_count = int(match.group(4)) if match.group(4) is not None else 1
+        i1 = old_start if old_count == 0 else old_start - 1
+        i2 = i1 + old_count
+        idx += 1
+        repl = []
+        rem_old, rem_new = old_count, new_count
+        while idx < len(lines) and (rem_old > 0 or rem_new > 0):
+            line = lines[idx]
+            if line.startswith(b"-") and rem_old > 0:
+                rem_old -= 1
+                if idx + 1 < len(lines) and lines[idx + 1].startswith(b"\\"):
+                    idx += 1
+            elif line.startswith(b"+") and rem_new > 0:
+                content = line[1:]
+                if idx + 1 < len(lines) and lines[idx + 1].startswith(b"\\"):
+                    if content.endswith(b"\n"):
+                        content = content[:-1]
+                    idx += 1
+                repl.append(content)
+                rem_new -= 1
+            else:
+                return None
+            idx += 1
+        if rem_old != 0 or rem_new != 0:
+            return None
+        if raw and raw[-1][1] == i1:
+            raw[-1] = (raw[-1][0], i2, raw[-1][2] + repl)
+        else:
+            raw.append((i1, i2, repl))
+    norm = []
+    for i1, i2, repl in raw:
+        while i1 < i2 and repl and src[i1] == repl[0]:
+            i1 += 1
+            repl.pop(0)
+        while i1 < i2 and repl and src[i2 - 1] == repl[-1]:
+            i2 -= 1
+            repl.pop()
+        min_i = max(norm[-1][1] + 1 if norm else 0, i1 - 256)
+        if i1 == i2 and repl:
+            while i1 > min_i and src[i1 - 1] == repl[-1]:
+                i1 -= 1
+                i2 -= 1
+                repl = [repl[-1], *repl[:-1]]
+        elif not repl and i1 < i2:
+            while i1 > min_i and src[i1 - 1] == src[i2 - 1]:
+                i1 -= 1
+                i2 -= 1
+        norm.append((i1, i2, repl))
+    return norm
+
+
+def _read_raw_blob(repo, oid_bytes, *, budget=None):
+    oid_str = oid_bytes.decode("ascii")
+    size_res = _git_bounded(repo, "cat-file", "-s", oid_str, max_stdout_bytes=64, budget=budget)
+    if size_res is None or size_res.returncode != 0:
+        return None
+    try:
+        blob_size = int(size_res.stdout.strip())
+    except ValueError:
+        return None
+    if blob_size < 0 or blob_size > _MAX_MERGE_BLOB_BYTES:
+        return None
+    res = _git_bounded(
+        repo, "cat-file", "blob", oid_str, max_stdout_bytes=_MAX_MERGE_BLOB_BYTES, budget=budget
+    )
+    if res is None or res.returncode != 0 or len(res.stdout) > _MAX_MERGE_BLOB_BYTES or b"\x00" in res.stdout:
+        return None
+    return res.stdout
+
+
+def _task_hunks_in_base_hunks(task_hunks, base_hunks):
+    # Collapsed single-snapshot comparison accepts only exact non-coalesced task
+    # hunks `(i1, i2) == (k1, k2)` with identical replacement lines. Any hunk that
+    # coalesced with an adjacent base edit is verified via commit-step provenance
+    # in `_path_squashed_in_history` so collapsed snapshots never guess provenance.
+    b_idx = 0
+    n_base = len(base_hunks)
+    for i1, i2, trepl in task_hunks:
+        while b_idx < n_base and (
+            base_hunks[b_idx][1] < i1
+            or (base_hunks[b_idx][1] == i1 and (i1 < i2 or base_hunks[b_idx][0] < base_hunks[b_idx][1]))
+        ):
+            b_idx += 1
+        if b_idx >= n_base:
+            return False
+        k1, k2, b_repl = base_hunks[b_idx]
+        if (i1, i2) != (k1, k2) or trepl != b_repl:
+            return False
+        b_idx += 1
+    return True
+
+
+def _same_file_hunks_in_base(repo, anc_entry, base_vs_sha_entry, *, budget=None):
+    anc_mode, sha_mode, anc_oid, sha_oid = anc_entry
+    base_mode, _, base_oid, _ = base_vs_sha_entry
+    if sha_mode not in _REGULAR_BLOB_MODES or base_mode != sha_mode:
+        return None
+    sha_blob = _read_raw_blob(repo, sha_oid, budget=budget)
+    base_blob = _read_raw_blob(repo, base_oid, budget=budget)
+    if sha_blob is None or base_blob is None:
+        return None
+    if anc_mode == b"000000":
+        return False
+    if anc_mode not in _REGULAR_BLOB_MODES:
+        return None
+    anc_blob = _read_raw_blob(repo, anc_oid, budget=budget)
+    if anc_blob is None:
+        return None
+    anc_lines = _split_lf_lines(anc_blob)
+    anc_oid_str = anc_oid.decode("ascii")
+    task_hunks = _blob_hunks(repo, anc_lines, anc_oid_str, sha_oid.decode("ascii"), budget=budget)
+    base_hunks = _blob_hunks(repo, anc_lines, anc_oid_str, base_oid.decode("ascii"), budget=budget)
+    if not task_hunks or base_hunks is None:
+        return None
+    return _task_hunks_in_base_hunks(task_hunks, base_hunks)
+
+
+def _history_commits_between(repo, start_commit, base, *, budget=None):
+    res = _git_bounded(
+        repo,
+        "rev-list",
+        "--topo-order",
+        "--ancestry-path",
+        "--parents",
+        "--reverse",
+        f"--max-count={_MAX_SQUASH_HISTORY_COMMITS + 1}",
+        f"{start_commit}..{base}",
+        max_stdout_bytes=_MAX_REV_LIST_BYTES,
+        budget=budget,
+    )
+    if res is None or res.returncode != 0:
+        return None
+    raw_lines = [line.strip() for line in res.stdout.decode("ascii", errors="replace").splitlines() if line.strip()]
+    if not raw_lines or len(raw_lines) > _MAX_SQUASH_HISTORY_COMMITS:
+        return None
+    commits = []
+    anc_or_self = {start_commit: {start_commit}}
+    for line in raw_lines:
+        parts = line.lower().split()
+        if not parts or not all(_COMMIT.fullmatch(part) for part in parts):
+            return None
+        commit_sha, parents = parts[0], parts[1:]
+        strict_ancs = set()
+        for p in parents:
+            if p in anc_or_self:
+                strict_ancs |= anc_or_self[p]
+        commits.append((commit_sha, parents, strict_ancs))
+        anc_or_self[commit_sha] = strict_ancs | {commit_sha}
+    return commits
+
+
+def _entry_at_commit(repo, anc_commit, anc_mode, anc_oid, commit_sha, path, tree_cache, *, budget=None):
+    if commit_sha == anc_commit:
+        return anc_mode, anc_oid
+    if commit_sha not in tree_cache:
+        tree_cache[commit_sha] = _diff_tree_entries(repo, anc_commit, commit_sha, budget=budget)
+    entries = tree_cache[commit_sha]
+    if entries is None:
+        return None, None
+    if path not in entries:
+        return anc_mode, anc_oid
+    _, c_mode, _, c_oid = entries[path]
+    return c_mode, c_oid
+
+
+def _apply_hunks(lines, hunks):
+    out = []
+    pos = 0
+    for i1, i2, repl in hunks:
+        if i1 < pos or i2 < i1 or i2 > len(lines):
+            return None
+        out.extend(lines[pos:i1])
+        out.extend(repl)
+        pos = i2
+    out.extend(lines[pos:])
+    return out
+
+
+def _exact_hunk_positions(actual_hunks, expected_hunks):
+    if actual_hunks is None:
+        return None
+    a_idx = 0
+    n_act = len(actual_hunks)
+    cum_delta = 0
+    positions = []
+    for e1, e2, e_repl, net_del in expected_hunks:
+        while a_idx < n_act:
+            k1, k2, r = actual_hunks[a_idx]
+            if k2 < e1 or (k2 == e1 and not (k1 == e1 and k2 == e2)):
+                cum_delta += len(r) - (k2 - k1)
+                a_idx += 1
+            else:
+                break
+        if a_idx >= n_act:
+            return None
+        k1, k2, r = actual_hunks[a_idx]
+        if (k1, k2) != (e1, e2) or r != e_repl:
+            return None
+        s1 = e1 + cum_delta
+        s2 = s1 + len(e_repl)
+        positions.append((s1, s2, e_repl, net_del))
+        cum_delta += len(r) - (k2 - k1)
+        a_idx += 1
+    return positions
+
+
+def _shift_disjoint_task_hunks(anc_lines, p_lines, pre_hunks, task_hunks_with_del):
+    if pre_hunks is None:
+        return None
+    p_idx = 0
+    n_pre = len(pre_hunks)
+    cum_delta = 0
+    shifted = []
+    for t1, t2, t_repl, net_del in task_hunks_with_del:
+        while p_idx < n_pre:
+            p1, p2, p_repl = pre_hunks[p_idx]
+            if p2 < t1 or (p2 == t1 and not (p1 == p2 and t1 == t2)):
+                cum_delta += len(p_repl) - (p2 - p1)
+                p_idx += 1
+            else:
+                break
+        if p_idx < n_pre:
+            p1, p2, _ = pre_hunks[p_idx]
+            if not (p1 > t2 or (p1 == t2 and not (p1 == p2 and t1 == t2))):
+                return None
+        pt1 = t1 + cum_delta
+        pt2 = t2 + cum_delta
+        if pt1 < 0 or pt2 < pt1 or pt2 > len(p_lines) or p_lines[pt1:pt2] != anc_lines[t1:t2]:
+            return None
+        shifted.append((pt1, pt2, t_repl, net_del))
+    return shifted
+
+
+def _step_preserves_and_shifts_task_hunks(p_lines, c_lines, step_hunks, active_hunks, *, budget=None):
+    if step_hunks is None:
+        return None
+    n_step = len(step_hunks)
+    for idx in range(1, n_step):
+        if step_hunks[idx][0] < step_hunks[idx - 1][1]:
+            return None
+    updated = []
+    j = 0
+    running_delta = 0
+    prev_s1 = 0
+    cnt_cache = {}
+
+    def _counters_for(k_idx):
+        if k_idx not in cnt_cache:
+            ku1, ku2, ku_repl = step_hunks[k_idx]
+            cnt_cache[k_idx] = (Counter(p_lines[ku1:ku2]), Counter(ku_repl))
+        return cnt_cache[k_idx]
+
+    for a_idx, (s1, s2, t_repl, net_del) in enumerate(active_hunks):
+        if budget is not None and (a_idx & 63) == 0 and time.monotonic() >= budget["deadline"]:
+            return None
+        if s1 < prev_s1 or s2 < s1 or p_lines[s1:s2] != t_repl:
+            return None
+        prev_s1 = s1
+        while j < n_step and step_hunks[j][1] < s1:
+            ju1, ju2, ju_repl = step_hunks[j]
+            running_delta += len(ju_repl) - (ju2 - ju1)
+            j += 1
+        delta_before = running_delta
+        spanning_new_s1 = None
+        k = j
+        while k < n_step and step_hunks[k][0] <= s2:
+            u1, u2, u_repl = step_hunks[k]
+            if s1 < s2:
+                if u1 < u2:
+                    if not (u2 <= s1 or u1 >= s2):
+                        return None
+                elif s1 < u1 < s2:
+                    return None
+                if net_del and (u2 == s1 or u1 == s2):
+                    orig_cnt, new_cnt = _counters_for(k)
+                    if any(new_cnt[line] > orig_cnt[line] for line in net_del):
+                        return None
+                if u2 <= s1:
+                    delta_before += len(u_repl) - (u2 - u1)
+            else:
+                if u1 == u2 == s1:
+                    return None
+                if u1 <= s1 <= u2 and net_del:
+                    orig_cnt, new_cnt = _counters_for(k)
+                    if any(new_cnt[line] > orig_cnt[line] for line in net_del):
+                        return None
+                if u2 <= s1:
+                    delta_before += len(u_repl) - (u2 - u1)
+                elif u1 < s1 < u2 and spanning_new_s1 is None:
+                    spanning_new_s1 = u1 + delta_before
+            k += 1
+        if s1 < s2:
+            ns1 = s1 + delta_before
+            ns2 = s2 + delta_before
+            if ns1 < 0 or ns2 > len(c_lines) or c_lines[ns1:ns2] != t_repl:
+                return None
+            updated.append((ns1, ns2, t_repl, net_del))
+        else:
+            ns1 = spanning_new_s1 if spanning_new_s1 is not None else (s1 + delta_before)
+            ns1 = min(max(ns1, 0), len(c_lines))
+            updated.append((ns1, ns1, t_repl, net_del))
+    if budget is not None and time.monotonic() >= budget["deadline"]:
+        return None
+    return updated
+
+
+def _path_squashed_in_history(
+    repo,
+    anc_commit,
+    base,
+    path,
+    anc_entry,
+    base_vs_sha_entry,
+    commits,
+    tree_cache,
+    *,
+    initial_integrated_commit=None,
+    budget=None,
+):
+    anc_mode, sha_mode, anc_oid, sha_oid = anc_entry
+    base_mode, _, base_oid, _ = base_vs_sha_entry
+    if sha_mode not in _REGULAR_BLOB_MODES or base_mode != sha_mode:
+        return False
+    sha_blob = _read_raw_blob(repo, sha_oid, budget=budget)
+    base_blob = _read_raw_blob(repo, base_oid, budget=budget)
+    if sha_blob is None or base_blob is None:
+        return False
+    lines_cache = {
+        sha_oid: _split_lf_lines(sha_blob),
+        base_oid: _split_lf_lines(base_blob),
+    }
+
+    def _lines_for(oid):
+        if oid not in lines_cache:
+            blob = _read_raw_blob(repo, oid, budget=budget)
+            lines_cache[oid] = _split_lf_lines(blob) if blob is not None else None
+        return lines_cache[oid]
+
+    if anc_mode == b"000000":
+        anc_lines = None
+        task_hunks_with_del = None
+        sha_lines = lines_cache[sha_oid]
+        direct_sha_positions = [(0, len(sha_lines), sha_lines, set())]
+    elif anc_mode in _REGULAR_BLOB_MODES:
+        anc_blob = _read_raw_blob(repo, anc_oid, budget=budget)
+        if anc_blob is None:
+            return False
+        anc_lines = _split_lf_lines(anc_blob)
+        lines_cache[anc_oid] = anc_lines
+        task_hunks = _blob_hunks(repo, anc_lines, anc_oid.decode("ascii"), sha_oid.decode("ascii"), budget=budget)
+        if not task_hunks:
+            return False
+        task_hunks_with_del = [
+            (t1, t2, t_repl, set((Counter(anc_lines[t1:t2]) - Counter(t_repl)).keys()))
+            for t1, t2, t_repl in task_hunks
+        ]
+        direct_sha_positions = []
+        cum = 0
+        for t1, t2, t_repl, net_del in task_hunks_with_del:
+            s1 = t1 + cum
+            direct_sha_positions.append((s1, s1 + len(t_repl), t_repl, net_del))
+            cum += len(t_repl) - (t2 - t1)
+    else:
+        return False
+
+    diff_cache = {}
+
+    def _cached_hunks(src_oid, dst_oid, src_lines):
+        key = (src_oid, dst_oid)
+        if key not in diff_cache:
+            diff_cache[key] = _blob_hunks(
+                repo, src_lines, src_oid.decode("ascii"), dst_oid.decode("ascii"), budget=budget
+            )
+        return diff_cache[key]
+
+    disjoint_shifted_by_oid = {}
+
+    def _disjoint_shifted_for(p_oid):
+        if p_oid not in disjoint_shifted_by_oid:
+            p_lines = _lines_for(p_oid)
+            if p_lines is None:
+                disjoint_shifted_by_oid[p_oid] = None
+            else:
+                pre_hunks = _cached_hunks(anc_oid, p_oid, anc_lines)
+                disjoint_shifted_by_oid[p_oid] = _shift_disjoint_task_hunks(
+                    anc_lines, p_lines, pre_hunks, task_hunks_with_del
+                )
+        return disjoint_shifted_by_oid[p_oid]
+
+    state_by_commit = {}
+    if initial_integrated_commit is not None:
+        state_by_commit[initial_integrated_commit] = direct_sha_positions
+
+    topo_shas = [c_sha for c_sha, _, _ in commits]
+    for idx, (commit_sha, parents, strict_ancs) in enumerate(commits):
+        if budget is not None and time.monotonic() >= budget["deadline"]:
+            return False
+        s_mode, s_oid = _entry_at_commit(
+            repo, anc_commit, anc_mode, anc_oid, commit_sha, path, tree_cache, budget=budget
+        )
+        if s_mode != sha_mode or s_oid is None:
+            continue
+        s_lines = anc_lines if (anc_lines is not None and s_oid == anc_oid) else _lines_for(s_oid)
+        if s_lines is None:
+            continue
+        established = None
+        if s_oid == sha_oid:
+            established = direct_sha_positions
+        elif anc_lines is not None and s_oid != anc_oid:
+            ms_hunks = _cached_hunks(anc_oid, s_oid, anc_lines)
+            established = _exact_hunk_positions(ms_hunks, task_hunks_with_del)
+            if established is None:
+                tried_p_oids = set()
+                for anc_sha in reversed(topo_shas[:idx]):
+                    if anc_sha not in strict_ancs or len(tried_p_oids) >= _MAX_PRE_STATES_PER_COMMIT:
+                        if len(tried_p_oids) >= _MAX_PRE_STATES_PER_COMMIT:
+                            break
+                        continue
+                    p_mode, p_oid = _entry_at_commit(
+                        repo, anc_commit, anc_mode, anc_oid, anc_sha, path, tree_cache, budget=budget
+                    )
+                    if (
+                        p_mode != anc_mode
+                        or p_oid is None
+                        or p_oid in (anc_oid, s_oid)
+                        or p_oid in tried_p_oids
+                    ):
+                        continue
+                    tried_p_oids.add(p_oid)
+                    shifted = _disjoint_shifted_for(p_oid)
+                    if shifted is None:
+                        continue
+                    p_lines = _lines_for(p_oid)
+                    applied = _apply_hunks(p_lines, [(pt1, pt2, tr) for pt1, pt2, tr, _ in shifted])
+                    if applied == s_lines:
+                        pos_list = []
+                        delta = 0
+                        for pt1, pt2, tr, net_del in shifted:
+                            ps1 = pt1 + delta
+                            pos_list.append((ps1, ps1 + len(tr), tr, net_del))
+                            delta += len(tr) - (pt2 - pt1)
+                        established = pos_list
+                        break
+                    ps_hunks = _cached_hunks(p_oid, s_oid, p_lines)
+                    established = _exact_hunk_positions(ps_hunks, shifted)
+                    if established is not None:
+                        break
+        if established is not None:
+            state_by_commit[commit_sha] = established
+            continue
+        for parent_sha in parents:
+            parent_state = state_by_commit.get(parent_sha)
+            if parent_state is None:
+                continue
+            p_mode, p_oid = _entry_at_commit(
+                repo, anc_commit, anc_mode, anc_oid, parent_sha, path, tree_cache, budget=budget
+            )
+            if p_mode != sha_mode or p_oid is None:
+                continue
+            if p_oid == s_oid:
+                state_by_commit[commit_sha] = parent_state
+                break
+            p_lines = _lines_for(p_oid)
+            if p_lines is None:
+                continue
+            step_hunks = _cached_hunks(p_oid, s_oid, p_lines)
+            propagated = _step_preserves_and_shifts_task_hunks(
+                p_lines, s_lines, step_hunks, parent_state, budget=budget
+            )
+            if propagated is not None:
+                state_by_commit[commit_sha] = propagated
+                break
+    if budget is not None and time.monotonic() >= budget["deadline"]:
+        return False
+    return state_by_commit.get(base) is not None
+
+
+def _verify_output_entries_in_base(
+    repo, anc_commit, history_start, sha, base, *, initial_integrated_commit=None, budget=None
+):
+    rem_entries = _diff_tree_entries(repo, anc_commit, sha, budget=budget)
+    if not rem_entries:
+        return False
+    base_diff = _diff_tree_entries(repo, base, sha, budget=budget)
+    if base_diff is None:
+        return False
+    unresolved = []
+    for path, anc_entry in rem_entries.items():
+        if budget is not None and time.monotonic() >= budget["deadline"]:
+            return False
+        if path in base_diff:
+            same_file_ok = _same_file_hunks_in_base(repo, anc_entry, base_diff[path], budget=budget)
+            if same_file_ok is None:
+                return False
+            if not same_file_ok:
+                if len(unresolved) >= _MAX_UNRESOLVED_PATHS:
+                    return False
+                unresolved.append((path, anc_entry, base_diff[path]))
+    if not unresolved:
+        return True
+    commits = _history_commits_between(repo, history_start, base, budget=budget)
+    if not commits:
+        return False
+    tree_cache = {}
+    for path, anc_entry, base_entry in unresolved:
+        if not _path_squashed_in_history(
+            repo,
+            anc_commit,
+            base,
+            path,
+            anc_entry,
+            base_entry,
+            commits,
+            tree_cache,
+            initial_integrated_commit=initial_integrated_commit,
+            budget=budget,
+        ):
             return False
     return True
 
 
-def develop_output_in_base(task, workspace, base):
+def _aggregate_patch_in_base(repo, sha, base, *, task_base, budget=None):
+    mb_res = _git_bounded(repo, "merge-base", base, sha, max_stdout_bytes=256, budget=budget)
+    if mb_res is None or mb_res.returncode != 0:
+        return False
+    mb = mb_res.stdout.strip().decode("ascii", errors="replace").lower()
+    if not _COMMIT.fullmatch(mb) or mb == sha:
+        return False
+    tb_anc = _git_bounded(repo, "merge-base", "--is-ancestor", task_base, mb, max_stdout_bytes=64, budget=budget)
+    mb_anc = _git_bounded(repo, "merge-base", "--is-ancestor", mb, base, max_stdout_bytes=64, budget=budget)
+    if tb_anc is None or tb_anc.returncode != 0 or mb_anc is None or mb_anc.returncode != 0:
+        return False
+    return _verify_output_entries_in_base(repo, task_base, task_base, sha, base, budget=budget)
+
+
+def resolve_task_output_base(task, *, store=None, scope=None):
+    if not isinstance(task, dict):
+        return None
+    direct = task.get("worktree_base_commit")
+    manifest_ref = task.get("output_manifest_ref") or task.get("verified_output_ref")
+    receipt_base = None
+    if store is not None and scope and isinstance(manifest_ref, str) and manifest_ref:
+        commits = task.get("verified_git_commits")
+        if not isinstance(commits, list) or not commits:
+            return None
+        normalized_commits = []
+        for raw in commits:
+            if not isinstance(raw, str) or not _COMMIT.fullmatch(raw.lower()):
+                return None
+            normalized_commits.append(raw.lower())
+        try:
+            manifest = json.loads(store.object_get(scope, manifest_ref))
+        except (DeliveryError, ValueError, TypeError):
+            return None
+        outputs = manifest.get("outputs") if isinstance(manifest, dict) else None
+        if not isinstance(outputs, list):
+            return None
+        bases = []
+        expected_task_id = task.get("task_id")
+        for target_sha in normalized_commits:
+            matched = None
+            for item in outputs:
+                if (
+                    isinstance(item, dict)
+                    and item.get("source_kind") == "git_commit"
+                    and isinstance(item.get("commit"), str)
+                    and item["commit"].lower() == target_sha
+                    and isinstance(item.get("ref"), str)
+                    and item["ref"]
+                ):
+                    try:
+                        receipt = json.loads(store.object_get(scope, item["ref"]))
+                    except (DeliveryError, ValueError, TypeError):
+                        return None
+                    if not isinstance(receipt, dict):
+                        return None
+                    if (
+                        receipt.get("kind") not in (None, "git_commit")
+                        or (
+                            receipt.get("task_id") is not None
+                            and expected_task_id is not None
+                            and receipt.get("task_id") != expected_task_id
+                        )
+                    ):
+                        return None
+                    rc_base = receipt.get("base_commit")
+                    rc_commit = receipt.get("commit")
+                    if (
+                        isinstance(rc_commit, str)
+                        and rc_commit.lower() == target_sha
+                        and isinstance(rc_base, str)
+                        and _COMMIT.fullmatch(rc_base.lower())
+                    ):
+                        matched = rc_base.lower()
+                        break
+            if matched is None:
+                return None
+            bases.append(matched)
+        if len(set(bases)) != 1:
+            return None
+        receipt_base = bases[0]
+    if direct is not None:
+        if not isinstance(direct, str) or not _COMMIT.fullmatch(direct.lower()):
+            return direct
+        if receipt_base is not None and direct.lower() != receipt_base:
+            return None
+        return direct.lower()
+    return receipt_base
+
+
+def _commits_integrated_into_base(repo, commits, base, *, task_base=None):
+    if (
+        not commits
+        or not isinstance(base, str)
+        or not _COMMIT.fullmatch(base.lower())
+        or not isinstance(task_base, str)
+        or not _COMMIT.fullmatch(task_base.lower())
+    ):
+        return False
+    base = base.lower()
+    task_base = task_base.lower()
+    budget = _new_integration_budget()
+    for sha in commits:
+        if not isinstance(sha, str) or not _COMMIT.fullmatch(sha.lower()):
+            return False
+        sha = sha.lower()
+        if time.monotonic() >= budget["deadline"] or sha == task_base:
+            return False
+        tb_sha = _git_bounded(
+            repo, "merge-base", "--is-ancestor", task_base, sha, max_stdout_bytes=64, budget=budget
+        )
+        if tb_sha is None or tb_sha.returncode != 0 or not _diff_tree_entries(repo, task_base, sha, budget=budget):
+            return False
+        sha_base = _git_bounded(
+            repo, "merge-base", "--is-ancestor", sha, base, max_stdout_bytes=64, budget=budget
+        )
+        if sha_base is not None and sha_base.returncode == 0:
+            if sha == base or _verify_output_entries_in_base(
+                repo, task_base, sha, sha, base, initial_integrated_commit=sha, budget=budget
+            ):
+                continue
+            return False
+        if _aggregate_patch_in_base(repo, sha, base, task_base=task_base, budget=budget):
+            if time.monotonic() >= budget["deadline"]:
+                return False
+            continue
+        return False
+    return time.monotonic() < budget["deadline"]
+
+
+def develop_output_in_base(task, workspace, base, *, store=None, scope=None):
     commits = task.get("verified_git_commits")
     if not completed_local_output(task) or not commits or not base:
         return False
     repo = Path(workspace) if workspace else None
-    if repo is not None and repo.is_dir():
-        return _commits_integrated_into_base(repo, commits, base)
-    return task.get("integrated_into_base_commit") == base
+    if repo is None or not repo.is_dir():
+        return False
+    return _commits_integrated_into_base(
+        repo,
+        commits,
+        base,
+        task_base=resolve_task_output_base(task, store=store, scope=scope),
+    )
 
 
-def verification_covers_active_tasks(verification, project, active_tasks):
+def verification_covers_active_tasks(verification, project, active_tasks, *, store=None):
     if not verification or verification.get("status") != "PASSED":
         return False, "A passed local verification is required"
     if (verification.get("baseline_ref") != project.get("baseline_ref")
@@ -505,10 +1321,17 @@ def verification_covers_active_tasks(verification, project, active_tasks):
         return False, "Local verification must cover the exact set of active Develop tasks"
     if active_test_ids != {verif_test_id} or not verif_test_commit:
         return False, "Local verification must cover the exact active verification Test task"
+    scope = project.get("project_id") if isinstance(project, dict) else None
     for task in active_devs:
         task_id = task["task_id"]
         if task_id not in dev_commit_map:
-            if develop_output_in_base(task, project.get("workspace"), verification.get("base_commit")):
+            if develop_output_in_base(
+                task,
+                project.get("workspace"),
+                verification.get("base_commit"),
+                store=store,
+                scope=scope,
+            ):
                 continue
             return False, "Local verification must cover the exact set of active Develop tasks"
         commits = [c.lower() for c in (task.get("verified_git_commits") or []) if isinstance(c, str)]

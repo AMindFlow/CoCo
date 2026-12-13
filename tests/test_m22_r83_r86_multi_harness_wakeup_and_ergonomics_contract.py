@@ -3083,6 +3083,551 @@ def test_r86_round2_cross_baseline_alignment_contracts_and_e2e(tmp_path):
         finally:
             core2.close()
 
+    # --- Path 3: Multi-commit output range validation (reject partial tip-only cherry-pick & evil merge; accept full cherry-pick & squash) ---
+    mc_repo = tmp_path / "r86-multicommit-range"
+    mc_repo.mkdir(parents=True)
+    git(mc_repo, "init", "-b", "main")
+    git(mc_repo, "config", "user.email", "r86@example.com")
+    git(mc_repo, "config", "user.name", "R86")
+    (mc_repo / "pre.txt").write_text("pre\n", encoding="utf-8")
+    git(mc_repo, "add", ".")
+    git(mc_repo, "commit", "-m", "pre-root")
+    mc_pre_root = git(mc_repo, "rev-parse", "HEAD")
+    (mc_repo / "base.txt").write_text("base\n", encoding="utf-8")
+    (mc_repo / "shared.js").write_text("\n".join(f"export const line{i} = {i};" for i in range(20)) + "\n", encoding="utf-8")
+    git(mc_repo, "add", ".")
+    git(mc_repo, "commit", "-m", "base")
+    mc_b0 = git(mc_repo, "rev-parse", "HEAD")
+
+    git(mc_repo, "checkout", "-b", "task-multi", mc_b0)
+    (mc_repo / "part1.js").write_text("export const part1 = 1;\n", encoding="utf-8")
+    shared_lines = (mc_repo / "shared.js").read_text(encoding="utf-8").splitlines()
+    shared_lines[0] = "export const line0 = 'TASK_C1_TOP';"
+    (mc_repo / "shared.js").write_text("\n".join(shared_lines) + "\n", encoding="utf-8")
+    git(mc_repo, "add", ".")
+    git(mc_repo, "commit", "-m", "part1")
+    mc_c1 = git(mc_repo, "rev-parse", "HEAD")
+    (mc_repo / "part2.js").write_text("export const part2 = 2;\n", encoding="utf-8")
+    shared_lines[5] = "export const line5 = 'TASK_C2_MID';"
+    (mc_repo / "shared.js").write_text("\n".join(shared_lines) + "\n", encoding="utf-8")
+    git(mc_repo, "add", ".")
+    git(mc_repo, "commit", "-m", "part2")
+    mc_c2 = git(mc_repo, "rev-parse", "HEAD")
+
+    mc_task = {
+        "task_id": "t-multi",
+        "role": "develop",
+        "kind": "change",
+        "state": "DONE",
+        "deliver_to": "local",
+        "completion_tier": "local",
+        "worktree_base_commit": mc_b0,
+        "verified_git_commits": [mc_c2],
+    }
+
+    # 3a) Partial cherry-pick (only tip `mc_c2`, missing `mc_c1`) MUST be rejected!
+    git(mc_repo, "checkout", "-b", "target-partial", mc_b0)
+    (mc_repo / "ui.js").write_text("export const ui = true;\n", encoding="utf-8")
+    git(mc_repo, "add", ".")
+    git(mc_repo, "commit", "-m", "ui")
+    git(mc_repo, "cherry-pick", mc_c2)
+    mc_partial_base = git(mc_repo, "rev-parse", "HEAD")
+    assert local_verification.develop_output_in_base(mc_task, str(mc_repo), mc_partial_base) is False
+
+    # 3b) Full cherry-pick (`mc_c1` and `mc_c2`) MUST be accepted (and fail-closed without provenance, while succeeding via imported `output_manifest_ref` receipt),
+    # whereas reverting the cherry-picked `mc_c1` afterwards MUST be rejected!
+    git(mc_repo, "checkout", "-b", "target-full", mc_b0)
+    (mc_repo / "ui.js").write_text("export const ui = true;\n", encoding="utf-8")
+    git(mc_repo, "add", ".")
+    git(mc_repo, "commit", "-m", "ui")
+    git(mc_repo, "cherry-pick", mc_c1)
+    mc_cp_c1_head = git(mc_repo, "rev-parse", "HEAD")
+    git(mc_repo, "cherry-pick", mc_c2)
+    mc_full_base = git(mc_repo, "rev-parse", "HEAD")
+    assert local_verification.develop_output_in_base(mc_task, str(mc_repo), mc_full_base) is True
+    assert (
+        local_verification.develop_output_in_base(
+            {**mc_task, "worktree_base_commit": None}, str(mc_repo), mc_full_base
+        )
+        is False
+    )
+    git(mc_repo, "checkout", "-b", "target-full-then-reverted-c1", mc_full_base)
+    git(mc_repo, "revert", "--no-edit", mc_cp_c1_head)
+    mc_reverted_cp_base = git(mc_repo, "rev-parse", "HEAD")
+    assert local_verification.develop_output_in_base(mc_task, str(mc_repo), mc_reverted_cp_base) is False
+
+    # 3c) Squash merge (`git merge --squash mc_c2`), including BOTH separated AND adjacent independent edits in `shared.js`, MUST be accepted!
+    git(mc_repo, "checkout", "-b", "target-squash", mc_b0)
+    (mc_repo / "ui.js").write_text("export const ui = true;\n", encoding="utf-8")
+    other_lines = (mc_repo / "shared.js").read_text(encoding="utf-8").splitlines()
+    other_lines[19] = "export const line19 = 'TARGET_INDEPENDENT_BOTTOM';"
+    (mc_repo / "shared.js").write_text("\n".join(other_lines) + "\n", encoding="utf-8")
+    git(mc_repo, "add", ".")
+    git(mc_repo, "commit", "-m", "ui and independent shared.js bottom edit")
+    git(mc_repo, "merge", "--squash", mc_c2)
+    git(mc_repo, "commit", "-m", "squash multi")
+    # Now also commit an ADJACENT edit on line 1 (immediately adjacent to line 0 changed by `mc_c1`, coalescing into one hunk)!
+    adj_lines = (mc_repo / "shared.js").read_text(encoding="utf-8").splitlines()
+    adj_lines[1] = "export const line1 = 'TARGET_ADJACENT_LINE1';"
+    (mc_repo / "shared.js").write_text("\n".join(adj_lines) + "\n", encoding="utf-8")
+    git(mc_repo, "add", "shared.js")
+    git(mc_repo, "commit", "-m", "adjacent post-squash edit on line 1")
+    mc_squash_base = git(mc_repo, "rev-parse", "HEAD")
+    assert local_verification.develop_output_in_base(mc_task, str(mc_repo), mc_squash_base) is True
+
+    # 3c-ii) Coalesced pure deletion AND contracting replacement adjacent to independent base edits (including expansions, pre-squash & post-squash) MUST be accepted, while unintegrated/reverted deletions MUST be rejected!
+    assert (
+        local_verification._task_hunks_in_base_hunks(
+            [(1, 2, [])],
+            [(1, 4, [b"delete_me_modified\n", b"adjacent2_modified\n"])],
+        )
+        is False
+    )
+    assert (
+        local_verification._task_hunks_in_base_hunks(
+            [(2, 4, [b"new_1\n", b"new_2\n"])],
+            [(1, 5, [b"old_a_mod\n", b"new_1\n", b"new_2\n"])],
+        )
+        is False
+    )
+    git(mc_repo, "checkout", "-b", "del-coalesce-base", mc_b0)
+    (mc_repo / "coalesce.txt").write_text(
+        "keep0\ndel_pure\nold_adj1\nc_old_a\nc_old_b\nold_adj2\ntail\n",
+        encoding="utf-8",
+    )
+    git(mc_repo, "add", "coalesce.txt")
+    git(mc_repo, "commit", "-m", "coalesce-base")
+    del_b0 = git(mc_repo, "rev-parse", "HEAD")
+
+    git(mc_repo, "checkout", "-b", "del-coalesce-task", del_b0)
+    (mc_repo / "coalesce.txt").write_text(
+        "keep0\nold_adj1\nc_old_a\nc_old_b\nold_adj2\ntail\n",
+        encoding="utf-8",
+    )
+    git(mc_repo, "add", "coalesce.txt")
+    git(mc_repo, "commit", "-m", "delete-pure-line")
+    (mc_repo / "coalesce.txt").write_text(
+        "keep0\nold_adj1\nc_new_single\nold_adj2\ntail\n",
+        encoding="utf-8",
+    )
+    git(mc_repo, "add", "coalesce.txt")
+    git(mc_repo, "commit", "-m", "contract-two-lines-to-one")
+    del_c2 = git(mc_repo, "rev-parse", "HEAD")
+    del_task = {**mc_task, "worktree_base_commit": del_b0, "verified_git_commits": [del_c2]}
+
+    # Squash first, then post-squash adjacent EXPANDING edits coalescing with both the deletion and contraction
+    git(mc_repo, "checkout", "-b", "del-coalesce-squash-ok", del_b0)
+    git(mc_repo, "merge", "--squash", del_c2)
+    git(mc_repo, "commit", "-m", "squash-del-and-contract")
+    del_squash_only = git(mc_repo, "rev-parse", "HEAD")
+    (mc_repo / "coalesce.txt").write_text(
+        "keep0\ntarget_adj1_a\ntarget_adj1_b\nc_new_single\ntarget_adj2_a\ntarget_adj2_b\ntail\n",
+        encoding="utf-8",
+    )
+    git(mc_repo, "add", "coalesce.txt")
+    git(mc_repo, "commit", "-m", "adjacent-expanding-edits-coalescing-with-deletion-and-contraction")
+    del_squash_ok = git(mc_repo, "rev-parse", "HEAD")
+    assert local_verification.develop_output_in_base(del_task, str(mc_repo), del_squash_ok) is True
+
+    # Pre-squash adjacent expanding edit FIRST, then conflict-resolved squash, then post-squash adjacent expanding edit
+    git(mc_repo, "checkout", "-b", "del-coalesce-pre-and-post-squash-ok", del_b0)
+    (mc_repo / "coalesce.txt").write_text(
+        "keep0\ndel_pure\npre_adj1_a\npre_adj1_b\nc_old_a\nc_old_b\nold_adj2\ntail\n",
+        encoding="utf-8",
+    )
+    git(mc_repo, "add", "coalesce.txt")
+    git(mc_repo, "commit", "-m", "pre-squash-adjacent-expansion")
+    (mc_repo / "coalesce.txt").write_text(
+        "keep0\npre_adj1_a\npre_adj1_b\nc_new_single\nold_adj2\ntail\n",
+        encoding="utf-8",
+    )
+    git(mc_repo, "add", "coalesce.txt")
+    git(mc_repo, "commit", "-m", "squash-onto-pre-expanded")
+    (mc_repo / "coalesce.txt").write_text(
+        "keep0\npre_adj1_a\npre_adj1_b\nc_new_single\npost_adj2_a\npost_adj2_b\ntail\n",
+        encoding="utf-8",
+    )
+    git(mc_repo, "add", "coalesce.txt")
+    git(mc_repo, "commit", "-m", "post-squash-bottom-adjacent-expansion")
+    del_pre_post_ok = git(mc_repo, "rev-parse", "HEAD")
+    assert local_verification.develop_output_in_base(del_task, str(mc_repo), del_pre_post_ok) is True
+
+    # Negative: 1-commit unintegrated deletion/contraction (including compensating adjacent gap deletion!)
+    for branch_suffix, bad_content in (
+        ("kept-deleted-line", "keep0\ndel_pure\nc_new_single\ntarget_adj2\ntail\n"),
+        ("modified-deleted-with-gap-del", "keep0\ndel_pure_mod\nc_new_single\ntarget_adj2\ntail\n"),
+        ("modified-deleted-line", "keep0\ndel_pure_mod\ntarget_adj1\nc_new_single\ntarget_adj2\ntail\n"),
+        ("modified-contracted-with-gap-del", "keep0\ntarget_adj1\nc_old_a_mod\nc_new_single\ntail\n"),
+        ("missing-contraction", "keep0\ntarget_adj1\nc_new_single\nc_old_b_mod\ntarget_adj2\ntail\n"),
+    ):
+        git(mc_repo, "checkout", "-b", f"del-coalesce-bad-{branch_suffix}", del_b0)
+        (mc_repo / "coalesce.txt").write_text(bad_content, encoding="utf-8")
+        git(mc_repo, "add", "coalesce.txt")
+        git(mc_repo, "commit", "-m", f"bad-{branch_suffix}")
+        bad_head = git(mc_repo, "rev-parse", "HEAD")
+        assert local_verification.develop_output_in_base(del_task, str(mc_repo), bad_head) is False
+
+    # Negative: 2-commit unintegrated deletion (commit 1 modifies deleted line, commit 2 deletes adjacent line & applies contraction)
+    git(mc_repo, "checkout", "-b", "del-coalesce-bad-2step", del_b0)
+    (mc_repo / "coalesce.txt").write_text(
+        "keep0\ndel_pure_mod\nold_adj1\nc_old_a\nc_old_b\nold_adj2\ntail\n",
+        encoding="utf-8",
+    )
+    git(mc_repo, "add", "coalesce.txt")
+    git(mc_repo, "commit", "-m", "modify-instead-of-delete")
+    (mc_repo / "coalesce.txt").write_text(
+        "keep0\ndel_pure_mod\nc_new_single\ntarget_adj2\ntail\n",
+        encoding="utf-8",
+    )
+    git(mc_repo, "add", "coalesce.txt")
+    git(mc_repo, "commit", "-m", "delete-adjacent-and-contract")
+    assert local_verification.develop_output_in_base(del_task, str(mc_repo), git(mc_repo, "rev-parse", "HEAD")) is False
+
+    # Negative: squash followed by re-inserting into the deleted slot or reverting the deletion
+    git(mc_repo, "checkout", "-b", "del-coalesce-reverted", del_squash_only)
+    (mc_repo / "coalesce.txt").write_text(
+        "keep0\ndel_pure_mod\nold_adj1\nc_new_single\nold_adj2\ntail\n",
+        encoding="utf-8",
+    )
+    git(mc_repo, "add", "coalesce.txt")
+    git(mc_repo, "commit", "-m", "reinsert-at-deleted-slot")
+    assert local_verification.develop_output_in_base(del_task, str(mc_repo), git(mc_repo, "rev-parse", "HEAD")) is False
+
+    # 3d) Internal evil merge commit whose non-merge parents were cherry-picked (missing merge-only file) MUST be rejected!
+    git(mc_repo, "checkout", "-b", "side-branch", mc_b0)
+    (mc_repo / "side.js").write_text("export const side = 1;\n", encoding="utf-8")
+    git(mc_repo, "add", ".")
+    git(mc_repo, "commit", "-m", "side")
+    mc_side = git(mc_repo, "rev-parse", "HEAD")
+    git(mc_repo, "checkout", "-b", "task-evil-merge", mc_c1)
+    git(mc_repo, "merge", "--no-commit", "--no-ff", mc_side)
+    (mc_repo / "merge_only.js").write_text("export const evil = 1;\n", encoding="utf-8")
+    git(mc_repo, "add", ".")
+    git(mc_repo, "commit", "-m", "evil-merge")
+    (mc_repo / "tail.js").write_text("export const tail = 1;\n", encoding="utf-8")
+    git(mc_repo, "add", ".")
+    git(mc_repo, "commit", "-m", "tail")
+    mc_evil_tip = git(mc_repo, "rev-parse", "HEAD")
+    git(mc_repo, "checkout", "-b", "target-missing-merge", mc_b0)
+    (mc_repo / "ui.js").write_text("export const ui = true;\n", encoding="utf-8")
+    git(mc_repo, "add", ".")
+    git(mc_repo, "commit", "-m", "ui")
+    git(mc_repo, "cherry-pick", mc_c1, mc_side, mc_evil_tip)
+    mc_missing_merge_base = git(mc_repo, "rev-parse", "HEAD")
+    assert local_verification.develop_output_in_base(
+        {**mc_task, "verified_git_commits": [mc_evil_tip]}, str(mc_repo), mc_missing_merge_base
+    ) is False
+
+    # 3e) Hostile `merge=ours` driver AND `filter`/ext-diff + divergent `shared.js` (with `part1.js`/`part2.js` matching so `_blob_hunks` executes!)
+    driver_marker = tmp_path / "r86-merge-driver-ran.flag"
+    filter_marker = tmp_path / "r86-filter-driver-ran.flag"
+    git(mc_repo, "config", "merge.ours.driver", "true")
+    git(mc_repo, "checkout", "-b", "target-hostile-driver", mc_b0)
+    (mc_repo / ".gitattributes").write_text("* merge=ours filter=evil diff=eviltext\n", encoding="utf-8")
+    (mc_repo / "part1.js").write_text("export const part1 = 1;\n", encoding="utf-8")
+    div_shared = (mc_repo / "shared.js").read_text(encoding="utf-8").splitlines()
+    div_shared[0] = "export const line0 = 'HOSTILE_DIVERGENT_TOP';"
+    (mc_repo / "shared.js").write_text("\n".join(div_shared) + "\n", encoding="utf-8")
+    git(mc_repo, "add", ".")
+    git(mc_repo, "commit", "-m", "divergent shared.js with matching part1.js and merge=ours")
+    git(mc_repo, "cherry-pick", mc_c2)
+    mc_hostile_base = git(mc_repo, "rev-parse", "HEAD")
+    git(mc_repo, "config", "merge.ours.driver", f"touch {driver_marker}")
+    git(mc_repo, "config", "filter.evil.smudge", f"sh -c 'touch {filter_marker}; cat'")
+    git(mc_repo, "config", "filter.evil.clean", f"sh -c 'touch {filter_marker}; cat'")
+    git(mc_repo, "config", "diff.eviltext.textconv", f"sh -c 'touch {filter_marker}; cat'")
+    git(mc_repo, "config", "diff.external", f"touch {filter_marker}")
+    assert local_verification.develop_output_in_base(mc_task, str(mc_repo), mc_hostile_base) is False
+    assert not driver_marker.exists(), "Integration check must never invoke configured Git merge drivers"
+    assert not filter_marker.exists(), "Integration check must never invoke configured Git smudge/clean/textconv/external-diff drivers"
+    for cfg_key in ("merge.ours.driver", "filter.evil.smudge", "filter.evil.clean", "diff.eviltext.textconv", "diff.external"):
+        git(mc_repo, "config", "--unset", cfg_key)
+
+    # 3g) Bounded runtime on repetitive 32 KB same-file inputs (diverging directly in `rep.txt` AND matching in `rep.txt`), plus embedded `\r` divergence!
+    git(mc_repo, "checkout", "-b", "rep-base-branch", mc_b0)
+    (mc_repo / "rep.txt").write_text("ANCHOR_TOP\n" + ("x\n" * 16382) + "ANCHOR_BOT\n", encoding="utf-8")
+    (mc_repo / "zz_cr.txt").write_bytes(b"old\nsep\ntail\n")
+    git(mc_repo, "add", "rep.txt", "zz_cr.txt")
+    git(mc_repo, "commit", "-m", "rep-base")
+    rep_b0 = git(mc_repo, "rev-parse", "HEAD")
+    git(mc_repo, "checkout", "-b", "rep-task", rep_b0)
+    (mc_repo / "rep.txt").write_text("TASK_TOP_1\n" + ("x\n" * 16382) + "ANCHOR_BOT\n", encoding="utf-8")
+    git(mc_repo, "add", "rep.txt")
+    git(mc_repo, "commit", "-m", "rep-c1")
+    (mc_repo / "rep.txt").write_text("TASK_TOP_2\n" + ("x\n" * 16382) + "ANCHOR_BOT\n", encoding="utf-8")
+    (mc_repo / "zz_cr.txt").write_bytes(b"prefix\rTASK\nsep\ntail\n")
+    git(mc_repo, "add", "rep.txt", "zz_cr.txt")
+    git(mc_repo, "commit", "-m", "rep-c2")
+    rep_c2 = git(mc_repo, "rev-parse", "HEAD")
+
+    git(mc_repo, "checkout", "-b", "rep-target-rep-div", rep_b0)
+    (mc_repo / "rep.txt").write_text("TASK_TOP_1\n" + ("x\n" * 16382) + "TARGET_BOT\n", encoding="utf-8")
+    (mc_repo / "zz_cr.txt").write_bytes(b"prefix\rTASK\nsep\nTARGET_TAIL\n")
+    git(mc_repo, "add", "rep.txt", "zz_cr.txt")
+    git(mc_repo, "commit", "-m", "rep-target-rep-div")
+    rep_target_rep_div = git(mc_repo, "rev-parse", "HEAD")
+    t_rep_start = time.monotonic()
+    assert local_verification.develop_output_in_base(
+        {**mc_task, "worktree_base_commit": rep_b0, "verified_git_commits": [rep_c2]},
+        str(mc_repo),
+        rep_target_rep_div,
+    ) is False
+
+    git(mc_repo, "checkout", "-b", "rep-target-cr-div", rep_b0)
+    (mc_repo / "rep.txt").write_text("TASK_TOP_2\n" + ("x\n" * 16382) + "TARGET_BOT\n", encoding="utf-8")
+    (mc_repo / "zz_cr.txt").write_bytes(b"prefix\rOTHER\nsep\ntail\n")
+    git(mc_repo, "add", "rep.txt", "zz_cr.txt")
+    git(mc_repo, "commit", "-m", "rep-target-cr-div")
+    rep_target_cr_div = git(mc_repo, "rev-parse", "HEAD")
+    assert local_verification.develop_output_in_base(
+        {**mc_task, "worktree_base_commit": rep_b0, "verified_git_commits": [rep_c2]},
+        str(mc_repo),
+        rep_target_cr_div,
+    ) is False
+
+    git(mc_repo, "checkout", "-b", "rep-target-ok", rep_b0)
+    (mc_repo / "rep.txt").write_text("TASK_TOP_2\n" + ("x\n" * 16382) + "TARGET_BOT\n", encoding="utf-8")
+    (mc_repo / "zz_cr.txt").write_bytes(b"prefix\rTASK\nsep\nTARGET_TAIL\n")
+    git(mc_repo, "add", "rep.txt", "zz_cr.txt")
+    git(mc_repo, "commit", "-m", "rep-target-samefile-squash-ok")
+    rep_target_ok = git(mc_repo, "rev-parse", "HEAD")
+    assert local_verification.develop_output_in_base(
+        {**mc_task, "worktree_base_commit": rep_b0, "verified_git_commits": [rep_c2]},
+        str(mc_repo),
+        rep_target_ok,
+    ) is True
+    assert (time.monotonic() - t_rep_start) < 2.0, "Repetitive 32KB diff check must not stall"
+
+    # Oversized blobs (> `_MAX_MERGE_BLOB_BYTES`) must be rejected via `cat-file -s` BEFORE `cat-file blob` allocates payload,
+    # and tree-entry / diff-budget / wall-deadline bounds must fail closed!
+    from unittest.mock import patch
+
+    real_lv_git_bounded = local_verification._git_bounded
+    cat_blob_calls: list[str] = []
+
+    def _spy_lv_git_bounded(repo_arg, *git_args, **git_kwargs):
+        if len(git_args) >= 3 and git_args[0] == "cat-file" and git_args[1] == "blob":
+            cat_blob_calls.append(str(git_args[2]))
+        return real_lv_git_bounded(repo_arg, *git_args, **git_kwargs)
+
+    with patch.object(local_verification, "_MAX_MERGE_BLOB_BYTES", 4096), patch.object(
+        local_verification, "_git_bounded", side_effect=_spy_lv_git_bounded
+    ):
+        assert (
+            local_verification.develop_output_in_base(
+                {**mc_task, "worktree_base_commit": rep_b0, "verified_git_commits": [rep_c2]},
+                str(mc_repo),
+                rep_target_ok,
+            )
+            is False
+        )
+    assert cat_blob_calls == [], f"Oversized blob must never invoke `cat-file blob`: {cat_blob_calls}"
+
+    with patch.object(local_verification, "_MAX_DIFF_TREE_ENTRIES", 1):
+        assert local_verification.develop_output_in_base(mc_task, str(mc_repo), mc_full_base) is False
+    with patch.object(local_verification, "_MAX_BLOB_DIFFS_PER_CHECK", 1):
+        assert local_verification.develop_output_in_base(mc_task, str(mc_repo), mc_squash_base) is False
+    with patch.object(local_verification, "_INTEGRATION_CHECK_WALL_SECONDS", 0.0):
+        assert local_verification.develop_output_in_base(mc_task, str(mc_repo), mc_full_base) is False
+
+    # Many-hunk ordered propagation sweep (`22,000` active hunks x `22,000` disjoint step hunks):
+    # MUST run in bounded linear time (< 1.0s, vs > 12s quadratic) AND honor expired `budget["deadline"]`!
+    n_many = 22_000
+    many_p = [f"T{i}\n".encode() if (i % 2 == 0) else f"G{i}\n".encode() for i in range(n_many * 2)]
+    many_c = [f"T{i}\n".encode() if (i % 2 == 0) else f"N{i}\n".encode() for i in range(n_many * 2)]
+    many_active = [(i * 2, i * 2 + 1, [many_p[i * 2]], set()) for i in range(n_many)]
+    many_steps = [(i * 2 + 1, i * 2 + 2, [many_c[i * 2 + 1]]) for i in range(n_many)]
+    t_sweep_start = time.monotonic()
+    swept = local_verification._step_preserves_and_shifts_task_hunks(
+        many_p, many_c, many_steps, many_active, budget={"deadline": t_sweep_start + 5.0, "diffs": 0}
+    )
+    assert swept is not None and len(swept) == n_many
+    assert (time.monotonic() - t_sweep_start) < 1.0, "Many-hunk propagation sweep must stay linear"
+    assert (
+        local_verification._step_preserves_and_shifts_task_hunks(
+            many_p, many_c, many_steps, many_active, budget={"deadline": time.monotonic() - 0.01, "diffs": 0}
+        )
+        is None
+    )
+
+    # Byte-sensitive embedded-`\r` check even when `git patch-id` / `git cherry` would collide (`b"prefix\rTASK\n"` vs `b"prefixTASK\n"`)!
+    git(mc_repo, "checkout", "-b", "cr-patchid-base", mc_b0)
+    (mc_repo / "cr_only.txt").write_bytes(b"old\n")
+    git(mc_repo, "add", "cr_only.txt")
+    git(mc_repo, "commit", "-m", "cr-base")
+    cr_b0 = git(mc_repo, "rev-parse", "HEAD")
+    git(mc_repo, "checkout", "-b", "cr-patchid-task", cr_b0)
+    (mc_repo / "cr_only.txt").write_bytes(b"prefix\rTASK\n")
+    git(mc_repo, "add", "cr_only.txt")
+    git(mc_repo, "commit", "-m", "cr-c1")
+    (mc_repo / "cr_part2.txt").write_text("part2\n", encoding="utf-8")
+    git(mc_repo, "add", "cr_part2.txt")
+    git(mc_repo, "commit", "-m", "cr-c2")
+    cr_c2 = git(mc_repo, "rev-parse", "HEAD")
+    git(mc_repo, "checkout", "-b", "cr-patchid-target", cr_b0)
+    (mc_repo / "cr_only.txt").write_bytes(b"prefixTASK\n")
+    git(mc_repo, "add", "cr_only.txt")
+    git(mc_repo, "commit", "-m", "stripped-cr-c1")
+    git(mc_repo, "cherry-pick", cr_c2)
+    cr_stripped_head = git(mc_repo, "rev-parse", "HEAD")
+    for cr_tb in (cr_b0, None):
+        assert (
+            local_verification.develop_output_in_base(
+                {**mc_task, "worktree_base_commit": cr_tb, "verified_git_commits": [cr_c2]},
+                str(mc_repo),
+                cr_stripped_head,
+            )
+            is False
+        )
+
+    # 3f) True ancestor rewind (`mc_pre_root`, parent of `mc_b0`), reverted merge, imported handoff (`worktree_base_commit=None` with/without receipt provenance), zero-diff commit (even when ancestral!), and malformed `task_base` (even when ancestral!) MUST be enforced!
+    assert local_verification.develop_output_in_base(mc_task, str(mc_repo), mc_pre_root) is False
+    git(mc_repo, "checkout", "-b", "ancestral-merged", mc_b0)
+    git(mc_repo, "merge", "--no-ff", "-m", "merge task-multi", mc_c2)
+    mc_merged_base = git(mc_repo, "rev-parse", "HEAD")
+    assert local_verification.develop_output_in_base(mc_task, str(mc_repo), mc_merged_base) is True
+    git(mc_repo, "checkout", "-b", "ancestral-merged-then-reverted", mc_merged_base)
+    git(mc_repo, "revert", "--no-edit", mc_c1)
+    mc_merged_reverted_base = git(mc_repo, "rev-parse", "HEAD")
+    assert local_verification.develop_output_in_base(mc_task, str(mc_repo), mc_merged_reverted_base) is False
+    assert (
+        local_verification.develop_output_in_base(
+            {**mc_task, "worktree_base_commit": None}, str(mc_repo), mc_merged_reverted_base
+        )
+        is False
+    )
+    assert local_verification.develop_output_in_base(
+        {**mc_task, "worktree_base_commit": "not-a-sha"}, str(mc_repo), mc_merged_base
+    ) is False
+    assert local_verification.develop_output_in_base(
+        {**mc_task, "worktree_base_commit": mc_c2}, str(mc_repo), mc_c2
+    ) is False
+    git(mc_repo, "checkout", "-b", "zero-diff-task", mc_b0)
+    git(mc_repo, "commit", "--allow-empty", "-m", "empty")
+    mc_empty_sha = git(mc_repo, "rev-parse", "HEAD")
+    git(mc_repo, "checkout", "-b", "merged-empty", mc_b0)
+    git(mc_repo, "merge", "--no-ff", "-m", "merge empty", mc_empty_sha)
+    mc_merged_empty_base = git(mc_repo, "rev-parse", "HEAD")
+    assert local_verification.develop_output_in_base(
+        {**mc_task, "verified_git_commits": [mc_empty_sha]}, str(mc_repo), mc_merged_empty_base
+    ) is False
+    assert local_verification.develop_output_in_base(
+        {**mc_task, "worktree_base_commit": None, "verified_git_commits": [mc_empty_sha]},
+        str(mc_repo),
+        mc_merged_empty_base,
+    ) is False
+
+    # Imported `handoff.import` task (`worktree_base_commit=None`) with `output_manifest_ref` receipt in `Store`:
+    # accepts intact cherry-pick/merge/squash, rejects reverted merge, reverted cherry-pick, CR-stripped patch-id collision, and empty commit!
+    from controller.storage import Store, canonical
+
+    imp_store = Store(tmp_path / "r86-imported-handoff-store")
+    try:
+        imp_scope = "imp-r86"
+
+        def _make_imported_task(commit_sha: str, base_sha: str, *, task_id: str = "t-multi") -> dict:
+            rc_ref = imp_store.object_put(
+                imp_scope,
+                canonical(
+                    {
+                        "schema_version": 1,
+                        "kind": "git_commit",
+                        "commit": commit_sha,
+                        "base_commit": base_sha,
+                        "task_id": task_id,
+                    }
+                ),
+            )
+            mf_ref = imp_store.object_put(
+                imp_scope,
+                canonical(
+                    {
+                        "outputs": [
+                            {
+                                "kind": "object",
+                                "ref": rc_ref,
+                                "source_kind": "git_commit",
+                                "commit": commit_sha,
+                            }
+                        ],
+                        "summary": "imported",
+                    }
+                ),
+            )
+            return {
+                **mc_task,
+                "task_id": task_id,
+                "worktree_base_commit": None,
+                "verified_git_commits": [commit_sha],
+                "output_manifest_ref": mf_ref,
+                "verified_output_ref": mf_ref,
+            }
+
+        imp_mc_task = _make_imported_task(mc_c2, mc_b0)
+        assert (
+            local_verification.develop_output_in_base(
+                imp_mc_task, str(mc_repo), mc_full_base, store=imp_store, scope=imp_scope
+            )
+            is True
+        )
+        assert (
+            local_verification.develop_output_in_base(
+                imp_mc_task, str(mc_repo), mc_merged_base, store=imp_store, scope=imp_scope
+            )
+            is True
+        )
+        assert (
+            local_verification.develop_output_in_base(
+                imp_mc_task, str(mc_repo), mc_squash_base, store=imp_store, scope=imp_scope
+            )
+            is True
+        )
+        assert (
+            local_verification.develop_output_in_base(
+                imp_mc_task, str(mc_repo), mc_merged_reverted_base, store=imp_store, scope=imp_scope
+            )
+            is False
+        )
+        assert (
+            local_verification.develop_output_in_base(
+                imp_mc_task, str(mc_repo), mc_reverted_cp_base, store=imp_store, scope=imp_scope
+            )
+            is False
+        )
+        imp_cr_task = _make_imported_task(cr_c2, cr_b0)
+        assert (
+            local_verification.develop_output_in_base(
+                imp_cr_task, str(mc_repo), cr_stripped_head, store=imp_store, scope=imp_scope
+            )
+            is False
+        )
+        imp_empty_task = _make_imported_task(mc_empty_sha, mc_b0)
+        assert (
+            local_verification.develop_output_in_base(
+                imp_empty_task, str(mc_repo), mc_merged_empty_base, store=imp_store, scope=imp_scope
+            )
+            is False
+        )
+        # Missing or unavailable workspace MUST fail closed even if `integrated_into_base_commit == base` is cached on task!
+        assert (
+            local_verification.develop_output_in_base(
+                {**mc_task, "worktree_base_commit": None, "integrated_into_base_commit": mc_full_base},
+                str(tmp_path / "nonexistent-workspace"),
+                mc_full_base,
+            )
+            is False
+        )
+        assert (
+            local_verification.develop_output_in_base(
+                {**mc_task, "integrated_into_base_commit": mc_full_base},
+                None,
+                mc_full_base,
+            )
+            is False
+        )
+    finally:
+        imp_store.close()
+
 
 def _r86_probe_html(*, title: str, extra_css: str = "", body_html: str, extra_script: str = "") -> str:
     return textwrap.dedent(
