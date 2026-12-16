@@ -112,9 +112,41 @@ def _prompt(store, scope, project, verification, screenshots):
                      "audit_passed": probe["audit_passed"],
                      "ergonomics": {"warnings": probe["ergonomics_warnings"], "telemetry": probe["visual_telemetry"]}},
     }
+    run_id = verification.get("run_id")
+    current_vid = verification.get("verification_id")
+    current_tree = verification.get("combined_tree")
+    cutoff = verification.get("verified_at")
+    if cutoff is None:
+        cutoff = verification.get("created_at")
+    if hasattr(store, "find") and run_id and current_tree:
+        prior_reviews = [
+            row for row in store.find(scope, ROLE)
+            if row.get("run_id") == run_id
+            and row.get("verification_id") != current_vid
+            and row.get("combined_tree")
+            and row.get("combined_tree") != current_tree
+            and (cutoff is None or (row.get("recorded_at") or 0) <= cutoff)
+        ]
+        if prior_reviews:
+            prior_reviews.sort(key=lambda row: (row.get("recorded_at") or 0, row.get("review_id") or ""))
+            latest_prior = prior_reviews[-1]
+            distinct_prior_trees = {row["combined_tree"] for row in prior_reviews}
+            context["polish_history"] = {
+                "round": len(distinct_prior_trees) + 1,
+                "prior_verdict": latest_prior["verdict"],
+                "prior_findings": [str(item) for item in (latest_prior.get("findings") or [])][:12],
+            }
     return (
         "Evaluate the staged screenshots against the supplied design and probe evidence. "
-        "Judge ergonomics and aesthetics independently. Return only a JSON object with exactly these fields: "
+        "Judge ergonomics and aesthetics independently. "
+        "Distinguish blocking defects from minor advisory polish notes: use NEEDS_POLISH and set the failing axis to false "
+        "only for blocking defects that materially impair task flow, legibility, or visual coherence (such as clipped, "
+        "occluded, overlapping, or overflowing controls, unreadable contrast, broken hierarchy, or missing primary feedback). "
+        "When both axes meet the bar and only minor optional or advisory refinements remain, return PASS with "
+        "ergonomics_passed=true and aesthetics_passed=true and list those advisory notes in findings. "
+        "If polish_history is present, verify whether prior blocking findings were resolved without introducing new blockers "
+        "instead of escalating minor stylistic preferences into another NEEDS_POLISH cycle. "
+        "Return only a JSON object with exactly these fields: "
         'verdict ("PASS" or "NEEDS_POLISH"), ergonomics_passed (boolean), aesthetics_passed (boolean), '
         "summary (non-empty string), and findings (array of strings). Use PASS only if both axes pass.\n\n"
         + canonical(context)

@@ -220,8 +220,9 @@ async def delivery_project_wait(project_id: str, after_cursor: int | None = None
                                 timeout_seconds: float = 30.0, limit: int = 100, event_types: list[str] | None = None,
                                 task_ids: list[str] | None = None, attempt_ids: list[str] | None = None,
                                 include_authority: bool = False, ack_consumed: bool = False,
-                                wait_for: str | None = None, include_brief: bool = False) -> dict:
-    """Wait for matching events, a task terminal event, or an entire wave via wave_terminal."""
+                                wait_for: str | None = None, wave_job_id: str | None = None,
+                                verification_id: str | None = None, include_brief: bool = False) -> dict:
+    """Wait for matching events, a task terminal event, a wave via wave_terminal, or verification_terminal."""
     payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
     return await delivery_command("project.wait", {"scope_id": project_id, **payload})
 

@@ -127,6 +127,8 @@ M3_R8_WAIT_OPTIONAL_FIELDS = frozenset({
     "include_authority",
     "ack_consumed",
     "wait_for",
+    "wave_job_id",
+    "verification_id",
     "include_brief",
 })
 

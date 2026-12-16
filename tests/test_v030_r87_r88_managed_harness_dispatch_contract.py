@@ -495,7 +495,8 @@ def test_r87_1_command_contracts_mcp_cli_parity_and_frozen_invariants(tmp_path, 
     assert set(command_contracts.COMMAND_CONTRACTS["project.wait"]["required_fields"]) == {"scope_id"}
     assert set(command_contracts.COMMAND_CONTRACTS["project.wait"]["optional_fields"]) == {
         "after_cursor", "session_id", "timeout_seconds", "limit", "event_types", "task_ids",
-        "attempt_ids", "include_authority", "ack_consumed", "wait_for", "include_brief",
+        "attempt_ids", "include_authority", "ack_consumed", "wait_for", "wave_job_id",
+        "verification_id", "include_brief",
     }
 
     # 2) `harness.dispatch` and `harness.status` registered in `COMMAND_CONTRACTS`, `_RESULT_KEYS`, `_OBJECT_KEYS`.

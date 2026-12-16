@@ -47,6 +47,7 @@ _BASE_ENV_KEYS = frozenset({"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMR
 _PROXY_ENV_KEYS = frozenset({
     "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
     "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    "NODE_USE_ENV_PROXY", "GRPC_PROXY", "grpc_proxy",
 })
 _SAFE_ENV_KEYS = _BASE_ENV_KEYS | _PROXY_ENV_KEYS | {
     "USER", "LOGNAME", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",

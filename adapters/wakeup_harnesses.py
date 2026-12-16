@@ -4,6 +4,7 @@ from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 import base64
 import errno
+import fcntl
 import hashlib
 from http.client import HTTPConnection, HTTPException
 import json
@@ -37,9 +38,44 @@ _LOOPBACK_HTTP = re.compile(r"(?:127\.0\.0\.1|localhost|\[::1\]):([0-9]{1,5})\Z"
 _WAKEUP_OUTPUT_READ_CAP = 65536
 _WAKEUP_ENV_KEYS = frozenset({
     "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    "NODE_USE_ENV_PROXY", "GRPC_PROXY", "grpc_proxy",
     "USER", "LOGNAME", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
     "PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT", "CODEX_HOME", "DSH_HOME",
 })
+_AGY_BUSY_STATES = frozenset({"RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"})
+_SESSION_MUTEX = Lock()
+_ACTIVE_SESSION_LOCKS: set[tuple[str, str]] = set()
+
+
+def _acquire_session_lock(harness: str, session_id: str) -> ExitStack | None:
+    key = (harness, session_id)
+    with _SESSION_MUTEX:
+        if key in _ACTIVE_SESSION_LOCKS:
+            return None
+        _ACTIVE_SESSION_LOCKS.add(key)
+    hold = ExitStack()
+    hold.callback(lambda: _release_session_key(key))
+    try:
+        lock_root = Path(os.environ.get("TMPDIR") or "/tmp") / f"coco-wakeup-locks-{os.geteuid()}"
+        lock_root.mkdir(mode=0o700, exist_ok=True)
+        digest = hashlib.sha256(f"{harness}:{session_id}".encode("utf-8")).hexdigest()
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(lock_root / f"{digest}.lock", flags, 0o600)
+        stream = hold.enter_context(os.fdopen(fd, "r+b"))
+        try:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            hold.close()
+            return None
+    except OSError:
+        # In-process mutex remains active even when the host sandbox restricts /tmp lockfiles.
+        pass
+    return hold
+
+
+def _release_session_key(key: tuple[str, str]) -> None:
+    with _SESSION_MUTEX:
+        _ACTIVE_SESSION_LOCKS.discard(key)
 _ACTIVE_WRITER = re.compile(r"\balready\s+has\s+an\s+active\s+writer\b", re.I)
 _BUSY = re.compile(
     r"\b(?:thread|session|conversation|turn)\b[^\n]{0,40}\b(?:busy|already\s+(?:running|active)|in\s+progress)\b"
@@ -268,7 +304,7 @@ def inspect_agy_conversation_state(conversation_id: str, *, env: Mapping[str, st
                                    os.environ if env is None else env)
     state = result.get("state")
     state = state.get("runState") if isinstance(state, dict) else result.get("runState")
-    return state if state in ("RUN_STATE_RUNNING", "RUN_STATE_IDLE") else None
+    return state if state in (_AGY_BUSY_STATES | {"RUN_STATE_IDLE"}) else None
 
 
 def discover_harness_session(harness: str, *, workspace: str | None = None,
@@ -297,6 +333,10 @@ def discover_harness_session(harness: str, *, workspace: str | None = None,
         return None
     if isinstance(session, str) and session != "auto" and _SESSION_ID.fullmatch(session):
         target[field] = session
+        if harness == "agy":
+            model = env.get("ANTIGRAVITY_MODEL", "").strip()
+            if model and _MODEL_ID.fullmatch(model):
+                target["model"] = model
     def _leaks_secret(field_name: str, value: str) -> bool:
         for key, secret in env.items():
             if not secret:
@@ -332,12 +372,17 @@ def resolve_wakeup_callback(callback: dict, *, workspace: str | None = None,
             raise DeliveryError("INPUT_INVALID", "No calling session ID is available for this wakeup harness",
                                 details={"field_path": f"/callback/{field}"})
         resolved[field] = session
+    if harness == "agy" and "model" not in resolved and (model := discovered.get("model")):
+        resolved["model"] = model
     if remote_auto or infer_remote:
         if remote := discovered.get("remote"):
             resolved["remote"] = remote
         elif remote_auto:
-            raise DeliveryError("INPUT_INVALID", "No local control endpoint is available for this wakeup harness",
-                                details={"field_path": "/callback/remote"})
+            if harness == "codex" and callback.get("delivery_mode", "auto") != "steer":
+                resolved.pop("remote", None)
+            else:
+                raise DeliveryError("INPUT_INVALID", "No local control endpoint is available for this wakeup harness",
+                                    details={"field_path": "/callback/remote"})
     return resolved
 
 
@@ -577,7 +622,12 @@ class _SessionWakeup:
                 if mode == "steer":
                     return {"delivered": False, "status": "FAILED", "delivery_mode": "steer",
                             "reason": "STEER_UNAVAILABLE"}
-                argv = ["dsh", "--profile", "headless", "--json", "--session-id", callback["session_id"],
+                session_key = callback["session_id"]
+                session_lock = _acquire_session_lock(self.name, session_key)
+                if session_lock is None:
+                    return {"delivered": False, "status": "FAILED", "reason": "SESSION_BUSY",
+                            "capability_tier": "resume"}
+                argv = ["dsh", "--profile", "headless", "--json", "--session-id", session_key,
                         "--approval-policy", "never", message]
             else:
                 session = callback["conversation_id"]
@@ -589,18 +639,24 @@ class _SessionWakeup:
                         inspect_env.pop("ANTIGRAVITY_CSRF_TOKEN", None)
                 else:
                     inspect_env = None
-                state = inspect_agy_conversation_state(session, env=inspect_env)
                 if mode == "steer":
-                    reason = ("TURN_NOT_STEERABLE" if state == "RUN_STATE_RUNNING"
+                    state = inspect_agy_conversation_state(session, env=inspect_env)
+                    reason = ("TURN_NOT_STEERABLE" if state in _AGY_BUSY_STATES
                               else "NO_ACTIVE_TURN" if state == "RUN_STATE_IDLE" else "STEER_UNAVAILABLE")
                     return {"delivered": False, "status": "FAILED", "delivery_mode": "steer",
                             "reason": reason}
-                if state == "RUN_STATE_RUNNING" and mode in {"auto", "queue"}:
+                session_lock = _acquire_session_lock(self.name, session)
+                if session_lock is None:
+                    return {"delivered": False, "status": "FAILED", "reason": "SESSION_BUSY",
+                            "capability_tier": "resume"}
+                state = inspect_agy_conversation_state(session, env=inspect_env)
+                if state in _AGY_BUSY_STATES and mode in {"auto", "queue"}:
                     for delay in (0.15, 0.3, 0.5, 1.0):
                         time.sleep(delay)
                         if inspect_agy_conversation_state(session, env=inspect_env) == "RUN_STATE_IDLE":
                             break
                     else:
+                        session_lock.close()
                         return {"delivered": False, "status": "FAILED", "reason": "SESSION_BUSY"}
                 argv = ["agy"]
                 if "model" in callback:
@@ -612,7 +668,8 @@ class _SessionWakeup:
             def report_resume_failure(receipt):
                 report_update({**receipt, "capability_tier": "resume"})
 
-            receipt = self._run(argv, None, on_failure=report_resume_failure if report_update else None)
+            receipt = self._run(argv, None, on_failure=report_resume_failure if report_update else None,
+                                session_lock=session_lock)
             return {**receipt, "capability_tier": "resume"}
 
         session = callback["session_id"]
@@ -704,64 +761,71 @@ class _SessionWakeup:
 
     @staticmethod
     def _run(argv, stdin, *, delays=(0.5, 1.5, 3.0, 5.0, None), short_active_writer_retry=False,
-             detach=True, on_failure=None):
+             detach=True, on_failure=None, session_lock=None):
         env = {key: value for key, value in os.environ.items() if key in _WAKEUP_ENV_KEYS}
         wait_timeout = 2.5 if detach else 15.0
         active_writer_retried = False
-        for delay in delays:
-            proc = None
-            try:
-                with ExitStack() as outputs:
-                    out_file = outputs.enter_context(TemporaryFile(mode="w+b"))
-                    err_file = outputs.enter_context(TemporaryFile(mode="w+b"))
-                    with ExitStack() as inputs:
-                        stdin_target = subprocess.DEVNULL
-                        if stdin is not None:
-                            in_file = inputs.enter_context(TemporaryFile(mode="w+b"))
-                            in_file.write(stdin.encode("utf-8"))
-                            in_file.flush()
-                            in_file.seek(0)
-                            stdin_target = in_file
-                        proc = subprocess.Popen(
-                            argv, stdin=stdin_target,
-                            stdout=out_file, stderr=err_file, env=env, start_new_session=True,
-                        )
-                    try:
-                        proc.wait(timeout=wait_timeout)
-                    except subprocess.TimeoutExpired:
-                        if not detach:
-                            raise
-                        owned_outputs = outputs.pop_all()
+        try:
+            for delay in delays:
+                proc = None
+                try:
+                    with ExitStack() as outputs:
+                        out_file = outputs.enter_context(TemporaryFile(mode="w+b"))
+                        err_file = outputs.enter_context(TemporaryFile(mode="w+b"))
+                        with ExitStack() as inputs:
+                            stdin_target = subprocess.DEVNULL
+                            if stdin is not None:
+                                in_file = inputs.enter_context(TemporaryFile(mode="w+b"))
+                                in_file.write(stdin.encode("utf-8"))
+                                in_file.flush()
+                                in_file.seek(0)
+                                stdin_target = in_file
+                            proc = subprocess.Popen(
+                                argv, stdin=stdin_target,
+                                stdout=out_file, stderr=err_file, env=env, start_new_session=True,
+                            )
                         try:
-                            Thread(target=_SessionWakeup._watch, daemon=True,
-                                   args=(proc, out_file, err_file, owned_outputs, on_failure)).start()
-                        except RuntimeError as error:
-                            owned_outputs.close()
-                            raise OSError("Could not start wakeup watcher") from error
-                        return {"delivered": True, "status": "DELIVERED", "detached": True, "pid": proc.pid}
-                    if proc.returncode == 0:
-                        return {"delivered": True, "status": "DELIVERED"}
-                    failure = _SessionWakeup._exit_failure(proc, out_file, err_file)
-            except (OSError, subprocess.TimeoutExpired):
-                if proc is not None and proc.poll() is None:
-                    with suppress(OSError):
-                        proc.terminate()
-                        try:
-                            proc.wait(timeout=1.0)
+                            proc.wait(timeout=wait_timeout)
                         except subprocess.TimeoutExpired:
-                            proc.kill()
-                            proc.wait()
-                return {"delivered": False, "status": "FAILED", "reason": "WAKEUP_EXEC_FAILED"}
-            reason = failure["reason"]
-            if delay is not None and short_active_writer_retry and reason == "ACTIVE_WRITER_CONFLICT":
-                if active_writer_retried:
-                    delay = None
-                else:
-                    active_writer_retried = True
-                    delay = 0.5
-            if delay is None or reason == "WAKEUP_EXIT_NONZERO":
-                return failure
-            time.sleep(delay)
+                            if not detach:
+                                raise
+                            if session_lock is not None:
+                                outputs.callback(session_lock.close)
+                                session_lock = None
+                            owned_outputs = outputs.pop_all()
+                            try:
+                                Thread(target=_SessionWakeup._watch, daemon=True,
+                                       args=(proc, out_file, err_file, owned_outputs, on_failure)).start()
+                            except RuntimeError as error:
+                                owned_outputs.close()
+                                raise OSError("Could not start wakeup watcher") from error
+                            return {"delivered": True, "status": "DELIVERED", "detached": True, "pid": proc.pid}
+                        if proc.returncode == 0:
+                            return {"delivered": True, "status": "DELIVERED"}
+                        failure = _SessionWakeup._exit_failure(proc, out_file, err_file)
+                except (OSError, subprocess.TimeoutExpired):
+                    if proc is not None and proc.poll() is None:
+                        with suppress(OSError):
+                            proc.terminate()
+                            try:
+                                proc.wait(timeout=1.0)
+                            except subprocess.TimeoutExpired:
+                                proc.kill()
+                                proc.wait()
+                    return {"delivered": False, "status": "FAILED", "reason": "WAKEUP_EXEC_FAILED"}
+                reason = failure["reason"]
+                if delay is not None and short_active_writer_retry and reason == "ACTIVE_WRITER_CONFLICT":
+                    if active_writer_retried:
+                        delay = None
+                    else:
+                        active_writer_retried = True
+                        delay = 0.5
+                if delay is None or reason == "WAKEUP_EXIT_NONZERO":
+                    return failure
+                time.sleep(delay)
+        finally:
+            if session_lock is not None:
+                session_lock.close()
 
 
 class _FileSignal:

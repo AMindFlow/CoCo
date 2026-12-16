@@ -12,6 +12,7 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -113,6 +114,12 @@ class Daemon:
         self._wave_advances = {}
         self._lease_requests = {}
         self._wave_jobs = {}
+        self._wave_waiters = {}
+        self._internal_advance_tasks = set()
+        self._active_verifications = {}
+        self._verification_lock = threading.Lock()
+        self.core._active_verifications = self._active_verifications
+        self.core._verification_lock = self._verification_lock
         self.samples = deque(maxlen=1024)
         self.stopping = False
         self.stop_event = None
@@ -127,6 +134,27 @@ class Daemon:
         for job in self.jobs.running - before:
             job.add_done_callback(lambda _: asyncio.create_task(self._notify_events()))
         return result
+
+    def _has_wave_waiter(self, scope, wave_job_id):
+        return any(target is None or target == wave_job_id
+                   for _, target in self._wave_waiters.get(scope, ()))
+
+    def _consume_wave_jobs_from_wait(self, scope, wave_job_id=None):
+        if not isinstance(scope, str) or scope == "authority":
+            return
+        project = local_verification._find(self.core.store, scope, "project", scope)
+        if project is None:
+            return
+        current_run = stages.run_id(project)
+        with _transaction(self.core.store.db, write=True):
+            for job in self.core.store.find(scope, "wave_job"):
+                if (job.get("run_id") == current_run
+                        and (wave_job_id is None or job["wave_job_id"] == wave_job_id)
+                        and job.get("status") in {"COMPLETED", "FAILED", "CANCELLED"}
+                        and job.get("consumed_at") is None):
+                    self.core.save(scope, "wave_job", job["wave_job_id"], {
+                        **job, "consumed_at": time.time(), "consumed_by": "project.wait",
+                    })
 
     async def project_wait(self, payload, caller):
         scope = payload.get("scope_id")
@@ -147,21 +175,45 @@ class Daemon:
         deadline = time.monotonic() + timeout
         query = {**payload, "timeout_seconds": 0}
         query.pop("include_brief", False)
-        async with self._event_cond:
-            while True:
-                result = self.core.execute("project.wait", query, caller)
-                if not result["timed_out"]:
-                    break
-                if self.stopping:
-                    result.update(timed_out=False, stopped=True)
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                try:
-                    await asyncio.wait_for(self._event_cond.wait(), min(remaining, 0.25))
-                except TimeoutError:
-                    pass
+        effective_wait_for = payload.get("wait_for") or ("wave_terminal" if payload.get("wave_job_id") else "any")
+        is_wave_wait = (
+            asyncio.current_task() not in self._internal_advance_tasks
+            and effective_wait_for == "wave_terminal"
+            and isinstance(scope, str)
+            and scope != "authority"
+        )
+        target_wave_id = payload.get("wave_job_id") if isinstance(payload.get("wave_job_id"), str) else None
+        waiter_entry = None
+        try:
+            async with self._event_cond:
+                while True:
+                    result = self.core.execute("project.wait", query, caller)
+                    if "after_cursor" not in query and not query.get("session_id") and result["after_cursor"] > 0:
+                        query["after_cursor"] = result["after_cursor"]
+                    if not result["timed_out"]:
+                        if is_wave_wait:
+                            self._consume_wave_jobs_from_wait(scope, target_wave_id)
+                        break
+                    if self.stopping:
+                        result.update(timed_out=False, stopped=True)
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    if is_wave_wait and waiter_entry is None:
+                        waiter_entry = (object(), target_wave_id)
+                        self._wave_waiters.setdefault(scope, []).append(waiter_entry)
+                    try:
+                        await asyncio.wait_for(self._event_cond.wait(), min(remaining, 0.25))
+                    except TimeoutError:
+                        pass
+        finally:
+            if waiter_entry is not None:
+                entries = self._wave_waiters.get(scope)
+                if entries and waiter_entry in entries:
+                    entries.remove(waiter_entry)
+                    if not entries:
+                        self._wave_waiters.pop(scope, None)
         if include_brief:
             result["brief"] = self.core.execute("project.brief", {"scope_id": scope}, caller)
         return result
@@ -250,6 +302,8 @@ class Daemon:
         task.add_done_callback(lambda _: self._wave_jobs.pop(key, None))
 
     def _stale_wave_wakeup(self, scope, project, job, payload):
+        if job.get("consumed_by") == "project.wait" or self._has_wave_waiter(scope, job["wave_job_id"]):
+            return "PROJECT_WAIT_CONSUMED"
         if job.get("consumed_at") is not None:
             return "WAVE_STATUS_CONSUMED"
         store = self.core.store
@@ -525,7 +579,14 @@ class Daemon:
         dispatched = time.monotonic()
         wait = plan.get("wait")
         if wait is None:
-            wait = await self.project_wait(plan["wait_payload"], caller)
+            current_task = asyncio.current_task()
+            if current_task is not None:
+                self._internal_advance_tasks.add(current_task)
+            try:
+                wait = await self.project_wait(plan["wait_payload"], caller)
+            finally:
+                if current_task is not None:
+                    self._internal_advance_tasks.discard(current_task)
         waited = time.monotonic()
         if self.stopping or wait.get("stopped"):
             scope = payload["scope_id"]
@@ -1224,11 +1285,30 @@ class Daemon:
     def run_policy_command(self, command, payload, caller):
         source = (self.core.resources.source if command in {"wave.acquire", "wave.collect_and_verify", "lease.release"}
                   and self.core.resources is not None else None)
-        controller = Controller(self.home, source)
+        track_scope = (
+            payload.get("scope_id")
+            if command in {"verification.local", "wave.collect_and_verify"} and isinstance(payload, dict)
+            else None
+        )
+        if isinstance(track_scope, str) and track_scope.strip():
+            with self._verification_lock:
+                self._active_verifications[track_scope] = self._active_verifications.get(track_scope, 0) + 1
+        else:
+            track_scope = None
         try:
-            return controller.execute(command, payload, caller)
+            controller = Controller(self.home, source)
+            try:
+                return controller.execute(command, payload, caller)
+            finally:
+                controller.close()
         finally:
-            controller.close()
+            if track_scope is not None:
+                with self._verification_lock:
+                    remaining = self._active_verifications.get(track_scope, 1) - 1
+                    if remaining > 0:
+                        self._active_verifications[track_scope] = remaining
+                    else:
+                        self._active_verifications.pop(track_scope, None)
 
     def run_handoff_job(self, command, payload, caller, resource_source):
         from .handoff import run_handoff

@@ -196,19 +196,20 @@ while not Path({str(release)!r}).exists():
 
 
 @asynccontextmanager
-async def _daemon_transport(home, repo, resources):
+async def _daemon_transport(home, log_dir, resources):
     # Workspace sandboxes can reject named socket bind while allowing socketpair.
     with socket.socket(socket.AF_UNIX) as probe:
         probe_path = home / "probe.sock"
         try:
             probe.bind(str(probe_path))
+            probe.listen(1)
         except PermissionError:
             named_socket = False
         else:
             named_socket = True
             probe_path.unlink()
     if named_socket:
-        delivery = LocalDelivery(home, repo, resources)
+        delivery = LocalDelivery(home, log_dir, resources)
         try:
             delivery.start()
 
@@ -282,7 +283,7 @@ async def _local_daemon(tmp_path, *, analysis_tasks=None, prepare=None):
             res.write_text(json.dumps({
                 "schemaVersion": 1, "groups": {"local": {"maxConcurrent": 2, "pool": {"test": [option]}}},
             }))
-        async with _daemon_transport(state_home, repo, res) as transport:
+        async with _daemon_transport(state_home, tmp_path, res) as transport:
             async def send(command, **payload):
                 return await transport(command, {"scope_id": scope, **payload})
 

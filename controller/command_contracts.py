@@ -659,6 +659,7 @@ COMMAND_CONTRACTS.update({
         {"after_cursor": "integer", "session_id": "string", "timeout_seconds": "number",
          "limit": "integer", "event_types": "array", "task_ids": "array", "attempt_ids": "array",
          "include_authority": "boolean", "ack_consumed": "boolean", "wait_for": "string",
+         "wave_job_id": "string", "verification_id": "string",
          "include_brief": "boolean"}, reject_unknown=True,
         category="project", summary="Wait for matching durable project events after a cursor.",
         scope_kind="project", example_payload={"scope_id": "demo", "after_cursor": 0}),
@@ -782,6 +783,9 @@ COMMAND_CONTRACTS.update({
 
 COMMAND_CONTRACTS["home.paths.update"]["fields"]["action"]["enum"] = ["add", "remove", "set"]
 COMMAND_CONTRACTS["task.retry"]["fields"]["effort"]["enum"] = list(_RETRY_EFFORTS)
+COMMAND_CONTRACTS["project.wait"]["fields"]["wait_for"]["enum"] = [
+    "any", "task_terminal", "wave_terminal", "verification_terminal",
+]
 
 for _name, _values in (
     ("design_profile", DESIGN_PHILOSOPHY_PROFILES),
@@ -918,7 +922,7 @@ def _validate_verification_develop_inputs(payload):
 
 _CATALOG_FIELDS = ("category", "summary", "scope_kind", "required_fields", "optional_fields", "revision_field",
                    "example_payload")
-_WAVE_JOB_KEYS = ("wave_job_id", "scope_id", "run_id", "status", "dispatch", "watched_attempt_ids",
+_WAVE_JOB_KEYS = ("wave_job_id", "scope_id", "run_id", "status", "start_cursor", "dispatch", "watched_attempt_ids",
                   "verification_status", "wakeup_receipt", "created_at", "granted", "deferred", "callback_registered")
 _RESOURCE_CANDIDATE_KEYS = (
     "role", "config_groups", "constraints", "configuration_revision", "semantic_digest", "source_schema",

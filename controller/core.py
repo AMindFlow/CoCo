@@ -279,6 +279,8 @@ class Controller:
         self._owner_thread = threading.get_ident()
         self._request_locks = {}
         self._request_locks_guard = threading.Lock()
+        self._active_verifications = {}
+        self._verification_lock = threading.Lock()
         self.resources = None
         self.resource_status = None
         if resource_source is not None:
@@ -307,6 +309,10 @@ class Controller:
         self.handlers["review.record_local"] = self.review_record_local
         self.handlers["review.record_visual"] = self.review_record_visual
         self.handlers["review.evaluate_visual"] = self.review_evaluate_visual
+
+    def has_active_verification(self, scope):
+        with self._verification_lock:
+            return self._active_verifications.get(scope, 0) > 0
 
     @staticmethod
     def restore_resource_observations(store, resources):
@@ -740,6 +746,9 @@ class Controller:
             elif command == "oracle.bind":
                 fields.update(oracle_id=identifier(result["oracle_id"]),
                               target_task_ids=[identifier(task_id) for task_id in payload["target_task_ids"]])
+            elif command == "verification.local":
+                fields.update(verification_id=identifier(result["verification_id"]),
+                              status=identifier(result["status"]))
             seq = self.store.event(scope, command, {"request_id": identifier(request), "caller": identifier(caller.identity), **fields})
             if command in {
                 "subagent.begin", "subagent.start", "subagent.bind",
@@ -3047,6 +3056,7 @@ class Controller:
             self._require_wave_oracle(tasks, [*task_ids, *(a["task_id"] for a in watched)], attempts, stage)
         job_id = digest([scope, caller.identity, p["request_id"]])
         now = time.time()
+        start_cursor = int(self.store.db.execute("SELECT coalesce(max(seq), 0) FROM events").fetchone()[0])
         dispatch = {"pending_task_ids": task_ids, "granted": [], "deferred": []}
         acquire = {key: p[key] for key in _BATCH_DISPATCH_FIELDS | _LEASE_SETTINGS if key in p}
         acquire.update(scope_id=scope, request_id=f"wave-job:{job_id}:acquire", run_id=stage, config_groups=groups)
@@ -3054,6 +3064,7 @@ class Controller:
             acquire["task_ids"] = task_ids
         job = self.store.put(scope, "wave_job", job_id, {
             "wave_job_id": job_id, "scope_id": scope, "run_id": stage, "status": "RUNNING",
+            "start_cursor": start_cursor,
             "created_at": now, "deadline": now + p.get("timeout_seconds", DEFAULT_WAVE_TIMEOUT_SECONDS),
             "plan_revision": project["plan_revision"],
             "caller": vars(caller), "acquire": acquire if task_ids else None,
@@ -3068,7 +3079,9 @@ class Controller:
     def wave_job_view(job):
         fields = ("wave_job_id", "scope_id", "run_id", "status", "dispatch", "watched_attempt_ids",
                   "verification_status", "verification", "wakeup_receipt", "error", "created_at", "finished_at")
-        view = {**{key: job[key] for key in fields if key in job}, "granted": job["dispatch"]["granted"],
+        view = {**{key: job[key] for key in fields if key in job},
+                "start_cursor": int(job.get("start_cursor", 0)),
+                "granted": job["dispatch"]["granted"],
                 "deferred": job["dispatch"]["deferred"], "callback_registered": job.get("callback") is not None}
         if view["callback_registered"] and (view["wakeup_receipt"] or {}).get("status") in {None, "DISPATCHING"}:
             view["status"] = "RUNNING"

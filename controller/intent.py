@@ -47,6 +47,9 @@ URGENT_INTERVENTION_EVENTS = frozenset({"attempt.suspect", "subagent.waiting", "
 TASK_TERMINAL_EVENTS = URGENT_INTERVENTION_EVENTS | {
     "task.submit_result", "subagent.confirm_exit", "subagent.suspect_resolved", "lease.released",
 }
+VERIFICATION_TERMINAL_EVENTS = frozenset({
+    "verification.local", "verification.completed", "verification.failed",
+})
 _IN_FLIGHT_ATTEMPTS = frozenset({"RESERVED", "STARTING", "RUNNING", "WAITING_INPUT", "CANCEL_REQUESTED", "QUEUED"})
 _SAME_GIT_DIFF_PATH = re.compile(r'(?:a/(.+) b/\1|"a/(.+)" "b/\2")')
 _GIT_PATH_ESCAPE = re.compile(rb'\\(?:[0-3][0-7]{2}|[abfnrtv"\\])')
@@ -571,12 +574,44 @@ def project_wait(core, scope, payload, caller):
     kinds, tasks, attempts = map(set, filters)
     session_id = payload.get("session_id")
     ack_consumed = bool(payload.get("ack_consumed", False))
-    wait_for = payload.get("wait_for", "any")
-    wave = wait_for == "wave_terminal"
-    terminal = wave or wait_for == "task_terminal"
-    if wait_for not in {"any", "task_terminal", "wave_terminal"}:
-        raise DeliveryError("INPUT_INVALID", "wait_for must be any, task_terminal or wave_terminal",
+    wave_job_id = payload.get("wave_job_id")
+    verification_id = payload.get("verification_id")
+    if wave_job_id is not None:
+        require(isinstance(wave_job_id, str) and bool(wave_job_id.strip()) and wave_job_id == wave_job_id.strip(),
+                "INPUT_INVALID", "wave_job_id must be a trimmed non-blank string")
+        require(scope != "authority", "INPUT_INVALID", "wave_job_id requires a project scope")
+    if verification_id is not None:
+        require(isinstance(verification_id, str) and bool(verification_id.strip())
+                and verification_id == verification_id.strip(),
+                "INPUT_INVALID", "verification_id must be a trimmed non-blank string")
+        require(scope != "authority", "INPUT_INVALID", "verification_id requires a project scope")
+    if wave_job_id is not None and verification_id is not None:
+        raise DeliveryError("INPUT_INVALID", "wave_job_id and verification_id cannot be combined",
+                            details={"field_path": "/verification_id"})
+    if "wait_for" in payload:
+        wait_for = payload["wait_for"]
+    elif wave_job_id is not None:
+        wait_for = "wave_terminal"
+    elif verification_id is not None:
+        wait_for = "verification_terminal"
+    else:
+        wait_for = "any"
+    if wait_for not in {"any", "task_terminal", "wave_terminal", "verification_terminal"}:
+        raise DeliveryError(
+            "INPUT_INVALID",
+            "wait_for must be any, task_terminal, wave_terminal or verification_terminal",
+            details={"field_path": "/wait_for"},
+        )
+    if wave_job_id is not None and wait_for != "wave_terminal":
+        raise DeliveryError("INPUT_INVALID", "wave_job_id requires wait_for=wave_terminal",
                             details={"field_path": "/wait_for"})
+    if verification_id is not None and wait_for != "verification_terminal":
+        raise DeliveryError("INPUT_INVALID", "verification_id requires wait_for=verification_terminal",
+                            details={"field_path": "/wait_for"})
+    wave = wait_for == "wave_terminal"
+    verif = wait_for == "verification_terminal"
+    task_term = wait_for == "task_terminal"
+    terminal = wave or verif or task_term
     if terminal and ack_consumed:
         raise DeliveryError("INPUT_INVALID", f"{wait_for} cannot be combined with ack_consumed",
                             details={"field_path": "/wait_for"})
@@ -585,12 +620,37 @@ def project_wait(core, scope, payload, caller):
         require(not (kinds or tasks or attempts), "INPUT_INVALID",
                 "ack_consumed cannot be combined with event filters")
     event_filter = kinds or None
-    if terminal:
+    if wave or task_term:
         event_filter = (TASK_TERMINAL_EVENTS & kinds) if kinds else TASK_TERMINAL_EVENTS
+    elif verif:
+        event_filter = (VERIFICATION_TERMINAL_EVENTS & kinds) if kinds else VERIFICATION_TERMINAL_EVENTS
     db = core.store.db
     with _transaction(db, write=False):
+        target_wave = core.store.get(scope, "wave_job", wave_job_id) if wave_job_id is not None else None
+        current_run_id = None
+        if scope != "authority":
+            project_row = local_verification._find(core.store, scope, "project", scope)
+            if project_row is not None:
+                current_run_id = stages.run_id(project_row)
+        run_waves = [
+            job for job in core.store.find(scope, "wave_job")
+            if job.get("run_id") == current_run_id
+        ] if current_run_id is not None else []
+        running_waves = [job for job in run_waves if job.get("status") == "RUNNING"]
         session = core._owned_session(scope, session_id, caller) if session_id else None
-        cursor = payload.get("after_cursor", session["consumed_cursor"] if session else 0)
+        if "after_cursor" in payload:
+            cursor = payload["after_cursor"]
+        elif session is not None:
+            cursor = session["consumed_cursor"]
+        elif target_wave is not None:
+            cursor = int(target_wave.get("start_cursor", 0))
+        elif wave and running_waves:
+            cursor = min(int(job.get("start_cursor", 0)) for job in running_waves)
+        elif wave and run_waves:
+            latest_wave = max(run_waves, key=lambda job: (job.get("created_at", 0), int(job.get("start_cursor", 0))))
+            cursor = int(latest_wave.get("start_cursor", 0))
+        else:
+            cursor = 0
         require(type(cursor) is int and cursor >= 0, "INPUT_INVALID", "Nonnegative cursor required")
         scopes = (scope, "authority" if include_authority else scope)
         global_last = db.execute("SELECT max(seq) FROM events").fetchone()[0]
@@ -600,6 +660,12 @@ def project_wait(core, scope, payload, caller):
             or cursor > global_last
             or db.execute("SELECT 1 FROM events WHERE seq=?", (cursor,)).fetchone() is None
         )
+        target_attempts = None
+        if target_wave is not None and target_wave.get("dispatched"):
+            target_attempts = {
+                *(target_wave.get("watched_attempt_ids") or ()),
+                *(grant["attempt_id"] for grant in target_wave["dispatch"]["granted"]),
+            }
         events, intervention = [], False
         if not gap:
             for row in db.execute("SELECT seq,kind,data FROM events WHERE scope IN (?,?) AND seq>? ORDER BY seq",
@@ -607,8 +673,14 @@ def project_wait(core, scope, payload, caller):
                 if event_filter is not None and row["kind"] not in event_filter:
                     continue
                 data = json.loads(row["data"])
-                if terminal and data.get("auxiliary") is True:
+                if (wave or task_term) and data.get("auxiliary") is True:
                     continue
+                if verif and verification_id is not None and data.get("verification_id") != verification_id:
+                    continue
+                if target_attempts is not None:
+                    aid = data.get("attempt_id") or data.get("operation_id")
+                    if aid and aid not in target_attempts:
+                        continue
                 if ((not tasks or data.get("task_id") in tasks)
                         and (not attempts or (data.get("attempt_id") or data.get("operation_id")) in attempts)):
                     if len(events) < limit:
@@ -618,15 +690,53 @@ def project_wait(core, scope, payload, caller):
                         break
         latest = max(last or 0, global_last or 0) if gap else (last or 0)
         next_cursor = events[-1]["seq"] if events else (latest if gap else cursor)
-        in_flight = stages.attempt_open if wave else lambda attempt: attempt["state"] in _IN_FLIGHT_ATTEMPTS
-        idle = terminal and (wave or not events) and not gap and not any(
-            not attempt.get("auxiliary") and in_flight(attempt) for attempt in core.store.find(scope, "attempt"))
+        if verif:
+            already_persisted = (
+                verification_id is not None
+                and scope != "authority"
+                and local_verification._find(core.store, scope, local_verification.KIND, verification_id) is not None
+            )
+            verif_in_flight = (
+                core.has_active_verification(scope)
+                or any(job.get("auto_verify") is True for job in running_waves)
+                or any(
+                    job.get("status") in {"QUEUED", "RUNNING"}
+                    and str(job.get("command") or "").startswith("verification.")
+                    for job in core.store.find(scope, "job")
+                )
+            )
+            ready = bool(events)
+            idle = (not gap) and (not ready) and (already_persisted or not verif_in_flight)
+        elif wave:
+            if target_wave is not None:
+                wave_running = target_wave.get("status") == "RUNNING"
+                attempts_open = (target_attempts is None) or any(
+                    not attempt.get("auxiliary") and stages.attempt_open(attempt)
+                    for attempt in core.store.find(scope, "attempt")
+                    if attempt["attempt_id"] in target_attempts
+                )
+            else:
+                wave_running = bool(running_waves)
+                attempts_open = any(
+                    not attempt.get("auxiliary") and stages.attempt_open(attempt)
+                    for attempt in core.store.find(scope, "attempt")
+                )
+            ready = intervention
+            idle = (not gap) and (not wave_running) and (not attempts_open)
+        elif task_term:
+            ready = bool(events)
+            idle = (not events) and (not gap) and not any(
+                not attempt.get("auxiliary") and attempt["state"] in _IN_FLIGHT_ATTEMPTS
+                for attempt in core.store.find(scope, "attempt")
+            )
+        else:
+            ready = bool(events)
+            idle = False
     if events and session_id and ack_consumed:
         with _transaction(db, write=True):
             latest_session = core._owned_session(scope, session_id, caller)
             if next_cursor > latest_session["consumed_cursor"]:
                 core.save(scope, "session", session_id, {**latest_session, "consumed_cursor": next_cursor})
-    ready = intervention if wave else bool(events)
     result = {"scope_id": scope, "events": events, "after_cursor": cursor, "next_cursor": next_cursor,
               "latest_cursor": max(latest, next_cursor), "matched": bool(events),
               "timed_out": not ready and not gap and not idle, "idle": idle,
