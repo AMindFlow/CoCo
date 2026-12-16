@@ -28,7 +28,7 @@ read_when:
 
 ## 即时接手
 
-- **已完成进展（`v0.3.0` 5 个工作包全部技术完成，双向异家复核均 `PASS` / 0 P0-P2）**：
+- **已完成进展（`v0.3.0` 5 个工作包全部技术完成，WP1～WP4 双向异家复核 `PASS`，WP5 异家复核意见已全数闭环修复）**：
   - **WP1（Issue #3 / M22）**：完成 `dsh` & `agy` 受管派发/会话发现/`live_progress`/双向异步唤醒、无分叉 `codex_app_server` JSON-RPC 建链、统一 `WakeupAdapter` 能力分级（`turn/steer` / `codex queue` / `resume`）、过期唤醒抑制 `suppressed_stale` 与 `notify_on` 模式、二轮追改跨基线对齐、`coco-ui-probe` `sr-only`/`<dialog>` 边界误报收敛，并在 [本地运行](../project/Local_Runtime.md) 补充仅文档的 `CoCo 自举切回 Tier 3 门禁核验清单`。
   - **WP2（Issue #5）**：落地 `harness.dispatch`/`harness.status`（CLI + MCP）受限参数代派发、auxiliary attempt 并发/租约控流且零 DAG 污染、私有 `0700` spool 不可变附件快照与脱敏可移植 `output_ref`，并收紧 `task.dispatch` `invocation` 白名单（`leader`/受托调用方禁替换任意二进制，非受托 `operator` 保留本地测试兼容）。
   - **WP3（Issue #4）**：支持 `resources.json` 可选 `visual_review` 角色与 `infer_model_family`、`review.evaluate_visual` 异家优先上下文隔离只读复核与双轴 JSON 解析、溯源回执与独立/异家策略门禁、`visual_review`/`local_candidate` 纳入便携交接，以及 `coco-console` 视觉复核卡片（Claude Opus 5.5 UI + Node VM DOM 验证）。

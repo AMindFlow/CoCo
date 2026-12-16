@@ -554,12 +554,16 @@ class Daemon:
                     if uncovered:
                         raise DeliveryError("DEPENDENCY_UNSATISFIED", "Auto-verification does not cover all wave Develop attempts",
                                             details={"uncovered_task_ids": sorted(uncovered)})
-                    response = await self._run_thread(self.run_policy_command, "verification.local", {
-                        **action, **job["verification_overrides"], "run_id": job["run_id"],
-                        "request_id": f"wave-job:{job_id}:verify",
-                    }, caller)
+                    try:
+                        response = await self._run_thread(self.run_policy_command, "verification.local", {
+                            **action, **job["verification_overrides"], "run_id": job["run_id"],
+                            "request_id": f"wave-job:{job_id}:verify",
+                        }, caller)
+                    finally:
+                        await self._notify_events()
                     verification = response["result"]
                     update(verification=verification, verification_status=verification["status"])
+                    await self._notify_events()
             status = "FAILED" if job["verification_status"] == "FAILED" else "COMPLETED"
             update(status=status, finished_at=time.time())
         except (ValueError, OSError) as error:
@@ -601,7 +605,10 @@ class Daemon:
         verify = self.core.prepare_wave_verification(payload, caller, plan, wait)
         verification = None
         if verify is not None:
-            response = await self._run_thread(self.run_policy_command, "verification.local", verify, caller)
+            try:
+                response = await self._run_thread(self.run_policy_command, "verification.local", verify, caller)
+            finally:
+                await self._notify_events()
             verification = response["result"]
         timings = wave_timings(started, dispatched, waited, time.monotonic())
         return self.core.finish_wave_advance(payload, caller, plan, dispatch, wait, verification, timings)
@@ -1159,7 +1166,11 @@ class Daemon:
                 plan = self.core.prepare_materialize_local(payload, caller)
                 result = await self._run_thread(execute_materialize_local, plan)
             elif command in {"project.policy.apply", "verification.local", "wave.collect_and_verify"} or command == "decision.submit" and payload.get("kind") == "project_policy":
-                result = await self._run_thread(self.run_policy_command, command, payload, caller)
+                try:
+                    result = await self._run_thread(self.run_policy_command, command, payload, caller)
+                finally:
+                    if command in {"verification.local", "wave.collect_and_verify"}:
+                        await self._notify_events()
             else:
                 result = self.core.execute(command, payload, caller)
             if command != "project.wait":

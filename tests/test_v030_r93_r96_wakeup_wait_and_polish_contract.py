@@ -11,6 +11,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from itertools import count
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -194,20 +195,71 @@ while not Path({str(release)!r}).exists():
             assert _dispatch(callback)["delivered"] is True, "Session must be available after child exit"
             assert len(_cli_calls(started)) == 2
 
+    with subtests.test("detached child inherits kernel flock and lock errors fail closed"):
+        detached_started = tmp_path / "dsh-detached.jsonl"
+        detached_release = tmp_path / "dsh-detached-release"
+        _install_cli(monkeypatch, tmp_path, "dsh", f"""
+import json, sys, time
+from pathlib import Path
+with open({str(detached_started)!r}, "a") as out:
+    print(json.dumps(sys.argv[1:]), file=out)
+until = time.monotonic() + 12
+while not Path({str(detached_release)!r}).exists():
+    if time.monotonic() >= until:
+        raise SystemExit("detached fixture child was not released")
+    time.sleep(0.02)
+""")
+        det_cb = {"harness": "dsh", "session_id": "detached-flock-session", "delivery_mode": "resume"}
+        try:
+            det_receipt = _dispatch(det_cb)
+            assert det_receipt["delivered"] is True and det_receipt.get("detached") is True, det_receipt
+            lock_file = wakeup_harnesses._session_lock_path("dsh", "detached-flock-session")
+            with lock_file.open("r+b") as probe_stream:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(probe_stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            busy = _dispatch(det_cb)
+            assert (busy["delivered"], busy["reason"]) == (False, "SESSION_BUSY"), busy
+        finally:
+            detached_release.touch()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with wakeup_harnesses._session_lock_path("dsh", "detached-flock-session").open("r+b") as probe_stream:
+                try:
+                    fcntl.flock(probe_stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    time.sleep(0.03)
+                else:
+                    fcntl.flock(probe_stream.fileno(), fcntl.LOCK_UN)
+                    break
+        else:
+            pytest.fail("Detached child did not release kernel flock after exit")
+
+        bad_tmpdir = tmp_path / "not-a-directory"
+        bad_tmpdir.write_text("file\n")
+        with monkeypatch.context() as patch:
+            patch.setenv("TMPDIR", str(bad_tmpdir))
+            failed = _dispatch({"harness": "dsh", "session_id": "lock-fail-closed", "delivery_mode": "resume"})
+            assert (failed["delivered"], failed["reason"]) == (False, "WAKEUP_EXEC_FAILED"), failed
+            assert ("dsh", "lock-fail-closed") not in wakeup_harnesses._ACTIVE_SESSION_LOCKS
+
 
 @asynccontextmanager
 async def _daemon_transport(home, log_dir, resources):
-    # Workspace sandboxes can reject named socket bind while allowing socketpair.
-    with socket.socket(socket.AF_UNIX) as probe:
-        probe_path = home / "probe.sock"
-        try:
+    # Workspace sandboxes can reject named socket bind/connect while allowing socketpair.
+    probe_path = home / "probe.sock"
+    try:
+        with socket.socket(socket.AF_UNIX) as probe, socket.socket(socket.AF_UNIX) as client_probe:
             probe.bind(str(probe_path))
             probe.listen(1)
-        except PermissionError:
-            named_socket = False
-        else:
-            named_socket = True
-            probe_path.unlink()
+            client_probe.connect(str(probe_path))
+            accepted, _ = probe.accept()
+            accepted.close()
+    except PermissionError:
+        named_socket = False
+    else:
+        named_socket = True
+    finally:
+        probe_path.unlink(missing_ok=True)
     if named_socket:
         delivery = LocalDelivery(home, log_dir, resources)
         try:
@@ -397,6 +449,35 @@ with open({str(wakeups)!r}, "a") as out:
     with subtests.test("interactive CLI did not spawn"):
         assert _cli_calls(wakeups) == []
 
+    async def selective_wave_wait_scenario():
+        selective_dir = tmp_path / "selective"
+        selective_dir.mkdir()
+        async with _local_daemon(selective_dir, analysis_tasks=["alpha", "beta"]) as send:
+            job_a = await _wave(
+                send, "wave-a", ["alpha"], notify_on="wave_terminal",
+                callback={"harness": "dsh", "session_id": "leader-a"},
+            )
+            lease_a = await _grant(send, job_a)
+            job_b = await _wave(
+                send, "wave-b", ["beta"], notify_on="wave_terminal",
+                callback={"harness": "dsh", "session_id": "leader-b"},
+            )
+            lease_b = await _grant(send, job_b)
+            waiter_a = asyncio.create_task(send("project.wait", wave_job_id=job_a["wave_job_id"], timeout_seconds=10))
+            try:
+                await _still_waiting(waiter_a)
+                await _release(send, lease_b, analysis_content="Wave B finished while Leader waited only on Wave A.")
+                await _until(lambda: asyncio.sleep(0, result=wakeups.exists()), description="Wave B callback delivery")
+            finally:
+                await _release(send, lease_a, analysis_content="Wave A finished.")
+            out_a = await asyncio.wait_for(waiter_a, timeout=8)
+            assert not out_a["timed_out"] and out_a["idle"], out_a
+            return _cli_calls(wakeups)
+
+    with subtests.test("wave_job_id wait does not suppress another wave callback"):
+        delivered_calls = asyncio.run(selective_wave_wait_scenario())
+        assert any("leader-b" in argv for argv in delivered_calls), delivered_calls
+
 
 def _verification_inputs(core, scope, base, leader, test_code, *, complete_develop=False):
     def execute(command, **payload):
@@ -515,8 +596,74 @@ def test_r94_wave_start_cursor_and_project_wait_wave_and_verification_terminal(t
                 assert not outcome["timed_out"] and outcome["idle"], outcome
                 assert outcome["after_cursor"] == second.get("start_cursor"), outcome
                 assert all(e["seq"] > historical["seq"] for e in outcome["events"]), outcome
+            with subtests.test("unbound wave_terminal defaults to cursor 0 once no waves are running"):
+                idle_after = await send("project.wait", wait_for="wave_terminal", timeout_seconds=0)
+                assert idle_after["after_cursor"] == 0 and idle_after["idle"], idle_after
 
     asyncio.run(history_scenario())
+
+    with subtests.test("pre-dispatch FAILED wave is idle and startup filter isolates wave_job_id"):
+        core_edge = Controller(tmp_path / "edge-home")
+        try:
+            scope_edge = "edge-scope"
+            repo_edge = tmp_path / "edge-repo"
+            repo_edge.mkdir()
+            git(repo_edge, "init", "--initial-branch=main")
+            commit_files(repo_edge, {"README.md": "Edge.\n"})
+            op = Caller("op", "operator")
+            lead = Caller("lead", "leader", scope_edge)
+            core_edge.execute("project.register", {
+                "scope_id": scope_edge, "request_id": "r1", "expected_absent": True,
+                "repository_id": "edge", "name": "edge", "target_branch": "main",
+                "workspace": str(repo_edge), "policy": {},
+            }, op)
+            core_edge.execute("baseline.confirm", {
+                "scope_id": scope_edge, "request_id": "b1", "expected_revision": 0,
+                "baseline": {"requirements": ["R"]}, "raw_message": "ok", "actor_id": "owner",
+            }, lead)
+            bref = core_edge.execute("project.status", {"scope_id": scope_edge}, lead)["project"]["baseline_ref"]
+            core_edge.execute("plan.commit", {
+                "scope_id": scope_edge, "request_id": "p1", "expected_revision": 0, "baseline_ref": bref,
+                "tasks": [
+                    task("t1", owned_paths=[]) | {"role": "test", "kind": "analysis", "deliver_to": "local"},
+                    task("t2", owned_paths=[]) | {"role": "test", "kind": "analysis", "deliver_to": "local"},
+                ],
+            }, lead)
+            core_edge.execute("run.start", {"scope_id": scope_edge, "request_id": "s1", "expected_revision": 0}, lead)
+            run_id = core_edge.project(scope_edge).get("current_run_id", "initial")
+            cur = core_edge.execute("project.wait", {"scope_id": scope_edge, "timeout_seconds": 0}, lead)["latest_cursor"]
+            failed_pre = {
+                "wave_job_id": "1" * 64, "scope_id": scope_edge, "run_id": run_id,
+                "status": "FAILED", "start_cursor": cur, "created_at": time.time(),
+                "dispatched": False, "watched_attempt_ids": [],
+                "dispatch": {"pending_task_ids": ["t1"], "granted": [], "deferred": []},
+            }
+            core_edge.store.put(scope_edge, "wave_job", failed_pre["wave_job_id"], failed_pre, None)
+            pre_res = core_edge.execute("project.wait", {
+                "scope_id": scope_edge, "wave_job_id": failed_pre["wave_job_id"], "timeout_seconds": 0,
+            }, lead)
+            assert pre_res["idle"] is True and pre_res["timed_out"] is False, pre_res
+
+            core_edge.store.put(scope_edge, "attempt", "att-other", {
+                "attempt_id": "att-other", "project_id": scope_edge, "run_id": run_id,
+                "task_id": "t1", "state": "WAITING_INPUT", "created_at": 1.0,
+            }, None)
+            startup_wave = {
+                "wave_job_id": "2" * 64, "scope_id": scope_edge, "run_id": run_id,
+                "status": "RUNNING", "start_cursor": cur, "created_at": 100.0,
+                "dispatched": False, "watched_attempt_ids": [],
+                "dispatch": {"pending_task_ids": ["t2"], "granted": [], "deferred": []},
+            }
+            core_edge.store.put(scope_edge, "wave_job", startup_wave["wave_job_id"], startup_wave, None)
+            core_edge.store.event(scope_edge, "subagent.waiting", {
+                "project_id": scope_edge, "task_id": "t1", "attempt_id": "att-other", "operation_id": "att-other",
+            })
+            startup_res = core_edge.execute("project.wait", {
+                "scope_id": scope_edge, "wave_job_id": startup_wave["wave_job_id"], "timeout_seconds": 0,
+            }, lead)
+            assert startup_res["timed_out"] is True and startup_res["events"] == [], startup_res
+        finally:
+            core_edge.close()
 
     verifying = tmp_path / "verification-running"
     verify_release = tmp_path / "verification-release"
@@ -637,6 +784,29 @@ test('ready after composing independent outputs', async () => {{
                     and e["data"].get("status") == "PASSED"
                     for e in complete["events"]
                 ), complete
+            verifying.unlink(missing_ok=True)
+            verify_release.unlink(missing_ok=True)
+            ui_rev = (await send("task.get", task_id="t-dev-ui"))["revision"]
+            await send(
+                "task.retry", request_id="reopen-ui", task_id="t-dev-ui",
+                expected_revision=ui_rev, reason="Polish check", reopen_completed_local=True,
+            )
+            round2_wave = await _wave(send, "wave-round2", ["t-dev-ui"], auto_verify=True, test_runner="node_test")
+            round2_lease = await _grant(send, round2_wave)
+            (Path(round2_lease["worktree"]) / "public/app.mjs").write_text("export const title = 'Polished';\n")
+            after_saved = (await send("project.wait", timeout_seconds=0))["latest_cursor"]
+            await _release(send, round2_lease)
+            try:
+                await _wait_for_file(verifying)
+                with subtests.test("already persisted verification returns idle while another verification is in flight"):
+                    saved_while_busy = await asyncio.wait_for(send(
+                        "project.wait", verification_id=verified["verification_id"],
+                        after_cursor=after_saved, timeout_seconds=10,
+                    ), timeout=2)
+                    assert saved_while_busy["idle"] and not saved_while_busy["timed_out"], saved_while_busy
+            finally:
+                verify_release.touch()
+            await _terminal_wave(send, round2_wave["wave_job_id"])
 
     asyncio.run(standalone_verification_scenario())
 
@@ -803,6 +973,23 @@ def test_r96_visual_review_severity_rubric_polish_history_proxy_env_and_skills(t
             assert _prompt_context(next_prompt).get("polish_history") == {
                 "round": 2, "prior_verdict": "NEEDS_POLISH", "prior_findings": findings,
             }, next_prompt
+        with subtests.test("manual record_visual findings sanitize paths and secrets before polish_history"):
+            secret_val = "sk-wp5-manual-finding-secret-123456"
+            monkeypatch.setenv("WP5_MANUAL_FINDING_API_KEY", secret_val)
+            leaking_review = core.execute("review.record_visual", {
+                "scope_id": scope, "request_id": "leaking-history-review", "verification_id": second_id,
+                "verdict": "NEEDS_POLISH", "ergonomics_passed": False, "aesthetics_passed": True,
+                "summary": "Check path and secret handling.",
+                "findings": [f"Fix layout in /Users/alice/private/app.tsx using {secret_val}"],
+            }, leader)["result"]
+            third = second | {
+                "verification_id": "e" * 64, "combined_tree": "9" * 40,
+                "created_at": leaking_review["recorded_at"] + 1, "verified_at": leaking_review["recorded_at"] + 1,
+            }
+            third_prompt = visual_review._prompt(core.store, scope, project, third, shots)
+            assert "/Users/alice" not in third_prompt, third_prompt
+            assert secret_val not in third_prompt, third_prompt
+            assert _prompt_context(third_prompt)["polish_history"]["round"] == 3
         with subtests.test("review context remains isolated from source, diff, and transcripts"):
             for prompt in (first, next_prompt):
                 for marker in (

@@ -47,7 +47,14 @@ _SESSION_MUTEX = Lock()
 _ACTIVE_SESSION_LOCKS: set[tuple[str, str]] = set()
 
 
-def _acquire_session_lock(harness: str, session_id: str) -> ExitStack | None:
+def _session_lock_path(harness: str, session_id: str) -> Path:
+    lock_root = Path(os.environ.get("TMPDIR") or "/tmp") / f"coco-wakeup-locks-{os.geteuid()}"
+    lock_root.mkdir(mode=0o700, exist_ok=True)
+    digest = hashlib.sha256(f"{harness}:{session_id}".encode("utf-8")).hexdigest()
+    return lock_root / f"{digest}.lock"
+
+
+def _acquire_session_lock(harness: str, session_id: str) -> tuple[ExitStack, int] | None:
     key = (harness, session_id)
     with _SESSION_MUTEX:
         if key in _ACTIVE_SESSION_LOCKS:
@@ -56,21 +63,19 @@ def _acquire_session_lock(harness: str, session_id: str) -> ExitStack | None:
     hold = ExitStack()
     hold.callback(lambda: _release_session_key(key))
     try:
-        lock_root = Path(os.environ.get("TMPDIR") or "/tmp") / f"coco-wakeup-locks-{os.geteuid()}"
-        lock_root.mkdir(mode=0o700, exist_ok=True)
-        digest = hashlib.sha256(f"{harness}:{session_id}".encode("utf-8")).hexdigest()
+        lock_path = _session_lock_path(harness, session_id)
         flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(lock_root / f"{digest}.lock", flags, 0o600)
+        fd = os.open(lock_path, flags, 0o600)
         stream = hold.enter_context(os.fdopen(fd, "r+b"))
         try:
             fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             hold.close()
             return None
-    except OSError:
-        # In-process mutex remains active even when the host sandbox restricts /tmp lockfiles.
-        pass
-    return hold
+    except BaseException:
+        hold.close()
+        raise
+    return hold, stream.fileno()
 
 
 def _release_session_key(key: tuple[str, str]) -> None:
@@ -623,10 +628,15 @@ class _SessionWakeup:
                     return {"delivered": False, "status": "FAILED", "delivery_mode": "steer",
                             "reason": "STEER_UNAVAILABLE"}
                 session_key = callback["session_id"]
-                session_lock = _acquire_session_lock(self.name, session_key)
-                if session_lock is None:
+                try:
+                    acquired = _acquire_session_lock(self.name, session_key)
+                except OSError:
+                    return {"delivered": False, "status": "FAILED", "reason": "WAKEUP_EXEC_FAILED",
+                            "capability_tier": "resume"}
+                if acquired is None:
                     return {"delivered": False, "status": "FAILED", "reason": "SESSION_BUSY",
                             "capability_tier": "resume"}
+                session_lock, session_lock_fd = acquired
                 argv = ["dsh", "--profile", "headless", "--json", "--session-id", session_key,
                         "--approval-policy", "never", message]
             else:
@@ -645,31 +655,40 @@ class _SessionWakeup:
                               else "NO_ACTIVE_TURN" if state == "RUN_STATE_IDLE" else "STEER_UNAVAILABLE")
                     return {"delivered": False, "status": "FAILED", "delivery_mode": "steer",
                             "reason": reason}
-                session_lock = _acquire_session_lock(self.name, session)
-                if session_lock is None:
+                try:
+                    acquired = _acquire_session_lock(self.name, session)
+                except OSError:
+                    return {"delivered": False, "status": "FAILED", "reason": "WAKEUP_EXEC_FAILED",
+                            "capability_tier": "resume"}
+                if acquired is None:
                     return {"delivered": False, "status": "FAILED", "reason": "SESSION_BUSY",
                             "capability_tier": "resume"}
-                state = inspect_agy_conversation_state(session, env=inspect_env)
-                if state in _AGY_BUSY_STATES and mode in {"auto", "queue"}:
-                    for delay in (0.15, 0.3, 0.5, 1.0):
-                        time.sleep(delay)
-                        if inspect_agy_conversation_state(session, env=inspect_env) == "RUN_STATE_IDLE":
-                            break
-                    else:
-                        session_lock.close()
-                        return {"delivered": False, "status": "FAILED", "reason": "SESSION_BUSY"}
-                argv = ["agy"]
-                if "model" in callback:
-                    argv.extend(("--model", callback["model"]))
-                if "reasoning_effort" in callback:
-                    argv.extend(("--effort", callback["reasoning_effort"]))
-                argv.extend(("--resume", session, "--output-format", "json", "-p", message))
+                session_lock, session_lock_fd = acquired
+                try:
+                    state = inspect_agy_conversation_state(session, env=inspect_env)
+                    if state in _AGY_BUSY_STATES and mode in {"auto", "queue"}:
+                        for delay in (0.15, 0.3, 0.5, 1.0):
+                            time.sleep(delay)
+                            if inspect_agy_conversation_state(session, env=inspect_env) == "RUN_STATE_IDLE":
+                                break
+                        else:
+                            session_lock.close()
+                            return {"delivered": False, "status": "FAILED", "reason": "SESSION_BUSY"}
+                    argv = ["agy"]
+                    if "model" in callback:
+                        argv.extend(("--model", callback["model"]))
+                    if "reasoning_effort" in callback:
+                        argv.extend(("--effort", callback["reasoning_effort"]))
+                    argv.extend(("--resume", session, "--output-format", "json", "-p", message))
+                except BaseException:
+                    session_lock.close()
+                    raise
 
             def report_resume_failure(receipt):
                 report_update({**receipt, "capability_tier": "resume"})
 
             receipt = self._run(argv, None, on_failure=report_resume_failure if report_update else None,
-                                session_lock=session_lock)
+                                session_lock=session_lock, session_lock_fd=session_lock_fd)
             return {**receipt, "capability_tier": "resume"}
 
         session = callback["session_id"]
@@ -761,10 +780,11 @@ class _SessionWakeup:
 
     @staticmethod
     def _run(argv, stdin, *, delays=(0.5, 1.5, 3.0, 5.0, None), short_active_writer_retry=False,
-             detach=True, on_failure=None, session_lock=None):
+             detach=True, on_failure=None, session_lock=None, session_lock_fd=None):
         env = {key: value for key, value in os.environ.items() if key in _WAKEUP_ENV_KEYS}
         wait_timeout = 2.5 if detach else 15.0
         active_writer_retried = False
+        inherited_fds = (session_lock_fd,) if session_lock_fd is not None else ()
         try:
             for delay in delays:
                 proc = None
@@ -783,6 +803,7 @@ class _SessionWakeup:
                             proc = subprocess.Popen(
                                 argv, stdin=stdin_target,
                                 stdout=out_file, stderr=err_file, env=env, start_new_session=True,
+                                pass_fds=inherited_fds,
                             )
                         try:
                             proc.wait(timeout=wait_timeout)

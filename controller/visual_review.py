@@ -9,8 +9,10 @@ from adapters.cli_harnesses import MANAGED_ADAPTERS
 from . import harness_dispatch, local_verification, stages
 from .command_contracts import VISUAL_REVIEW_VERDICTS
 from .errors import DeliveryError, require
+from .observability import request_secrets
 from .recovery import _portable_object, _transaction
 from .resources import ResourceError, infer_model_family, resource_admission_inputs
+from .runner import environment_secrets
 from .storage import canonical, digest
 
 
@@ -131,17 +133,23 @@ def _prompt(store, scope, project, verification, screenshots):
             prior_reviews.sort(key=lambda row: (row.get("recorded_at") or 0, row.get("review_id") or ""))
             latest_prior = prior_reviews[-1]
             distinct_prior_trees = {row["combined_tree"] for row in prior_reviews}
+            sensitive = (*request_secrets.get(), *environment_secrets())
+            sanitized_findings = [
+                harness_dispatch.portable_text(str(item), sensitive)
+                for item in (latest_prior.get("findings") or [])[:12]
+            ]
             context["polish_history"] = {
                 "round": len(distinct_prior_trees) + 1,
                 "prior_verdict": latest_prior["verdict"],
-                "prior_findings": [str(item) for item in (latest_prior.get("findings") or [])][:12],
+                "prior_findings": sanitized_findings,
             }
     return (
         "Evaluate the staged screenshots against the supplied design and probe evidence. "
         "Judge ergonomics and aesthetics independently. "
         "Distinguish blocking defects from minor advisory polish notes: use NEEDS_POLISH and set the failing axis to false "
         "only for blocking defects that materially impair task flow, legibility, or visual coherence (such as clipped, "
-        "occluded, overlapping, or overflowing controls, unreadable contrast, broken hierarchy, or missing primary feedback). "
+        "occluded, overlapping, or overflowing controls, zero-size interactive targets, unreadable contrast, broken "
+        "hierarchy, raw template or debug error leaks, ui_locale language mismatch, or missing primary feedback). "
         "When both axes meet the bar and only minor optional or advisory refinements remain, return PASS with "
         "ergonomics_passed=true and aesthetics_passed=true and list those advisory notes in findings. "
         "If polish_history is present, verify whether prior blocking findings were resolved without introducing new blockers "

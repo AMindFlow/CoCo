@@ -646,9 +646,6 @@ def project_wait(core, scope, payload, caller):
             cursor = int(target_wave.get("start_cursor", 0))
         elif wave and running_waves:
             cursor = min(int(job.get("start_cursor", 0)) for job in running_waves)
-        elif wave and run_waves:
-            latest_wave = max(run_waves, key=lambda job: (job.get("created_at", 0), int(job.get("start_cursor", 0))))
-            cursor = int(latest_wave.get("start_cursor", 0))
         else:
             cursor = 0
         require(type(cursor) is int and cursor >= 0, "INPUT_INVALID", "Nonnegative cursor required")
@@ -661,11 +658,26 @@ def project_wait(core, scope, payload, caller):
             or db.execute("SELECT 1 FROM events WHERE seq=?", (cursor,)).fetchone() is None
         )
         target_attempts = None
-        if target_wave is not None and target_wave.get("dispatched"):
+        target_dispatched = False
+        target_pending_tasks = frozenset()
+        other_wave_attempts = frozenset()
+        if target_wave is not None:
+            target_dispatched = bool(target_wave.get("dispatched"))
             target_attempts = {
                 *(target_wave.get("watched_attempt_ids") or ()),
-                *(grant["attempt_id"] for grant in target_wave["dispatch"]["granted"]),
+                *(grant["attempt_id"] for grant in (target_wave.get("dispatch") or {}).get("granted", ())),
             }
+            target_pending_tasks = frozenset((target_wave.get("dispatch") or {}).get("pending_task_ids") or ())
+            if not target_dispatched:
+                other_wave_attempts = frozenset(
+                    aid
+                    for other in run_waves
+                    if other["wave_job_id"] != wave_job_id
+                    for aid in (
+                        *(other.get("watched_attempt_ids") or ()),
+                        *(grant["attempt_id"] for grant in (other.get("dispatch") or {}).get("granted", ())),
+                    )
+                )
         events, intervention = [], False
         if not gap:
             for row in db.execute("SELECT seq,kind,data FROM events WHERE scope IN (?,?) AND seq>? ORDER BY seq",
@@ -677,10 +689,32 @@ def project_wait(core, scope, payload, caller):
                     continue
                 if verif and verification_id is not None and data.get("verification_id") != verification_id:
                     continue
-                if target_attempts is not None:
+                if target_wave is not None:
                     aid = data.get("attempt_id") or data.get("operation_id")
-                    if aid and aid not in target_attempts:
-                        continue
+                    tid = data.get("task_id")
+                    if target_dispatched:
+                        if aid:
+                            if aid not in target_attempts:
+                                continue
+                        elif tid not in {
+                            grant["task_id"] for grant in (target_wave.get("dispatch") or {}).get("granted", ())
+                        }:
+                            continue
+                    else:
+                        if aid in target_attempts:
+                            pass
+                        elif aid:
+                            if aid in other_wave_attempts:
+                                continue
+                            att = local_verification._find(core.store, scope, "attempt", aid)
+                            if (
+                                att is None
+                                or att.get("task_id") not in target_pending_tasks
+                                or (att.get("created_at") or 0) < (target_wave.get("created_at") or 0)
+                            ):
+                                continue
+                        elif tid not in target_pending_tasks:
+                            continue
                 if ((not tasks or data.get("task_id") in tasks)
                         and (not attempts or (data.get("attempt_id") or data.get("operation_id")) in attempts)):
                     if len(events) < limit:
@@ -710,7 +744,7 @@ def project_wait(core, scope, payload, caller):
         elif wave:
             if target_wave is not None:
                 wave_running = target_wave.get("status") == "RUNNING"
-                attempts_open = (target_attempts is None) or any(
+                attempts_open = (wave_running and not target_dispatched) or any(
                     not attempt.get("auxiliary") and stages.attempt_open(attempt)
                     for attempt in core.store.find(scope, "attempt")
                     if attempt["attempt_id"] in target_attempts
