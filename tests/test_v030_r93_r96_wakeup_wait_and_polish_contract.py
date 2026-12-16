@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
@@ -211,7 +212,20 @@ while not Path({str(detached_release)!r}).exists():
 """)
         det_cb = {"harness": "dsh", "session_id": "detached-flock-session", "delivery_mode": "resume"}
         try:
-            det_receipt = _dispatch(det_cb)
+            parent_proc = subprocess.run(
+                [
+                    sys.executable, "-c",
+                    "import json, sys; from adapters import wakeup_harnesses as w; "
+                    f"r = w.dispatch_wakeup({det_cb!r}, 'A wave finished.', payload={WAVE_PAYLOAD!r}); "
+                    "print(json.dumps(r))",
+                ],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=True,
+            )
+            det_receipt = json.loads(parent_proc.stdout.strip())
             assert det_receipt["delivered"] is True and det_receipt.get("detached") is True, det_receipt
             lock_file = wakeup_harnesses._session_lock_path("dsh", "detached-flock-session")
             with lock_file.open("r+b") as probe_stream:

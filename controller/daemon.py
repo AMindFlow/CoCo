@@ -191,7 +191,7 @@ class Daemon:
                     if "after_cursor" not in query and not query.get("session_id") and result["after_cursor"] > 0:
                         query["after_cursor"] = result["after_cursor"]
                     if not result["timed_out"]:
-                        if is_wave_wait:
+                        if is_wave_wait and not result.get("gap_detected"):
                             self._consume_wave_jobs_from_wait(scope, target_wave_id)
                         break
                     if self.stopping:
