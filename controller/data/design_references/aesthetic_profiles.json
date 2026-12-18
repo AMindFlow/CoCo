@@ -1,0 +1,7 @@
+{
+  "auto": "Draw on physical objects for materiality, tactile depth and layered translucency. Use intentional light, material contrast and typographic rhythm to establish hierarchy. Match art direction to the product and its domain. Use gradients and branded headers where they express identity or clarify the experience.",
+  "tactile_glass": "Draw on Apple Liquid Glass and the restrained elegance of physical objects. Layer translucent materials with subtle specular edge highlights and depth shadows. Use tactile affordances and generous breathing room while preserving contrast and legibility.",
+  "editorial_craft": "Use warm paper and ink tones, expressive typographic pacing, a distinctive branded header, and high-contrast content regions that support the reading sequence.",
+  "neutral_utility": "Use a low-saturation palette and compact, consistent controls. Keep dense information scannable through alignment, legible typography and clear action priority.",
+  "none": ""
+}

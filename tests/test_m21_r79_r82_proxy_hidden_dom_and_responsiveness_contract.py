@@ -124,6 +124,9 @@ EXPECTED_PROXY_ENV_KEYS = frozenset({
     "https_proxy",
     "all_proxy",
     "no_proxy",
+    "NODE_USE_ENV_PROXY",
+    "GRPC_PROXY",
+    "grpc_proxy",
 })
 EXPECTED_USER_ENV_KEYS = frozenset({"USER", "LOGNAME"})
 EXPECTED_CA_ENV_KEYS = frozenset({
@@ -366,6 +369,9 @@ def test_r79_daemon_runner_env_allowlist_forwards_proxy_and_blocks_secrets(tmp_p
         "https_proxy": "http://127.0.0.1:7892",
         "all_proxy": "socks5://127.0.0.1:7893",
         "no_proxy": "localhost,::1",
+        "NODE_USE_ENV_PROXY": "1",
+        "GRPC_PROXY": "http://127.0.0.1:7894",
+        "grpc_proxy": "http://127.0.0.1:7895",
         "USER": "coco-runner-user",
         "LOGNAME": "coco-runner-logname",
         "SSL_CERT_FILE": "/etc/ssl/m21-custom-ca.pem",

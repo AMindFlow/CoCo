@@ -32,6 +32,7 @@ _PORTABLE_KINDS = frozenset({
     "baseline", "contract", "historical_attempt", "spec_snapshot", "github_pr", "artifact",
     "candidate_control", "candidate_review", "promotion", "promotion_pull", "spec_activation", "change", "feedback", "branch_push", "merge_queue",
     "project_policy", "project_profile", "candidate_policy_stale", "local_verification", "local_review",
+    "visual_review", "local_candidate",
     stages.STAGE, stages.ARCHIVE, stages.RECEIPT,
 })
 _ARCHIVED_KINDS = (_PORTABLE_KINDS - {"project", "project_policy", "project_profile", stages.STAGE, stages.ARCHIVE,

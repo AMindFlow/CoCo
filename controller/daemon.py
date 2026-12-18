@@ -12,6 +12,7 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -21,7 +22,7 @@ from .command_contracts import (
     enrich_input_invalid, inspect_command_contract, json_type_name, list_command_contracts, validate_command_payload,
 )
 from .cli_protocol import TERMINAL_RESOURCE_FAILURES, terminal_protocol
-from .core import Caller, Controller, default_health_scope, suspect_diagnostics, wave_timings
+from .core import Caller, Controller, default_health_scope, suspect_diagnostics, wave_attempt_ids, wave_timings
 from .errors import DeliveryError, require
 from .github_flow import CANDIDATE_REVIEW_COMMANDS, validate_candidate_review_action
 from .home_security import ensure_private_home, require_private_home
@@ -29,10 +30,11 @@ from .observability import correlation, identifier, operation_log, public_error,
 from .permissions import require_supported_permission
 from .planned_handoff import assert_authority, authority_home_binding
 from .pr_sync import READY, READY_RECONCILE, SYNC
+from .recovery import _transaction
 from .runner import DISPATCH_MARKERS, PROOF_LINUX_TREE_ENDED, PROOF_NOT_STARTED, _launch_lock, request_cancel, write_json
 from .runner import __file__ as runner_file
 from .schemas import DEFAULT_CLI_WALL_SECONDS, execution_wall_limit
-from . import intent, macos_runner, runner, stages
+from . import harness_dispatch, intent, local_verification, macos_runner, runner, stages, visual_review
 from .storage import canonical, digest
 from .jobs import BRANCH_COMMANDS, Jobs
 from .merge_queue import COMMANDS as QUEUE_COMMANDS, validate_queue_payload
@@ -106,10 +108,18 @@ class Daemon:
         self._event_cond = asyncio.Condition()
         self._wait_connections = set()
         self._dispatch_starts = {}
+        self._harness_redactions = {}
+        self._harness_wakeups = {}
         self._batch_dispatches = {}
         self._wave_advances = {}
         self._lease_requests = {}
         self._wave_jobs = {}
+        self._wave_waiters = {}
+        self._internal_advance_tasks = set()
+        self._active_verifications = {}
+        self._verification_lock = threading.Lock()
+        self.core._active_verifications = self._active_verifications
+        self.core._verification_lock = self._verification_lock
         self.samples = deque(maxlen=1024)
         self.stopping = False
         self.stop_event = None
@@ -124,6 +134,27 @@ class Daemon:
         for job in self.jobs.running - before:
             job.add_done_callback(lambda _: asyncio.create_task(self._notify_events()))
         return result
+
+    def _has_wave_waiter(self, scope, wave_job_id):
+        return any(target is None or target == wave_job_id
+                   for _, target in self._wave_waiters.get(scope, ()))
+
+    def _consume_wave_jobs_from_wait(self, scope, wave_job_id=None):
+        if not isinstance(scope, str) or scope == "authority":
+            return
+        project = local_verification._find(self.core.store, scope, "project", scope)
+        if project is None:
+            return
+        current_run = stages.run_id(project)
+        with _transaction(self.core.store.db, write=True):
+            for job in self.core.store.find(scope, "wave_job"):
+                if (job.get("run_id") == current_run
+                        and (wave_job_id is None or job["wave_job_id"] == wave_job_id)
+                        and job.get("status") in {"COMPLETED", "FAILED", "CANCELLED"}
+                        and job.get("consumed_at") is None):
+                    self.core.save(scope, "wave_job", job["wave_job_id"], {
+                        **job, "consumed_at": time.time(), "consumed_by": "project.wait",
+                    })
 
     async def project_wait(self, payload, caller):
         scope = payload.get("scope_id")
@@ -144,21 +175,45 @@ class Daemon:
         deadline = time.monotonic() + timeout
         query = {**payload, "timeout_seconds": 0}
         query.pop("include_brief", False)
-        async with self._event_cond:
-            while True:
-                result = self.core.execute("project.wait", query, caller)
-                if not result["timed_out"]:
-                    break
-                if self.stopping:
-                    result.update(timed_out=False, stopped=True)
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                try:
-                    await asyncio.wait_for(self._event_cond.wait(), min(remaining, 0.25))
-                except TimeoutError:
-                    pass
+        effective_wait_for = payload.get("wait_for") or ("wave_terminal" if payload.get("wave_job_id") else "any")
+        is_wave_wait = (
+            asyncio.current_task() not in self._internal_advance_tasks
+            and effective_wait_for == "wave_terminal"
+            and isinstance(scope, str)
+            and scope != "authority"
+        )
+        target_wave_id = payload.get("wave_job_id") if isinstance(payload.get("wave_job_id"), str) else None
+        waiter_entry = None
+        try:
+            async with self._event_cond:
+                while True:
+                    result = self.core.execute("project.wait", query, caller)
+                    if "after_cursor" not in query and not query.get("session_id") and result["after_cursor"] > 0:
+                        query["after_cursor"] = result["after_cursor"]
+                    if not result["timed_out"]:
+                        if is_wave_wait and not result.get("gap_detected"):
+                            self._consume_wave_jobs_from_wait(scope, target_wave_id)
+                        break
+                    if self.stopping:
+                        result.update(timed_out=False, stopped=True)
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    if is_wave_wait and waiter_entry is None:
+                        waiter_entry = (object(), target_wave_id)
+                        self._wave_waiters.setdefault(scope, []).append(waiter_entry)
+                    try:
+                        await asyncio.wait_for(self._event_cond.wait(), min(remaining, 0.25))
+                    except TimeoutError:
+                        pass
+        finally:
+            if waiter_entry is not None:
+                entries = self._wave_waiters.get(scope)
+                if entries and waiter_entry in entries:
+                    entries.remove(waiter_entry)
+                    if not entries:
+                        self._wave_waiters.pop(scope, None)
         if include_brief:
             result["brief"] = self.core.execute("project.brief", {"scope_id": scope}, caller)
         return result
@@ -235,29 +290,136 @@ class Daemon:
         wakeup_status = (job["wakeup_receipt"] or {}).get("status")
         if job["status"] != "RUNNING" and (job["callback"] is None or wakeup_status not in {None, "DISPATCHING"}):
             return
-        task = asyncio.create_task(self._run_wave_job(scope, job_id))
+        run = self._run_wave_job(scope, job_id)
+        if job["status"] == "RUNNING" and job["acquire"] is None and not wave_attempt_ids(job) and not job["auto_verify"]:
+            # Empty waves can claim their completion before yielding to another wave start.
+            task = asyncio.Task(run, loop=asyncio.get_running_loop(), eager_start=True)
+        else:
+            task = asyncio.create_task(run)
         self._wave_jobs[key] = task
         self.inflight.add(task)
         task.add_done_callback(self.inflight.discard)
         task.add_done_callback(lambda _: self._wave_jobs.pop(key, None))
 
+    def _stale_wave_wakeup(self, scope, project, job, payload):
+        if job.get("consumed_by") == "project.wait" or self._has_wave_waiter(scope, job["wave_job_id"]):
+            return "PROJECT_WAIT_CONSUMED"
+        if job.get("consumed_at") is not None:
+            return "WAVE_STATUS_CONSUMED"
+        store = self.core.store
+        siblings = [other for other in store.find(scope, "wave_job")
+                    if other["run_id"] == job["run_id"] and other["wave_job_id"] != job["wave_job_id"]]
+        created_at = job.get("created_at", 0)
+        if any(other.get("created_at", 0) > created_at for other in siblings):
+            return "SUPERSEDED_BY_NEWER_WAVE"
+
+        verification_id = (job.get("verification") or {}).get("verification_id")
+
+        def covers_candidate(record):
+            return (stages.run_id(record) == job["run_id"]
+                    and ((verification_id is not None and record.get("verification_id") == verification_id)
+                         or record.get("created_at", -1) >= created_at))
+
+        if any(covers_candidate(row) for row in store.find(scope, "local_candidate")) or any(
+            covers_candidate(json.loads(row["data"])) for row in store.db.execute(
+                "SELECT data FROM events WHERE scope=? AND kind='candidate.frozen_local'", (scope,),
+            )
+        ):
+            return "CANDIDATE_FROZEN"
+
+        ids = wave_attempt_ids(job)
+        attempts = [self.core.attempt(scope, aid) for aid in ids]
+        task_ids = {attempt["task_id"] for attempt in attempts}
+        verifiable_tasks = set()
+        verifiable_attempts = set()
+        for attempt in attempts:
+            task_record = self.core.task(scope, attempt["task_id"])
+            if task_record.get("kind") in {"verification", "change"}:
+                verifiable_tasks.add(attempt["task_id"])
+                verifiable_attempts.add(attempt["attempt_id"])
+        covered_tasks = set()
+        covered_attempts = set()
+        for verification in store.find(scope, local_verification.KIND):
+            if (stages.run_id(verification) != job["run_id"] or verification["verification_id"] == verification_id
+                    or verification.get("created_at", -1) < created_at):
+                continue
+            verified_attempts = {aid for aid in [
+                verification.get("test_attempt_id"),
+                *(verification.get("develop_attempt_ids") or [verification.get("develop_attempt_id")]),
+            ] if aid}
+            verified_tasks = {tid for tid in [
+                verification.get("test_task_id"),
+                *(verification.get("develop_task_ids") or [verification.get("develop_task_id")]),
+            ] if tid}
+            covered_attempts.update(verified_attempts)
+            covered_tasks.update(verified_tasks)
+        if verifiable_tasks and verifiable_tasks <= covered_tasks and verifiable_attempts <= covered_attempts:
+            return "VERIFICATION_CONSUMED"
+
+        if job.get("plan_revision", project["plan_revision"]) != project["plan_revision"] or any(
+            current not in ids for task_id in task_ids
+            if (current := self.core.task(scope, task_id).get("current_attempt_id")) is not None
+        ):
+            return "TASK_SUPERSEDED"
+
+        callback = job["callback"]
+        target = callback.get("session_id") or callback.get("conversation_id")
+        if not target or payload["status"] not in {"COMPLETED", "FAILED"}:
+            return None
+        prior = max((
+            other for other in siblings
+            if other["status"] in {"COMPLETED", "FAILED"} and (other["wakeup_receipt"] or {}).get("delivered") is True
+            and (other["callback"] or {}).get("harness") == callback["harness"]
+            and ((other["callback"] or {}).get("session_id") or (other["callback"] or {}).get("conversation_id")) == target
+        ), key=lambda other: other.get("wakeup_claimed_at", other.get("finished_at", 0)), default=None)
+        if prior and prior.get("plan_revision", project["plan_revision"]) == project["plan_revision"]:
+            prior_status = prior.get("wakeup_payload_status")
+            if prior_status is None and prior.get("notify_on") != "any_terminal":
+                prior_status = prior["status"]
+            prior_claim = prior.get("wakeup_claimed_at", prior.get("finished_at", 0))
+            if (prior_status == payload["status"] and prior["verification_status"] == payload["verification_status"]
+                    and wave_attempt_ids(prior).keys() == ids.keys() and not any(
+                        not attempt.get("auxiliary") and stages.run_id(attempt) == job["run_id"]
+                        and max(attempt.get("created_at") or 0, attempt.get("ended_at") or 0) > prior_claim
+                        for attempt in store.find(scope, "attempt")
+                    )):
+                return "DUPLICATE_TARGET_STATE"
+        return None
+
     async def _run_wave_job(self, scope, job_id):
-        job = self.core.store.get(scope, "wave_job", job_id)
+        store = self.core.store
+        job = store.get(scope, "wave_job", job_id)
         caller = Caller(**job["caller"])
 
-        def update(**fields):
+        def save_job(**fields):
             nonlocal job
             job = self.core.save(scope, "wave_job", job_id, {**job, **fields})
 
+        def update(**fields):
+            nonlocal job
+            with _transaction(store.db, write=True):
+                job = store.get(scope, "wave_job", job_id)
+                save_job(**fields)
+
         async def wake(payload):
-            if not job["callback"] or job["wakeup_receipt"] is not None:
-                return
-            project = self.core.project(scope)
-            assert_authority(project)
-            stages.require_current_run(project, job["run_id"])
-            # Claim before invoking the external adapter. An interrupted claim is
-            # observationally unknown and is never replayed after daemon restart.
-            update(wakeup_receipt={"delivered": False, "status": "DISPATCHING"})
+            nonlocal job
+            with _transaction(store.db, write=True):
+                job = store.get(scope, "wave_job", job_id)
+                if not job["callback"] or job["wakeup_receipt"] is not None:
+                    return
+                project = self.core.project(scope)
+                assert_authority(project)
+                stages.require_current_run(project, job["run_id"])
+                if reason := self._stale_wave_wakeup(scope, project, job, payload):
+                    save_job(wakeup_receipt={"delivered": False, "status": "SUPPRESSED_STALE",
+                                             "suppressed_stale": True, "reason": reason})
+                    store.event(scope, "wave.wakeup_suppressed", {
+                        "wave_job_id": job_id, "reason": reason, "status": job["status"],
+                    })
+                    return
+                # An interrupted external claim is unknown and is never replayed.
+                save_job(wakeup_receipt={"delivered": False, "status": "DISPATCHING"},
+                         wakeup_claimed_at=time.time(), wakeup_payload_status=payload["status"])
             verification = payload["verification_status"]
             message = f"CoCo wave {job_id} is {payload['status']}"
             if verification:
@@ -319,8 +481,16 @@ class Daemon:
             return {key: job[key] for key in ("wave_job_id", "scope_id", "status", "verification_status")}
 
         async def finish_wakeup(payload):
+            skip_reason = None
+            if job["notify_on"] == "none":
+                skip_reason = "NOTIFY_NONE"
+            elif job["notify_on"] == "failed_only" and job["status"] == "COMPLETED":
+                skip_reason = "NOTIFY_FAILED_ONLY"
             try:
-                await wake(payload)
+                if skip_reason is None:
+                    await wake(payload)
+                elif job["callback"] is not None and job["wakeup_receipt"] is None:
+                    update(wakeup_receipt={"delivered": False, "status": "SKIPPED", "reason": skip_reason})
             except DeliveryError as error:
                 update(wakeup_receipt={"delivered": False, "status": "FAILED", "reason": error.code})
             await self._notify_events()
@@ -339,10 +509,7 @@ class Daemon:
                     update(dispatch=response["result"], dispatched=True)
                 else:
                     update(dispatch={"granted": [], "deferred": []}, dispatched=True)
-            ids = list(dict.fromkeys([
-                *job.get("watched_attempt_ids", []),
-                *(entry["attempt_id"] for entry in job["dispatch"]["granted"]),
-            ]))
+            ids = wave_attempt_ids(job)
             while not self.stopping:
                 async with self._event_cond:
                     attempts = [self.core.attempt(scope, aid) for aid in ids]
@@ -363,6 +530,7 @@ class Daemon:
                 if wake_first:
                     attempt = terminal[0]
                     await wake({**event(), "terminal_attempt_id": attempt["attempt_id"], "terminal_state": attempt["state"]})
+                    await self._notify_events()
             if self.stopping:
                 return
             require(intervention is None, "WAVE_ATTEMPT_FAILED", "A sandbox attempt requires intervention")
@@ -386,12 +554,16 @@ class Daemon:
                     if uncovered:
                         raise DeliveryError("DEPENDENCY_UNSATISFIED", "Auto-verification does not cover all wave Develop attempts",
                                             details={"uncovered_task_ids": sorted(uncovered)})
-                    response = await self._run_thread(self.run_policy_command, "verification.local", {
-                        **action, **job["verification_overrides"], "run_id": job["run_id"],
-                        "request_id": f"wave-job:{job_id}:verify",
-                    }, caller)
+                    try:
+                        response = await self._run_thread(self.run_policy_command, "verification.local", {
+                            **action, **job["verification_overrides"], "run_id": job["run_id"],
+                            "request_id": f"wave-job:{job_id}:verify",
+                        }, caller)
+                    finally:
+                        await self._notify_events()
                     verification = response["result"]
                     update(verification=verification, verification_status=verification["status"])
+                    await self._notify_events()
             status = "FAILED" if job["verification_status"] == "FAILED" else "COMPLETED"
             update(status=status, finished_at=time.time())
         except (ValueError, OSError) as error:
@@ -411,7 +583,14 @@ class Daemon:
         dispatched = time.monotonic()
         wait = plan.get("wait")
         if wait is None:
-            wait = await self.project_wait(plan["wait_payload"], caller)
+            current_task = asyncio.current_task()
+            if current_task is not None:
+                self._internal_advance_tasks.add(current_task)
+            try:
+                wait = await self.project_wait(plan["wait_payload"], caller)
+            finally:
+                if current_task is not None:
+                    self._internal_advance_tasks.discard(current_task)
         waited = time.monotonic()
         if self.stopping or wait.get("stopped"):
             scope = payload["scope_id"]
@@ -426,7 +605,10 @@ class Daemon:
         verify = self.core.prepare_wave_verification(payload, caller, plan, wait)
         verification = None
         if verify is not None:
-            response = await self._run_thread(self.run_policy_command, "verification.local", verify, caller)
+            try:
+                response = await self._run_thread(self.run_policy_command, "verification.local", verify, caller)
+            finally:
+                await self._notify_events()
             verification = response["result"]
         timings = wave_timings(started, dispatched, waited, time.monotonic())
         return self.core.finish_wave_advance(payload, caller, plan, dispatch, wait, verification, timings)
@@ -460,6 +642,167 @@ class Daemon:
         self.core.store.db.execute("UPDATE commands SET response=? WHERE caller=? AND request_id=?",
                                    (canonical(started), *key))
         return started
+
+    async def dispatch_harness(self, payload, caller):
+        response = self.core.execute("harness.dispatch", payload, caller)
+        scope = payload["scope_id"]
+        result = response["result"]
+        if result["status"] in harness_dispatch.TERMINAL:
+            return response
+        self._track_harness_redactions(scope, result["attempt_id"])
+        if not payload.get("wait", True):
+            return response
+        result, completed_wait = await self._wait_harness(scope, result["dispatch_id"], caller)
+        completed = {**response, "result": result}
+        if completed_wait:
+            self.core.store.db.execute("UPDATE commands SET response=? WHERE caller=? AND request_id=?",
+                                       (canonical(completed), caller.identity, payload["request_id"]))
+        return completed
+
+    def _track_harness_redactions(self, scope, attempt_id):
+        if self.core.attempt(scope, attempt_id)["state"] == "STARTING":
+            self._harness_redactions.setdefault(attempt_id, request_secrets.get())
+
+    async def evaluate_visual(self, payload, caller):
+        response = self.core.execute("review.evaluate_visual", payload, caller, daemon_managed=True)
+        pending = response["result"]
+        if "review_id" in pending:
+            return response
+        scope = payload["scope_id"]
+        self._track_harness_redactions(scope, pending["attempt_id"])
+        result, _ = await self._wait_harness(scope, pending["dispatch_id"], caller)
+        return visual_review.finish(self.core, scope, payload, caller, result)
+
+    async def _wait_harness(self, scope, dispatch_id, caller):
+        store = self.core.store
+        async with self._event_cond:
+            while not self.stopping:
+                record = store.get(scope, harness_dispatch.KIND, dispatch_id)
+                if record["status"] in harness_dispatch.TERMINAL:
+                    receipt = record["wakeup_receipt"]
+                    if not record["callback"] or receipt and receipt["status"] != "DISPATCHING":
+                        return harness_dispatch.view(record), True
+                remaining = record["deadline"] - time.time()
+                grace_remaining = (record["deadline"] + 6.0) - time.time()
+                if grace_remaining <= 0:
+                    break
+                wait_slice = min(remaining, 0.5) if remaining > 0 else min(grace_remaining, 0.25)
+                try:
+                    await asyncio.wait_for(self._event_cond.wait(), max(0.05, wait_slice))
+                except TimeoutError:
+                    continue
+        return self.core.execute("harness.status", {"scope_id": scope, "dispatch_id": dispatch_id}, caller), False
+
+    def _schedule_harness_wakeup(self, scope, attempt):
+        self._harness_redactions.pop(attempt["attempt_id"], None)
+        dispatch_id = attempt["dispatch_id"]
+        if dispatch_id in self._harness_wakeups:
+            return
+        try:
+            record = self.core.store.get(scope, harness_dispatch.KIND, dispatch_id)
+        except DeliveryError as exc:
+            if exc.code == "NOT_FOUND":  # The stage may have archived this terminal attempt.
+                return
+            raise
+        if not record["callback"]:
+            return
+        receipt = record["wakeup_receipt"]
+        if receipt is not None:
+            if receipt["status"] == "DISPATCHING":
+                # A crash can leave the delivery outcome unknown. Never resend it.
+                self._save_harness_wakeup(scope, record, {"status": "UNKNOWN", "delivered": False,
+                                                          "reason": "DELIVERY_UNCONFIRMED"})
+            return
+        if record["notify_on"] == "none" or (record["notify_on"] == "failed_only" and record["status"] == "SUCCEEDED"):
+            self._save_harness_wakeup(scope, record, {"status": "SKIPPED", "delivered": False,
+                                                      "reason": "NOTIFY_NONE" if record["notify_on"] == "none"
+                                                      else "NOTIFY_FAILED_ONLY"})
+            return
+        record = self._save_harness_wakeup(scope, record, {"status": "DISPATCHING", "delivered": False})
+        task = asyncio.create_task(self._deliver_harness_wakeup(scope, record))
+        self._harness_wakeups[dispatch_id] = task
+        self.inflight.add(task)
+        task.add_done_callback(self.inflight.discard)
+        task.add_done_callback(lambda _: self._harness_wakeups.pop(dispatch_id, None))
+
+    def _save_harness_wakeup(self, scope, record, receipt):
+        dispatch_id = record["dispatch_id"]
+        record = self.core.save(scope, harness_dispatch.KIND, dispatch_id, {**record, "wakeup_receipt": receipt})
+        self.core.store.event(scope, "harness.wakeup", {"dispatch_id": dispatch_id, "status": receipt["status"]})
+        return record
+
+    async def _deliver_harness_wakeup(self, scope, record):
+        dispatch_id = record["dispatch_id"]
+        event = {key: record[key] for key in ("dispatch_id", "attempt_id", "status")}
+        loop = asyncio.get_running_loop()
+        receipt_ready = asyncio.Event()
+        expected_pid = None
+
+        async def apply_update(late_receipt):
+            nonlocal expected_pid
+            await receipt_ready.wait()
+            if self.stopping or expected_pid is None:
+                return
+            try:
+                current = self.core.store.get(scope, harness_dispatch.KIND, dispatch_id)
+            except DeliveryError as exc:
+                if exc.code == "NOT_FOUND":
+                    return
+                raise
+            stored = current["wakeup_receipt"] or {}
+            if (stored.get("detached") is not True or stored.get("status") != "DELIVERED"
+                    or stored.get("pid") != expected_pid):
+                return
+            if (late_receipt.get("late_failure") and "pid" in late_receipt
+                    and late_receipt["pid"] != expected_pid):
+                return
+            try:
+                self._save_harness_wakeup(scope, current, late_receipt)
+            except DeliveryError as exc:
+                if exc.code not in {"STATE_CONFLICT", "NOT_FOUND"}:
+                    raise
+                return
+            expected_pid = None
+            if (late_receipt.get("late_recovery") and late_receipt.get("detached") is True
+                    and isinstance(late_receipt.get("pid"), int)):
+                expected_pid = late_receipt["pid"]
+            await self._notify_events()
+
+        def on_update(late_receipt):
+            def schedule_update():
+                if self.stopping:
+                    return
+                task = loop.create_task(apply_update(late_receipt))
+                self.inflight.add(task)
+                task.add_done_callback(self.inflight.discard)
+
+            try:
+                loop.call_soon_threadsafe(schedule_update)
+            except RuntimeError:
+                if not loop.is_closed():
+                    raise
+
+        try:
+            try:
+                receipt = await self._run_thread(
+                    dispatch_wakeup, record["callback"],
+                    f"CoCo harness dispatch {dispatch_id} is {record['status']}.",
+                    payload={"scope_id": scope, **event}, on_update=on_update,
+                )
+            except (ValueError, OSError) as exc:
+                receipt = {"status": "UNKNOWN", "delivered": False, "reason": getattr(exc, "code", "WAKEUP_FAILED")}
+            try:
+                current = self.core.store.get(scope, harness_dispatch.KIND, dispatch_id)
+                if (current["wakeup_receipt"] or {}).get("status") == "DISPATCHING":
+                    self._save_harness_wakeup(scope, current, receipt)
+                    if receipt.get("detached") is True and isinstance(receipt.get("pid"), int):
+                        expected_pid = receipt["pid"]
+            except DeliveryError as exc:
+                if exc.code not in {"STATE_CONFLICT", "NOT_FOUND"}:
+                    raise
+        finally:
+            receipt_ready.set()
+        await self._notify_events()
 
     async def _run_thread(self, fn, *args, **kwargs):
         task = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
@@ -516,7 +859,7 @@ class Daemon:
                 inferred = default_health_scope(caller)
                 if inferred is not None:
                     payload = {**payload, "scope_id": inferred}
-            if self.stopping and command not in {"daemon.health", "daemon.stop", "subagent.status", "project.status", "job.status", "project.wait"}:
+            if self.stopping and command not in {"daemon.health", "daemon.stop", "subagent.status", "project.status", "job.status", "project.wait", "harness.status"}:
                 raise DeliveryError("DAEMON_STOPPING", "Daemon is stopping and no longer accepting new mutations")
             business = {key: value for key, value in payload.items() if key != "run_id"}
             scope = payload.get("scope_id")
@@ -781,6 +1124,13 @@ class Daemon:
                 result = await self.project_wait(payload, caller)
             elif command == "task.dispatch":
                 result = await self.dispatch(payload, caller)
+            elif command == "harness.dispatch":
+                if payload.get("wait", True) is True:
+                    self._wait_connections.add(asyncio.current_task())
+                result = await self.dispatch_harness(payload, caller)
+            elif command == "review.evaluate_visual":
+                self._wait_connections.add(asyncio.current_task())
+                result = await self.evaluate_visual(payload, caller)
             elif command == "task.batch_dispatch":
                 result = await self.batch_dispatch(payload, caller)
             elif command == "wave.acquire":
@@ -816,7 +1166,11 @@ class Daemon:
                 plan = self.core.prepare_materialize_local(payload, caller)
                 result = await self._run_thread(execute_materialize_local, plan)
             elif command in {"project.policy.apply", "verification.local", "wave.collect_and_verify"} or command == "decision.submit" and payload.get("kind") == "project_policy":
-                result = await self._run_thread(self.run_policy_command, command, payload, caller)
+                try:
+                    result = await self._run_thread(self.run_policy_command, command, payload, caller)
+                finally:
+                    if command in {"verification.local", "wave.collect_and_verify"}:
+                        await self._notify_events()
             else:
                 result = self.core.execute(command, payload, caller)
             if command != "project.wait":
@@ -942,11 +1296,30 @@ class Daemon:
     def run_policy_command(self, command, payload, caller):
         source = (self.core.resources.source if command in {"wave.acquire", "wave.collect_and_verify", "lease.release"}
                   and self.core.resources is not None else None)
-        controller = Controller(self.home, source)
+        track_scope = (
+            payload.get("scope_id")
+            if command in {"verification.local", "wave.collect_and_verify"} and isinstance(payload, dict)
+            else None
+        )
+        if isinstance(track_scope, str) and track_scope.strip():
+            with self._verification_lock:
+                self._active_verifications[track_scope] = self._active_verifications.get(track_scope, 0) + 1
+        else:
+            track_scope = None
         try:
-            return controller.execute(command, payload, caller)
+            controller = Controller(self.home, source)
+            try:
+                return controller.execute(command, payload, caller)
+            finally:
+                controller.close()
         finally:
-            controller.close()
+            if track_scope is not None:
+                with self._verification_lock:
+                    remaining = self._active_verifications.get(track_scope, 1) - 1
+                    if remaining > 0:
+                        self._active_verifications[track_scope] = remaining
+                    else:
+                        self._active_verifications.pop(track_scope, None)
 
     def run_handoff_job(self, command, payload, caller, resource_source):
         from .handoff import run_handoff
@@ -1025,7 +1398,8 @@ class Daemon:
         stages.require_current_run(project, attempt.get("run_id", stages.INITIAL_RUN_ID))
         if sys.platform == "darwin":
             binding = self._macos_launch_binding(project, attempt, register=True)
-        task = self.core.task(scope, attempt["task_id"])
+        auxiliary = attempt.get("auxiliary") is True
+        task = None if auxiliary else self.core.task(scope, attempt["task_id"])
         require(attempt.get("context_ref"), "CONTEXT_REQUIRED", "Attempt has no frozen context")
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         write_json(folder / "context.json", json.loads(self.core.store.object_get(scope, attempt["context_ref"])))
@@ -1040,13 +1414,19 @@ class Daemon:
             plan["terminal_protocol"] = protocol_id
         if adapter := attempt["invocation"].get("adapter"):
             plan["adapter"] = adapter
-        write_json(folder / "plan.json", plan)
-        stage = {"run_id": attempt["run_id"]} if "run_id" in attempt else {}
-        credential = self.core.execute("credential.issue", {"scope_id": scope, **stage, "request_id": _WORKER_TOKEN_REQUEST_PREFIX + attempt["attempt_id"],
-            "role": task["role"], "identity": "worker:" + attempt["attempt_id"], "task_id": task["task_id"],
-            "attempt_id": attempt["attempt_id"]}, Caller("controller-runner", "operator"))["result"]["token"]
         env = {key: value for key, value in os.environ.items() if key in RUNNER_ENV_ALLOWLIST}
-        env.update(COCO_TOKEN=credential, COCO_HOME=str(self.home.resolve()))
+        if auxiliary:
+            record = self.core.store.get(scope, harness_dispatch.KIND, attempt["dispatch_id"])
+            plan.update(auxiliary=True, project_id=scope, workspace_root=project["workspace"],
+                        cwd_relpath=record["cwd_relpath"], attachment_relpaths=record["attachment_relpaths"],
+                        deadline=record["deadline"])
+        else:
+            stage = {"run_id": attempt["run_id"]} if "run_id" in attempt else {}
+            credential = self.core.execute("credential.issue", {"scope_id": scope, **stage, "request_id": _WORKER_TOKEN_REQUEST_PREFIX + attempt["attempt_id"],
+                "role": task["role"], "identity": "worker:" + attempt["attempt_id"], "task_id": task["task_id"],
+                "attempt_id": attempt["attempt_id"]}, Caller("controller-runner", "operator"))["result"]["token"]
+            env.update(COCO_TOKEN=credential, COCO_HOME=str(self.home.resolve()))
+        write_json(folder / "plan.json", plan)
         argv = [sys.executable, str(Path(runner_file).resolve()), str(folder.resolve())]
         if sys.platform == "darwin":
             self.macos_launches.add(attempt["attempt_id"])
@@ -1100,6 +1480,10 @@ class Daemon:
                 self.core.refresh_resources()
             self.core.reclaim_expired_leases()
             for scope, attempt in self.core.store.all("attempt"):
+                if attempt.get("auxiliary") and attempt["state"] in harness_dispatch.TERMINAL:
+                    if not self.stopping:
+                        self._schedule_harness_wakeup(scope, attempt)
+                    continue
                 if attempt["invocation"]["mode"] != "cli" or not stages.attempt_active(attempt):
                     continue
                 try:
@@ -1124,6 +1508,8 @@ class Daemon:
                 pass
 
     def quarantine(self, scope, attempt, reason):
+        if attempt.get("auxiliary"):
+            self._scrub_auxiliary_spool(attempt, self.home / "spool" / attempt["attempt_id"])
         if attempt["state"] == "SUSPECT" and attempt.get("reconciliation_error") == reason:
             return
         self.core.store.db.execute("BEGIN IMMEDIATE")
@@ -1131,6 +1517,8 @@ class Daemon:
             attempt.update(state="SUSPECT", reconciliation_error=reason, suspect_diagnostics=suspect_diagnostics(attempt))
             self.core.store.put(scope, "attempt", attempt["attempt_id"], attempt, attempt["revision"])
             binding = correlation(scope, {}, record=attempt)
+            if attempt.get("auxiliary"):
+                binding["auxiliary"] = True
             self.core.store.event(scope, "attempt.suspect", {"attempt_id": attempt["attempt_id"], "reason": reason, **binding})
             self.core.store.db.execute("COMMIT")
         except BaseException:
@@ -1209,6 +1597,8 @@ class Daemon:
         if can_bind and awaiting_bind and (folder / "child.json").exists():
             attempt = self.core.execute("subagent.bind", {"scope_id": scope, **stage, "request_id": "bind-" + attempt["attempt_id"],
                 "attempt_id": attempt["attempt_id"], "expected_revision": attempt["revision"], "handle": {"spool": attempt["attempt_id"]}}, caller)["result"]
+        if attempt.get("auxiliary"):
+            self._scrub_auxiliary_spool(attempt, folder, names=("progress.json",))
         exit_path = folder / "exit.json"
         if not exit_path.exists():
             scope_bound = (folder / macos_runner.SCOPE).exists()
@@ -1261,6 +1651,9 @@ class Daemon:
         if not confirmed:
             self.quarantine(scope, attempt, "Process tree termination remains unconfirmed")
             return
+        if attempt.get("auxiliary"):
+            self._finish_harness_attempt(scope, attempt, folder, exit_info, missing_receipt)
+            return
         if missing_receipt:
             error, diagnostic = self._missing_exit_diagnostic(folder, exit_info)
             diagnostic_ref = self.core.store.object_put(scope, diagnostic)
@@ -1303,6 +1696,97 @@ class Daemon:
             self.core.execute("subagent.confirm_exit", {"scope_id": scope, **stage, "request_id": "exit-" + attempt["attempt_id"],
                 "attempt_id": attempt["attempt_id"], "expected_revision": attempt["revision"], "exit_code": exit_info["exit_code"],
                 "evidence_ref": str(folder / "exit.json"), "failure_class": failure, **non_start, **extra}, caller)
+
+    def _scrub_spool_file(self, path, sensitive):
+        if not sensitive:
+            return
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        try:
+            with os.fdopen(os.open(path, flags), "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    return
+                raw = stream.read(max(1024 * 1024 + 65536, min(info.st_size, 8 * 1024 * 1024)))
+        except OSError:
+            return
+        redacted = runner.redact(raw, sensitive)
+        if redacted != raw:
+            tmp = path.with_name(f".{path.name}.scrub.{os.getpid()}")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            try:
+                stream = os.fdopen(fd, "wb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with stream as out:
+                out.write(redacted)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(tmp, path)
+
+    def _scrub_auxiliary_spool(self, attempt, folder, *, names=("stdout.log", "stderr.log", "progress.json")):
+        extra_sensitive = self._harness_redactions.get(attempt["attempt_id"], ())
+        spool_sensitive = (*runner.environment_secrets(), *extra_sensitive)
+        for spool_name in names:
+            self._scrub_spool_file(folder / spool_name, spool_sensitive)
+
+    def _finish_harness_attempt(self, scope, attempt, folder, exit_info, missing_receipt):
+        cancelled = (attempt.get("cancel_requested") or attempt["state"] == "CANCEL_REQUESTED"
+                     or exit_info.get("failure_class") in {"CANCELLED", "CANCELLED_BEFORE_START"})
+        failure = exit_info.get("failure_class")
+        output = ""
+        extra_sensitive = self._harness_redactions.get(attempt["attempt_id"], ())
+        visual_review_output = attempt.get("managed_visual_review") is True
+        if cancelled:
+            status, error, failure = "CANCELLED", None, "CANCELLED"
+        elif not missing_receipt and exit_info["exit_code"] == 0 and not failure:
+            status, error = "SUCCEEDED", None
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            try:
+                with os.fdopen(os.open(folder / "stdout.log", flags), "rb") as stream:
+                    info = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        raise OSError("Invalid output spool file")
+                    limit = 1024 * 1024
+                    if visual_review_output:
+                        policy = self.core.project(scope)["policy"]
+                        limit = min(limit, policy.get("log_limit_bytes", limit))
+                        # A capped log cannot prove that the JSON was the entire response.
+                        if info.st_size >= limit:
+                            raise ValueError("Visual reviewer output reached the log limit")
+                    output = stream.read(limit).decode("utf-8", errors="strict" if visual_review_output else "replace")
+            except (OSError, ValueError):
+                status, error, failure = "FAILED", "Managed harness output spool is unreadable", "RESULT_INVALID"
+        else:
+            status = "FAILED"
+            failure = failure or "EXECUTION_FAILED"
+            error = exit_info.get("error") or failure
+        self._scrub_auxiliary_spool(attempt, folder)
+        failure_observation = None
+        with _transaction(self.core.store.db, write=True):
+            attempt = self.core.attempt(scope, attempt["attempt_id"])
+            project = self.core.project(scope)
+            assert_authority(project)
+            stages.require_current_run(project, attempt["run_id"])
+            if not stages.attempt_active(attempt):
+                return
+            attempt["exit_code"] = exit_info.get("exit_code")
+            if exit_info.get("not_started") is True:
+                attempt["not_started"] = True
+            if attempt.get("cancel_requested") is True:
+                status, error, failure, output = "CANCELLED", None, "CANCELLED", ""
+            if status == "FAILED" and failure in TERMINAL_RESOURCE_FAILURES and self.core.resources is not None:
+                failure_observation = self.core.resources.failure_observation(
+                    attempt["option_id"], failure, source="execution:" + attempt["attempt_id"])
+                arguments = {key: failure_observation[key] for key in ("option_id", "failure", "source", "checked_at", "retry_at")}
+                self.core.store.put("authority", "resource_failure", attempt["attempt_id"], {"arguments": arguments}, None)
+            harness_dispatch.finish(
+                self.core, scope, attempt, status=status, output=output, error=error,
+                failure_class=failure, extra_sensitive=extra_sensitive,
+            )
+        self._harness_redactions.pop(attempt["attempt_id"], None)
+        if failure_observation is not None:
+            self.core.resources.publish_failure(failure_observation)
 
     async def serve(self):
         socket = self.home / "delivery.sock"

@@ -125,6 +125,8 @@
     RETRY_BLOCKED_TASK: '该任务已受阻（BLOCKED），或 Worker 结束时没有留下经校验的 Git 产出（如 RESULT_INVALID: no_git_output）。执行 task.retry 会把它重置为 READY，在同一 worktree 上重新进入受管派发；控制台不会自动重试，执行前可先只读查看受阻原因。',
     RECONCILE_SUSPECT: '需操作员只读确认真实状态与隔离，不会自动重试。',
     RECONCILE_UNKNOWN_REMOTE: '结果未知的外部操作须先只读核对，不会自动重放。',
+    EVALUATE_VISUAL_REVIEW: '独立审美复核槽位已就绪：review.evaluate_visual 经受管只读通道，把持久化截图、冻结的设计基线与 ui_probe 客观指标派发给 visual_review 候选（默认异家优先），不注入 Develop 对话、代码 diff 或测试源码。审阅须返回严格双轴 JSON，PASS 要求人体工学与视觉审美同时通过；回执绑定作者与审阅模型家族溯源。',
+    RECORD_VISUAL_REVIEW: '未配置或暂无可用的独立审美复核槽位，已降级为 Leader 手工复核：先用 verification.screenshots 查看当前验证截图，再以 review.record_visual 记录 PASS 或 NEEDS_POLISH（可附 reviewer_model、reviewer_harness、reviewer_effort 溯源）。手工记录标记为 leader_manual；若项目策略要求独立复核，则不能据此冻结候选。',
   };
   // Machine availability / exclusion codes -> readable Chinese reason + actionable hint.
   const REASONS = {
@@ -184,9 +186,24 @@
     merged: '已合并', completed_pr: 'PR 已合并', released: '已发布',
   };
   const ACTIVE_STATES = new Set(['RUNNING', 'STARTING', 'WAITING_INPUT', 'CANCEL_REQUESTED', 'RESERVED', 'SUSPECT', 'LOST']);
+  // resources.infer_model_family vocabulary -> display label; anything else renders as-is under the neutral tone.
+  const FAMILY_LABELS = { claude: 'Claude', gemini: 'Gemini', gpt: 'GPT', deepseek: 'DeepSeek', qwen: 'Qwen', other: '其他' };
+  const ROLE_LABELS = { visual_review: 'visual_review · 独立审美复核' };
+  const VISUAL_SOURCES = {
+    managed_slot: { label: '独立只读槽位', hint: 'review.evaluate_visual 受管只读派发，上下文隔离' },
+    leader_manual: { label: 'Leader 手工复核', hint: 'review.record_visual 手工记录（优雅降级路径）' },
+  };
 
   const stateBadge = (s) => h('span', { class: cls('badge', STATE_TONE[s] && 'badge--' + STATE_TONE[s]) }, STATE_LABELS[s] || s || '未知');
   const unknownMark = (label = '未知') => h('em', { class: 'unknown', title: '没有可信读数，不做推算' }, label);
+  const familyKey = (f) => (typeof f === 'string' && f.trim() ? f.trim().toLowerCase() : '');
+  const familyLabel = (f) => { const k = familyKey(f); return k ? FAMILY_LABELS[k] || String(f) : ''; };
+  // model_family badge; the tone is keyed off the known family vocabulary via a data attribute (no inline styles).
+  const famBadge = (f, extra) => {
+    const k = familyKey(f);
+    if (!k) return null;
+    return h('span', { class: cls('fam', extra), 'data-family': FAMILY_LABELS[k] ? k : 'other', title: 'model_family · ' + k }, familyLabel(k));
+  };
 
   // ---------------------------------------------------------------- readable ids, copyable commands, guidance
   const shortId = (id) => { const s = String(id ?? ''); return s.length > 16 ? s.slice(0, 12) + '…' : s; };
@@ -314,6 +331,7 @@
       model: first(entry.model, inner.model, opt.model, opt.model_id),
       effort: first(entry.effort, inner.effort, opt.effort, opt.reasoning_effort),
       harness: first(entry.harness, inner.harness, opt.harness, opt.host),
+      modelFamily: first(opt.model_family, entry.model_family, inner.model_family),
       roles: roleList === undefined ? [] : Array.isArray(roleList) ? roleList.map(String) : [String(roleList)],
       enabled: opt.enabled !== false,
       groupEnabled: opt.group_enabled !== false,
@@ -828,6 +846,11 @@
     const status = $('dp-status');
     delete status.dataset.tone;
     if (!state.route) return;
+    if (state.route.request && state.route.request.role === 'visual_review') {
+      status.dataset.tone = 'error';
+      status.textContent = 'visual_review 为只读审美复核槽位，请通过 review.evaluate_visual 触发。';
+      return;
+    }
     const task = $('rp-task').value.trim();
     if (!task) { status.dataset.tone = 'error'; status.textContent = '派发需要任务 ID：在上方填写后重新预演。'; return; }
     if (!$('dp-confirm').checked) { status.dataset.tone = 'error'; status.textContent = '请先确认操作员授权。'; return; }
@@ -984,7 +1007,8 @@
         h('td', null,
           h('div', { class: 'model' },
             h('span', { class: 'name' }, o.model || o.label || '模型未声明'),
-            o.effort ? h('span', { class: 'effort', title: '推理档' }, o.effort) : null),
+            o.effort ? h('span', { class: 'effort', title: '推理档' }, o.effort) : null,
+            famBadge(o.modelFamily)),
           idTag(o.id, 'sub')),
         h('td', null,
           h('span', { class: 'host mono' }, o.harness || '宿主未声明'),
@@ -1035,11 +1059,25 @@
     fill(projectSel, state.projects.length
       ? state.projects.map((p) => h('option', { value: p.id, selected: p.id === keepProject }, p.name ? p.name + ' · ' + p.id : p.id))
       : h('option', { value: '' }, '— 尚无项目 —'));
-    const roles = new Set(['test', 'develop', 'review']);
+    const roles = new Set(['test', 'develop', 'review', 'visual_review']);
     state.options.forEach((o) => o.roles.forEach((r) => roles.add(r)));
+    // Per-role model families on offer, e.g. "visual_review · 独立审美复核 — Claude / Gemini".
+    const familiesByRole = new Map();
+    state.options.forEach((o) => {
+      if (!o.modelFamily) return;
+      o.roles.forEach((r) => {
+        const set = familiesByRole.get(r) || new Set();
+        set.add(FAMILY_LABELS[o.modelFamily] || o.modelFamily);
+        familiesByRole.set(r, set);
+      });
+    });
     const roleSel = $('rp-role');
     const keepRole = state.routeForm.role ?? 'test';
-    fill(roleSel, Array.from(roles).map((r) => h('option', { value: r, selected: r === keepRole }, r)));
+    fill(roleSel, Array.from(roles).map((r) => {
+      const fams = familiesByRole.get(r);
+      const label = (ROLE_LABELS[r] || r) + (fams && fams.size ? ' — ' + Array.from(fams).join(' / ') : '');
+      return h('option', { value: r, selected: r === keepRole }, label);
+    }));
     const keepGroups = state.routeForm.groups;
     fill($('rp-groups'), state.groups.length
       ? state.groups.map((g) => h('label', { class: 'check' },
@@ -1070,7 +1108,7 @@
       h('h3', { class: 'rp-title' }, '合格候选（按链顺序）'),
       candidates.length
         ? h('ol', { class: 'cands' }, candidates.map((o) => h('li', { class: 'cand' },
-          h('div', null, h('span', { class: 'cand__model' }, optionTitle(o)), meta(o)),
+          h('div', null, h('span', { class: 'cand__model' }, optionTitle(o)), famBadge(o.modelFamily, 'fam--inline'), meta(o)),
           h('div', { class: 'cand__reason' },
             h('span', { class: 'badge' }, reasonLabel(o.availability) || '可选'),
             o.basis && o.basis !== o.availability ? h('small', { title: showValue(o.basis) }, reasonLabel(showValue(o.basis))) : null))))
@@ -1090,7 +1128,7 @@
           const reason = blockReason(o);
           const info = reasonInfo(reason);
           return h('li', { class: 'cand cand--excluded' },
-            h('div', null, h('span', { class: 'cand__model' }, optionTitle(o)), meta(o)),
+            h('div', null, h('span', { class: 'cand__model' }, optionTitle(o)), famBadge(o.modelFamily, 'fam--inline'), meta(o)),
             h('div', { class: 'cand__reason' },
               h('span', { class: cls('badge', reasonTone(reason)) }, info ? info.label : h('span', { class: 'code' }, reason)),
               info ? h('small', { class: 'code' }, reason) : null,
@@ -1098,9 +1136,18 @@
               o.detail ? h('small', null, showValue(o.detail)) : null));
         }))
         : null);
+    const routeRole = state.route && state.route.request ? state.route.request.role : null;
+    if (routeRole === 'visual_review') {
+      box.appendChild(h('p', { class: 'note' },
+        'visual_review 为独立只读视觉审美复核槽位，不通过普通任务派发（task.dispatch）执行；请在目标验证完成后使用 review.evaluate_visual 受管触发。'));
+      box.hidden = false;
+      $('dp-box').hidden = true;
+      $('dp-status').textContent = '';
+      return;
+    }
     box.hidden = false;
     fill($('dp-option'), h('option', { value: '' }, '按候选链顺序'),
-      candidates.map((o) => h('option', { value: o.id }, [optionTitle(o), o.harness].filter(Boolean).join(' · ') + ' — ' + shortId(o.id))));
+      candidates.map((o) => h('option', { value: o.id }, [optionTitle(o), o.harness, familyLabel(o.modelFamily)].filter(Boolean).join(' · ') + ' — ' + shortId(o.id))));
     $('dp-box').hidden = false;
     $('dp-status').textContent = '';
     syncDispatchButton();
@@ -1427,6 +1474,7 @@
       ? '基线已确认' + (ps.baseline_ref ? ' · ' + ps.baseline_ref : '') + '。Agent 交付至多到达技术完成；verified、合入 main 与发布只由项目负责人决定。'
       : '基线尚未确认：确认前不会提交计划或启动受管 Worker（见“需要人的决定”）。');
     const { notStarted } = renderNextActions(b, ps, tasks, oracles);
+    renderVisualReview(b);
 
     const gaps = listify(b.evidence_gaps, 'code');
     setText($('gap-count'), gaps.length ? gaps.length + ' 项' : notStarted ? '未开始' : '');
@@ -1537,6 +1585,214 @@
 
     $('raw-md').textContent = typeof b.markdown === 'string' && b.markdown.trim() ? b.markdown : '（简报未提供 Markdown）';
     $('raw-json').textContent = JSON.stringify(b, null, 2);
+  }
+  // ---------------------------------------------------------------- R90 · 独立视觉审美复核
+  // project.brief.visual_review_summary (+ details.visual_reviews): slot readiness, latest dual-axis verdict,
+  // author -> reviewer model-family provenance and findings. Read-only display; the console never records a verdict.
+  const strArr = (v) => (Array.isArray(v) ? v : v === undefined || v === null || v === '' ? [] : [v])
+    .filter((x) => x !== null && x !== undefined && String(x).trim() !== '').map((x) => String(x).trim());
+  const uniq = (list) => Array.from(new Set(list));
+  function whenText(v) {
+    if (typeof v === 'number' && Number.isFinite(v)) return ago(new Date(v < 1e12 ? v * 1000 : v).toISOString());
+    return typeof v === 'string' && v ? ago(v) : '';
+  }
+  const verdictKey = (r) => {
+    const v = isObj(r) ? String(r.verdict || '').toUpperCase() : '';
+    return v === 'PASS' || v === 'NEEDS_POLISH' ? v : '';
+  };
+  const VERDICT_VIEW = {
+    PASS: { tone: 'pass', word: 'PASS', label: '通过 · 双轴达标' },
+    NEEDS_POLISH: { tone: 'polish', word: 'NEEDS_POLISH', label: '需打磨 · 暂不可冻结候选' },
+    '': { tone: 'pending', word: '待复核', label: '尚无可采信的判定' },
+  };
+  const RELATION_VIEW = {
+    hetero: ['异家交叉复核', '审阅模型家族不在作者家族之内，可规避同源审美盲区。'],
+    same: ['同家族复核 · same_family_warning', '审阅与作者同属一个模型家族：仅在无异家候选时允许，判定存在同源偏好风险。'],
+    unknown: ['家族溯源不完整', '缺少作者或审阅模型家族（手工复核可能未附 reviewer_model），无法判定是否异家。'],
+  };
+  function slotView(s) {
+    if (s.slot_configured === true && s.slot_available === true) {
+      return { tone: 'ready', label: '已就绪',
+        text: '需要视觉复核时，next_actions 推荐 review.evaluate_visual：受管只读派发到独立审美槽位，默认优先选择与作者不同家族的候选。' };
+    }
+    if (s.slot_configured === true) {
+      return { tone: 'idle', label: '已配置暂不可用',
+        text: '已登记 visual_review 角色，但当前暂无可派发候选（可能宿主尚未探活、条目/资源组已停用、并发名额已满或缺少受管适配器）；在此之前沿用 Leader 手工 review.record_visual。' };
+    }
+    if (s.slot_configured === false) {
+      return { tone: 'manual', label: '未配置・手工降级',
+        text: '资源池未登记 visual_review 角色：视觉复核优雅降级为 Leader 手工 review.record_visual。在 resources.json 的 pool 中登记该角色即可启用独立槽位。' };
+    }
+    return { tone: 'unknown', label: '槽位状态未知',
+      text: '简报未提供 slot_configured / slot_available；不做推算，按 Leader 手工 review.record_visual 流程处理。' };
+  }
+  function visualProvenance(s, latest) {
+    const rp = isObj(s.reviewer_provenance) ? s.reviewer_provenance : {};
+    const ap = isObj(s.author_provenance) ? s.author_provenance : {};
+    const lr = isObj(latest) ? latest : {};
+    const reviewer = {
+      model: pick(rp.reviewer_model, rp.model, lr.reviewer_model),
+      family: familyKey(pick(rp.reviewer_family, rp.model_family, rp.family, lr.reviewer_family)),
+      harness: pick(rp.reviewer_harness, rp.harness, lr.reviewer_harness),
+      effort: pick(rp.reviewer_effort, rp.effort, lr.reviewer_effort),
+      id: pick(rp.reviewer_id, lr.reviewer_id),
+    };
+    const families = uniq(strArr(pick(ap.author_families, ap.families, lr.author_families)).map(familyKey).filter(Boolean));
+    const models = uniq(strArr(pick(ap.author_models, ap.models, lr.author_models)));
+    const flagged = [rp.same_family_warning, ap.same_family_warning, s.same_family_warning, lr.same_family_warning].some((v) => v === true);
+    const overlap = Boolean(reviewer.family) && families.includes(reviewer.family);
+    const relation = flagged || overlap ? 'same' : reviewer.family && families.length ? 'hetero' : 'unknown';
+    return { reviewer, author: { families, models }, relation, evidence: pick(lr.evidence_ref, rp.evidence_ref) };
+  }
+  const sourceInfo = (src) => VISUAL_SOURCES[String(src || '')] || null;
+  function sourceTag(src) {
+    const info = sourceInfo(src);
+    return h('span', { class: cls('vr-source', 'vr-source--' + (info ? src : 'unknown')), title: info ? info.hint : '简报未声明 review_source' },
+      info ? info.label : '来源未声明', src ? h('span', { class: 'code' }, String(src)) : null);
+  }
+  function axisPill(label, key, value) {
+    const st = value === true ? 'pass' : value === false ? 'fail' : 'na';
+    return h('span', { class: 'vr-axis', 'data-state': st, title: key },
+      h('span', { class: 'vr-axis__mark', 'aria-hidden': 'true' }),
+      h('span', { class: 'vr-axis__label' }, label),
+      h('span', { class: 'vr-axis__state' }, st === 'pass' ? '通过' : st === 'fail' ? '未通过' : '未报告'));
+  }
+  function visualCandidate(c) {
+    const st = c.available === true ? 'up' : c.available === false ? 'down' : 'unknown';
+    return h('li', { class: 'vr-cand', 'data-state': st, title: c.id },
+      h('span', { class: 'vr-cand__dot', 'aria-hidden': 'true' }),
+      h('span', { class: 'vr-cand__main' },
+        h('span', { class: 'vr-cand__model' }, c.model || c.label || shortId(c.id)),
+        c.effort ? h('span', { class: 'effort', title: '推理档' }, c.effort) : null,
+        famBadge(c.modelFamily)),
+      h('span', { class: 'vr-cand__meta' },
+        c.harness ? h('span', { class: 'mono' }, c.harness) : '宿主未声明',
+        h('span', { class: 'vr-cand__state' }, st === 'up' ? '可派发' : st === 'down' ? '暂不可用' : '可用性未知')));
+  }
+  function provenanceStrip(prov) {
+    const { reviewer, author, relation } = prov;
+    const [relLabel, relWhy] = RELATION_VIEW[relation];
+    const reviewerLine = [reviewer.model, reviewer.effort, reviewer.harness].filter(Boolean).join(' · ') || reviewer.id;
+    return h('div', { class: 'vr-prov', 'data-relation': relation, role: 'group', 'aria-label': '作者 → 审阅 溯源回执' },
+      h('div', { class: 'vr-prov__side' },
+        h('p', { class: 'vr-prov__label' }, '作者', h('span', { class: 'code' }, 'author_provenance')),
+        h('div', { class: 'vr-prov__fams' }, author.families.length ? author.families.map((f) => famBadge(f)) : unknownMark('家族未知')),
+        author.models.length ? h('p', { class: 'vr-prov__models mono' }, author.models.join(' · ')) : null),
+      h('span', { class: 'vr-prov__arrow', 'aria-hidden': 'true' }, '→'),
+      h('div', { class: 'vr-prov__side' },
+        h('p', { class: 'vr-prov__label' }, '审阅', h('span', { class: 'code' }, 'reviewer_provenance')),
+        h('div', { class: 'vr-prov__fams' }, famBadge(reviewer.family) || unknownMark('家族未知')),
+        reviewerLine ? h('p', { class: 'vr-prov__models mono' }, reviewerLine) : null),
+      h('p', { class: 'vr-prov__verdict' },
+        h('span', { class: 'vr-prov__rel' }, relLabel),
+        h('span', { class: 'vr-prov__why' }, relWhy),
+        prov.evidence ? h('span', { class: 'vr-prov__ref' }, '回执 ', idTag(prov.evidence)) : null));
+  }
+  function renderVisualReview(b) {
+    const card = $('vr-card');
+    const s = isObj(b.visual_review_summary) ? b.visual_review_summary : null;
+    const details = isObj(b.details) ? b.details : {};
+    const history = (Array.isArray(details.visual_reviews) ? details.visual_reviews : []).filter(isObj);
+    if (!s && !history.length) { card.hidden = true; return; }
+    card.hidden = false;
+    const vrs = s || {};
+    const latest = isObj(vrs.latest_review) ? vrs.latest_review : history.length ? history[history.length - 1] : null;
+
+    const req = $('vr-required');
+    req.className = cls('badge', vrs.required === true ? 'badge--ink' : 'badge--outline');
+    req.textContent = vrs.required === true ? '本轮需要视觉复核' : vrs.required === false ? '本轮无需视觉复核' : '';
+    const approved = vrs.current_verification_approved === true;
+    const appr = $('vr-approval');
+    appr.className = cls('badge', approved ? 'badge--done' : 'badge--warn');
+    appr.textContent = approved ? '当前验证已获视觉 PASS' : vrs.required === true ? '当前验证待视觉复核' : '';
+
+    // Slot column: configured / available state + configured_candidates with model_family badges.
+    const slot = slotView(vrs);
+    const cands = listify(vrs.configured_candidates, 'option_id').map(normOption);
+    const up = cands.filter((c) => c.available === true).length;
+    fill($('vr-slot'),
+      h('div', { class: 'vr-slot', 'data-tone': slot.tone },
+        h('span', { class: 'vr-slot__pill' }, slot.label),
+        h('p', { class: 'vr-slot__text' }, slot.text)),
+      h('div', { class: 'vr-cands' },
+        h('p', { class: 'vr-cands__label' }, '已配置候选',
+          h('span', { class: 'vr-cands__count mono' }, cands.length ? up + ' / ' + cands.length + ' 可派发' : '0')),
+        cands.length
+          ? h('ul', { class: 'vr-cands__list' }, cands.map(visualCandidate))
+          : h('p', { class: 'vr-cands__none' }, '资源池中没有登记 visual_review 角色的候选。')),
+      slot.tone === 'idle' ? cmdBlock(BOOTSTRAP_COMMAND, '复制宿主探活命令') : null);
+
+    // Verdict column: latest review, dual axes, provenance receipt, summary + findings (or a graceful empty state).
+    const ready = slot.tone === 'ready';
+    if (!latest) {
+      fill($('vr-latest'), h('div', { class: 'vr-empty' },
+        h('span', { class: 'vr-empty__word mono' }, '待复核'),
+        h('p', { class: 'vr-empty__title' }, '尚无视觉复核记录'),
+        h('p', { class: 'vr-empty__text' }, ready
+          ? '本地验证通过且留有持久化截图后，可由 review.evaluate_visual 派发独立只读审美复核；结果会以双轴判定与溯源回执出现在这里。'
+          : '本地验证通过且留有持久化截图后，由 Leader 查看 verification.screenshots 并以 review.record_visual 记录判定。'),
+        vrs.verification_id ? h('p', { class: 'vr-empty__bind' }, '当前验证 ', idTag(vrs.verification_id)) : null));
+    } else {
+      const vk = verdictKey(latest);
+      const view = VERDICT_VIEW[vk];
+      const source = pick(vrs.latest_review_source, latest.review_source);
+      const independent = [vrs.independent_readonly, latest.independent_readonly].find((v) => typeof v === 'boolean');
+      const findings = strArr(latest.findings);
+      const summary = typeof latest.summary === 'string' ? latest.summary.trim() : '';
+      const bound = pick(latest.verification_id);
+      const stale = Boolean(bound && vrs.verification_id && bound !== vrs.verification_id);
+      const when = whenText(pick(latest.recorded_at, latest.created_at, latest.updated_at));
+      fill($('vr-latest'),
+        h('div', { class: 'vr-hero', 'data-tone': view.tone },
+          h('div', { class: 'vr-hero__verdict' },
+            h('span', { class: 'vr-hero__word mono' }, view.word),
+            h('span', { class: 'vr-hero__label' }, view.label)),
+          h('div', { class: 'vr-hero__meta' },
+            sourceTag(source),
+            independent === true ? h('span', { class: 'badge' }, '上下文隔离 · 只读')
+              : independent === false ? h('span', { class: 'badge badge--muted', title: 'independent_readonly = false' }, '非独立只读') : null,
+            bound ? h('span', { class: 'vr-hero__bind' }, '验证 ', idTag(bound)) : null,
+            when ? h('span', { class: 'vr-hero__when' }, when) : null)),
+        stale ? h('p', { class: 'vr-stale' }, '该判定绑定较早的验证 ', idTag(bound), '；当前验证 ', idTag(vrs.verification_id), ' 尚未复核，不计入候选冻结。') : null,
+        h('div', { class: 'vr-axes', role: 'group', 'aria-label': '双轴判定' },
+          axisPill('人体工学', 'ergonomics_passed', latest.ergonomics_passed),
+          axisPill('视觉审美', 'aesthetics_passed', latest.aesthetics_passed)),
+        provenanceStrip(visualProvenance(vrs, latest)),
+        summary ? h('p', { class: 'vr-summary' }, summary) : null,
+        findings.length
+          ? h('div', { class: 'vr-findings' },
+            h('p', { class: 'vr-findings__label' }, '复核发现', h('b', null, String(findings.length))),
+            h('ol', { class: 'vr-findings__list' }, findings.map((f) => h('li', null, f))))
+          : h('p', { class: 'vr-findings__none' }, vk === 'PASS' ? '未记录待改进项。' : '判定未附带 findings。'));
+    }
+
+    // Ledger: details.visual_reviews for the current run, newest first; keeps the user's open/closed choice across refreshes.
+    const box = $('vr-history');
+    if (!history.length) { box.hidden = true; box.replaceChildren(); return; }
+    const prev = box.querySelector('details');
+    const latestId = latest ? latest.review_id : undefined;
+    fill(box, h('details', { class: 'vr-ledger', open: prev ? prev.open : false },
+      h('summary', null, '本轮复核记录', h('span', { class: 'mono' }, 'details.visual_reviews · ' + history.length)),
+      h('ol', { class: 'vr-ledger__list' }, history.slice().reverse().map((r) => {
+        const vk = verdictKey(r);
+        const info = sourceInfo(r.review_source);
+        const when = whenText(pick(r.recorded_at, r.created_at, r.updated_at));
+        const axes = [['人体工学', r.ergonomics_passed], ['视觉审美', r.aesthetics_passed]]
+          .filter(([, v]) => typeof v === 'boolean').map(([k, v]) => k + (v ? ' ✓' : ' ✕')).join(' · ');
+        return h('li', { class: 'vr-row', 'data-current': latestId !== undefined && r.review_id === latestId ? 'true' : null },
+          h('span', { class: cls('badge', vk === 'PASS' ? 'badge--done' : vk === 'NEEDS_POLISH' ? 'badge--warn' : 'badge--muted') }, vk || '未知'),
+          h('span', { class: 'vr-row__who' },
+            famBadge(r.reviewer_family),
+            h('span', null, pick(r.reviewer_model, r.reviewer_id, '审阅者未声明')),
+            h('span', { class: 'vr-row__src' }, info ? info.label : '来源未声明'),
+            r.same_family_warning === true ? h('span', { class: 'badge badge--warn' }, '同家族') : null),
+          h('span', { class: 'vr-row__meta' },
+            r.review_id ? idTag(r.review_id) : null,
+            r.verification_id ? ['  · 验证 ', idTag(r.verification_id)] : null,
+            axes ? '  · ' + axes : null,
+            when ? '  · ' + when : null));
+      }))));
+    box.hidden = false;
   }
   // brief.next_actions + empty-project guard: DRAFT / BASELINED with no tasks and no Oracle is "not started", never "all clear".
   function renderNextActions(b, ps, tasks, oracles) {
@@ -2128,8 +2384,8 @@
       options: [
         { option_id: 'agy/gemini-4-carbon/xhigh', config_group: 'gemini-sub', harness: 'agy native', model: 'Gemini 4 Carbon', effort: 'xhigh', roles: ['leader'], enabled: true },
         { option_id: 'agy/gemini-4-neon/xhigh', config_group: 'gemini-sub', harness: 'agy native', model: 'Gemini 4 Neon', effort: 'xhigh', roles: ['develop', 'test'], enabled: true },
-        { option_id: 'agy/gemini-4-neon/high', config_group: 'gemini-sub', harness: 'agy native', model: 'Gemini 4 Neon', effort: 'high', roles: ['review'], enabled: true },
-        { option_id: 'agy/claude-opus-5-5/high', config_group: 'claude-agy', harness: 'agy native', model: 'Claude Opus 5.5', effort: 'high', roles: ['develop', 'design'], enabled: true },
+        { option_id: 'agy/gemini-4-neon/high', config_group: 'gemini-sub', harness: 'agy native', model: 'Gemini 4 Neon', effort: 'high', roles: ['review', 'visual_review'], enabled: true },
+        { option_id: 'agy/claude-opus-5-5/high', config_group: 'claude-agy', harness: 'agy native', model: 'Claude Opus 5.5', effort: 'high', roles: ['develop', 'design', 'visual_review'], enabled: true },
         { option_id: 'codex/gpt-6.2-sol/high', config_group: 'codex-pro', harness: 'codex exec', model: 'GPT-6.2-Sol', effort: 'high', roles: ['develop', 'test'], enabled: true },
         { option_id: 'codex/gpt-6-astra/medium', config_group: 'codex-pro', harness: 'codex exec', model: 'GPT-6 Astra', effort: 'medium', roles: ['develop', 'review', 'test'], enabled: true },
         { option_id: 'dsh/omlx-coder/local', config_group: 'studio-omlx', harness: 'DSH headless', model: 'DSH → oMLX', effort: 'local', roles: ['support', 'test'], enabled: true },
@@ -2144,6 +2400,16 @@
       lastExpected: null,
     };
     const optionById = (id) => d.options.find((o) => o.option_id === id);
+    // Mirror resources.infer_model_family for the demo's display model names.
+    function familyOf(model, harness) {
+      const m = String(model || '').toLowerCase();
+      if (/claude|opus|sonnet|haiku/.test(m)) return 'claude';
+      if (/gemini/.test(m)) return 'gemini';
+      if (/gpt|codex|\bo[134]\b/.test(m)) return 'gpt';
+      if (/deepseek/.test(m)) return 'deepseek';
+      if (/qwen/.test(m)) return 'qwen';
+      return /^agy/.test(String(harness || '')) && !m ? 'gemini' : 'other';
+    }
     function fnv(str, seed) {
       let x = seed >>> 0;
       for (let i = 0; i < str.length; i += 1) { x ^= str.charCodeAt(i); x = Math.imul(x, 16777619) >>> 0; }
@@ -2201,7 +2467,7 @@
     function optionView(o) {
       const a = availabilityOf(o);
       const available = a.availability === 'EXPECTED_AVAILABLE';
-      return { option_id: o.option_id, config_group: o.config_group, roles: o.roles.slice(),
+      return { option_id: o.option_id, config_group: o.config_group, roles: o.roles.slice(), model_family: familyOf(o.model, o.harness),
         entry: { model: o.model, effort: o.effort, harness: o.harness }, enabled: o.enabled,
         group_enabled: d.groups[o.config_group].enabled, ...a, available, reasons: available ? [] : [a.basis] };
     }
@@ -2214,10 +2480,55 @@
         projects: clone(d.projects), latest_cursor: d.cursor, route_preview: null,
       };
     }
+    // Mirror project.brief.visual_review_summary slot fields: derived live from the demo pool, so toggling an
+    // option or group in 模型档位 flips the card between 已就绪 / 已配置未探活 / 未配置・手工降级.
+    function visualSlot() {
+      const gv = groupsView();
+      const configured_candidates = d.options.filter((o) => o.roles.includes('visual_review')).map((o) => {
+        const cap = gv[o.config_group];
+        const hasCapacity = Boolean(cap && cap.available_for_admission > 0);
+        return {
+          option_id: o.option_id, model: o.model, effort: o.effort, harness: o.harness,
+          model_family: familyOf(o.model, o.harness),
+          available: availabilityOf(o).availability === 'EXPECTED_AVAILABLE' && hasCapacity,
+        };
+      });
+      return {
+        slot_configured: configured_candidates.length > 0,
+        slot_available: configured_candidates.some((c) => c.available),
+        configured_candidates,
+      };
+    }
+    const VR_AUTHORS = { author_models: ['Claude Opus 5.5', 'GPT-6.2-Sol'], author_families: ['claude', 'gpt'] };
+    const VISUAL_REVIEWS = [
+      { review_id: 'vr-r10-console-01', verification_id: 'lv-r10-console-01', run_id: 'run-m3-r10', combined_tree: '5b0e7d21c94f3a68e1d2b7c05f9a4e3d16c8b2f0',
+        verdict: 'NEEDS_POLISH', ergonomics_passed: false, aesthetics_passed: true,
+        summary: '首轮截图中路由预演表单在 800px 以下换行错位，键盘焦点顺序与视觉顺序不一致。',
+        findings: ['路由预演表单在 800px 断点下「执行角色」与「任务 ID」两列错位，标签与输入框未对齐。', 'Tab 焦点在「差异预览」与「原子应用」之间跳回页首，与视觉阅读顺序不一致。'],
+        review_source: 'leader_manual', independent_readonly: false, reviewer_id: 'leader',
+        reviewer_model: null, reviewer_family: null, reviewer_harness: null, reviewer_effort: null,
+        ...VR_AUTHORS, same_family_warning: false, evidence_ref: null, recorded_at: Math.round(now / 1000) - 7260 },
+      { review_id: 'vr-r10-console-02', verification_id: 'lv-r10-console-02', run_id: 'run-m3-r10', combined_tree: 'a41f6c09e2d87b35c0f1e9a4d6b2c87e53f0a19d',
+        verdict: 'NEEDS_POLISH', ergonomics_passed: true, aesthetics_passed: false,
+        summary: '布局与交互已达标：断点、焦点顺序与触控尺寸均通过；色彩层级与排版节奏仍有三处打磨项，修正后可重新派发复核。',
+        findings: [
+          '「在飞与排队」中冻结标签与执行状态徽章同为高饱和深底，扫读时主次难分；建议降低 frozen-tag 的对比度。',
+          '1180px 断点下遥测条后两格数值字号回落为 18px，与前三格基线不齐，读数节奏被打断。',
+          '「需要人的决定」卡片内左侧墨色描边与顶部亮黄色条同时出现，强调信号重复，视觉重心偏左。',
+        ],
+        review_source: 'managed_slot', independent_readonly: true, reviewer_id: 'visual-slot',
+        reviewer_model: 'Gemini 4 Neon', reviewer_family: 'gemini', reviewer_harness: 'agy native', reviewer_effort: 'high',
+        option_id: 'agy/gemini-4-neon/high', attempt_id: 'att-vr-6d20f1', dispatch_id: 'dsp-vr-91ac3e',
+        ...VR_AUTHORS, same_family_warning: false, evidence_ref: 'obj:sha256:c84e1f07b2d9', recorded_at: Math.round(now / 1000) - 540 },
+    ];
+    const VR_LATEST = VISUAL_REVIEWS[VISUAL_REVIEWS.length - 1];
     function brief(pid) {
       const mine = d.attempts.filter((a) => a.project_id === pid);
       const resource = { quota_source: 'unknown', active_attempts: mine.filter((a) => ACTIVE_STATES.has(a.state)).length,
         queued_attempts: mine.filter((a) => a.state === 'QUEUED').length, configuration_revision: revision() };
+      const slot = visualSlot();
+      const noVisual = { visual_review_summary: { required: false, verification_id: null, latest_review: null, current_verification_approved: false,
+        ...slot, latest_review_source: null, independent_readonly: null, reviewer_provenance: null, author_provenance: null } };
       if (pid === 'coco-m3') {
         const tasks = [
           { task_id: 'r10-oracle', role: 'test', state: 'DONE', deliver_to: 'pr', completion_tier: 'local', delivery_outcome: 'local_verified_remote_target_pending' },
@@ -2254,6 +2565,15 @@
           ],
           resource_summary: resource,
           cross_review_summary: { target_sha: SHA, status: 'review_pending', covered_scopes: ['core'], pending_scopes: ['ui', 'shared'] },
+          visual_review_summary: {
+            required: true, verification_id: VR_LATEST.verification_id, latest_review: clone(VR_LATEST), current_verification_approved: false,
+            ...slot,
+            latest_review_source: VR_LATEST.review_source, independent_readonly: VR_LATEST.independent_readonly,
+            reviewer_provenance: { reviewer_id: VR_LATEST.reviewer_id, reviewer_model: VR_LATEST.reviewer_model, reviewer_family: VR_LATEST.reviewer_family,
+              reviewer_harness: VR_LATEST.reviewer_harness, reviewer_effort: VR_LATEST.reviewer_effort, option_id: VR_LATEST.option_id },
+            author_provenance: { author_models: VR_LATEST.author_models.slice(), author_families: VR_LATEST.author_families.slice(),
+              same_family_warning: VR_LATEST.same_family_warning },
+          },
           next_actions: [
             { code: 'RETRY_FAILED_VERIFICATION', summary: 'r9-brief 当前 attempt 的本地验证 FAILED（2 项失败用例），请先 task.retry 重新派发 Develop',
               command: "deliveryctl task.retry --payload '{\"scope_id\":\"coco-m3\",\"run_id\":\"run-m3-r10\",\"request_id\":\"retry-1\",\"task_id\":\"r9-brief\",\"expected_revision\":4,\"reason\":\"local verification FAILED: test_count_gaps_excludes_decisions\"}'",
@@ -2271,6 +2591,7 @@
                 failed_cases: ['tests/test_brief_contract.py::test_count_gaps_excludes_decisions', 'tests/test_brief_contract.py::test_count_markdown_warns_empty_project'],
                 missing_required_cases: [] },
             ],
+            visual_reviews: clone(VISUAL_REVIEWS),
           },
         };
         b.markdown = [
@@ -2278,7 +2599,8 @@
           '## 已验证', '- r10-oracle 本地组合验证通过（lv-r10-oracle-01），远端目标待交付', '- r8-intents core 范围获 Gemini 4 Neon high 只读审查 PASS', '',
           '## 技术证据缺口', ...b.evidence_gaps.map((g) => '- ' + g.code + '：' + g.message), '',
           '## 需要人的决定', ...b.pending_decisions.map((p) => '- ' + p.code + '：' + p.message), '',
-          '## 资源', '- 额度来源：未知（无实测来源，不做推算）', '- 在飞 ' + resource.active_attempts + ' · 排队 ' + resource.queued_attempts,
+          '## 资源', '- 额度来源：未知（无实测来源，不做推算）', '- 在飞 ' + resource.active_attempts + ' · 排队 ' + resource.queued_attempts, '',
+          '## 独立视觉审美复核', '- 最新判定：NEEDS_POLISH（人体工学通过 · 视觉审美未通过），独立只读槽位 Gemini 4 Neon high 审阅 Claude / GPT 作者产出',
         ].join('\n');
         return b;
       }
@@ -2288,7 +2610,7 @@
           oracles: [], task_counts: {}, tasks: [], verified_evidence: { tasks: [], local_verifications: [] }, evidence_gaps: [],
           pending_decisions: [{ code: 'BASELINE_CONFIRMATION_REQUIRED', message: '项目基线尚未确认：首轮终点是否为本地试用候选？' }],
           next_actions: [{ code: 'BASELINE_CONFIRMATION_REQUIRED', summary: '确认项目基线（先读取 baseline.confirm 契约）', command: "deliveryctl command.contract --payload '{\"command\":\"baseline.confirm\"}'" }],
-          resource_summary: resource, cross_review_summary: { target_sha: null, status: 'not_requested' }, details: null,
+          resource_summary: resource, cross_review_summary: { target_sha: null, status: 'not_requested' }, details: null, ...noVisual,
           markdown: '# Alpha · 事件去重\n\n状态：草案（DRAFT）· 基线未确认\n\n## 需要人的决定\n- BASELINE_CONFIRMATION_REQUIRED：确认首轮交付终点。',
         };
       }
@@ -2300,7 +2622,7 @@
             { code: 'PLAN_COMMIT_REQUIRED', summary: '提交任务计划与 Oracle 验收依据', command: "deliveryctl command.contract --payload '{\"command\":\"plan.commit\"}'" },
             { code: 'RUN_START_REQUIRED', summary: '计划提交后启动本轮运行', command: "deliveryctl command.contract --payload '{\"command\":\"run.start\"}'" },
           ],
-          resource_summary: resource, cross_review_summary: { target_sha: null, status: 'not_requested' }, details: null,
+          resource_summary: resource, cross_review_summary: { target_sha: null, status: 'not_requested' }, details: null, ...noVisual,
           markdown: '# Beta · 日志归档\n\n项目状态 **BASELINED**，尚未提交任务计划。\n\n下一步：plan.commit。',
         };
       }
@@ -2379,7 +2701,7 @@
       const excluded = [];
       for (const o of d.options) {
         if (!groups.includes(o.config_group)) continue;
-        const item = { option_id: o.option_id, config_group: o.config_group, role: body.role, entry: { model: o.model, effort: o.effort, harness: o.harness } };
+        const item = { option_id: o.option_id, config_group: o.config_group, role: body.role, model_family: familyOf(o.model, o.harness), entry: { model: o.model, effort: o.effort, harness: o.harness } };
         const a = availabilityOf(o);
         if (!o.roles.includes(body.role)) excluded.push({ ...item, reason: 'ROLE_MISMATCH', detail: '允许角色：' + o.roles.join(', ') });
         else if (a.availability !== 'EXPECTED_AVAILABLE') excluded.push({ ...item, ...a, reason: a.basis, reasons: [a.basis] });

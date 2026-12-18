@@ -32,7 +32,8 @@ _SUMMARY_FIELDS = ("project_id", "previous_run_id", "phase_id", "target_branch",
                    "stage_decision_ref", "stage_protection_ref")
 _HISTORICAL_KINDS = {
     "approval", "attempt", "acceptance", "candidate", "candidate_control", "candidate_review", "checkpoint", "decision", "evidence", "github_pr",
-    "historical_attempt", "job", "local_verification", "local_review", "oracle", "outbox", "promotion", "promotion_pull", "release", "remote_fact", "report", "spec_activation",
+    "harness_dispatch", "historical_attempt", "job", "local_verification", "local_review", "oracle", "outbox", "promotion", "promotion_pull", "release", "remote_fact", "report", "spec_activation",
+    "visual_review", "local_candidate",
     "spec_snapshot", "task", "verification_set",
 }
 

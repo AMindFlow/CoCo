@@ -21,8 +21,9 @@ from .storage import canonical, digest
 _KIND = "project_policy"
 _PROFILE_KIND = "project_profile"
 _STALE_CANDIDATE = "candidate_policy_stale"
+_VISUAL_REVIEW_FLAGS = {"require_independent_visual_review", "require_heterogeneous_visual_review"}
 _FIELDS = {"resources", "allow_cross_group", "context_budget_bytes", "log_limit_bytes", "permissions",
-           "permission_mode", "github", "release"}
+           "permission_mode", "github", "release"} | _VISUAL_REVIEW_FLAGS
 _GITHUB_FIELDS = {
     "pre_review_checks", "pre_review_checkout", "pre_review_context", "review_actor", "review_evidence",
     "review_policy_revision", "review_prompt_sha256",
@@ -63,6 +64,11 @@ def versions(store, project):
 
 def _changed_fields(old, new):
     return {key for key in old.keys() | new.keys() if (key in old) != (key in new) or old.get(key) != new.get(key)}
+
+
+def validate_visual_review_policy(policy):
+    for field in sorted(_VISUAL_REVIEW_FLAGS):
+        require(type(policy.get(field, False)) is bool, "INPUT_INVALID", f"{field} must be boolean")
 
 
 def release_approval_mode(policy, *, error_code="GITHUB_POLICY_MISSING"):
@@ -176,6 +182,7 @@ def _configuration(store, project, changes):
     require(isinstance(resources, dict) and resources.keys() <= {"config_groups", "constraints"},
             "INPUT_INVALID", "Use the supported project resource policy fields")
     require(type(policy.get("allow_cross_group", False)) is bool, "INPUT_INVALID", "allow_cross_group must be boolean")
+    validate_visual_review_policy(policy)
     log_limit = policy.get("log_limit_bytes", 1024 * 1024)
     require(type(log_limit) is int and log_limit > 0, "INPUT_INVALID", "log_limit_bytes must be positive")
     updated = {**project, "policy": policy}

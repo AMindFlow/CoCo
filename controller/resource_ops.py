@@ -548,6 +548,8 @@ def _sanitize_attempt(attempt, *, store_root):
         "wait_reason": attempt.get("wait_reason"),
         "cancel_requested": bool(attempt.get("cancel_requested", False)),
     }
+    if attempt.get("auxiliary") is True:
+        view.update(auxiliary=True, dispatch_id=attempt["dispatch_id"])
     if progress := _attempt_live_progress(store_root, attempt.get("attempt_id")):
         view["live_progress"] = progress
     return view
@@ -680,6 +682,7 @@ def resources_overview(controller, p, caller):
                         "config_group": group_name,
                         "role": role,
                         "entry": dict(option_meta["entry"]),
+                        "model_family": avail_item["model_family"],
                         "enabled": bool(option_meta["enabled"]),
                         "group_enabled": bool(group_enabled),
                         "availability": avail_item["availability"],

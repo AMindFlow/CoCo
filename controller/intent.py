@@ -12,8 +12,11 @@ import time
 from urllib.parse import quote
 import uuid
 
-from adapters.cli_harnesses import _ADAPTER_BY_HARNESS, _build_prompt, resolve_cli_invocation
-from . import changes, local_verification, stages
+from adapters.cli_harnesses import (
+    ADAPTERS, _ADAPTER_BY_HARNESS, _DEFAULT_BINARY_BY_ADAPTER, _build_prompt, _resolve_executable,
+    resolve_cli_invocation, safe_flag_value,
+)
+from . import changes, local_verification, stages, visual_review
 from .candidate_gate import evaluate_candidate_in_store
 from .command_contracts import SENSITIVE_FIELD_NAMES, project_delivery_mode
 from .context import PLACEHOLDER, dependency_satisfied, task_context, task_profile
@@ -44,6 +47,9 @@ URGENT_INTERVENTION_EVENTS = frozenset({"attempt.suspect", "subagent.waiting", "
 TASK_TERMINAL_EVENTS = URGENT_INTERVENTION_EVENTS | {
     "task.submit_result", "subagent.confirm_exit", "subagent.suspect_resolved", "lease.released",
 }
+VERIFICATION_TERMINAL_EVENTS = frozenset({
+    "verification.local", "verification.completed", "verification.failed",
+})
 _IN_FLIGHT_ATTEMPTS = frozenset({"RESERVED", "STARTING", "RUNNING", "WAITING_INPUT", "CANCEL_REQUESTED", "QUEUED"})
 _SAME_GIT_DIFF_PATH = re.compile(r'(?:a/(.+) b/\1|"a/(.+)" "b/\2")')
 _GIT_PATH_ESCAPE = re.compile(rb'\\(?:[0-3][0-7]{2}|[abfnrtv"\\])')
@@ -127,7 +133,7 @@ def _lease_family(core, option, lease):
     return family, same_family
 
 
-def prepare_dispatch(core, scope, payload, daemon_managed, *, batch_member=False, lease=None):
+def prepare_dispatch(core, scope, payload, daemon_managed, *, caller, batch_member=False, lease=None):
     task, project = core.task(scope, payload["task_id"]), core.project(scope)
     wp = payload.get("workspace_prepare")
     if wp is not None:
@@ -162,10 +168,44 @@ def prepare_dispatch(core, scope, payload, daemon_managed, *, batch_member=False
     require(not any(a["task_id"] == task["task_id"] and stages.attempt_open(a)
                     for a in core.store.find(scope, "attempt")), "STATE_CONFLICT", "Task already has an unresolved attempt")
     require_private_home(core.store.root)
+    invocation = payload.get("invocation")
+    if isinstance(invocation, dict) and invocation.get("mode") == "cli":
+        allowed = {"mode", "adapter", "harness_family", "allow_nested_subagents", "binary"}
+        adapter = invocation.get("adapter")
+        policy = project.get("policy") or {}
+        raw_allowed = policy.get("allow_raw_cli_invocation") is True
+        if raw_allowed and "argv" in invocation and "adapter" not in invocation:
+            allowed.add("argv")
+        else:
+            require(isinstance(adapter, str) and adapter in ADAPTERS, "LAUNCH_PLAN_INVALID",
+                    "Select a known managed CLI adapter")
+            # The legacy stdio wrapper is an explicit local operator execution path.
+            if adapter == "stdio_file" and caller.role == "operator" and invocation.get("harness_family") == "stdio":
+                allowed.add("command")
+        require(invocation.keys() <= allowed, "LAUNCH_PLAN_INVALID", "Unknown CLI invocation fields")
+        if invocation.get("binary") is not None:
+            binary = invocation["binary"]
+            require(safe_flag_value(binary) and adapter in _DEFAULT_BINARY_BY_ADAPTER,
+                    "LAUNCH_PLAN_INVALID", "Use the managed adapter executable")
+            default = _DEFAULT_BINARY_BY_ADAPTER[adapter]
+            resolved = _resolve_executable(default, adapter, None)
+            operator_binary_ok = (
+                ((caller.role == "operator" and not caller.delegated) or raw_allowed)
+                and Path(binary).is_absolute()
+                and Path(binary).is_file()
+                and os.access(binary, os.X_OK)
+            )
+            require(
+                binary.strip() == default
+                or (resolved is not None and Path(binary).is_absolute() and Path(binary).resolve() == resolved)
+                or operator_binary_ok,
+                "LAUNCH_PLAN_INVALID",
+                "Use the managed adapter executable",
+            )
     candidates = core.candidates(task["role"], payload["config_groups"], project=project, task=task,
                                  constraints=payload.get("constraints"))
     cross = len(candidates["config_groups"]) > 1
-    require(not cross or (payload.get("allow_cross_group") is True and project["policy"].get("allow_cross_group") is True),
+    require(not cross or (payload.get("allow_cross_group") is True and (project.get("policy") or {}).get("allow_cross_group") is True),
             "PERMISSION_REQUIRED", "Cross-group fallback is not authorized")
     options = {candidate["option_id"]: candidate for candidate in candidates["candidates"]}
     if "ordered_option_ids" in payload:
@@ -185,13 +225,13 @@ def prepare_dispatch(core, scope, payload, daemon_managed, *, batch_member=False
     maximum = min(chain_limit, requested_limit)
     option = options[option_ids[0]]
     entry = option["entry"]
-    invocation = payload.get("invocation")
     if lease is not None:
         harness = entry["harness"]
         family, same_family = _lease_family(core, option, lease)
         if same_family and lease.get("execution_mode") != "cli_sandbox":
+            native_tool = "spawn_agent" if family == "codex" else "subagent" if family == "dsh" else "invoke_subagent"
             invocation = {"mode": "native", "harness_family": family, "arguments": {"task_id": task["task_id"]},
-                          "tool": "spawn_agent" if family == "codex" else "invoke_subagent"}
+                          "tool": native_tool}
         else:
             adapter = _ADAPTER_BY_HARNESS.get(harness) or _ADAPTER_BY_HARNESS.get(family)
             require(adapter is not None, "CAPABILITY_UNSUPPORTED", "Selected harness has no managed sandbox adapter")
@@ -240,7 +280,7 @@ def launch_payload(scope, attempt, prefix):
             **({"run_id": attempt["run_id"]} if "run_id" in attempt else {})}
 
 
-def _check_dispatch_base(core, scope, task, workspace_prepare):
+def _check_dispatch_base(core, scope, task, workspace_prepare, *, error_code="DEPENDENCY_UNSATISFIED"):
     if (task["role"] != "develop" or task["kind"] != "change"
             or task.get("deliver_to") != "local" or task.get("policy_revalidation")
             or not workspace_prepare or not workspace_prepare.get("base_commit")
@@ -286,11 +326,14 @@ def _check_dispatch_base(core, scope, task, workspace_prepare):
     test_base = test_task.get("worktree_base_commit")
     dev_base = workspace_prepare["base_commit"]
     if test_base and test_base.lower() != dev_base.lower():
+        details = {"expected_base_commit": test_base, "provided_base_commit": dev_base,
+                   "oracle_test_task_id": test_task["task_id"],
+                   "recoverable_action": f"Re-dispatch Develop with workspace_prepare.base_commit={test_base}."}
+        if local_verification.completed_local_output(test_task):
+            details["recovery_command"] = _baseline_retry_command(core.project(scope), test_task, dev_base)
         raise DeliveryError(
-            "DEPENDENCY_UNSATISFIED", "Test and Develop outputs must share a Git base",
-            details={"expected_base_commit": test_base, "provided_base_commit": dev_base,
-                     "oracle_test_task_id": test_task["task_id"],
-                     "recoverable_action": f"Re-dispatch Develop with workspace_prepare.base_commit={test_base}."},
+            error_code, "Test and Develop outputs must share a Git base",
+            details=details,
         )
 
 
@@ -364,6 +407,10 @@ def _grant_lease(core, scope, caller, attempt, lease):
         attempt["launch_prompt_path"] = str(prompt_path)
         tool = attempt["invocation"]["tool"]
         isolation = {"fork_turns": "none"} if tool == "spawn_agent" else {"workspace": "share"}
+        caller_family = HARNESS_FAMILY_ALIASES.get(lease.get("caller_harness"), lease.get("caller_harness"))
+        if caller_family == "dsh":
+            tool = "subagent"
+            isolation = {"isolation": {"provider": "spawn", "workspace": attempt["workspace"]}}
         attempt["native_launch_hint"] = {"tool": tool, **isolation, "worktree": attempt["workspace"],
                                          "launch_prompt_path": str(prompt_path)}
         attempt = core.save(scope, "attempt", aid, attempt)
@@ -471,9 +518,11 @@ def prepare_batch_dispatch(core, scope, payload, project, *, leasing=False):
         }
         require(len(frozen_bases) <= 1, "DEPENDENCY_UNSATISFIED", "Batch tasks require different Oracle Test bases")
         require(len(existing_bases) <= 1, "WORKSPACE_CONFLICT", "Batch tasks already use different Git bases")
-        if frozen_bases and existing_bases:
-            require(frozen_bases == existing_bases, "WORKSPACE_CONFLICT",
-                    "Existing task worktree base differs from Oracle Test base")
+        if frozen_bases and existing_bases and frozen_bases != existing_bases:
+            existing_base = next(iter(existing_bases))
+            for task in selected:
+                _check_dispatch_base(core, scope, task, {"base_commit": existing_base}, error_code="WORKSPACE_CONFLICT")
+            raise DeliveryError("WORKSPACE_CONFLICT", "Existing task worktree base differs from Oracle Test base")
         base = next(iter(frozen_bases), None) or next(iter(existing_bases), None)
         if base is None and needs_ws_tasks:
             base = _target_branch_head(workspace, project["target_branch"])
@@ -482,6 +531,9 @@ def prepare_batch_dispatch(core, scope, payload, project, *, leasing=False):
         if task["task_id"] not in needs_ws_ids:
             existing_base = task.get("worktree_base_commit")
             if isinstance(existing_base, str) and existing_base.strip() and base is not None:
+                if existing_base.lower() != base.lower():
+                    _check_dispatch_base(core, scope, task, {"base_commit": existing_base}, error_code="WORKSPACE_CONFLICT")
+                _check_dispatch_base(core, scope, task, {"base_commit": base})
                 require(existing_base.lower() == base.lower(), "WORKSPACE_CONFLICT",
                         f"Task {task['task_id']} already uses a different Git base")
             continue
@@ -522,12 +574,44 @@ def project_wait(core, scope, payload, caller):
     kinds, tasks, attempts = map(set, filters)
     session_id = payload.get("session_id")
     ack_consumed = bool(payload.get("ack_consumed", False))
-    wait_for = payload.get("wait_for", "any")
-    wave = wait_for == "wave_terminal"
-    terminal = wave or wait_for == "task_terminal"
-    if wait_for not in {"any", "task_terminal", "wave_terminal"}:
-        raise DeliveryError("INPUT_INVALID", "wait_for must be any, task_terminal or wave_terminal",
+    wave_job_id = payload.get("wave_job_id")
+    verification_id = payload.get("verification_id")
+    if wave_job_id is not None:
+        require(isinstance(wave_job_id, str) and bool(wave_job_id.strip()) and wave_job_id == wave_job_id.strip(),
+                "INPUT_INVALID", "wave_job_id must be a trimmed non-blank string")
+        require(scope != "authority", "INPUT_INVALID", "wave_job_id requires a project scope")
+    if verification_id is not None:
+        require(isinstance(verification_id, str) and bool(verification_id.strip())
+                and verification_id == verification_id.strip(),
+                "INPUT_INVALID", "verification_id must be a trimmed non-blank string")
+        require(scope != "authority", "INPUT_INVALID", "verification_id requires a project scope")
+    if wave_job_id is not None and verification_id is not None:
+        raise DeliveryError("INPUT_INVALID", "wave_job_id and verification_id cannot be combined",
+                            details={"field_path": "/verification_id"})
+    if "wait_for" in payload:
+        wait_for = payload["wait_for"]
+    elif wave_job_id is not None:
+        wait_for = "wave_terminal"
+    elif verification_id is not None:
+        wait_for = "verification_terminal"
+    else:
+        wait_for = "any"
+    if wait_for not in {"any", "task_terminal", "wave_terminal", "verification_terminal"}:
+        raise DeliveryError(
+            "INPUT_INVALID",
+            "wait_for must be any, task_terminal, wave_terminal or verification_terminal",
+            details={"field_path": "/wait_for"},
+        )
+    if wave_job_id is not None and wait_for != "wave_terminal":
+        raise DeliveryError("INPUT_INVALID", "wave_job_id requires wait_for=wave_terminal",
                             details={"field_path": "/wait_for"})
+    if verification_id is not None and wait_for != "verification_terminal":
+        raise DeliveryError("INPUT_INVALID", "verification_id requires wait_for=verification_terminal",
+                            details={"field_path": "/wait_for"})
+    wave = wait_for == "wave_terminal"
+    verif = wait_for == "verification_terminal"
+    task_term = wait_for == "task_terminal"
+    terminal = wave or verif or task_term
     if terminal and ack_consumed:
         raise DeliveryError("INPUT_INVALID", f"{wait_for} cannot be combined with ack_consumed",
                             details={"field_path": "/wait_for"})
@@ -536,12 +620,34 @@ def project_wait(core, scope, payload, caller):
         require(not (kinds or tasks or attempts), "INPUT_INVALID",
                 "ack_consumed cannot be combined with event filters")
     event_filter = kinds or None
-    if terminal:
+    if wave or task_term:
         event_filter = (TASK_TERMINAL_EVENTS & kinds) if kinds else TASK_TERMINAL_EVENTS
+    elif verif:
+        event_filter = (VERIFICATION_TERMINAL_EVENTS & kinds) if kinds else VERIFICATION_TERMINAL_EVENTS
     db = core.store.db
     with _transaction(db, write=False):
+        target_wave = core.store.get(scope, "wave_job", wave_job_id) if wave_job_id is not None else None
+        current_run_id = None
+        if scope != "authority":
+            project_row = local_verification._find(core.store, scope, "project", scope)
+            if project_row is not None:
+                current_run_id = stages.run_id(project_row)
+        run_waves = [
+            job for job in core.store.find(scope, "wave_job")
+            if job.get("run_id") == current_run_id
+        ] if current_run_id is not None else []
+        running_waves = [job for job in run_waves if job.get("status") == "RUNNING"]
         session = core._owned_session(scope, session_id, caller) if session_id else None
-        cursor = payload.get("after_cursor", session["consumed_cursor"] if session else 0)
+        if "after_cursor" in payload:
+            cursor = payload["after_cursor"]
+        elif session is not None:
+            cursor = session["consumed_cursor"]
+        elif target_wave is not None:
+            cursor = int(target_wave.get("start_cursor", 0))
+        elif wave and running_waves:
+            cursor = min(int(job.get("start_cursor", 0)) for job in running_waves)
+        else:
+            cursor = 0
         require(type(cursor) is int and cursor >= 0, "INPUT_INVALID", "Nonnegative cursor required")
         scopes = (scope, "authority" if include_authority else scope)
         global_last = db.execute("SELECT max(seq) FROM events").fetchone()[0]
@@ -551,6 +657,27 @@ def project_wait(core, scope, payload, caller):
             or cursor > global_last
             or db.execute("SELECT 1 FROM events WHERE seq=?", (cursor,)).fetchone() is None
         )
+        target_attempts = None
+        target_dispatched = False
+        target_pending_tasks = frozenset()
+        other_wave_attempts = frozenset()
+        if target_wave is not None:
+            target_dispatched = bool(target_wave.get("dispatched"))
+            target_attempts = {
+                *(target_wave.get("watched_attempt_ids") or ()),
+                *(grant["attempt_id"] for grant in (target_wave.get("dispatch") or {}).get("granted", ())),
+            }
+            target_pending_tasks = frozenset((target_wave.get("dispatch") or {}).get("pending_task_ids") or ())
+            if not target_dispatched:
+                other_wave_attempts = frozenset(
+                    aid
+                    for other in run_waves
+                    if other["wave_job_id"] != wave_job_id
+                    for aid in (
+                        *(other.get("watched_attempt_ids") or ()),
+                        *(grant["attempt_id"] for grant in (other.get("dispatch") or {}).get("granted", ())),
+                    )
+                )
         events, intervention = [], False
         if not gap:
             for row in db.execute("SELECT seq,kind,data FROM events WHERE scope IN (?,?) AND seq>? ORDER BY seq",
@@ -558,6 +685,36 @@ def project_wait(core, scope, payload, caller):
                 if event_filter is not None and row["kind"] not in event_filter:
                     continue
                 data = json.loads(row["data"])
+                if (wave or task_term) and data.get("auxiliary") is True:
+                    continue
+                if verif and verification_id is not None and data.get("verification_id") != verification_id:
+                    continue
+                if target_wave is not None:
+                    aid = data.get("attempt_id") or data.get("operation_id")
+                    tid = data.get("task_id")
+                    if target_dispatched:
+                        if aid:
+                            if aid not in target_attempts:
+                                continue
+                        elif tid not in {
+                            grant["task_id"] for grant in (target_wave.get("dispatch") or {}).get("granted", ())
+                        }:
+                            continue
+                    else:
+                        if aid in target_attempts:
+                            pass
+                        elif aid:
+                            if aid in other_wave_attempts:
+                                continue
+                            att = local_verification._find(core.store, scope, "attempt", aid)
+                            if (
+                                att is None
+                                or att.get("task_id") not in target_pending_tasks
+                                or (att.get("created_at") or 0) < (target_wave.get("created_at") or 0)
+                            ):
+                                continue
+                        elif tid not in target_pending_tasks:
+                            continue
                 if ((not tasks or data.get("task_id") in tasks)
                         and (not attempts or (data.get("attempt_id") or data.get("operation_id")) in attempts)):
                     if len(events) < limit:
@@ -567,15 +724,53 @@ def project_wait(core, scope, payload, caller):
                         break
         latest = max(last or 0, global_last or 0) if gap else (last or 0)
         next_cursor = events[-1]["seq"] if events else (latest if gap else cursor)
-        in_flight = stages.attempt_open if wave else lambda attempt: attempt["state"] in _IN_FLIGHT_ATTEMPTS
-        idle = terminal and (wave or not events) and not gap and not any(
-            in_flight(attempt) for attempt in core.store.find(scope, "attempt"))
+        if verif:
+            already_persisted = (
+                verification_id is not None
+                and scope != "authority"
+                and local_verification._find(core.store, scope, local_verification.KIND, verification_id) is not None
+            )
+            verif_in_flight = (
+                core.has_active_verification(scope)
+                or any(job.get("auto_verify") is True for job in running_waves)
+                or any(
+                    job.get("status") in {"QUEUED", "RUNNING"}
+                    and str(job.get("command") or "").startswith("verification.")
+                    for job in core.store.find(scope, "job")
+                )
+            )
+            ready = bool(events)
+            idle = (not gap) and (not ready) and (already_persisted or not verif_in_flight)
+        elif wave:
+            if target_wave is not None:
+                wave_running = target_wave.get("status") == "RUNNING"
+                attempts_open = (wave_running and not target_dispatched) or any(
+                    not attempt.get("auxiliary") and stages.attempt_open(attempt)
+                    for attempt in core.store.find(scope, "attempt")
+                    if attempt["attempt_id"] in target_attempts
+                )
+            else:
+                wave_running = bool(running_waves)
+                attempts_open = any(
+                    not attempt.get("auxiliary") and stages.attempt_open(attempt)
+                    for attempt in core.store.find(scope, "attempt")
+                )
+            ready = intervention
+            idle = (not gap) and (not wave_running) and (not attempts_open)
+        elif task_term:
+            ready = bool(events)
+            idle = (not events) and (not gap) and not any(
+                not attempt.get("auxiliary") and attempt["state"] in _IN_FLIGHT_ATTEMPTS
+                for attempt in core.store.find(scope, "attempt")
+            )
+        else:
+            ready = bool(events)
+            idle = False
     if events and session_id and ack_consumed:
         with _transaction(db, write=True):
             latest_session = core._owned_session(scope, session_id, caller)
             if next_cursor > latest_session["consumed_cursor"]:
                 core.save(scope, "session", session_id, {**latest_session, "consumed_cursor": next_cursor})
-    ready = intervention if wave else bool(events)
     result = {"scope_id": scope, "events": events, "after_cursor": cursor, "next_cursor": next_cursor,
               "latest_cursor": max(latest, next_cursor), "matched": bool(events),
               "timed_out": not ready and not gap and not idle, "idle": idle,
@@ -802,6 +997,17 @@ def _brief_request_id(action, scope, run_id, *parts):
     return f"brief-{action}:{binding}"
 
 
+def _baseline_retry_command(project, test_task, target_head):
+    scope, run_id = project["project_id"], stages.run_id(project)
+    task_id, revision = test_task["task_id"], test_task["revision"]
+    return _cli_command("task.retry", {
+        "scope_id": scope, "run_id": run_id, "task_id": task_id, "expected_revision": revision,
+        "request_id": _brief_request_id("align-shared-baseline", scope, run_id, task_id, f"r{revision}", target_head),
+        "reason": f"在 Git 基线 {target_head} 上重新运行独立测试",
+        "reopen_completed_local": True, "fresh_workspace": True,
+    })
+
+
 def _oracle_required(store, project, task):
     if task.get("role") != "develop" or task.get("kind") != "change":
         return False
@@ -855,7 +1061,7 @@ def oracle_input_digest(task):
     return current
 
 
-def oracle_bind_target_current(oracle, task, open_attempt_tasks=None):
+def oracle_bind_target_current(oracle, task, open_attempt_tasks=None, *, allow_amended_tasks=False):
     if ((task.get("role"), task.get("kind")) not in {("develop", "change"), ("test", "verification")}
             or task.get("state") not in {"PLANNED", "READY"}
             or (open_attempt_tasks is not None and task.get("task_id") in open_attempt_tasks)
@@ -865,7 +1071,7 @@ def oracle_bind_target_current(oracle, task, open_attempt_tasks=None):
         return False
     input_digests = oracle.get("task_input_digests") or {}
     task_id = task["task_id"]
-    return task_id not in input_digests or input_digests[task_id] == oracle_input_digest(task)
+    return allow_amended_tasks or task_id not in input_digests or input_digests[task_id] == oracle_input_digest(task)
 
 
 def _task_has_frozen_oracle(task, oracles_by_id):
@@ -930,7 +1136,8 @@ def _ready_dispatch_tasks(store, project, tasks, oracles, attempts):
         return eligible, unpinned
     task_by_id = {task["task_id"]: task for task in tasks}
     oracles_by_id = {oracle["oracle_id"]: oracle for oracle in oracles}
-    open_tasks = {attempt["task_id"] for attempt in attempts if "task_id" in attempt and stages.attempt_open(attempt)}
+    open_tasks = {attempt["task_id"] for attempt in attempts
+                  if attempt.get("task_id") is not None and stages.attempt_open(attempt)}
     for task in tasks:
         if (task["state"] != "READY" or task.get("pending_change_id") or task.get("policy_revalidation")
                 or task["task_id"] in open_tasks):
@@ -1066,6 +1273,9 @@ def _default_base_commit(project, tasks, target_task=None, oracles=(), verificat
                     and other.get("kind") in {"verification", "change"}
                     and other.get("worktree_base_commit")):
                 return other["worktree_base_commit"]
+        if target_task.get("fresh_workspace_reset") and target_task.get("reopen_completed_local"):
+            if head := _target_branch_head(project["workspace"], project["target_branch"], fallback_to_head=True):
+                return head
     workspace = project.get("workspace")
     for record in reversed(verifications):
         if record.get("status") == "PASSED" and record.get("develop_commit"):
@@ -1103,8 +1313,10 @@ def _git_readonly(workspace, *args):
         return None
 
 
-def _target_branch_head(workspace, target_branch):
+def _target_branch_head(workspace, target_branch, *, fallback_to_head=False):
     candidates = [f"refs/heads/{target_branch}^{{commit}}", f"{target_branch}^{{commit}}"]
+    if fallback_to_head:
+        candidates = [candidates[0], "HEAD^{commit}"]
     for rev in candidates:
         proc = _git_readonly(workspace, "rev-parse", "--verify", "--quiet", rev)
         if proc and proc.returncode == 0:
@@ -1442,6 +1654,14 @@ def _local_verification_actions(store, scope, project, tasks, oracles, attempts,
                    and not dev.get("pending_change_id") and not dev.get("policy_revalidation")]
         if not pending:
             continue
+        pending_base = _git_output_base_commit(store, scope, pending[0])
+        develops = [
+            dev for dev in develops
+            if local_verification.resolve_task_output_base(dev, store=store, scope=scope) == pending_base
+            or not local_verification.develop_output_in_base(
+                dev, project.get("workspace"), pending_base, store=store, scope=scope
+            )
+        ]
         pending_ids = {dev["task_id"] for dev in pending}
         multi = len(develops) > 1
         group_ids = {item["task_id"] for item in develops}
@@ -1836,8 +2056,8 @@ def _project_brief(core, scope, payload):
         project = core.project(scope)
         tasks = store.find(scope, "task")
         oracles = store.find(scope, "oracle")
-        attempts = store.find(scope, "attempt")
-        historical_attempts = store.find(scope, "historical_attempt")
+        attempts = [a for a in store.find(scope, "attempt") if not a.get("auxiliary")]
+        historical_attempts = [a for a in store.find(scope, "historical_attempt") if not a.get("auxiliary")]
         verifications = store.find(scope, "local_verification")
         local_candidates = store.find(scope, "local_candidate")
         reviews = store.find(scope, "local_review")
@@ -2050,6 +2270,34 @@ def _project_brief(core, scope, payload):
             for attempt in attempts
             if "task_id" in attempt and "state" in attempt and stages.attempt_open(attempt)
         }
+        alignment_tests = [
+            task for task in active_tasks
+            if (task.get("role"), task.get("kind")) == ("test", "verification")
+            and local_verification.completed_local_output(task)
+            and local_verification.resolve_task_output_base(task, store=store, scope=scope)
+            and task["task_id"] not in open_attempt_tasks
+        ]
+        if alignment_tests and (workspace := project.get("workspace")):
+            target_head = _target_branch_head(workspace, project["target_branch"], fallback_to_head=True)
+            stale_tests = [
+                task for task in alignment_tests
+                if local_verification.resolve_task_output_base(task, store=store, scope=scope) != target_head
+            ]
+            if target_head and stale_tests and any(
+                (task.get("role"), task.get("kind")) == ("develop", "change")
+                and (task["state"] == "READY" or local_verification.completed_local_output(task)
+                     and local_verification._commits_integrated_into_base(
+                         Path(workspace), task.get("verified_git_commits"), target_head,
+                         task_base=local_verification.resolve_task_output_base(task, store=store, scope=scope),
+                     ))
+                for task in active_tasks
+            ):
+                for test in stale_tests:
+                    next_actions.append({
+                        "code": "ALIGN_SHARED_BASELINE",
+                        "summary": f"独立测试任务 {test['task_id']} 仍使用旧 Git 基线，请重开任务并在目标分支最新提交上运行",
+                        "command": _baseline_retry_command(project, test, target_head),
+                    })
         draft_oracles = [oracle for oracle in oracles if oracle.get("state") == "draft"]
         if draft_oracles:
             first_oracle = draft_oracles[0]
@@ -2579,19 +2827,46 @@ def _project_brief(core, scope, payload):
     active_passed = local_verification.latest_passed_verification(
         row for row in verifications if stages.run_id(row) == run_id
     )
-    visual_required = visual_review_required(active_passed, project, active_tasks, oracles)
+    independent_required = (project.get("policy") or {}).get("require_independent_visual_review") is True
+    visual_required = bool(active_passed and independent_required) or visual_review_required(active_passed, project, active_tasks, oracles)
     matching_visual = (local_verification.latest_matching_visual_review(active_passed, visual_reviews)
                        if active_passed else None)
-    visual_approved = bool(matching_visual and matching_visual["verdict"] == "PASS")
+    visual_approved = visual_review.approved(matching_visual, independent_required=independent_required)
+    latest_visual = visual_reviews[-1] if visual_reviews else None
+    slot = visual_review.slot_summary(core, project)
     visual_review_summary = {
         "required": visual_required,
         "verification_id": active_passed["verification_id"] if active_passed else None,
-        "latest_review": visual_reviews[-1] if visual_reviews else None,
+        "latest_review": latest_visual,
         "current_verification_approved": visual_approved,
+        **slot,
+        "latest_review_source": latest_visual.get("review_source", "leader_manual") if latest_visual else None,
+        "independent_readonly": (latest_visual.get("independent_readonly") is True if latest_visual else None),
+        "reviewer_provenance": _fields(
+            latest_visual or {}, "reviewer_id", "reviewer_model", "reviewer_family", "reviewer_harness",
+            "reviewer_effort", "option_id", "attempt_id", "dispatch_id", "same_family_warning",
+        ),
+        "author_provenance": _fields(latest_visual or {}, "author_models", "author_families"),
     }
-    needs_visual_review = (local_delivery_complete and visual_required and not visual_approved
-                           and local_verification.verification_covers_active_tasks(active_passed, project, active_tasks)[0])
-    if needs_visual_review:
+    needs_visual_review = (
+        local_delivery_complete
+        and visual_required
+        and not visual_approved
+        and local_verification.verification_covers_active_tasks(active_passed, project, active_tasks, store=store)[0]
+    )
+    if needs_visual_review and slot["slot_available"]:
+        verification_id = active_passed["verification_id"]
+        groups = list(dict.fromkeys(option["config_group"] for option in slot["configured_candidates"] if option["available"]))
+        next_actions.append({
+            "code": "EVALUATE_VISUAL_REVIEW",
+            "summary": "使用独立只读视觉复核槽位评估当前验证截图",
+            "verification_id": verification_id,
+            "command": _cli_command("review.evaluate_visual", {
+                "scope_id": scope, "run_id": run_id, "verification_id": verification_id, "config_groups": groups,
+                "request_id": _brief_request_id("evaluate-visual", scope, run_id, verification_id, latest_cursor),
+            }),
+        })
+    elif needs_visual_review:
         next_actions.append({
             "code": "RECORD_VISUAL_REVIEW",
             "summary": "查看当前验证截图后执行 review.record_visual",
@@ -2601,8 +2876,8 @@ def _project_brief(core, scope, payload):
             }),
         })
     if (local_delivery_complete and latest_passed
-            and local_verification.verification_covers_active_tasks(latest_passed, project, active_tasks)[0]
-            and (not visual_review_required(latest_passed, project, active_tasks, oracles)
+            and local_verification.verification_covers_active_tasks(latest_passed, project, active_tasks, store=store)[0]
+            and (not (independent_required or visual_review_required(latest_passed, project, active_tasks, oracles))
                  or latest_passed == active_passed and visual_approved)
             and not any(candidate["verification_id"] == latest_passed["verification_id"]
                         for candidate in local_candidates)):
@@ -2695,6 +2970,7 @@ def _project_brief(core, scope, payload):
             "oracles": oracle_details,
             "local_verifications": verification_views,
             "local_reviews": reviews,
+            "visual_reviews": visual_reviews,
             "candidates": [_fields(record, "candidate_id", "candidate_digest", "state", "revision",
                                    "commit_sha", "target_sha") for record in candidates],
         }

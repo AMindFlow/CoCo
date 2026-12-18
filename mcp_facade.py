@@ -1,5 +1,6 @@
 """Official MCP SDK facade. Disconnecting it cannot stop deliveryd."""
 import argparse
+import asyncio
 import json
 import os
 from typing import Literal
@@ -9,6 +10,7 @@ warnings.filterwarnings("ignore", message=r"Field 'lifespan' has an incomplete d
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from adapters import wakeup_harnesses
 from cli.client import request
 from controller.command_contracts import DEFAULT_WAVE_TIMEOUT_SECONDS
 from controller.errors import DeliveryError
@@ -40,6 +42,12 @@ async def delivery_command(command: str, payload: dict) -> dict:
     try:
         if not os.environ.get("COCO_TOKEN"):
             raise DeliveryError("AUTH_REQUIRED", "MCP requires an explicitly scoped COCO_TOKEN")
+        if command in {"wave.start", "wave.advance", "harness.dispatch"} and isinstance(callback := payload.get("callback"), dict):
+            resolver = getattr(wakeup_harnesses, "resolve_wakeup_callback", None)
+            if resolver is not None:
+                callback = callback.copy()
+                resolved = await asyncio.to_thread(resolver, callback)
+                payload = {**payload, "callback": callback if resolved is None else resolved}
         return await request(command, payload, home=_HOME_OVERRIDE, token=os.environ["COCO_TOKEN"])
     except DeliveryError as error:
         raise ToolError(json.dumps({"code": error.code, "message": str(error), **error.details}, ensure_ascii=False)) from None
@@ -112,7 +120,7 @@ async def delivery_wave_advance(project_id: str, request_id: str, config_groups:
                                 caller_harness: str | None = None,
                                 execution_mode: Literal["auto", "native_lease", "cli_sandbox"] | None = None,
                                 lease_ttl_seconds: int | None = None, max_grants: int | None = None,
-                                notify_on: Literal["wave_terminal", "any_terminal"] | None = None) -> dict:
+                                notify_on: Literal["wave_terminal", "any_terminal", "failed_only", "none"] | None = None) -> dict:
     """Dispatch ready tasks, wait for the wave, and optionally run local verification."""
     payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
     return await delivery_command("wave.advance", {"scope_id": project_id, **payload})
@@ -161,6 +169,29 @@ async def delivery_wave_collect_and_verify(project_id: str, request_id: str, run
 
 
 @server.tool()
+async def delivery_harness_dispatch(
+    project_id: str, request_id: str, purpose: Literal["cross_review", "visual_review", "analysis"],
+    config_groups: list[str], prompt: str, run_id: str | None = None,
+    role: Literal["review", "visual_review", "test", "develop"] | None = None,
+    sandbox_mode: Literal["read_only"] | None = None,
+    constraints: dict | None = None, ordered_option_ids: list[str] | None = None,
+    input_refs: list[str] | None = None, verification_id: str | None = None,
+    attachment_relpaths: list[str] | None = None, cwd_relpath: str | None = None,
+    timeout_seconds: float | None = None, wait: bool | None = None, callback: dict | None = None,
+    notify_on: Literal["wave_terminal", "any_terminal", "failed_only", "none"] | None = None,
+) -> dict:
+    """Run a managed auxiliary review or analysis."""
+    payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
+    return await delivery_command("harness.dispatch", {"scope_id": project_id, **payload})
+
+
+@server.tool()
+async def delivery_harness_status(project_id: str, dispatch_id: str) -> dict:
+    """Read progress and results for an auxiliary harness dispatch."""
+    return await delivery_command("harness.status", {"scope_id": project_id, "dispatch_id": dispatch_id})
+
+
+@server.tool()
 async def delivery_wave_start(project_id: str, request_id: str, config_groups: list[str],
                               run_id: str | None = None, task_ids: list[str] | None = None,
                               caller_harness: str | None = None,
@@ -169,7 +200,8 @@ async def delivery_wave_start(project_id: str, request_id: str, config_groups: l
                               auto_verify: bool = True, test_runner: str | None = None,
                               python_executable: str | None = None, node_executable: str | None = None,
                               ui_probe: dict | None = None, timeout_seconds: float = DEFAULT_WAVE_TIMEOUT_SECONDS,
-                              callback: dict | None = None, notify_on: Literal["wave_terminal", "any_terminal"] = "wave_terminal",
+                              callback: dict | None = None,
+                              notify_on: Literal["wave_terminal", "any_terminal", "failed_only", "none"] | None = None,
                               base_commit: str | None = None, constraints: dict | None = None,
                               max_attempts_per_candidate: int | None = None, max_total_attempts: int | None = None) -> dict:
     """Start a durable background wave with an optional wakeup callback."""
@@ -188,8 +220,9 @@ async def delivery_project_wait(project_id: str, after_cursor: int | None = None
                                 timeout_seconds: float = 30.0, limit: int = 100, event_types: list[str] | None = None,
                                 task_ids: list[str] | None = None, attempt_ids: list[str] | None = None,
                                 include_authority: bool = False, ack_consumed: bool = False,
-                                wait_for: str | None = None, include_brief: bool = False) -> dict:
-    """Wait for matching events, a task terminal event, or an entire wave via wave_terminal."""
+                                wait_for: str | None = None, wave_job_id: str | None = None,
+                                verification_id: str | None = None, include_brief: bool = False) -> dict:
+    """Wait for matching events, a task terminal event, a wave via wave_terminal, or verification_terminal."""
     payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
     return await delivery_command("project.wait", {"scope_id": project_id, **payload})
 
@@ -228,10 +261,24 @@ async def delivery_review_record_visual(project_id: str, request_id: str, verifi
                                         verdict: Literal["PASS", "NEEDS_POLISH"], summary: str,
                                         findings: list[str] | None = None,
                                         reviewer_id: str | None = None, ergonomics_passed: bool | None = None,
-                                        aesthetics_passed: bool | None = None) -> dict:
+                                        aesthetics_passed: bool | None = None,
+                                        reviewer_model: str | None = None, reviewer_harness: str | None = None,
+                                        reviewer_effort: str | None = None) -> dict:
     """Record a PASS or NEEDS_POLISH review of the verification's persisted screenshots."""
     payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
     return await delivery_command("review.record_visual", {"scope_id": project_id, **payload})
+
+
+@server.tool()
+async def delivery_review_evaluate_visual(
+    project_id: str, request_id: str, config_groups: list[str],
+    run_id: str | None = None, verification_id: str | None = None, constraints: dict | None = None,
+    ordered_option_ids: list[str] | None = None, allow_same_family: bool | None = None,
+    timeout_seconds: float | None = None,
+) -> dict:
+    """Review persisted verification screenshots using the managed read-only visual review slot."""
+    payload = {key: value for key, value in locals().items() if key != "project_id" and value is not None}
+    return await delivery_command("review.evaluate_visual", {"scope_id": project_id, **payload})
 
 
 @server.tool()

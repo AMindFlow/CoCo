@@ -1,0 +1,166 @@
+{
+  "workbench": {
+    "spatial_balance": "Align peer inputs and keep the primary action near them. Give growing output room below.",
+    "perspectives": [
+      "spatial_hierarchy",
+      "interaction_ergonomics"
+    ],
+    "exemplars": {
+      "VS Code": {
+        "borrow": "Keep editing and its live output in adjacent regions",
+        "adapt_or_reject": "Collapse panes that are inactive"
+      },
+      "Material 3": {
+        "borrow": "Keep related operations in local action groups",
+        "adapt_or_reject": "Move groups with their content on narrow screens"
+      },
+      "Refactoring UI": {
+        "borrow": "Group with spacing and contrast",
+        "adapt_or_reject": "Avoid outlines on every nested group"
+      }
+    }
+  },
+  "master_detail": {
+    "spatial_balance": "Size the index for scanning and reserve reading width for detail. Preserve selection and Return-to-Origin continuity across multi-entry and narrow stacked views.",
+    "perspectives": [
+      "spatial_hierarchy",
+      "responsive_and_mobile"
+    ],
+    "exemplars": {
+      "Apple HIG": {
+        "borrow": "Selection continuity across split and stacked views",
+        "adapt_or_reject": "Avoid a squeezed permanent split"
+      },
+      "Notion": {
+        "borrow": "Readable detail with editing tools in context",
+        "adapt_or_reject": "Omit workspace layers unrelated to the current item"
+      },
+      "Fluent 2": {
+        "borrow": "Carry selection and focus between list and detail",
+        "adapt_or_reject": "Use a stacked view when the detail needs more reading room"
+      }
+    }
+  },
+  "data_table": {
+    "spatial_balance": "Adopt a canvas-first layout devoting primary viewport space to scannable headers, aligned cells, visible filter state, and frequent direct row actions; place infrequent create, edit, or configure forms in on-demand modals or drawers rather than permanent inline forms squeezing the table.",
+    "perspectives": [
+      "data_and_analytical_density",
+      "interaction_ergonomics"
+    ],
+    "exemplars": {
+      "Airtable": {
+        "borrow": "Canvas-first browsing with clear active views, column types, and modal/drawer record editors",
+        "adapt_or_reject": "Avoid permanent inline creation forms or exposing every editing tool at once"
+      },
+      "GitHub Primer": {
+        "borrow": "Compact toolbar with trigger button for transient creation modals and clear bulk-action state",
+        "adapt_or_reject": "Keep essential actions visible outside overflow menus without cluttering the data canvas"
+      },
+      "Carbon Design System": {
+        "borrow": "Make batch actions and selection scope clear",
+        "adapt_or_reject": "Offer batch controls when the workflow benefits from treating rows together"
+      }
+    }
+  },
+  "conversational": {
+    "spatial_balance": "Give the chronological exchange a readable measure and reserve space for the input without covering content.",
+    "perspectives": [
+      "feedback_and_resilience",
+      "accessibility_and_motion"
+    ],
+    "exemplars": {
+      "ChatGPT": {
+        "borrow": "A clear composer and legible status near the relevant turn",
+        "adapt_or_reject": "Omit history navigation when the flow has a single thread"
+      },
+      "WCAG 2.2": {
+        "borrow": "Logical focus order and accessible status",
+        "adapt_or_reject": "Avoid moving focus on each incoming update"
+      }
+    }
+  },
+  "canvas_inspector": {
+    "spatial_balance": "Give the canvas the flexible area, pin a narrow inspector to selection and collapse inactive tools first.",
+    "perspectives": [
+      "spatial_hierarchy",
+      "interaction_ergonomics"
+    ],
+    "exemplars": {
+      "Figma": {
+        "borrow": "Selection-driven property groups",
+        "adapt_or_reject": "Omit empty inspector groups until relevant"
+      },
+      "VS Code": {
+        "borrow": "Independent, collapsible working regions",
+        "adapt_or_reject": "Expose essential commands without relying on shortcuts"
+      },
+      "Apple HIG": {
+        "borrow": "Tie inspector visibility to the current task and available space",
+        "adapt_or_reject": "Keep the canvas usable when properties need a separate view"
+      }
+    }
+  },
+  "wizard_flow": {
+    "spatial_balance": "Use one readable column, one decision per step and a consistent back and continue area.",
+    "perspectives": [
+      "interaction_ergonomics",
+      "feedback_and_resilience"
+    ],
+    "exemplars": {
+      "Material 3": {
+        "borrow": "Consistent navigation and prominent current state",
+        "adapt_or_reject": "Avoid ornamental step chrome on short flows"
+      },
+      "Shopify Polaris": {
+        "borrow": "Actionable inline validation and progress feedback",
+        "adapt_or_reject": "Avoid splitting tightly coupled fields across steps"
+      },
+      "GOV.UK Design System": {
+        "borrow": "Describe the decision at each step in plain language",
+        "adapt_or_reject": "Keep related questions together when users need to compare answers"
+      }
+    }
+  },
+  "dashboard_grid": {
+    "spatial_balance": "Keep the primary canvas dedicated to scannable decision modules and aligned metric baselines; tuck infrequent configuration, filter builders, or creation flows into transient drawers, modals, or popovers.",
+    "perspectives": [
+      "data_and_analytical_density",
+      "typography_and_color"
+    ],
+    "exemplars": {
+      "Stripe Dashboard": {
+        "borrow": "Canvas-first metric grid with aligned date ranges and transient drawers for secondary setup",
+        "adapt_or_reject": "Avoid charts without a decision or permanent forms competing with summary modules"
+      },
+      "Refactoring UI": {
+        "borrow": "Use type weight and whitespace for hierarchy",
+        "adapt_or_reject": "Avoid identical emphasis on every tile"
+      },
+      "Observable": {
+        "borrow": "Preserve units and comparison context across related views",
+        "adapt_or_reject": "Give visual weight to the comparisons that inform a decision"
+      }
+    }
+  },
+  "settings_form": {
+    "spatial_balance": "Group controls by user intent and keep labels, help, validation and the save state close to the affected fields.",
+    "perspectives": [
+      "accessibility_and_motion",
+      "feedback_and_resilience"
+    ],
+    "exemplars": {
+      "Raycast": {
+        "borrow": "Scannable categories and consistent control alignment",
+        "adapt_or_reject": "Avoid dense shortcut rows for infrequent settings"
+      },
+      "Apple HIG": {
+        "borrow": "Familiar controls for persistent preferences",
+        "adapt_or_reject": "Avoid switches for one-time operations"
+      },
+      "Shopify Polaris": {
+        "borrow": "Make pending changes and save feedback easy to identify",
+        "adapt_or_reject": "Match save behavior to the impact of the setting and the cost of reversal"
+      }
+    }
+  }
+}

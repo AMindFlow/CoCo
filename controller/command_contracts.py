@@ -216,6 +216,7 @@ COMMAND_CONTRACTS.update({
         ]),
     "change.apply": _contract(
         _CAS | {"change_id": "string", "decision_ref": "string"},
+        {"align_to_target_head": "boolean"},
         category="change", summary="Apply the approved plan change.",
         scope_kind="project", revision_field="revision", domain_validated=True,
         example_payload={"scope_id": "demo", "request_id": "apply-round-2", "change_id": "round-2",
@@ -572,13 +573,21 @@ COMMAND_CONTRACTS["verification.screenshots"] = _contract(
     scope_kind="project", example_payload={"scope_id": "demo", "verification_id": _DEMO_DIGEST})
 COMMAND_CONTRACTS["review.record_visual"] = _contract(
     _WRITE | {"verification_id": "string", "verdict": "string", "summary": "string"},
-    {"findings": "array", "reviewer_id": "string", "ergonomics_passed": "boolean", "aesthetics_passed": "boolean"},
+    {"findings": "array", "reviewer_id": "string", "ergonomics_passed": "boolean", "aesthetics_passed": "boolean",
+     "reviewer_model": "string", "reviewer_harness": "string", "reviewer_effort": "string"},
     reject_unknown=True, category="review",
     summary="Record a visual review bound to the active run's verification and screenshots.",
     scope_kind="project", example_payload={"scope_id": "demo", "request_id": "visual-review-demo",
                                            "verification_id": _DEMO_DIGEST, "verdict": "PASS",
                                            "summary": "Reviewed desktop and mobile screenshots."})
 COMMAND_CONTRACTS["review.record_visual"]["fields"]["verdict"]["enum"] = list(VISUAL_REVIEW_VERDICTS)
+COMMAND_CONTRACTS["review.evaluate_visual"] = _contract(
+    _WRITE | {"config_groups": "array"},
+    {"run_id": "string", "verification_id": "string", "constraints": "object",
+     "ordered_option_ids": "array", "allow_same_family": "boolean", "timeout_seconds": "number"},
+    reject_unknown=True, domain_validated=True, category="verification", scope_kind="project",
+    summary="Evaluate persisted verification screenshots with a managed read-only visual reviewer.",
+    example_payload={"scope_id": "demo", "request_id": "evaluate-visual-demo", "config_groups": ["local"]})
 COMMAND_CONTRACTS["oracle.draft"] = _contract(
     {"scope_id": "string", "request_id": "string", "task_id": "string", "expected_revision": "integer",
      "author_attempt_id": "string", "content_ref": "string", "oracle_id": "string"},
@@ -601,7 +610,7 @@ COMMAND_CONTRACTS["oracle.review"] = _contract(
 COMMAND_CONTRACTS["oracle.bind"] = _contract(
     {"scope_id": "string", "request_id": "string", "oracle_id": "string", "expected_revision": "integer",
      "target_task_ids": "array"},
-    {"run_id": "string"}, reject_unknown=True, category="oracle",
+    {"run_id": "string", "allow_amended_tasks": "boolean"}, reject_unknown=True, category="oracle",
     summary="Bind a frozen Oracle to ready or planned Develop and verification Test tasks.",
     scope_kind="project", revision_field="revision",
     example_payload={"scope_id": "demo", "request_id": "bind-oracle", "oracle_id": "oracle-1",
@@ -620,6 +629,21 @@ COMMAND_CONTRACTS.update({
                          "expected_revision": 1, "author_attempt_id": "attempt-1", "oracle_id": "oracle-1",
                          "content_ref": _DEMO_DIGEST, "review_ref": "c" * 64, "actor_id": "owner",
                          "raw_message": "Approve the workpacks."}),
+    "harness.dispatch": _contract(
+        _WRITE | {"purpose": "string", "config_groups": "array", "prompt": "string"},
+        {"run_id": "string", "role": "string", "sandbox_mode": "string", "constraints": "object",
+         "ordered_option_ids": "array", "input_refs": "array", "verification_id": "string",
+         "attachment_relpaths": "array", "cwd_relpath": "string", "timeout_seconds": "number",
+         "wait": "boolean", **_ASYNC_WAVE_SETTINGS},
+        reject_unknown=True, category="execution", scope_kind="project", domain_validated=True,
+        summary="Run an auxiliary review or analysis through a managed harness.",
+        example_payload={"scope_id": "demo", "request_id": "review-diff", "purpose": "cross_review",
+                         "config_groups": ["local"], "prompt": "Review the current diff."}),
+    "harness.status": _contract(
+        _SCOPE | {"dispatch_id": "string"}, reject_unknown=True, category="execution",
+        scope_kind="project", domain_validated=True,
+        summary="Read auxiliary harness progress, output and wakeup receipt.",
+        example_payload={"scope_id": "demo", "dispatch_id": "dispatch-1"}),
     "task.dispatch": _contract(
         {"scope_id": "string", "request_id": "string", "task_id": "string",
          "expected_revision": "integer", "config_groups": "array"},
@@ -635,6 +659,7 @@ COMMAND_CONTRACTS.update({
         {"after_cursor": "integer", "session_id": "string", "timeout_seconds": "number",
          "limit": "integer", "event_types": "array", "task_ids": "array", "attempt_ids": "array",
          "include_authority": "boolean", "ack_consumed": "boolean", "wait_for": "string",
+         "wave_job_id": "string", "verification_id": "string",
          "include_brief": "boolean"}, reject_unknown=True,
         category="project", summary="Wait for matching durable project events after a cursor.",
         scope_kind="project", example_payload={"scope_id": "demo", "after_cursor": 0}),
@@ -758,15 +783,26 @@ COMMAND_CONTRACTS.update({
 
 COMMAND_CONTRACTS["home.paths.update"]["fields"]["action"]["enum"] = ["add", "remove", "set"]
 COMMAND_CONTRACTS["task.retry"]["fields"]["effort"]["enum"] = list(_RETRY_EFFORTS)
+COMMAND_CONTRACTS["project.wait"]["fields"]["wait_for"]["enum"] = [
+    "any", "task_terminal", "wave_terminal", "verification_terminal",
+]
 
 for _name, _values in (
     ("design_profile", DESIGN_PHILOSOPHY_PROFILES),
     ("execution_mode", LEASE_EXECUTION_MODES),
-    ("notify_on", ("wave_terminal", "any_terminal")),
+    ("notify_on", ("wave_terminal", "any_terminal", "failed_only", "none")),
 ):
     for _command in COMMAND_CONTRACTS.values():
         if _name in _command["fields"]:
             _command["fields"][_name]["enum"] = list(_values)
+
+for _name, _values in (
+    ("purpose", ("cross_review", "visual_review", "analysis")),
+    ("role", ("review", "visual_review", "test", "develop")),
+    ("sandbox_mode", ("read_only",)),
+):
+    COMMAND_CONTRACTS["harness.dispatch"]["fields"][_name]["enum"] = list(_values)
+
 
 for _name in ("verification.local", "wave.advance", "wave.start", "wave.collect_and_verify"):
     for _field in ("python_executable", "node_executable"):
@@ -788,7 +824,9 @@ def validate_command_payload(command, payload):
                                 details={"field_path": "/effort"})
     # These legacy handlers own validation order and result semantics (including
     # failed result adoption and registration's expected_absent permission check).
-    if contract is None or contract["domain_validated"]:
+    if contract is None or (contract["domain_validated"] and command not in {
+        "harness.dispatch", "harness.status", "review.evaluate_visual",
+    }):
         return
     aliases = contract["legacy_fields"]
     legacy = [{"field_path": _pointer(old), "replacement": _pointer(new)}
@@ -884,7 +922,7 @@ def _validate_verification_develop_inputs(payload):
 
 _CATALOG_FIELDS = ("category", "summary", "scope_kind", "required_fields", "optional_fields", "revision_field",
                    "example_payload")
-_WAVE_JOB_KEYS = ("wave_job_id", "scope_id", "run_id", "status", "dispatch", "watched_attempt_ids",
+_WAVE_JOB_KEYS = ("wave_job_id", "scope_id", "run_id", "status", "start_cursor", "dispatch", "watched_attempt_ids",
                   "verification_status", "wakeup_receipt", "created_at", "granted", "deferred", "callback_registered")
 _RESOURCE_CANDIDATE_KEYS = (
     "role", "config_groups", "constraints", "configuration_revision", "semantic_digest", "source_schema",
@@ -907,7 +945,10 @@ _JOB_SUBMISSIONS = frozenset("""
     promotion.apply promotion.apply.reconcile release.approve release.request release.advance
     release.smoke.observe release.finalize workspace.prepare
 """.split())
+_HARNESS_DISPATCH_KEYS = ("dispatch_id", "status", "purpose", "sandbox_mode", "attempt_id", "selected_option",
+                          "live_progress", "output_ref", "output_excerpt", "error", "wakeup_receipt")
 _OBJECT_KEYS = {
+    "harness.status": _HARNESS_DISPATCH_KEYS,
     "candidate.evaluate": ("candidate_id", "target", "eligible", "verdict", "hold", "binding",
                            "asset_digests_verified", "effective_decision_ids", "blocking_reasons"),
     "change.get": ("change_id", "state", "revision"),
@@ -990,6 +1031,14 @@ _ARRAY_ITEM_KEYS = {
     "events.read": ("seq", "kind", "data"),
 }
 _RESULT_KEYS = {
+    "harness.dispatch": _HARNESS_DISPATCH_KEYS,
+    "review.evaluate_visual": (
+        "review_id", "verification_id", "combined_tree", "screenshot_digests", "run_id",
+        "verdict", "summary", "findings", "ergonomics_passed", "aesthetics_passed",
+        "review_source", "independent_readonly", "reviewer_id", "reviewer_model", "reviewer_family",
+        "reviewer_harness", "reviewer_effort", "option_id", "attempt_id", "dispatch_id",
+        "author_models", "author_families", "same_family_warning", "evidence_ref", "recorded_at", "revision",
+    ),
     "baseline.confirm": ("project_id", "state", "baseline_ref", "baseline_revision", "delivery_mode", "revision"),
     "candidate.freeze_local": ("candidate_id", "run_id", "verification_id", "combined_tree", "oracle_id", "test_commit",
                                "develop_commits", "bundle_sha256", "notes", "revision"),

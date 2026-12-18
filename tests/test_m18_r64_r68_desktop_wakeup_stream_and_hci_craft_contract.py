@@ -504,11 +504,13 @@ def test_r64_codex_wakeup_delivery_mode_validation_and_direct_queue(tmp_path, mo
             )
         assert exc_info.value.code == "INPUT_INVALID", (bad_mode, exc_info.value.as_dict())
 
-    with pytest.raises(DeliveryError) as agy_exc:
+    # M22 COCO-BETA-R84 (Issue #3) extended `delivery_mode` to `agy` and `dsh`;
+    # `file_signal` remains an unsupported harness that must reject `delivery_mode`.
+    with pytest.raises(DeliveryError) as unsupported_exc:
         wakeup_harnesses.validate_wakeup(
-            {"harness": "agy", "conversation_id": "conv-123", "delivery_mode": "queue"}
+            {"harness": "file_signal", "signal_path": "/tmp/m18-unsupported.json", "delivery_mode": "queue"}
         )
-    assert agy_exc.value.code == "INPUT_INVALID", agy_exc.value.as_dict()
+    assert unsupported_exc.value.code == "INPUT_INVALID", unsupported_exc.value.as_dict()
 
     # 2) `delivery_mode="queue"` invokes `codex queue` directly (with & without `--remote`)
     #    and NEVER forwards `-m`/`--model` or `model_reasoning_effort`.

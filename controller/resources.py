@@ -8,6 +8,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 from tempfile import TemporaryDirectory, mkdtemp
@@ -22,13 +23,32 @@ RESOURCE_FAILURES = (
 )
 TRANSIENT_FAILURE_COOLDOWN = timedelta(seconds=60)
 ENTRY_KEYS = ("model", "effort", "harness")
-HARNESS_FAMILY_ALIASES = {"codex_exec": "codex", "agy_exec": "agy", "dsh_headless": "dsh", "stdio_file": "stdio"}
+HARNESS_FAMILY_ALIASES = {
+    "codex_exec": "codex", "codex_app_server": "codex", "agy_exec": "agy",
+    "dsh_headless": "dsh", "stdio_file": "stdio",
+}
 _AGY_MODEL_ALIASES = {"hydrogen": "gemini-4-hydrogen", "agy-hydrogen": "gemini-4-hydrogen"}
 _AGY_MODEL_EFFORTS = {"low", "medium", "high", "xhigh", "ultra", "max"}
 _EFFORT_ALIASES = {
     "agy": {"ultra": "xhigh", "xhigh": "ultra"},
     "codex": {"max": "ultra", "ultra": "max"},
 }
+
+
+def infer_model_family(model: str | None, harness: str | None = None) -> str:
+    """Identify the model independently of the harness that hosts it."""
+    name = (model or "").strip().casefold()
+    if re.search(r"(?:^|[\s/:._-])(?:claude|opus|sonnet|haiku)(?:$|[\s/:._0-9-])", name):
+        return "claude"
+    if re.search(r"(?:^|[\s/:._-])(?:gemini|hydrogen)(?:$|[\s/:._0-9-])", name) or name in _AGY_MODEL_ALIASES:
+        return "gemini"
+    if re.search(r"(?:^|[\s/:._-])(?:gpt|o[134]|codex)(?:$|[\s/:._0-9-])", name):
+        return "gpt"
+    if re.search(r"(?:^|[\s/:._-])deepseek", name):
+        return "deepseek"
+    if re.search(r"(?:^|[\s/:._-])qwen", name):
+        return "qwen"
+    return "other"
 
 
 class _LayeredConstraints(dict):
@@ -577,6 +597,9 @@ class ResourceManager:
             if not results:
                 output["wait_reason"] = "NO_EXPECTED_AVAILABLE"
             output["candidate_set_id"] = _revision(output)
+            # Display metadata does not change existing candidate-set or exclusion digests.
+            for item in (*results, *excluded):
+                item["model_family"] = infer_model_family(item["entry"]["model"], item["entry"]["harness"])
             output["source_diagnostic"] = status["diagnostic"]
             output["last_successful_load_at"] = status["last_successful_load_at"]
             if include_unavailable:

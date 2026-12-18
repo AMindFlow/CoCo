@@ -18,6 +18,7 @@ import time
 if __package__:
     from . import macos_runner
     from .cli_protocol import terminal_protocol
+    from .errors import DeliveryError
     from adapters.cli_harnesses import ADAPTERS, ADAPTER_FAILURE_CLASSES
 else:
     _ROOT = str(Path(__file__).resolve().parent.parent)
@@ -25,6 +26,7 @@ else:
         sys.path.insert(0, _ROOT)
     import macos_runner
     from cli_protocol import terminal_protocol
+    from controller.errors import DeliveryError
     from adapters.cli_harnesses import ADAPTERS, ADAPTER_FAILURE_CLASSES
 
 
@@ -44,12 +46,18 @@ _SECRET_TOKENS = re.compile(
 )
 _NAMED_CREDENTIAL = re.compile(rb"""(?imx)
     ((?<![\w-])["']?(?:coco[_-]?token|github[_-]?token|gh[_-]?token|access[_-]?token|token
-       |(?:x[_-])?api[_ -]?key|password|passwd|client[_-]?secret|secret|private[_-]?key
+       |(?:[a-z0-9]+[_-])*api[_ -]?key|antigravity[_-]csrf[_-]token|password|passwd|client[_-]?secret|secret|private[_-]?key
        |access[_-]?key|credential|authorization)["']?
        [ \t]*[:=][ \t]*(?:(?:Bearer|Basic)[ \t]+)?)
     ("(?:\\.|[^"\\\r\n])*(?:"|(?=\r?$))|'(?:\\.|[^'\\\r\n])*(?:'|(?=\r?$))
       |(?!(?:Bearer|Basic)[ \t])(?:\[REDACTED\][^\s"'},;\]&#]*|[^\s"'},;\]&#]+))
 """)
+
+
+def environment_secrets():
+    return tuple(value for key, value in os.environb.items() if value and (
+        key.endswith((b"_TOKEN", b"_API_KEY", b"_PASSWORD", b"_SECRET", b"_PRIVATE_KEY"))
+    ))
 
 
 def redact(data, sensitive=()):
@@ -466,7 +474,9 @@ async def _run_locked(folder, *, launchd):
         stage = "prepare_context"
         plan = json.loads((folder / "plan.json").read_text())
         argv = plan["argv"]
+        auxiliary = plan.get("auxiliary") is True
         raw_context = None
+        runtime_context_path = None
 
         def record_exit(outcome):
             set_stage("record_exit")
@@ -483,12 +493,48 @@ async def _run_locked(folder, *, launchd):
                 raw_context = (folder / "context.json").read_bytes()
                 if sha256(raw_context).hexdigest() != plan["context_ref"]:
                     raise ValueError("Task context differs from the approved launch plan")
+                if auxiliary:
+                    from controller.harness_dispatch import stage_attachments
+
+                    context = json.loads(raw_context)
+                    screenshot_digests = context.get("screenshot_digests")
+                    cwd, source_paths, staged_paths = stage_attachments(
+                        folder / "attachments", folder.parent.parent, plan["project_id"], plan["workspace_root"],
+                        plan["cwd_relpath"], plan["attachment_relpaths"], screenshot_digests=screenshot_digests,
+                    )
+                    if cwd != plan["cwd"] or (screenshot_digests is None and source_paths != context["attachment_paths"]):
+                        raise ValueError("Managed harness paths differ from the approved launch plan")
+                    if screenshot_digests is not None:
+                        # Reviewers start in the snapshot directory without a project checkout.
+                        cwd = plan["cwd"] = str((folder / "attachments").resolve())
+                    runtime_prompt = context["prompt"]
+                    if staged_paths:
+                        staged_lines = [
+                            f"- {relpath}: {staged}"
+                            for relpath, staged in zip(plan["attachment_relpaths"], staged_paths)
+                        ]
+                        runtime_prompt = (
+                            runtime_prompt
+                            + "\n\nVerified read-only attachment snapshots (use these immutable files):\n"
+                            + "\n".join(staged_lines)
+                        )
+                    runtime_context = {**context, "workspace": cwd, "prompt": runtime_prompt,
+                                       "attachment_paths": staged_paths}
+                    runtime_context_path = folder / "runtime-context.json"
+                    write_json(runtime_context_path, runtime_context)
                 if marker := plan.get("context_placeholder"):
                     argv = [raw_context.decode("utf-8") if arg == marker else arg for arg in argv]
-            except (OSError, ValueError) as exc:
+            except (OSError, ValueError, DeliveryError) as exc:
                 record_exit({"attempt_id": plan["attempt_id"], "terminal_proof": PROOF_NOT_STARTED,
                     "exit_code": 1, "failure_class": "CONTEXT_INPUT_INVALID",
                     "error": redact_text(exc, sensitive), "terminal_confirmed": True})
+                return
+        if auxiliary:
+            plan["wall_seconds"] = plan["deadline"] - time.time()
+            if plan["wall_seconds"] <= 0:
+                record_exit({"attempt_id": plan["attempt_id"], "terminal_proof": PROOF_NOT_STARTED,
+                             "exit_code": 1, "failure_class": "EXECUTION_TIMEOUT", "not_started": True,
+                             "terminal_confirmed": True})
                 return
         write_json(folder / "receipt.json", {"attempt_id": plan["attempt_id"], "wrapper_pid": os.getpid(),
                                              "registered_at": time.time()}, sync_directory=True)
@@ -519,11 +565,12 @@ async def _run_locked(folder, *, launchd):
             io_folder = exchange[0]
             argv = protocol.with_exchange(argv, io_folder)
         env = {**os.environ, "COCO_RESULT_PATH": str(io_folder / "result.json"),
-               "COCO_CONTEXT_PATH": str(io_folder / "context.json")}
+               "COCO_CONTEXT_PATH": str(runtime_context_path or (io_folder / "context.json"))}
         stage = "spawn_child"
         try:
             process = await asyncio.create_subprocess_exec(*argv, cwd=plan["cwd"], env=env,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True)
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True,
+                limit=1024 * 1024 + 1 if auxiliary else 65536)
         except OSError as exc:
             ended = not linux or await _end_linux_tree()
             outcome = {"attempt_id": plan["attempt_id"], "exit_code": 127, "failure_class": "START_NOT_CREATED",

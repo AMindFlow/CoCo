@@ -1,20 +1,17 @@
 """deliveryctl: JSON command interface to the one local authority."""
 import argparse
 import asyncio
-import errno
 import fcntl
 import json
 import os
 from pathlib import Path
 from shlex import quote
-import socket
-import stat
 import subprocess
 import sys
 import time
 import uuid
 
-from adapters.wakeup_harnesses import _local_remote
+from adapters import wakeup_harnesses
 from controller.command_contracts import enrich_input_invalid
 from controller.daemon import default_home
 from controller.errors import DeliveryError
@@ -35,7 +32,7 @@ Project & Plan
   deliveryctl project.status --payload '{"scope_id":"demo"}'
 
 Resources & Execution
-  resources.bootstrap_local, resources.diagnose, harness.probe, task.dispatch, project.wait
+  resources.bootstrap_local, resources.diagnose, harness.probe, harness.dispatch, harness.status, task.dispatch, project.wait
   wave.acquire, lease.release, lease.renew, wave.collect_and_verify, wave.start, wave.status
   deliveryctl resources.bootstrap_local --payload '{"scope_id":"authority","request_id":"bootstrap-local"}'
   deliveryctl resources.diagnose --payload '{"scope_id":"authority","role":"develop"}'
@@ -87,64 +84,11 @@ def _validate_stop_payload(payload):
 
 
 def _codex_remote():
-    if remote := os.environ.get("CODEX_REMOTE", "").strip():
-        return remote if _local_remote(remote) else None
-    raw_home = os.environ.get("CODEX_HOME", "").strip()
-    try:
-        if raw_home:
-            if "\0" in raw_home:
-                return None
-            raw_path = Path(raw_home).expanduser()
-            if ".." in raw_path.parts:
-                return None
-            home = raw_path.resolve()
-        else:
-            home = (Path.home() / ".codex").resolve()
-        uid = os.geteuid()
-        sock_dir = home / "app-server-control"
-        sock = sock_dir / "app-server-control.sock"
-        dir_st = os.lstat(sock_dir)
-        if not stat.S_ISDIR(dir_st.st_mode) or dir_st.st_uid != uid:
-            return None
-        sock_lst = os.lstat(sock)
-        if sock_lst.st_uid != uid:
-            return None
-        target_st = os.stat(sock)
-        if not stat.S_ISSOCK(target_st.st_mode) or target_st.st_uid != uid:
-            return None
-        resolved_sock = sock.resolve()
-        candidate = f"unix://{resolved_sock}"
-        if not _local_remote(candidate):
-            return None
-        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as probe:
-            if probe.connect_ex(str(resolved_sock)) not in {0, errno.EPROTOTYPE}:
-                return None
-        return candidate
-    except (OSError, ValueError):
-        return None
+    return wakeup_harnesses._codex_remote(os.environ)
 
 
 def _resolve_wakeup_callback(callback):
-    harness = callback.get("harness")
-    session_auto = callback.get("session_id") == "auto"
-    variable = ("ANTIGRAVITY_CONVERSATION_ID" if harness == "agy" else
-                "CODEX_THREAD_ID" if harness == "codex" else None)
-    fields = ("session_id", "conversation_id") if harness == "agy" else ("session_id",)
-    for field in fields:
-        if callback.get(field) == "auto":
-            session_id = os.environ.get(variable, "").strip() if variable else ""
-            if not session_id:
-                raise DeliveryError("INPUT_INVALID", "No calling session ID is available for this wakeup harness",
-                                    details={"field_path": f"/callback/{field}"})
-            callback[field] = session_id
-    if harness == "codex":
-        remote_auto = callback.get("remote") == "auto"
-        if remote_auto or (session_auto and "remote" not in callback):
-            if remote := _codex_remote():
-                callback["remote"] = remote
-            elif remote_auto:
-                raise DeliveryError("INPUT_INVALID", "No Codex control endpoint is available",
-                                    details={"field_path": "/callback/remote"})
+    return wakeup_harnesses.resolve_wakeup_callback(callback, workspace=os.getcwd())
 
 
 def main():
@@ -228,10 +172,10 @@ def main():
             payload = json.loads(raw)
             if args.compact and command == "project.brief" and isinstance(payload, dict) and "compact" not in payload:
                 payload["compact"] = True
-            if isinstance(payload, dict) and command in {"wave.start", "wave.advance"}:
+            if isinstance(payload, dict) and command in {"wave.start", "wave.advance", "harness.dispatch"}:
                 callback = payload.get("callback")
                 if isinstance(callback, dict):
-                    _resolve_wakeup_callback(callback)
+                    payload["callback"] = _resolve_wakeup_callback(callback)
             if command == "doctor" and isinstance(payload, dict):
                 payload.setdefault("scope_id", "authority")
                 if args.request_id:
