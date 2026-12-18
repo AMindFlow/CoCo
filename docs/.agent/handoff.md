@@ -1,7 +1,7 @@
 ---
-summary: 保存 CoCo 主线跨会话与跨设备交接基线、v0.3.0 交付准备状态（Issues #3～#6）、后续 Issue #7 Backlog 与硬安全边界。
+summary: 保存 CoCo 主线 v0.3.0 发版收尾后的跨会话交接基线、v0.3.1（Milestone #3 / Issue #15）冷启动入口、中长期 Backlog 索引与硬安全边界。
 read_when:
-  - 新会话接手 CoCo 主线开发、验收 v0.3.0 PR 或推进 v0.3.0 后阶段工作
+  - 新会话接手 CoCo 主线开发并启动 v0.3.1（Issue #15）或后续 Backlog 工作
   - 跨设备接管 CoCo 时核对 Git 可携带状态与本机专有凭据/演示仓边界
   - 准备 git push 前核对主线跨会话交接基线
 ---
@@ -12,44 +12,38 @@ read_when:
 
 ## 基线信息
 
-- **当前分支**：`feat/v0.3.0-m22-and-enhancements`（基于 `main@30ca054` / `v0.2.0`；`v0.3.0` PR 合入 `main` 前的最终收口交接，合入后本文件即为主线交接基线）
-- **关联工作提交**：
-  - WP1（Issue #3 / M22，`COCO-BETA-R83`～`R86`）：`40b495b` / `1ba20e8` / `23622db` / `9b0c9b2` / `4516365` / `b1651ee`
-  - WP2（Issue #5，`COCO-BETA-R87`～`R88`）：`4d1c6e0` / `bb01f15` / `e93de93` / `80af759` / `f6e98d9` / `1fce0ba` / `0df9122`
-  - WP3（Issue #4，`COCO-BETA-R89`～`R90`）：`87c6076` / `d9565fb` / `759e3fc` / `7c90608` / `06a0efa`
-  - WP4（Issue #6，`COCO-BETA-R91`～`R92`）：`2adae44` / `89cb65d` / `636bbb6` / `ea967ed`
-  - WP5（A/B #13 实测收口，`COCO-BETA-R93`～`R96`）：`43cc1f6` / `d0a3f4e` 与本批实现收口提交
-  - `v0.3.0` 全量回归兼容修复、版本/文档/技能同步与主线收口：本批提交
+- **当前分支**：`main`（已合入 [PR #13](https://github.com/AMindFlow/CoCo/pull/13) 并发布 `v0.3.0`；新会话开发 `v0.3.1` 时从干净的最新 `main` 切独立特性分支，如 `feat/v0.3.1-oracle-fidelity-and-dispatch-wait`）
+- **关联工作提交与规格**：
+  - `v0.3.0` 已发布范围（`COCO-BETA-R83`～`R96`，WP1～WP5）：含 `b1651ee`（WP1）、`0df9122`（WP2）、`06a0efa`（WP3）、`ea967ed`（WP4）、`7dea14a`（WP5 控制面与视觉打磨收敛）及 `0c41b30`（发版基线与 `v0.3.1` 路线图同步）
 - **关联 Issue / PR / Milestone**：
-  - `v0.3.0` 覆盖：[PR #13](https://github.com/AMindFlow/CoCo/pull/13)、[Milestone #2 · M22](https://github.com/AMindFlow/CoCo/milestone/2)、[Issue #3](https://github.com/AMindFlow/CoCo/issues/3)、[Issue #4](https://github.com/AMindFlow/CoCo/issues/4)、[Issue #5](https://github.com/AMindFlow/CoCo/issues/5)、[Issue #6](https://github.com/AMindFlow/CoCo/issues/6)
-  - 后续 Backlog：[Issue #7](https://github.com/AMindFlow/CoCo/issues/7)（跨设备/新成员零原机接手方案，本期已保持便携状态模型兼容）
-- **Checkpoint 来源**：手工提炼（`v0.3.0` 发版准备与 PR 提交前收口）
-- **更新时间**：`2026-12-17 00:40`
+  - 已完成并随 `v0.3.0` 关闭：[PR #13](https://github.com/AMindFlow/CoCo/pull/13)、[Milestone #2](https://github.com/AMindFlow/CoCo/milestone/2)、[Issue #3](https://github.com/AMindFlow/CoCo/issues/3)、[Issue #4](https://github.com/AMindFlow/CoCo/issues/4)、[Issue #5](https://github.com/AMindFlow/CoCo/issues/5)、[Issue #6](https://github.com/AMindFlow/CoCo/issues/6)
+  - 下一版本聚焦（`v0.3.1`）：[Milestone #3](https://github.com/AMindFlow/CoCo/milestone/3)、[Issue #15](https://github.com/AMindFlow/CoCo/issues/15)（收口 A/B #14 暴露的 `t-oracle` UX 契约窄化、富格式红测门禁与 `harness.dispatch` 零轮询等待）
+  - 后续 Backlog（按需排期）：[Issue #7](https://github.com/AMindFlow/CoCo/issues/7)、[Issue #8](https://github.com/AMindFlow/CoCo/issues/8)、[Issue #9](https://github.com/AMindFlow/CoCo/issues/9)、[Issue #10](https://github.com/AMindFlow/CoCo/issues/10)、[Issue #11](https://github.com/AMindFlow/CoCo/issues/11)、[Issue #12](https://github.com/AMindFlow/CoCo/issues/12)、[Issue #14](https://github.com/AMindFlow/CoCo/issues/14)
+- **Checkpoint 来源**：手工提炼（无原生 `compact`；`v0.3.0` 发版收尾与 `v0.3.1` 新会话冷启动交接）
+- **更新时间**：`2026-12-18 11:35`
 
 ## 即时接手
 
-- **已完成进展（`v0.3.0` 5 个工作包全部技术完成，WP1～WP5 双向异家复核均 `PASS` / `PASS_WITH_MINOR_NOTES` 0 P0-P2）**：
-  - **WP1（Issue #3 / M22）**：完成 `dsh` & `agy` 受管派发/会话发现/`live_progress`/双向异步唤醒、无分叉 `codex_app_server` JSON-RPC 建链、统一 `WakeupAdapter` 能力分级（`turn/steer` / `codex queue` / `resume`）、过期唤醒抑制 `suppressed_stale` 与 `notify_on` 模式、二轮追改跨基线对齐、`coco-ui-probe` `sr-only`/`<dialog>` 边界误报收敛，并在 [本地运行](../project/Local_Runtime.md) 补充仅文档的 `CoCo 自举切回 Tier 3 门禁核验清单`。
-  - **WP2（Issue #5）**：落地 `harness.dispatch`/`harness.status`（CLI + MCP）受限参数代派发、auxiliary attempt 并发/租约控流且零 DAG 污染、私有 `0700` spool 不可变附件快照与脱敏可移植 `output_ref`，并收紧 `task.dispatch` `invocation` 白名单（`leader`/受托调用方禁替换任意二进制，非受托 `operator` 保留本地测试兼容）。
-  - **WP3（Issue #4）**：支持 `resources.json` 可选 `visual_review` 角色与 `infer_model_family`、`review.evaluate_visual` 异家优先上下文隔离只读复核与双轴 JSON 解析、溯源回执与独立/异家策略门禁、`visual_review`/`local_candidate` 纳入便携交接，以及 `coco-console` 视觉复核卡片（Claude Opus 5.5 UI + Node VM DOM 验证）。
-  - **WP4（Issue #6）**：将 HCI 设计哲学与参考库抽离为 `controller/data/design_references/` 6 份静态资产与 JSON Schema 校验，随 `wheel`/`sdist` 打包分发并懒加载 `jsonschema`（保持 macOS `launchd` pre-pipe 启动兼容），扩充至 13 项纯 HCI 哲学维度（覆盖 7 视角）与 8 类原型权威样例，支持按原型/视角渐进过滤并严守零过拟合与 M16 Opt-out 隔离。
-  - **WP5（A/B #13 实测摩擦收口，`COCO-BETA-R93`～`R96`）**：收敛 `agy` `RUN_STATE_CANCELLING` 忙态判定、`ANTIGRAVITY_MODEL` 自动继承、`agy`/`dsh` 同会话非阻塞互斥锁与在线 `project.wait` `PROJECT_WAIT_CONSUMED` 抑制；为 `wave.start`/`wave.status` 落盘 `start_cursor` 并为 `project.wait` 补齐 `wave_job_id`/`verification_id`、`verification_terminal`、防历史重放与 `auto_verify` 真实完成语义；实现 Codex `remote: "auto"` 无控制端点平滑回退 `codex queue`；为 `review.evaluate_visual` 补充阻断 vs 建议性 `PASS` 严重度标尺与同轮次跨树 `polish_history`，并扩充 `NODE_USE_ENV_PROXY`/`GRPC_PROXY` 代理白名单与精简技能指引（`21,855 B <= 22,000 B`）。
-  - **全量验证与发版同步**：`pyproject.toml` 与 `controller/__init__.py` 已同步至 `0.3.0`，`README.md` 与 `skills/{SKILL.md,roles/leader.md}`（合计 `21,855 B <= 22,000 B`）已同步；全量并行回归 `1,288 passed, 13 skipped, 118 subtests passed`（0 失败）、隔离 `/tmp` 离线 `0.3.0` wheel/sdist 验证与 `managit check --root .`（0 错误）均通过。
+- **已完成进展（`v0.3.0` 正式验收发布，WP1～WP5 + A/B #13 & #14 闭环）**：
+  - `v0.3.0` 完整落地 `dsh`/`agy` 深度宿主适配与无分叉 `codex_app_server`/防滞后 `WakeupAdapter`（WP1）、`harness.dispatch`/`harness.status` 受限参数代派发（WP2）、`visual_review` 独立审美复核槽位与 `review.evaluate_visual` 严重度标尺/`polish_history` 收敛（WP3 & WP5）、仓库纳管 13 维静态 HCI 哲学与随包参考库（WP4），以及 `wave.start` `start_cursor` / `project.wait` `wave_job_id` & `verification_terminal` 精确等待（WP5）。
+  - Codex Desktop 同宿主单变量 A/B #14（`PromptLab Arena`）实证 WP5 四项控制面修复全部一次生效：总耗时 `-15.4%`（`32m47s` vs `38m45s`）、Leader 活跃耗时 `-73.4%`（`09m45s` vs `36m43s`）、等效加权 Token `-51.3%`（`3.474M` vs `7.138M`）；人工真机验收发现的 HCI 逻辑短板与微摩擦已获人类确认归档至 `v0.3.1`（[Issue #15](https://github.com/AMindFlow/CoCo/issues/15)）。
 - **已确认决策（无需重复讨论）**：
-  - 根 [AGENTS.md](../../AGENTS.md) 保持英文，项目自有文档使用中文；`managit check --root .` 须 0 错误；PR 合入前移除分支临时交接文件（仅保留 `docs/.agent/handoffs/.gitkeep`）。
-  - 坚守 Oracle-first SDD 与异家独立只读复核（Gemini/Claude → `GPT-6 Astra medium`，GPT → `Gemini 4 Neon high`）；代理技术完成最多到 `complete`，仅人类可标记 `verified` 或批准 `main` 合入、`v0.3.0` Tag、Release 发布与远端保护规则变更。
-  - 设计资产坚守纯 HCI 哲学激发世界知识与权威样例参考，严禁硬编码布局处方或历史 Demo 过拟合词，且不限制终端用户在 `design_guidance` 中传入自身领域词。
-- **下一步直接动作（待人类验收拍板后）**：
-  1. 人工审阅面向 `main` 的 `v0.3.0` PR、双平台 GitHub Actions CI（`ubuntu-latest` / `macos-latest` / `checkout-evidence`）及复核回执，由项目负责人决定是否合入 `main` 并打 `v0.3.0` Tag 触发 `.github/workflows/release.yml`。
-  2. `v0.3.0` 正式自用稳定后，如计划切回 `AMindFlow/CoCo` Tier 3 自举门禁，按 [本地运行](../project/Local_Runtime.md) 中的 `CoCo 自举切回 Tier 3 门禁核验清单` 由人类显式执行。
-  3. 下一阶段按需排期 [Issue #7](https://github.com/AMindFlow/CoCo/issues/7)（零原机跨设备接手方案）。
+  - 根 [AGENTS.md](../../AGENTS.md) 保持英文，项目自有文档使用中文；`managit check --root .` 须 0 错误；特性分支开发在 `docs/.agent/handoffs/<branch>.md` 隔离维护交接并在合入前移除（仅保留 `.gitkeep`）；核心技能包（`skills/SKILL.md` + `skills/roles/leader.md`）当前 `21,855 B`，修改时须严守 `<= 22,000 B` 预算。
+  - 坚守 Oracle-first SDD 与异家独立只读复核（Gemini/Claude → `GPT-6 Astra medium`，GPT → `Gemini 4 Neon high`）；代理交付最高到 `complete`，仅人类可标记 `verified` 或批准 `main` 合入、Tag/Release 与远端保护规则变更。
+- **下一步直接动作（`v0.3.1` 新会话冷启动入口）**：
+  1. 按序只读核对本文件、[当前状态](../project/current-state.md)、[项目路线图](../project/roadmap.md)，并通过 `gh -R AMindFlow/CoCo issue view 15` 读取 [Issue #15](https://github.com/AMindFlow/CoCo/issues/15) 与 [Milestone #3](https://github.com/AMindFlow/CoCo/milestone/3)。
+  2. 在干净的 `main@v0.3.0` 上拉取最新代码并切特性分支，按“规格冻结（`docs/specs/spike/`）→ 独立 Test 红测 Oracle → Leader 复核 → 实现 → 双向异家只读复核 → 全量回归”推进 [Issue #15](https://github.com/AMindFlow/CoCo/issues/15) 的 4 项收敛：
+     - **契约保真与富格式红测门禁**（`skills/roles/tester.md`、`skills/roles/leader.md`、`controller/prompts.py`）：示例/开箱场景保留首屏可运行默认输入（禁止默认首屏阻断），独立富文本/Markdown/流式协议/导出解析模块必测复合语法与安全边界，验收补“首屏零键盘输入跑通核心主路径”核查；
+     - **`project.wait` 支持 `dispatch_terminal` / `dispatch_id`**（`controller/service.py`、`skills/SKILL.md`）：消除 `harness.dispatch` 外部审查后的 `harness.status` 轮询；
+     - **参数与任务 ID 防呆**（`skills/SKILL.md`、`controller/prompts.py` / `controller/service.py`）：标注 `wave.start` `timeout_seconds`（`1..1800`），向 `t-oracle` 注入 `existing_task_ids` 消除 `TASK_ALREADY_EXISTS`；
+     - **视觉 `Advisory` 顺带消化**（`skills/roles/leader.md`）：纯 `Advisory` 不单开重跑，仅在因功能/代码审查已重开前端重试时顺带附上同范围低风险 `Advisory`。
 - **验证入口**：
   - 文档治理：`managit check --root .`（须 0 error）
-  - 全量并行回归：`.venv/bin/python -m pytest -n auto -q -p no:cacheprovider`（基线 `1,288 passed, 13 skipped, 118 subtests passed`）
-  - 本地控制台预览：`.venv/bin/coco-console --home <COCO_HOME> --project <PROJECT_ID>`（仅 `127.0.0.1` 回环）
+  - 全量并行回归：`.venv/bin/python -m pytest -n auto -q -p no:cacheprovider`（`v0.3.0` 基线 `1,288 passed, 13 skipped, 118 subtests passed`）
+  - 技能体积与离线包校验：核对 `skills/SKILL.md` + `skills/roles/leader.md` 总字节 `<= 22,000 B`
 
 ## 未决风险与阻塞
 
-- **本机专有状态不可通过 Git 传递**：GitHub App 私钥、Review PAT 与历史演示运行态位于原 Mac 本机私有目录，换机须通过加密离线渠道导入并重新完成宿主 CLI 登录。
+- **本机专有状态不可通过 Git 传递**：GitHub App 私钥、Review PAT 与历史演示运行态位于原 Mac 本机私有目录，换机须通过加密离线渠道导入并重新完成宿主 CLI 登录（跨设备方案由 [Issue #7](https://github.com/AMindFlow/CoCo/issues/7) 跟踪）。
 - **既有历史硬门禁（严禁违背）**：`CoCo-demo-codex` PR #2 存在 1 个历史 `UNKNOWN` 推送作业待人工明确批准补偿（**严禁重推或清空 `UNKNOWN`**）；`CoCo-demo-dsh` Candidate PR #3 晋升与发布须另行授权；AC-010 结构化 Review 模式在真实服务尚未确认，保持阻断；`archive/handoff-20261202/*` 归档分支仅作历史保全，严禁批量合入或删除。
-- **`AMindFlow/CoCo` 远端保护**：`main` 经典保护含历史配置的 `CoCo promotion gate [refs/heads/main]`（App `5993706`）且启用 `enforce_admins: true` 与 Ruleset `CoCo native merge queue main`；任何远端保护调整均须人类显式授权。
+- **`AMindFlow/CoCo` 远端保护**：当前 `main` 经典保护强制 3 项 `controller-tests` 检查与 `enforce_admins: true`，并启用 Ruleset `CoCo native merge queue main`（`id: 28558990`）；切回 Tier 3 自举晋升门禁须按 [本地运行](../project/Local_Runtime.md) 核验清单由人类显式执行。
